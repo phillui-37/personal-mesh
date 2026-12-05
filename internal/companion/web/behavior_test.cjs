@@ -372,7 +372,7 @@ const run = async () => {
       title: hostile,
       status: "waiting_approval",
       summary: hostile,
-      approval_binding: { action: "merge_pr", repo: "phillui-37/personal_ai_infra" }
+      approval_binding: { action: "merge_pr", repo: "example/personal-mesh" }
     }]
   }));
   enqueue("GET", "/local/chat/replies", response(200, {

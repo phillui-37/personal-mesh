@@ -82,7 +82,7 @@ func TestRunPersonaDreamDigestEmitsOnceAndDeduplicatesViaStore(t *testing.T) {
 	cfg := assistant.PersonaDreamDigestConfig{
 		Enabled:        true,
 		OwnerID:        "phil",
-		TelegramChatID: "646056329",
+		TelegramChatID: "100001",
 	}
 	now := time.Date(2026, 12, 6, 4, 0, 0, 0, time.UTC)
 

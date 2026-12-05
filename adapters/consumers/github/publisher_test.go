@@ -29,18 +29,18 @@ func TestGitHubPublisherBindingVerificationAndMerge(t *testing.T) {
 	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
 		APIBase:      ghAPI.URL,
 		Token:        "ghp-test-token",
-		AllowedRepos: []string{"phillui-37/personal_ai_infra"},
+		AllowedRepos: []string{"example/personal-mesh"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	payload := []byte(`{"pull_number":74,"merge_method":"squash"}`)
-	binding := assistant.ComputeApprovalBinding("phillui-37/personal_ai_infra", "base111", "head222", "merge_pr", payload, 2)
+	binding := assistant.ComputeApprovalBinding("example/personal-mesh", "base111", "head222", "merge_pr", payload, 2)
 
 	// 1. Tampered payload must fail closed before any GitHub HTTP call.
 	if _, err := pub.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
-		Repo:    "phillui-37/personal_ai_infra",
+		Repo:    "example/personal-mesh",
 		Action:  "merge_pr",
 		Payload: []byte(`{"pull_number":999,"merge_method":"squash"}`),
 		Binding: binding,
@@ -64,7 +64,7 @@ func TestGitHubPublisherBindingVerificationAndMerge(t *testing.T) {
 
 	// 3. Valid bound merge_pr executes PUT /repos/.../pulls/74/merge with exact bound head_sha.
 	res, err := pub.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
-		Repo:    "phillui-37/personal_ai_infra",
+		Repo:    "example/personal-mesh",
 		Action:  "merge_pr",
 		Payload: payload,
 		Binding: binding,
@@ -72,7 +72,7 @@ func TestGitHubPublisherBindingVerificationAndMerge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecuteApproved valid merge_pr: %v", err)
 	}
-	if seenMethod != http.MethodPut || seenPath != "/repos/phillui-37/personal_ai_infra/pulls/74/merge" || seenSHA != "head222" {
+	if seenMethod != http.MethodPut || seenPath != "/repos/example/personal-mesh/pulls/74/merge" || seenSHA != "head222" {
 		t.Fatalf("unexpected GitHub API call: %s %s sha=%s", seenMethod, seenPath, seenSHA)
 	}
 	if res.HTTPStatus != http.StatusOK {

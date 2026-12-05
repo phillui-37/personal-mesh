@@ -24,7 +24,7 @@ func TestTwoLaneNonBlockingHeadOfLineAndOutboxDelivery(t *testing.T) {
 	// Enqueue a slow backend GitHub event first (must bypass Lane 1 and enter Lane 2).
 	ghRes, err := agg.Ingest(context.Background(), contracts.ChannelMessage{
 		Provider:      "github",
-		AccountID:     "phillui-37",
+		AccountID:     "example-owner",
 		SourceEventID: "delivery-slow-1",
 		EventKind:     contracts.EventWebhook,
 		Text:          "Refactor multi-repo architecture",
@@ -60,7 +60,7 @@ func TestTwoLaneNonBlockingHeadOfLineAndOutboxDelivery(t *testing.T) {
 			return assistant.TriageOutcome{
 				Reply: &assistant.ReplyPayload{
 					Channel: "telegram",
-					Address: "646056329",
+					Address: "100001",
 					Text:    "Received immediately while deep work is running",
 				},
 			}, nil
@@ -100,9 +100,9 @@ func TestTwoLaneNonBlockingHeadOfLineAndOutboxDelivery(t *testing.T) {
 		Provider:      "telegram",
 		AccountID:     "bot-1",
 		SourceEventID: "upd-100",
-		PrincipalID:   "646056329",
+		PrincipalID:   "100001",
 		IsDirect:      true,
-		ReplyTarget:   &contracts.ReplyTarget{Channel: "telegram", Address: "646056329"},
+		ReplyTarget:   &contracts.ReplyTarget{Channel: "telegram", Address: "100001"},
 		Text:          "Quick status check",
 	})
 	if err != nil {
@@ -345,7 +345,7 @@ func TestLane1OffloadCancelAndApprovalBindingTamperProtection(t *testing.T) {
 	now := time.Now().UTC()
 	activeTask := &contracts.Task{
 		ID: "task-running-1", Title: "Deep analysis", Status: contracts.TaskActive,
-		ConversationID: "telegram:bot:646056329", Revision: 1, CreatedAt: now, UpdatedAt: now,
+		ConversationID: "telegram:bot:100001", Revision: 1, CreatedAt: now, UpdatedAt: now,
 	}
 	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{Source: "seed", EventID: "seed-1", Kind: "user.message", Payload: json.RawMessage(`{}`)})
 	if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{
@@ -357,8 +357,8 @@ func TestLane1OffloadCancelAndApprovalBindingTamperProtection(t *testing.T) {
 	// User sends cancel command while task is active.
 	res, err := agg.Ingest(ctx, contracts.ChannelMessage{
 		Provider: "telegram", AccountID: "bot", SourceEventID: "upd-cancel-1",
-		PrincipalID: "646056329", IsDirect: true,
-		ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "646056329"},
+		PrincipalID: "100001", IsDirect: true,
+		ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "100001"},
 		Text:        "/cancel task-running-1",
 	})
 	if err != nil || res.Lane != contracts.LaneInteractive || res.Priority != contracts.PriorityUrgent {
@@ -422,11 +422,11 @@ func TestLane1OffloadCancelAndApprovalBindingTamperProtection(t *testing.T) {
 
 	// Verify cryptographic ApprovalBinding blocks execution if head_sha changes (force-push).
 	payload := []byte(`{"pr":69,"action":"merge_pr"}`)
-	binding := assistant.ComputeApprovalBinding("phillui-37/personal_ai_infra", "aaa111", "bbb222", "merge_pr", payload, 1)
-	if err := assistant.VerifyApprovalBinding(binding, "phillui-37/personal_ai_infra", "bbb222", "merge_pr", payload); err != nil {
+	binding := assistant.ComputeApprovalBinding("example/personal-mesh", "aaa111", "bbb222", "merge_pr", payload, 1)
+	if err := assistant.VerifyApprovalBinding(binding, "example/personal-mesh", "bbb222", "merge_pr", payload); err != nil {
 		t.Fatalf("valid approval binding rejected: %v", err)
 	}
-	if err := assistant.VerifyApprovalBinding(binding, "phillui-37/personal_ai_infra", "ccc333", "merge_pr", payload); err == nil {
+	if err := assistant.VerifyApprovalBinding(binding, "example/personal-mesh", "ccc333", "merge_pr", payload); err == nil {
 		t.Fatal("expected force-pushed head_sha mismatch to be rejected")
 	}
 }

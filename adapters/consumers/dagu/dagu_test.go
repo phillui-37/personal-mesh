@@ -134,7 +134,7 @@ func TestConsumerPollStatusHandlesDaguV226Envelope(t *testing.T) {
 		case r.Method == http.MethodPost:
 			_, _ = w.Write([]byte(`{"dagRunId":"act-dagu"}`))
 		case r.Method == http.MethodGet:
-			_, _ = w.Write([]byte(`{"dagRunDetails":{"name":"build","dagRunId":"act-dagu","status":4,"statusLabel":"succeeded","workerId":"xps-9520"}}`))
+			_, _ = w.Write([]byte(`{"dagRunDetails":{"name":"build","dagRunId":"act-dagu","status":4,"statusLabel":"succeeded","workerId":"worker-edge"}}`))
 		}
 	}))
 	defer server.Close()
@@ -148,8 +148,8 @@ func TestConsumerPollStatusHandlesDaguV226Envelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Status != "succeeded" || res.WorkerID != "xps-9520" {
-		t.Fatalf("result = %+v, want succeeded/xps-9520", res)
+	if res.Status != "succeeded" || res.WorkerID != "worker-edge" {
+		t.Fatalf("result = %+v, want succeeded/worker-edge", res)
 	}
 }
 

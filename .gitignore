@@ -1,0 +1,25 @@
+# Local deployment secrets & environment overlays (never commit)
+.env
+.env.*
+deploy/.env
+deploy/.env.*
+deploy/secrets/
+secrets/
+*.pem
+*.key
+
+# Runtime state, databases, and logs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+state/
+
+# Build outputs
+bin/
+dist/
+*.exe
+*.out
+coverage.txt

@@ -6,6 +6,7 @@
   "model_hub_token_env": "HUB_CLIENT_TOKEN",
   "default_model": "pool/local-fast",
   "database_url_env": "DATABASE_URL",
+  "state_dir": "/var/lib/framework",
   "poll_interval_ms": 1000,
   "dispatch_interval_ms": 1000,
   "max_outbox_attempts": 5,

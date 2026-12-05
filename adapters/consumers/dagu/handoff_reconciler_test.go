@@ -114,9 +114,9 @@ func TestHandoffReconcilerDaguV226WireFormat(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dags/xps-health/enqueue":
 			fmt.Fprint(w, `{"dagRunId":"h_0123456789abcdef0123456789abcdef"}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/dag-runs/xps-health/h_0123456789abcdef0123456789abcdef":
-			fmt.Fprint(w, `{"dagRunDetails":{"name":"xps-health","dagRunId":"h_0123456789abcdef0123456789abcdef","status":4,"statusLabel":"succeeded","workerId":"xps-9520"}}`)
+			fmt.Fprint(w, `{"dagRunDetails":{"name":"xps-health","dagRunId":"h_0123456789abcdef0123456789abcdef","status":4,"statusLabel":"succeeded","workerId":"worker-edge"}}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/dag-runs/xps-health/h_numeric":
-			fmt.Fprint(w, `{"dagRunDetails":{"name":"xps-health","dagRunId":"h_numeric","status":5,"workerId":"xps-9520"}}`)
+			fmt.Fprint(w, `{"dagRunDetails":{"name":"xps-health","dagRunId":"h_numeric","status":5,"workerId":"worker-edge"}}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -128,7 +128,7 @@ func TestHandoffReconcilerDaguV226WireFormat(t *testing.T) {
 		t.Fatalf("enqueue v2.26 = %+v, %v", enq, err)
 	}
 	got, err := reconciler.Lookup(context.Background(), "xps-health", "h_0123456789abcdef0123456789abcdef")
-	if err != nil || !got.Found || got.WorkerID != "xps-9520" || got.Status != "succeeded" {
+	if err != nil || !got.Found || got.WorkerID != "worker-edge" || got.Status != "succeeded" {
 		t.Fatalf("lookup v2.26 = %+v, %v", got, err)
 	}
 	num, err := reconciler.Lookup(context.Background(), "xps-health", "h_numeric")

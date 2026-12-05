@@ -1,6 +1,8 @@
 # Open-Source Model Hub & Signal-Driven Personal Assistant Framework
 
-A self-hosted, vendor-independent, pure-Go (`go 1.24`) framework implementing two cleanly decoupled layers:
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+A self-hosted, vendor-independent, pure-Go (`go 1.24`) framework licensed under the [MIT License](LICENSE), implementing two cleanly decoupled layers:
 
 1. **Layer 1 — Distributed Model Hub (`model-hub` + `model-edge` + admission guards)**: OpenAI-compatible inference discovery, same-LAN direct routing, VPS fallback relay, and admission-guarded local GPU sharing.
 2. **Layer 2 — Signal-Driven Personal Assistant Core (`assistant-core` + `assistantctl`)**: channel-agnostic signal ingest, fast-path vs slow-path decision loop, transactional outbox with pluggable consumers, and hybrid long-term memory with 4-phase **Dreaming** consolidation.
