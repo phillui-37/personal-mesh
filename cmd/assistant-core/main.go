@@ -1186,11 +1186,12 @@ func joinTaskWork(
 	taskID string,
 	currentActionID string,
 	updatedChild *contracts.Task,
-) (waiting bool, failed bool, err error) {
+) (waiting bool, failed bool, childCount int, err error) {
 	children, err := store.ListTasks(ctx, assistant.TaskFilter{ParentTaskID: taskID})
 	if err != nil {
-		return false, false, err
+		return false, false, 0, err
 	}
+	childCount = len(children)
 	for _, ch := range children {
 		if updatedChild != nil && ch.ID == updatedChild.ID {
 			ch = *updatedChild
@@ -1204,17 +1205,28 @@ func joinTaskWork(
 	}
 	actions, err := store.ListOutboxByTask(ctx, taskID)
 	if err != nil {
-		return false, false, err
+		return false, false, childCount, err
 	}
 	events, err := store.ListTaskEvents(ctx, taskID)
 	if err != nil {
-		return false, false, err
+		return false, false, childCount, err
 	}
 	byID := make(map[string]contracts.TaskEvent, len(events))
+	legacyResultByAction := make(map[string]contracts.TaskEvent)
 	for _, ev := range events {
 		byID[ev.ID] = ev
+		// Upgrade compatibility: recognize completion events written by the legacy single-lane Engine.
+		if strings.HasPrefix(ev.Rationale, "consumer succeeded:") ||
+			strings.HasPrefix(ev.Rationale, "consumer failed:") ||
+			strings.HasPrefix(ev.Rationale, "consumer cancelled:") {
+			if idx := strings.LastIndex(ev.SignalEventID, ":"); idx > 0 {
+				legacyResultByAction[ev.SignalEventID[:idx]] = ev
+			} else if ev.SignalEventID != "" {
+				legacyResultByAction[ev.SignalEventID] = ev
+			}
+		}
 	}
-	for _, a := range actions {
+	for i, a := range actions {
 		if a.ActionID == currentActionID || strings.HasPrefix(strings.ToLower(strings.TrimSpace(a.Consumer)), "reply.") {
 			continue
 		}
@@ -1224,7 +1236,27 @@ func joinTaskWork(
 			}
 			continue
 		}
+		if ev, ok := legacyResultByAction[a.ActionID]; ok {
+			if strings.HasPrefix(ev.Rationale, "consumer failed:") || strings.HasPrefix(ev.Rationale, "consumer cancelled:") {
+				failed = true
+			}
+			continue
+		}
 		if _, ok := byID["ev-cr-def-"+a.ActionID]; ok {
+			// A deferred action remains outstanding unless superseded by a newer replacement action for the same consumer.
+			superseded := false
+			for j, other := range actions {
+				if j == i || strings.HasPrefix(strings.ToLower(strings.TrimSpace(other.Consumer)), "reply.") {
+					continue
+				}
+				if other.Consumer == a.Consumer && other.CreatedAt.After(a.CreatedAt) {
+					superseded = true
+					break
+				}
+			}
+			if !superseded {
+				waiting = true
+			}
 			continue
 		}
 		if a.Status == contracts.OutboxFailed {
@@ -1235,7 +1267,7 @@ func joinTaskWork(
 			waiting = true
 		}
 	}
-	return waiting, failed, nil
+	return waiting, failed, childCount, nil
 }
 
 func buildChannelSafeReplyAction(seq int64, task *contracts.Task, safeSummary string, now time.Time) (contracts.OutboxAction, bool) {
@@ -1424,7 +1456,7 @@ func handleDeterministicConsumerResult(
 		CreatedAt:     now,
 	})
 
-	waiting, anyFailed, err := joinTaskWork(ctx, store, cp.ID, actionID, nil)
+	waiting, anyFailed, _, err := joinTaskWork(ctx, store, cp.ID, actionID, nil)
 	if err != nil {
 		return assistant.BackendOutcome{}, fmt.Errorf("join task work for %s: %w", cp.ID, err)
 	}
@@ -1479,7 +1511,7 @@ func handleDeterministicConsumerResult(
 				Rationale:     childLine,
 				CreatedAt:     now,
 			})
-			parentWaiting, parentFailed, err := joinTaskWork(ctx, store, pcp.ID, "", &cp)
+			parentWaiting, parentFailed, parentChildren, err := joinTaskWork(ctx, store, pcp.ID, "", &cp)
 			if err != nil {
 				return assistant.BackendOutcome{}, fmt.Errorf("join parent task %s: %w", pcp.ID, err)
 			}
@@ -1521,7 +1553,8 @@ func handleDeterministicConsumerResult(
 			pcp.UpdatedAt = now
 			additional = append(additional, assistant.TaskCommitUpdate{Task: &pcp})
 			if !parentWaiting {
-				if replyAct, ok := buildChannelSafeReplyAction(seq, &pcp, pcp.Summary, now); ok {
+				parentSafeSummary := fmt.Sprintf("all %d child task(s) finished (status=%s) | last=%s", parentChildren, pcp.Status, safeReport)
+				if replyAct, ok := buildChannelSafeReplyAction(seq, &pcp, parentSafeSummary, now); ok {
 					outbox = append(outbox, replyAct)
 				}
 			}
