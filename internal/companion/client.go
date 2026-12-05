@@ -458,6 +458,32 @@ func (c *Client) ListTasks(ctx context.Context, statusFilter string) ([]contract
 	return result.Tasks, nil
 }
 
+// AckWebReply marks a persisted web reply as acknowledged on assistant-core.
+func (c *Client) AckWebReply(ctx context.Context, actionID string) error {
+	id := strings.TrimSpace(actionID)
+	if id == "" {
+		return errors.New("action_id is required")
+	}
+	code, rawBody, err := c.call(ctx, http.MethodPost, "/v1/web/replies/"+url.PathEscape(id)+"/ack", map[string]any{})
+	if err != nil {
+		return err
+	}
+	return requireSuccess(rawBody, code, "ack web reply")
+}
+
+// AckTask marks a terminal task as acknowledged on assistant-core.
+func (c *Client) AckTask(ctx context.Context, taskID string) error {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return errors.New("task_id is required")
+	}
+	code, rawBody, err := c.call(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(id)+"/ack", map[string]any{})
+	if err != nil {
+		return err
+	}
+	return requireSuccess(rawBody, code, "ack task")
+}
+
 // GetPersonaBase fetches the active private Lane-1 base persona card from assistant-core.
 func (c *Client) GetPersonaBase(ctx context.Context) (PersonaBaseDoc, error) {
 	var doc PersonaBaseDoc

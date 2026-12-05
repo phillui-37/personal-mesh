@@ -292,6 +292,7 @@ func runContext(ctx context.Context, args []string) error {
 	apiServer := assistant.NewServerWithOptions(store, ledger, authToken, deviceTokens, logger)
 	webReplyFeed := assistant.NewWebReplyFeed(cfg.StateDir)
 	apiServer.SetWebReplyFeed(webReplyFeed)
+	apiServer.SetTaskAckStore(assistant.NewTaskAckStore(cfg.StateDir))
 	if cfg.Cockpit.Enabled {
 		apiServer.SetCockpit(cfg.Cockpit, singleOwnerID(deviceTokens), secrets)
 	}

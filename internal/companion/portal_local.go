@@ -86,6 +86,16 @@ func (d *Daemon) ListLocalWebReplies(ctx context.Context, limit int) ([]WebReply
 	return d.client.ListWebReplies(ctx, limit)
 }
 
+// AckLocalWebReply marks a reply.web entry as dismissed on assistant-core.
+func (d *Daemon) AckLocalWebReply(ctx context.Context, actionID string) error {
+	return d.client.AckWebReply(ctx, actionID)
+}
+
+// AckLocalTask marks a terminal task as acknowledged on assistant-core.
+func (d *Daemon) AckLocalTask(ctx context.Context, taskID string) error {
+	return d.client.AckTask(ctx, taskID)
+}
+
 // GetLocalPersonaBase fetches the private Lane-1 base persona card from assistant-core.
 func (d *Daemon) GetLocalPersonaBase(ctx context.Context) (PersonaBaseDoc, error) {
 	return d.client.GetPersonaBase(ctx)

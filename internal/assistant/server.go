@@ -39,6 +39,7 @@ type Server struct {
 	personaOwnerID  string
 	personaOnUpdate func(string)
 	webReplies      *WebReplyFeed
+	taskAcks        *TaskAckStore
 	githubWebhook   http.Handler
 	cockpitCfg      CockpitConfig
 	cockpitOwnerID  string
@@ -76,6 +77,7 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("POST /v1/ingress/channel", s.requireAuth(s.requireUserRole(s.handlePostChannelIngress)))
 	s.mux.HandleFunc("POST /v1/ingress/webhook/github", s.handleGitHubWebhook)
 	s.mux.HandleFunc("GET /v1/web/replies", s.requireAuth(s.requireUserRole(s.handleListWebReplies)))
+	s.mux.HandleFunc("POST /v1/web/replies/{id}/ack", s.requireAuth(s.requireUserRole(s.handleAckWebReply)))
 	s.mux.HandleFunc("GET /v1/persona/base", s.requireAuth(s.requireUserRole(s.handleGetPersonaBase)))
 	s.mux.HandleFunc("PUT /v1/persona/base", s.requireAuth(s.requireUserRole(s.handlePutPersonaBase)))
 	s.mux.HandleFunc("GET /v1/cockpit/overview", s.requireAuth(s.requireUserRole(s.handleCockpitOverview)))
@@ -84,6 +86,7 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("POST /v1/dlq/{seq}/replay", s.requireAuth(s.requireOperator(s.handleReplayDLQ)))
 	s.mux.HandleFunc("GET /v1/tasks", s.requireAuth(s.handleListTasks))
 	s.mux.HandleFunc("GET /v1/tasks/{id}", s.requireAuth(s.handleGetTask))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/ack", s.requireAuth(s.requireUserRole(s.handleAckTask)))
 
 	// Thin private API for B-owned shared long-term memory and A-device outbox events (D16/M1).
 	s.mux.HandleFunc("POST /v1/memory/mutations", s.requireAuth(s.requireUserRole(s.handlePostMemoryMutation)))
@@ -126,6 +129,13 @@ func (s *Server) SetPersonaStore(path, ownerID string, onUpdate func(string)) {
 func (s *Server) SetWebReplyFeed(feed *WebReplyFeed) {
 	s.personaMu.Lock()
 	s.webReplies = feed
+	s.personaMu.Unlock()
+}
+
+// SetTaskAckStore attaches the durable acknowledgement store for dismissed terminal tasks.
+func (s *Server) SetTaskAckStore(acks *TaskAckStore) {
+	s.personaMu.Lock()
+	s.taskAcks = acks
 	s.personaMu.Unlock()
 }
 
@@ -215,6 +225,33 @@ func (s *Server) handleListWebReplies(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := int(parseQueryInt64(r.URL.Query().Get("limit"), 50))
 	writeJSON(w, http.StatusOK, map[string]any{"replies": feed.List(deviceID, limit)})
+}
+
+func (s *Server) handleAckWebReply(w http.ResponseWriter, r *http.Request) {
+	s.personaMu.Lock()
+	feed := s.webReplies
+	s.personaMu.Unlock()
+	if feed == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"code": "not_found", "error": "web reply feed unavailable"})
+		return
+	}
+	actionID := strings.TrimSpace(r.PathValue("id"))
+	deviceID := ""
+	if id, bound := r.Context().Value(authIdentityKey{}).(DeviceIdentity); bound {
+		deviceID = id.DeviceID
+	}
+	if err := feed.Ack(actionID, deviceID); err != nil {
+		switch {
+		case errors.Is(err, ErrNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]string{"code": "not_found", "error": "reply not found"})
+		case strings.Contains(err.Error(), "different device"):
+			writeJSON(w, http.StatusForbidden, map[string]string{"code": "forbidden", "error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to acknowledge reply"})
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"acked": true, "action_id": actionID})
 }
 
 func (s *Server) authorizePersonaOwner(w http.ResponseWriter, r *http.Request, ownerID string) bool {
@@ -836,8 +873,9 @@ func (s *Server) handlePostSignal(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	filter := TaskFilter{
-		Status: contracts.TaskStatus(strings.TrimSpace(r.URL.Query().Get("status"))),
-		Limit:  100,
+		Status:          contracts.TaskStatus(strings.TrimSpace(r.URL.Query().Get("status"))),
+		ExcludeTerminal: r.URL.Query().Get("exclude_terminal") == "true",
+		Limit:           100,
 	}
 	tasks, err := s.store.ListTasks(r.Context(), filter)
 	if err != nil {
@@ -845,7 +883,54 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list tasks"})
 		return
 	}
+	includeAcked := r.URL.Query().Get("include_acked") == "true"
+	s.personaMu.Lock()
+	acks := s.taskAcks
+	s.personaMu.Unlock()
+	if !includeAcked && acks != nil {
+		filtered := make([]contracts.Task, 0, len(tasks))
+		for _, task := range tasks {
+			if acks.IsAcked(task.ID) {
+				continue
+			}
+			filtered = append(filtered, task)
+		}
+		tasks = filtered
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+}
+
+func (s *Server) handleAckTask(w http.ResponseWriter, r *http.Request) {
+	taskID := strings.TrimSpace(r.PathValue("id"))
+	if taskID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "task id is required"})
+		return
+	}
+	task, err := s.store.GetTask(r.Context(), taskID)
+	if errors.Is(err, ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"code": "not_found", "error": "task not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to load task"})
+		return
+	}
+	if task.Status != contracts.TaskCompleted && task.Status != contracts.TaskCancelled && task.Status != contracts.TaskFailed {
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "task_not_terminal", "error": "only completed, cancelled, or failed tasks can be acknowledged"})
+		return
+	}
+	s.personaMu.Lock()
+	acks := s.taskAcks
+	if acks == nil {
+		acks = NewTaskAckStore("")
+		s.taskAcks = acks
+	}
+	s.personaMu.Unlock()
+	if err := acks.Ack(taskID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to persist task acknowledgement"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"acked": true, "task_id": taskID})
 }
 
 func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {

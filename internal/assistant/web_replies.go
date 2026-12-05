@@ -28,20 +28,37 @@ type WebReply struct {
 type WebReplyFeed struct {
 	mu      sync.RWMutex
 	path    string
+	ackPath string
 	replies []WebReply
+	acked   map[string]bool
 }
 
 // NewWebReplyFeed initializes a WebReplyFeed, optionally backed by <stateDir>/web_replies.jsonl.
 func NewWebReplyFeed(stateDir string) *WebReplyFeed {
-	f := &WebReplyFeed{}
+	f := &WebReplyFeed{
+		acked: make(map[string]bool),
+	}
 	if trimmed := strings.TrimSpace(stateDir); trimmed != "" {
 		f.path = filepath.Join(trimmed, "web_replies.jsonl")
+		f.ackPath = filepath.Join(trimmed, "web_replies_acked.json")
 		f.loadLocked()
 	}
 	return f
 }
 
 func (f *WebReplyFeed) loadLocked() {
+	if f.ackPath != "" {
+		if raw, err := os.ReadFile(f.ackPath); err == nil {
+			var ids []string
+			if json.Unmarshal(raw, &ids) == nil {
+				for _, id := range ids {
+					if trimmed := strings.TrimSpace(id); trimmed != "" {
+						f.acked[trimmed] = true
+					}
+				}
+			}
+		}
+	}
 	if f.path == "" {
 		return
 	}
@@ -112,7 +129,39 @@ func (f *WebReplyFeed) Append(item WebReply) error {
 	return nil
 }
 
-// List returns recent web replies newest-first, filtered to deviceID when non-empty.
+// Ack durably marks a web reply action_id as acknowledged so List hides it from active feeds.
+// When deviceID is non-empty, only replies belonging to that device (or broadcast replies) may be acked.
+func (f *WebReplyFeed) Ack(actionID, deviceID string) error {
+	id := strings.TrimSpace(actionID)
+	if id == "" {
+		return errors.New("action_id is required")
+	}
+	dev := strings.TrimSpace(deviceID)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	found := false
+	for _, item := range f.replies {
+		if item.ActionID == id {
+			if dev != "" && item.DeviceID != "" && item.DeviceID != dev {
+				return errors.New("reply belongs to a different device")
+			}
+			found = true
+			break
+		}
+	}
+	if !found && !f.acked[id] {
+		return ErrNotFound
+	}
+	if f.acked[id] {
+		return nil
+	}
+	f.acked[id] = true
+	return persistAckSet(f.ackPath, f.acked)
+}
+
+// List returns recent unacknowledged web replies newest-first, filtered to deviceID when non-empty.
 func (f *WebReplyFeed) List(deviceID string, limit int) []WebReply {
 	if limit <= 0 || limit > maxRetainedWebReplies {
 		limit = 50
@@ -124,10 +173,85 @@ func (f *WebReplyFeed) List(deviceID string, limit int) []WebReply {
 	out := make([]WebReply, 0, limit)
 	for i := len(f.replies) - 1; i >= 0 && len(out) < limit; i-- {
 		item := f.replies[i]
+		if f.acked[item.ActionID] {
+			continue
+		}
 		if dev != "" && item.DeviceID != "" && item.DeviceID != dev {
 			continue
 		}
 		out = append(out, item)
 	}
 	return out
+}
+
+// TaskAckStore durably tracks acknowledged/dismissed terminal task IDs so they can be
+// hidden from active Cockpit lists without deleting underlying task audit records.
+type TaskAckStore struct {
+	mu    sync.RWMutex
+	path  string
+	acked map[string]bool
+}
+
+// NewTaskAckStore initializes a TaskAckStore optionally backed by <stateDir>/tasks_acked.json.
+func NewTaskAckStore(stateDir string) *TaskAckStore {
+	s := &TaskAckStore{acked: make(map[string]bool)}
+	if trimmed := strings.TrimSpace(stateDir); trimmed != "" {
+		s.path = filepath.Join(trimmed, "tasks_acked.json")
+		if raw, err := os.ReadFile(s.path); err == nil {
+			var ids []string
+			if json.Unmarshal(raw, &ids) == nil {
+				for _, id := range ids {
+					if t := strings.TrimSpace(id); t != "" {
+						s.acked[t] = true
+					}
+				}
+			}
+		}
+	}
+	return s
+}
+
+func (s *TaskAckStore) Ack(taskID string) error {
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return errors.New("task_id is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.acked[id] {
+		return nil
+	}
+	s.acked[id] = true
+	return persistAckSet(s.path, s.acked)
+}
+
+func (s *TaskAckStore) IsAcked(taskID string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.acked[strings.TrimSpace(taskID)]
+}
+
+func persistAckSet(path string, acked map[string]bool) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	ids := make([]string, 0, len(acked))
+	for id := range acked {
+		ids = append(ids, id)
+	}
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

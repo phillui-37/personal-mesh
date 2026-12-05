@@ -1083,7 +1083,11 @@
               <section id="tasks-section">
                 <h2>
                   <span>Tasks &amp; Approvals</span>
-                  <button id="tasks-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh</button>
+                  <div class="toolbar" style="margin: 0;">
+                    <button id="tasks-filter-active" class="nav-tab" type="button" aria-current="page">Active &amp; Pending</button>
+                    <button id="tasks-filter-all" class="nav-tab" type="button">All</button>
+                    <button id="tasks-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh</button>
+                  </div>
                 </h2>
                 <div id="tasks-list"></div>
               </section>
@@ -2117,6 +2121,52 @@
         }
       };
 
+      const ackWebReply = async (actionID) => {
+        try {
+          await request(`/local/chat/replies/${encodeURIComponent(actionID)}/ack`, {
+            method: "POST",
+            body: JSON.stringify({})
+          });
+          showMessage(`Dismissed reply ${actionID}.`);
+          await refreshTasks();
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      };
+
+      const ackTask = async (taskID) => {
+        try {
+          await request(`/local/tasks/${encodeURIComponent(taskID)}/ack`, {
+            method: "POST",
+            body: JSON.stringify({})
+          });
+          showMessage(`Acknowledged task ${taskID}.`);
+          await refreshTasks();
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      };
+
+      let cachedTasks = [];
+      let taskFilterMode = "active";
+      const filterActiveBtn = document.getElementById("tasks-filter-active");
+      const filterAllBtn = document.getElementById("tasks-filter-all");
+      const setTaskFilter = (mode) => {
+        taskFilterMode = mode === "all" ? "all" : "active";
+        if (filterActiveBtn && filterAllBtn) {
+          if (taskFilterMode === "active") {
+            setAttr(filterActiveBtn, "aria-current", "page");
+            removeAttr(filterAllBtn, "aria-current");
+          } else {
+            setAttr(filterAllBtn, "aria-current", "page");
+            removeAttr(filterActiveBtn, "aria-current");
+          }
+        }
+        renderTasks(cachedTasks);
+      };
+      if (filterActiveBtn) filterActiveBtn.addEventListener("click", () => setTaskFilter("active"));
+      if (filterAllBtn) filterAllBtn.addEventListener("click", () => setTaskFilter("all"));
+
       const renderChatFeed = (replies, tasks) => {
         const feed = document.getElementById("chat-feed");
         const nearBottom = typeof feed.scrollHeight === "number" && typeof feed.clientHeight === "number"
@@ -2127,9 +2177,20 @@
           const nodes = replies.slice(0, 20).map((rep) => {
             const card = element("article", "", "chat-msg");
             const head = element("div", "", "card-header");
+            const right = element("div", "", "toolbar");
+            right.style && (right.style.margin = "0");
+            const ts = element("span", String(rep.delivered_at || ""), "card-meta");
+            const headRight = [ts];
+            if (rep.action_id) {
+              const dismissBtn = element("button", "Dismiss", "kpi-copy-btn");
+              dismissBtn.type = "button";
+              dismissBtn.addEventListener("click", () => ackWebReply(String(rep.action_id)));
+              headRight.push(dismissBtn);
+            }
+            right.replaceChildren(...headRight);
             head.replaceChildren(
               element("strong", "Assistant" + (rep.task_id ? " · " + String(rep.task_id) : "")),
-              element("span", String(rep.delivered_at || ""), "card-meta")
+              right
             );
             const body = element("pre", String(rep.text || ""));
             card.replaceChildren(head, body);
@@ -2139,9 +2200,9 @@
           if (nearBottom && typeof feed.scrollHeight === "number") feed.scrollTop = feed.scrollHeight;
           return;
         }
-        const recent = tasks.slice(0, 12);
+        const recent = tasks.filter((t) => !["completed", "failed", "cancelled"].includes(String(t.status || ""))).slice(0, 12);
         if (!recent.length) {
-          feed.replaceChildren(emptyBox("No recent assistant replies yet. Send a message or run /status below."));
+          feed.replaceChildren(emptyBox("No unread assistant replies. Send a message or click a command below."));
           return;
         }
         const nodes = recent.map((task) => {
@@ -2173,12 +2234,21 @@
       };
 
       const renderTasks = (tasks) => {
+        cachedTasks = Array.isArray(tasks) ? tasks : [];
         const target = document.getElementById("tasks-list");
-        const waitingCount = tasks.filter((task) => task.status === "waiting_approval").length;
+        const terminalStates = ["completed", "failed", "cancelled"];
+        const waitingCount = cachedTasks.filter((task) => task.status === "waiting_approval").length;
+        const activeCount = cachedTasks.filter((task) => !terminalStates.includes(String(task.status || ""))).length;
         const approvalsBadge = document.getElementById("nav-approvals-badge");
         if (approvalsBadge) {
           approvalsBadge.textContent = String(waitingCount);
           approvalsBadge.hidden = waitingCount <= 0;
+        }
+        if (filterActiveBtn) {
+          filterActiveBtn.textContent = `Active & Pending (${activeCount})`;
+        }
+        if (filterAllBtn) {
+          filterAllBtn.textContent = `All (${cachedTasks.length})`;
         }
         const mobileBtn = document.getElementById("mobile-jump-approvals");
         if (mobileBtn) {
@@ -2187,12 +2257,19 @@
             : "Jump to Tasks & Approvals";
         }
 
-        if (!tasks.length) {
-          target.replaceChildren(emptyBox("No active tasks or pending approvals."));
+        const visible = taskFilterMode === "active"
+          ? cachedTasks.filter((task) => !terminalStates.includes(String(task.status || "")))
+          : cachedTasks;
+
+        if (!visible.length) {
+          const msg = taskFilterMode === "active" && cachedTasks.length > 0
+            ? `No active tasks (${cachedTasks.length} completed hidden — click All to inspect or Ack).`
+            : "No active tasks or pending approvals.";
+          target.replaceChildren(emptyBox(msg));
           return;
         }
 
-        const ordered = [...tasks].sort((a, b) => {
+        const ordered = [...visible].sort((a, b) => {
           const aw = a.status === "waiting_approval" ? 0 : 1;
           const bw = b.status === "waiting_approval" ? 0 : 1;
           return aw - bw;
@@ -2200,6 +2277,7 @@
 
         const nodes = ordered.map((task) => {
           const isWaiting = task.status === "waiting_approval";
+          const isTerminal = terminalStates.includes(String(task.status || ""));
           const card = element("article", "", isWaiting ? "card approval-card" : "card");
           const head = element("div", "", "card-header");
           const title = element("h3", String(task.title || task.id || ""));
@@ -2232,12 +2310,19 @@
             rejectBtn.addEventListener("click", () => sendTaskAction(id, "reject"));
             bar.replaceChildren(approveBtn, rejectBtn);
             children.push(bar);
-          } else if (!["completed", "failed", "cancelled"].includes(String(task.status || ""))) {
+          } else if (!isTerminal) {
             const bar = element("div", "", "toolbar");
             const cancelBtn = element("button", "Cancel", "secondary");
             cancelBtn.type = "button";
             cancelBtn.addEventListener("click", () => sendTaskAction(id, "cancel"));
             bar.replaceChildren(cancelBtn);
+            children.push(bar);
+          } else if (id) {
+            const bar = element("div", "", "toolbar");
+            const ackBtn = element("button", "Ack & Hide", "secondary");
+            ackBtn.type = "button";
+            ackBtn.addEventListener("click", () => ackTask(id));
+            bar.replaceChildren(ackBtn);
             children.push(bar);
           }
           card.replaceChildren(...children);
