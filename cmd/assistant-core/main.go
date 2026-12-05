@@ -392,6 +392,7 @@ func runContext(ctx context.Context, args []string) error {
 				CircuitBreaker: workerBreaker,
 			}, time.Now().UTC())
 		}
+		apiServer.SetDeviceStatusProvider(deviceProvider, fleetOwner)
 		stallWatchdog := &assistant.StallWatchdog{Breaker: workerBreaker}
 		go func() {
 			ticker := time.NewTicker(2 * time.Minute)

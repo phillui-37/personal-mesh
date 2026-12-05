@@ -1026,6 +1026,141 @@
         color: var(--accent);
       }
 
+      /* Live Mesh Flow SVG and Audit Trace Drawer */
+      .mesh-stage {
+        position: relative;
+        background: var(--surface-elevated);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: var(--space-3);
+        overflow-x: auto;
+      }
+
+      .mesh-svg {
+        display: block;
+        width: 100%;
+        min-width: 560px;
+        height: auto;
+      }
+
+      .mesh-link-idle {
+        fill: none;
+        stroke: var(--border-strong);
+        stroke-width: 1.75;
+      }
+
+      .mesh-link-active {
+        fill: none;
+        stroke: var(--accent);
+        stroke-width: 2.5;
+        stroke-dasharray: 8 6;
+        animation: mesh-flow-dash 1.1s linear infinite;
+      }
+
+      .mesh-link-warn {
+        fill: none;
+        stroke: var(--warn);
+        stroke-width: 2.25;
+        stroke-dasharray: 6 6;
+        animation: mesh-flow-dash 1.4s linear infinite;
+      }
+
+      @keyframes mesh-flow-dash {
+        to {
+          stroke-dashoffset: -28;
+        }
+      }
+
+      .mesh-node-group {
+        cursor: pointer;
+      }
+
+      .mesh-tooltip {
+        position: absolute;
+        z-index: 40;
+        max-width: 280px;
+        padding: 9px 12px;
+        border-radius: var(--radius-sm);
+        background: var(--surface);
+        border: 1px solid var(--border-strong);
+        box-shadow: var(--shadow-float);
+        color: var(--text);
+        font-size: 0.78rem;
+        line-height: 1.4;
+        pointer-events: none;
+        white-space: pre-line;
+      }
+
+      .mesh-tooltip[hidden] {
+        display: none;
+      }
+
+      .task-title-btn {
+        margin: 0;
+        padding: 0;
+        min-height: 0;
+        border: 0;
+        background: transparent;
+        color: var(--text);
+        font-size: 0.9rem;
+        font-weight: 620;
+        text-align: left;
+        cursor: pointer;
+      }
+
+      .task-title-btn:hover {
+        color: var(--accent);
+        text-decoration: underline;
+      }
+
+      .trace-drawer-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 60;
+        background: rgba(0, 0, 0, 0.56);
+        display: flex;
+        justify-content: flex-end;
+      }
+
+      .trace-drawer-backdrop[hidden] {
+        display: none;
+      }
+
+      .trace-drawer {
+        width: min(560px, 96vw);
+        height: 100vh;
+        overflow-y: auto;
+        background: var(--surface);
+        border-left: 1px solid var(--border-strong);
+        box-shadow: var(--shadow-float);
+        padding: var(--space-5);
+        display: flex;
+        flex-direction: column;
+        gap: var(--space-4);
+      }
+
+      .trace-timeline {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .trace-step {
+        background: var(--surface-elevated);
+        border: 1px solid var(--border);
+        border-left: 3px solid var(--accent);
+        border-radius: var(--radius-sm);
+        padding: 10px 12px;
+      }
+
+      .trace-step-fail {
+        border-left-color: var(--err);
+      }
+
+      .trace-step-ok {
+        border-left-color: var(--ok);
+      }
+
       @media (max-width: 1024px) {
         .status-grid {
           grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1141,8 +1276,12 @@
                 <h2>
                   <span>Tasks &amp; Approvals</span>
                   <div class="toolbar" style="margin: 0;">
+                    <select id="tasks-node-filter" aria-label="Filter tasks by mesh node" style="width: auto; margin: 0;">
+                      <option value="">All nodes</option>
+                    </select>
                     <button id="tasks-filter-active" class="nav-tab" type="button" aria-current="page">Active &amp; Pending</button>
                     <button id="tasks-filter-all" class="nav-tab" type="button">All</button>
+                    <button id="tasks-open-mesh-btn" class="ghost" type="button" style="margin: 0;">Mesh Flow</button>
                     <button id="tasks-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh</button>
                   </div>
                 </h2>
@@ -1151,9 +1290,23 @@
             </div>
           </div>
 
-          <!-- VIEW 2: INFRASTRUCTURE (Service Telemetry + Log Viewer) -->
+          <!-- VIEW 2: INFRASTRUCTURE (Live Mesh Flow + Service Telemetry + Log Viewer) -->
           <div id="view-infra" class="workspace-view" hidden>
             <div class="view-stack">
+              <section id="mesh-flow-section">
+                <h2>
+                  <span>Live Mesh Topology &amp; Task Flow</span>
+                  <div class="toolbar" style="margin: 0;">
+                    <span id="mesh-flow-summary" class="badge">Loading mesh…</span>
+                    <button id="mesh-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh Mesh</button>
+                  </div>
+                </h2>
+                <div id="mesh-flow-stage" class="mesh-stage">
+                  <div id="mesh-flow-canvas"></div>
+                  <div id="mesh-tooltip" class="mesh-tooltip" hidden></div>
+                </div>
+              </section>
+
               <section id="cockpit-section">
                 <h2>
                   <span>Service Telemetry &amp; Probes</span>
@@ -1479,6 +1632,28 @@
             </div>
           </div>
         </main>
+      </div>
+
+      <!-- Click-to-Inspect Task Audit Trace Drawer -->
+      <div id="task-trace-drawer" class="trace-drawer-backdrop" role="dialog" aria-modal="true" aria-labelledby="task-trace-title" hidden>
+        <aside class="trace-drawer">
+          <div class="card-header" style="margin-bottom: 0;">
+            <h2 id="task-trace-title" style="margin: 0;">Task Audit Trace</h2>
+            <div class="toolbar" style="margin: 0;">
+              <button id="task-trace-refresh" class="secondary" type="button" style="margin: 0;">Refresh</button>
+              <button id="task-trace-close" class="ghost" type="button" style="margin: 0;">Close</button>
+            </div>
+          </div>
+          <div id="task-trace-meta"></div>
+          <div>
+            <h3>Audit Event Timeline</h3>
+            <div id="task-trace-events" class="trace-timeline"></div>
+          </div>
+          <div>
+            <h3>Outbox &amp; Worker Runs</h3>
+            <div id="task-trace-outbox" class="trace-timeline"></div>
+          </div>
+        </aside>
       </div>
     </div>
 
@@ -2316,19 +2491,57 @@
         target.replaceChildren(...cards);
       };
 
+      let devicesRefreshSeq = 0;
+      let devicesUnavailableReason = "";
+
       const refreshTasks = async () => {
+        const devSeq = ++devicesRefreshSeq;
         try {
-          const [taskData, replyData] = await Promise.all([
+          const [taskData, replyData, devRes] = await Promise.all([
             request("/local/tasks"),
-            request("/local/chat/replies").catch(() => ({ replies: [] }))
+            request("/local/chat/replies").catch(() => ({ replies: [] })),
+            request("/local/devices").then((data) => ({ ok: true, data })).catch((err) => ({ ok: false, error: err }))
           ]);
           const items = Array.isArray(taskData?.tasks) ? taskData.tasks : [];
           const replies = Array.isArray(replyData?.replies) ? replyData.replies : [];
+          if (devSeq === devicesRefreshSeq) {
+            if (devRes.ok && devRes.data && Array.isArray(devRes.data.devices)) {
+              cachedDevicesSnapshot = devRes.data;
+              devicesUnavailableReason = "";
+            } else {
+              cachedDevicesSnapshot = { devices: [], total_working: 0, total_pending: 0, partial: false };
+              devicesUnavailableReason = devRes.error?.message || "Device fleet status unavailable";
+            }
+          }
           renderChatFeed(replies, items);
           renderTasks(items);
+          renderMeshFlow();
         } catch (error) {
           const list = document.getElementById("tasks-list");
           list.replaceChildren(emptyBox("Tasks unavailable while offline: " + error.message));
+        }
+      };
+
+      const refreshDevices = async () => {
+        const devSeq = ++devicesRefreshSeq;
+        try {
+          const snap = await request("/local/devices");
+          if (devSeq !== devicesRefreshSeq) return;
+          if (snap && Array.isArray(snap.devices)) {
+            cachedDevicesSnapshot = snap;
+            devicesUnavailableReason = "";
+          } else {
+            cachedDevicesSnapshot = { devices: [], total_working: 0, total_pending: 0, partial: false };
+            devicesUnavailableReason = "Device fleet status unavailable";
+          }
+          renderMeshFlow();
+          renderTasks(cachedTasks);
+        } catch (error) {
+          if (devSeq !== devicesRefreshSeq) return;
+          cachedDevicesSnapshot = { devices: [], total_working: 0, total_pending: 0, partial: false };
+          devicesUnavailableReason = error?.message || "Device fleet status unavailable";
+          renderMeshFlow();
+          renderTasks(cachedTasks);
         }
       };
 
@@ -2359,9 +2572,49 @@
       };
 
       let cachedTasks = [];
+      let cachedDevicesSnapshot = { devices: [], total_working: 0, total_pending: 0, partial: false };
       let taskFilterMode = "active";
+      let taskNodeFilter = "";
+      let activeTraceTaskID = "";
+      let traceRequestSeq = 0;
+
+      const inferTaskNode = (task) => {
+        const sum = String(task?.summary || "");
+        const m = sum.match(/\bworker=([A-Za-z0-9._-]+)/);
+        if (m && m[1]) return m[1];
+        const addr = String(task?.origin_channel?.address || "").trim();
+        if (addr && task?.origin_channel?.channel === "web") return addr;
+        const pool = String(task?.pool || "").trim();
+        if (pool) return pool;
+        return "control-plane";
+      };
+
+      const syncTaskNodeFilterOptions = () => {
+        const sel = document.getElementById("tasks-node-filter");
+        if (!sel) return;
+        const names = new Set();
+        for (const d of (cachedDevicesSnapshot?.devices || [])) {
+          if (d?.id) names.add(String(d.id));
+        }
+        for (const t of cachedTasks) {
+          const n = inferTaskNode(t);
+          if (n) names.add(n);
+        }
+        const sorted = [...names].sort();
+        const opts = [(() => { const o = element("option", "All nodes"); o.value = ""; return o; })()];
+        for (const n of sorted) {
+          const o = element("option", n);
+          o.value = n;
+          opts.push(o);
+        }
+        sel.replaceChildren(...opts);
+        if (taskNodeFilter && !names.has(taskNodeFilter)) taskNodeFilter = "";
+        sel.value = taskNodeFilter;
+      };
+
       const filterActiveBtn = document.getElementById("tasks-filter-active");
       const filterAllBtn = document.getElementById("tasks-filter-all");
+      const taskNodeFilterEl = document.getElementById("tasks-node-filter");
       const setTaskFilter = (mode) => {
         taskFilterMode = mode === "all" ? "all" : "active";
         if (filterActiveBtn && filterAllBtn) {
@@ -2377,6 +2630,343 @@
       };
       if (filterActiveBtn) filterActiveBtn.addEventListener("click", () => setTaskFilter("active"));
       if (filterAllBtn) filterAllBtn.addEventListener("click", () => setTaskFilter("all"));
+      if (taskNodeFilterEl) {
+        taskNodeFilterEl.addEventListener("change", () => {
+          taskNodeFilter = String(taskNodeFilterEl.value || "");
+          renderTasks(cachedTasks);
+        });
+      }
+      const openMeshBtn = document.getElementById("tasks-open-mesh-btn");
+      if (openMeshBtn) {
+        openMeshBtn.addEventListener("click", () => {
+          switchView("infra");
+          refreshDevices();
+        });
+      }
+      const meshRefreshBtn = document.getElementById("mesh-refresh-btn");
+      if (meshRefreshBtn) {
+        meshRefreshBtn.addEventListener("click", () => Promise.all([refreshTasks(), refreshDevices()]));
+      }
+
+      const closeTaskTrace = () => {
+        const drawer = document.getElementById("task-trace-drawer");
+        if (drawer) drawer.hidden = true;
+        activeTraceTaskID = "";
+      };
+
+      const renderTaskTrace = (detail) => {
+        const titleEl = document.getElementById("task-trace-title");
+        const metaEl = document.getElementById("task-trace-meta");
+        const eventsEl = document.getElementById("task-trace-events");
+        const outboxEl = document.getElementById("task-trace-outbox");
+        const task = detail?.task || {};
+        const events = Array.isArray(detail?.events) ? detail.events : [];
+        const outbox = Array.isArray(detail?.outbox) ? detail.outbox : [];
+
+        if (titleEl) titleEl.textContent = `Trace · ${String(task.id || activeTraceTaskID)}`;
+        if (metaEl) {
+          const card = element("div", "", "card");
+          const head = element("div", "", "card-header");
+          const st = String(task.status || "unknown");
+          const cls = st === "completed" ? "badge badge-ok" : st === "failed" ? "badge badge-down" : st === "waiting_approval" ? "badge badge-warn" : "badge";
+          head.replaceChildren(element("strong", String(task.title || task.id || "")), element("span", st, cls));
+          const rows = [
+            head,
+            labeledValue("Task ID", String(task.id || "")),
+            labeledValue("Node / Pool", `${inferTaskNode(task)}${task.pool ? " · " + String(task.pool) : ""}`),
+            labeledValue("Revision", String(task.revision ?? 0)),
+            labeledValue("Created", String(task.created_at || "")),
+            labeledValue("Updated", String(task.updated_at || ""))
+          ];
+          if (task.conversation_id) rows.push(labeledValue("Conversation", String(task.conversation_id)));
+          if (task.summary) rows.push(element("pre", String(task.summary)));
+          card.replaceChildren(...rows);
+          metaEl.replaceChildren(card);
+        }
+
+        if (eventsEl) {
+          if (!events.length) {
+            eventsEl.replaceChildren(emptyBox("No audit events recorded for this task."));
+          } else {
+            const stepNodes = events.map((ev) => {
+              const toSt = String(ev.to_status || "");
+              const stepCls = toSt === "failed" || toSt === "cancelled"
+                ? "trace-step trace-step-fail"
+                : toSt === "completed"
+                  ? "trace-step trace-step-ok"
+                  : "trace-step";
+              const step = element("div", "", stepCls);
+              const hdr = element("div", "", "card-header");
+              hdr.replaceChildren(
+                element("strong", `${String(ev.from_status || "new")} → ${toSt || "unknown"}`),
+                element("span", String(ev.created_at || ""), "card-meta")
+              );
+              const src = element("div", `Source: ${String(ev.signal_source || "core")} · Event: ${String(ev.id || "")}`, "card-meta");
+              const rat = element("p", String(ev.rationale || "(no rationale)"));
+              step.replaceChildren(hdr, src, rat);
+              return step;
+            });
+            eventsEl.replaceChildren(...stepNodes);
+          }
+        }
+
+        if (outboxEl) {
+          if (!outbox.length) {
+            outboxEl.replaceChildren(emptyBox("No outbox actions or worker runs attached to this task."));
+          } else {
+            const actNodes = outbox.map((act) => {
+              const st = String(act.status || "pending");
+              const cls = st === "failed" ? "trace-step trace-step-fail" : st === "delivered" ? "trace-step trace-step-ok" : "trace-step";
+              const step = element("div", "", cls);
+              const hdr = element("div", "", "card-header");
+              hdr.replaceChildren(
+                element("strong", `${String(act.consumer || "")} · ${String(act.operation || "")}`),
+                element("span", `${st} (attempts: ${Number(act.attempts || 0)})`, "badge")
+              );
+              const meta = element("div", `Action: ${String(act.action_id || "")} · Created: ${String(act.created_at || "")}${act.delivered_at ? " · Delivered: " + String(act.delivered_at) : ""}`, "card-meta");
+              const parts = [hdr, meta];
+              if (act.last_error) parts.push(element("p", String(act.last_error), "error"));
+              step.replaceChildren(...parts);
+              return step;
+            });
+            outboxEl.replaceChildren(...actNodes);
+          }
+        }
+      };
+
+      const openTaskTrace = async (taskID) => {
+        const id = String(taskID || "").trim();
+        if (!id) return;
+        activeTraceTaskID = id;
+        const seq = ++traceRequestSeq;
+        const drawer = document.getElementById("task-trace-drawer");
+        const titleEl = document.getElementById("task-trace-title");
+        const metaEl = document.getElementById("task-trace-meta");
+        const eventsEl = document.getElementById("task-trace-events");
+        const outboxEl = document.getElementById("task-trace-outbox");
+        if (drawer) drawer.hidden = false;
+        if (titleEl) titleEl.textContent = `Trace · ${id}`;
+        if (metaEl) metaEl.replaceChildren(emptyBox(`Loading trace for ${id}…`));
+        if (eventsEl) eventsEl.replaceChildren();
+        if (outboxEl) outboxEl.replaceChildren();
+        try {
+          const detail = await request(`/local/tasks/${encodeURIComponent(id)}`);
+          if (seq === traceRequestSeq) renderTaskTrace(detail);
+        } catch (error) {
+          if (seq === traceRequestSeq && metaEl) {
+            metaEl.replaceChildren(element("p", `Failed to load trace: ${error.message}`, "error"));
+          }
+        }
+      };
+
+      const traceCloseBtn = document.getElementById("task-trace-close");
+      if (traceCloseBtn) traceCloseBtn.addEventListener("click", closeTaskTrace);
+      const traceRefreshBtn = document.getElementById("task-trace-refresh");
+      if (traceRefreshBtn) {
+        traceRefreshBtn.addEventListener("click", () => {
+          if (activeTraceTaskID) openTaskTrace(activeTraceTaskID);
+        });
+      }
+      const traceBackdrop = document.getElementById("task-trace-drawer");
+      if (traceBackdrop) {
+        traceBackdrop.addEventListener("click", (ev) => {
+          if (ev.target === traceBackdrop) closeTaskTrace();
+        });
+      }
+
+      const svgEl = (tag, attrs = {}, text = "") => {
+        const node = typeof document.createElementNS === "function"
+          ? document.createElementNS("http://www.w3.org/2000/svg", tag)
+          : document.createElement(tag);
+        for (const [k, v] of Object.entries(attrs)) setAttr(node, k, String(v));
+        if (text !== "") node.textContent = String(text);
+        return node;
+      };
+
+      const showMeshTooltip = (text, ev) => {
+        const tip = document.getElementById("mesh-tooltip");
+        const stage = document.getElementById("mesh-flow-stage");
+        if (!tip) return;
+        tip.textContent = String(text || "");
+        tip.hidden = false;
+        if (stage && typeof stage.getBoundingClientRect === "function" && ev && typeof ev.clientX === "number") {
+          const rect = stage.getBoundingClientRect();
+          const x = Math.max(8, Math.min(rect.width - 260, ev.clientX - rect.left + 14));
+          const y = Math.max(8, ev.clientY - rect.top + 14);
+          if (tip.style) {
+            tip.style.left = x + "px";
+            tip.style.top = y + "px";
+          }
+        }
+      };
+
+      const hideMeshTooltip = () => {
+        const tip = document.getElementById("mesh-tooltip");
+        if (tip) tip.hidden = true;
+      };
+
+      const renderMeshFlow = () => {
+        const canvas = document.getElementById("mesh-flow-canvas");
+        const summaryBadge = document.getElementById("mesh-flow-summary");
+        if (!canvas) return;
+
+        const terminalStates = ["completed", "failed", "cancelled"];
+        const activeTasks = cachedTasks.filter((t) => !terminalStates.includes(String(t.status || "")));
+        let devices = Array.isArray(cachedDevicesSnapshot?.devices) ? [...cachedDevicesSnapshot.devices] : [];
+
+        // If /local/devices has not reported nodes yet, derive dynamic placeholder nodes from active tasks.
+        if (!devices.length && activeTasks.length) {
+          const seen = new Set();
+          for (const t of activeTasks) {
+            const n = inferTaskNode(t);
+            if (!seen.has(n)) {
+              seen.add(n);
+              devices.push({ id: n, role: "worker", status: "busy", health: "healthy", working: 1, pending: 0 });
+            }
+          }
+        }
+
+        const totalWorking = Number(cachedDevicesSnapshot?.total_working || activeTasks.length);
+        const totalPending = Number(cachedDevicesSnapshot?.total_pending || 0);
+        if (summaryBadge) {
+          summaryBadge.textContent = devicesUnavailableReason
+            ? "Mesh status unavailable"
+            : `${devices.length} node${devices.length === 1 ? "" : "s"} · ${totalWorking} active · ${totalPending} pending`;
+        }
+
+        const rowHeight = 84;
+        const svgHeight = Math.max(220, Math.max(1, devices.length) * rowHeight + 48);
+        const svg = svgEl("svg", {
+          id: "mesh-flow-svg",
+          class: "mesh-svg",
+          viewBox: `0 0 880 ${svgHeight}`,
+          role: "img",
+          "aria-label": "Live mesh topology and active task flow diagram"
+        });
+
+        const hubX = 110;
+        const hubY = Math.round(svgHeight / 2);
+        const hubGroup = svgEl("g", { class: "mesh-node-group" });
+        hubGroup.replaceChildren(
+          svgEl("rect", {
+            x: hubX - 88, y: hubY - 36, width: 176, height: 72, rx: 12,
+            fill: "var(--surface)", stroke: "var(--accent)", "stroke-width": 2
+          }),
+          svgEl("text", { x: hubX, y: hubY - 8, "text-anchor": "middle", fill: "var(--text)", "font-size": 13, "font-weight": 650 }, "Control Plane Hub"),
+          svgEl("text", { x: hubX, y: hubY + 14, "text-anchor": "middle", fill: "var(--text-secondary)", "font-size": 11 }, `${activeTasks.length} live · ${cachedTasks.length} total`)
+        );
+        hubGroup.addEventListener("mouseenter", (ev) => showMeshTooltip(`Control Plane Hub\nLive tasks: ${activeTasks.length}\nPending queue: ${totalPending}`, ev));
+        hubGroup.addEventListener("mousemove", (ev) => showMeshTooltip(`Control Plane Hub\nLive tasks: ${activeTasks.length}\nPending queue: ${totalPending}`, ev));
+        hubGroup.addEventListener("mouseleave", hideMeshTooltip);
+
+        const svgChildren = [];
+
+        if (!devices.length) {
+          svgChildren.push(hubGroup);
+          const emptyMsg = devicesUnavailableReason
+            ? `Mesh fleet unavailable: ${devicesUnavailableReason}`
+            : "No mesh devices reported yet. Click Refresh Mesh when online.";
+          svgChildren.push(svgEl("text", { x: 460, y: hubY, "text-anchor": "middle", fill: "var(--text-muted)", "font-size": 13 }, emptyMsg));
+          svg.replaceChildren(...svgChildren);
+          canvas.replaceChildren(svg);
+          return;
+        }
+
+        const nodeX = 430;
+        const taskColX = 630;
+        const spacing = (svgHeight - 40) / devices.length;
+
+        devices.forEach((dev, idx) => {
+          const cy = Math.round(20 + spacing * idx + spacing / 2);
+          const devID = String(dev.id || "node-" + idx);
+          const devNorm = devID.trim().toLowerCase();
+          const devTasks = activeTasks.filter((t) => inferTaskNode(t).trim().toLowerCase() === devNorm);
+          const isBusy = dev.status === "busy" || Number(dev.working || 0) > 0 || devTasks.length > 0;
+          const isOffline = dev.status === "offline";
+          const isUnhealthy = dev.health === "unhealthy";
+          const isDegraded = dev.health === "degraded";
+
+          const pathD = `M ${hubX + 88} ${hubY} C ${hubX + 170} ${hubY}, ${nodeX - 150} ${cy}, ${nodeX - 96} ${cy}`;
+          const linkClass = isBusy
+            ? "mesh-link-active"
+            : (isDegraded || isUnhealthy)
+              ? "mesh-link-warn"
+              : "mesh-link-idle";
+          svgChildren.push(svgEl("path", { d: pathD, class: linkClass }));
+
+          const strokeColor = isUnhealthy || isOffline
+            ? "var(--err)"
+            : isBusy
+              ? "var(--accent)"
+              : isDegraded
+                ? "var(--warn)"
+                : "var(--ok)";
+
+          const nodeGroup = svgEl("g", { class: "mesh-node-group" });
+          const subLabel = `${String(dev.status || "idle")}${dev.health && dev.health !== "healthy" ? " · " + String(dev.health) : ""} · w:${Number(dev.working || 0)} p:${Number(dev.pending || 0)}`;
+          nodeGroup.replaceChildren(
+            svgEl("rect", {
+              x: nodeX - 96, y: cy - 30, width: 192, height: 60, rx: 10,
+              fill: "var(--surface)", stroke: strokeColor, "stroke-width": isBusy ? 2.25 : 1.5
+            }),
+            svgEl("circle", { cx: nodeX - 78, cy: cy - 8, r: 5, fill: strokeColor }),
+            svgEl("text", { x: nodeX - 66, y: cy - 4, fill: "var(--text)", "font-size": 12.5, "font-weight": 600 }, devID.slice(0, 22)),
+            svgEl("text", { x: nodeX - 78, y: cy + 16, fill: "var(--text-secondary)", "font-size": 10.5 }, subLabel)
+          );
+          const tipText = [
+            `Node: ${devID} (${String(dev.role || "device")})`,
+            `Status: ${String(dev.status || "unknown")} | Health: ${String(dev.health || "healthy")}`,
+            dev.health_reason ? `Reason: ${String(dev.health_reason)}` : "",
+            `Working: ${Number(dev.working || 0)} | Pending: ${Number(dev.pending || 0)}`,
+            "Click to filter tasks for this node"
+          ].filter(Boolean).join("\n");
+          nodeGroup.addEventListener("mouseenter", (ev) => showMeshTooltip(tipText, ev));
+          nodeGroup.addEventListener("mousemove", (ev) => showMeshTooltip(tipText, ev));
+          nodeGroup.addEventListener("mouseleave", hideMeshTooltip);
+          nodeGroup.addEventListener("click", () => {
+            taskNodeFilter = devID;
+            if (taskNodeFilterEl) taskNodeFilterEl.value = devID;
+            switchView("operate");
+            renderTasks(cachedTasks);
+          });
+          svgChildren.push(nodeGroup);
+
+          // Render clickable active task pills attached to this device.
+          devTasks.slice(0, 2).forEach((t, tIdx) => {
+            const ty = cy + (devTasks.length > 1 ? (tIdx === 0 ? -16 : 16) : 0);
+            const tStatus = String(t.status || "active");
+            const pillStroke = tStatus === "waiting_approval" ? "var(--warn)" : "var(--accent)";
+            svgChildren.push(svgEl("line", {
+              x1: nodeX + 96, y1: cy, x2: taskColX - 4, y2: ty,
+              class: tStatus === "waiting_approval" ? "mesh-link-warn" : "mesh-link-active"
+            }));
+            const pillGroup = svgEl("g", { class: "mesh-node-group" });
+            const label = String(t.title || t.id || "task").slice(0, 26);
+            pillGroup.replaceChildren(
+              svgEl("rect", {
+                x: taskColX, y: ty - 13, width: 224, height: 26, rx: 13,
+                fill: "var(--surface)", stroke: pillStroke, "stroke-width": 1.5
+              }),
+              svgEl("text", { x: taskColX + 12, y: ty + 4, fill: "var(--text)", "font-size": 11 }, label)
+            );
+            const taskTip = [
+              `Task: ${String(t.id || "")}`,
+              `Title: ${String(t.title || "")}`,
+              `Status: ${tStatus}${t.pool ? " (" + String(t.pool) + ")" : ""}`,
+              "Click to open full audit trace"
+            ].join("\n");
+            pillGroup.addEventListener("mouseenter", (ev) => showMeshTooltip(taskTip, ev));
+            pillGroup.addEventListener("mousemove", (ev) => showMeshTooltip(taskTip, ev));
+            pillGroup.addEventListener("mouseleave", hideMeshTooltip);
+            pillGroup.addEventListener("click", () => openTaskTrace(String(t.id || "")));
+            svgChildren.push(pillGroup);
+          });
+        });
+
+        svgChildren.push(hubGroup);
+        svg.replaceChildren(...svgChildren);
+        canvas.replaceChildren(svg);
+      };
 
       const renderChatFeed = (replies, tasks) => {
         const feed = document.getElementById("chat-feed");
@@ -2446,6 +3036,7 @@
 
       const renderTasks = (tasks) => {
         cachedTasks = Array.isArray(tasks) ? tasks : [];
+        syncTaskNodeFilterOptions();
         const target = document.getElementById("tasks-list");
         const terminalStates = ["completed", "failed", "cancelled"];
         const waitingCount = cachedTasks.filter((task) => task.status === "waiting_approval").length;
@@ -2468,14 +3059,19 @@
             : "Jump to Tasks & Approvals";
         }
 
-        const visible = taskFilterMode === "active"
+        const baseVisible = taskFilterMode === "active"
           ? cachedTasks.filter((task) => !terminalStates.includes(String(task.status || "")))
           : cachedTasks;
+        const visible = taskNodeFilter
+          ? baseVisible.filter((task) => inferTaskNode(task).trim().toLowerCase() === taskNodeFilter.trim().toLowerCase())
+          : baseVisible;
 
         if (!visible.length) {
-          const msg = taskFilterMode === "active" && cachedTasks.length > 0
-            ? `No active tasks (${cachedTasks.length} completed hidden — click All to inspect or Ack).`
-            : "No active tasks or pending approvals.";
+          const msg = taskNodeFilter
+            ? `No matching tasks for node "${taskNodeFilter}".`
+            : (taskFilterMode === "active" && cachedTasks.length > 0
+              ? `No active tasks (${cachedTasks.length} completed hidden — click All to inspect or Ack).`
+              : "No active tasks or pending approvals.");
           target.replaceChildren(emptyBox(msg));
           return;
         }
@@ -2487,11 +3083,14 @@
         });
 
         const nodes = ordered.map((task) => {
+          const id = String(task.id || "");
           const isWaiting = task.status === "waiting_approval";
           const isTerminal = terminalStates.includes(String(task.status || ""));
           const card = element("article", "", isWaiting ? "card approval-card" : "card");
           const head = element("div", "", "card-header");
-          const title = element("h3", String(task.title || task.id || ""));
+          const titleBtn = element("button", String(task.title || id || ""), "task-title-btn");
+          titleBtn.type = "button";
+          titleBtn.addEventListener("click", () => openTaskTrace(id));
           const badgeClass = isWaiting
             ? "badge badge-warn"
             : task.status === "completed"
@@ -2500,40 +3099,46 @@
                 ? "badge badge-down"
                 : "badge";
           const badge = element("span", String(task.status || "unknown") + (task.pool ? " · " + String(task.pool) : ""), badgeClass);
-          head.replaceChildren(title, badge);
+          head.replaceChildren(titleBtn, badge);
 
           const summary = element("pre", String(task.summary || ""));
-          const parts = ["ID: " + String(task.id || "")];
+          const parts = ["ID: " + id, "Node: " + inferTaskNode(task)];
           if (task.approval_binding && task.approval_binding.action) {
             parts.push("Action: " + String(task.approval_binding.action) + (task.approval_binding.repo ? " @ " + String(task.approval_binding.repo) : ""));
           }
           const meta = element("div", parts.join(" · "), "card-meta");
           const children = [head, summary, meta];
 
-          const id = String(task.id || "");
+          const bar = element("div", "", "toolbar");
+          const barBtns = [];
+          if (id) {
+            const traceBtn = element("button", "Inspect Trace", "ghost inspect-trace");
+            traceBtn.type = "button";
+            traceBtn.dataset.id = id;
+            traceBtn.addEventListener("click", () => openTaskTrace(id));
+            barBtns.push(traceBtn);
+          }
           if (isWaiting) {
-            const bar = element("div", "", "toolbar");
             const approveBtn = element("button", "Approve");
             approveBtn.type = "button";
             approveBtn.addEventListener("click", () => sendTaskAction(id, "approve"));
             const rejectBtn = element("button", "Reject", "secondary");
             rejectBtn.type = "button";
             rejectBtn.addEventListener("click", () => sendTaskAction(id, "reject"));
-            bar.replaceChildren(approveBtn, rejectBtn);
-            children.push(bar);
+            barBtns.push(approveBtn, rejectBtn);
           } else if (!isTerminal) {
-            const bar = element("div", "", "toolbar");
             const cancelBtn = element("button", "Cancel", "secondary");
             cancelBtn.type = "button";
             cancelBtn.addEventListener("click", () => sendTaskAction(id, "cancel"));
-            bar.replaceChildren(cancelBtn);
-            children.push(bar);
+            barBtns.push(cancelBtn);
           } else if (id) {
-            const bar = element("div", "", "toolbar");
             const ackBtn = element("button", "Ack & Hide", "secondary");
             ackBtn.type = "button";
             ackBtn.addEventListener("click", () => ackTask(id));
-            bar.replaceChildren(ackBtn);
+            barBtns.push(ackBtn);
+          }
+          if (barBtns.length) {
+            bar.replaceChildren(...barBtns);
             children.push(bar);
           }
           card.replaceChildren(...children);
@@ -2996,6 +3601,18 @@
       });
 
       refresh().catch((error) => showMessage(error.message, true));
+
+      if (typeof window !== "undefined") {
+        window.addEventListener("keydown", (ev) => {
+          if (ev.key === "Escape") closeTaskTrace();
+        });
+        if (typeof setInterval === "function") {
+          setInterval(() => {
+            if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+            refreshTasks().catch(() => {});
+          }, 10000);
+        }
+      }
     </script>
   </body>
 </html>

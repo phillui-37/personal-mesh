@@ -43,8 +43,10 @@ type Server struct {
 	githubWebhook   http.Handler
 	cockpitCfg      CockpitConfig
 	cockpitOwnerID  string
-	cockpitSecrets  []string
-	deviceTracker   *DeviceActivityTracker
+	cockpitSecrets       []string
+	deviceTracker        *DeviceActivityTracker
+	deviceStatusProvider DeviceStatusProvider
+	deviceStatusOwnerID  string
 }
 
 // NewServer constructs an HTTP API handler backed by an embedded MemoryLedger for shared memory.
@@ -84,6 +86,7 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("PUT /v1/persona/base", s.requireAuth(s.requireUserRole(s.handlePutPersonaBase)))
 	s.mux.HandleFunc("GET /v1/cockpit/overview", s.requireAuth(s.requireUserRole(s.handleCockpitOverview)))
 	s.mux.HandleFunc("GET /v1/cockpit/logs", s.requireAuth(s.requireUserRole(s.handleCockpitLogs)))
+	s.mux.HandleFunc("GET /v1/devices", s.requireAuth(s.requireUserRole(s.handleListDevices)))
 	s.mux.HandleFunc("GET /v1/dlq", s.requireAuth(s.requireOperator(s.handleListDLQ)))
 	s.mux.HandleFunc("POST /v1/dlq/{seq}/replay", s.requireAuth(s.requireOperator(s.handleReplayDLQ)))
 	s.mux.HandleFunc("GET /v1/tasks", s.requireAuth(s.handleListTasks))
@@ -163,6 +166,47 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.ServeHTTP(w, r)
+}
+
+// SetDeviceStatusProvider binds the live fleet status provider and single owning principal for GET /v1/devices.
+func (s *Server) SetDeviceStatusProvider(provider DeviceStatusProvider, ownerID string) {
+	s.personaMu.Lock()
+	s.deviceStatusProvider = provider
+	s.deviceStatusOwnerID = strings.TrimSpace(ownerID)
+	s.personaMu.Unlock()
+}
+
+func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	s.personaMu.Lock()
+	provider := s.deviceStatusProvider
+	ownerID := s.deviceStatusOwnerID
+	s.personaMu.Unlock()
+	if !s.authorizePersonaOwner(w, r, ownerID) {
+		return
+	}
+	if provider == nil {
+		pqStore, _ := s.store.(PriorityQueueStore)
+		snap, err := BuildDeviceFleetSnapshot(r.Context(), pqStore, DeviceFleetConfig{
+			Tracker: s.deviceTracker,
+			OwnerID: ownerID,
+		}, s.clock().UTC())
+		if err != nil {
+			s.logger.Error("list devices failed", "error", err.Error())
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to build device fleet snapshot"})
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
+		return
+	}
+	dctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+	snap, err := provider(dctx)
+	if err != nil {
+		s.logger.Error("list devices failed", "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to load device fleet status"})
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
 }
 
 // SetCockpit binds the owner-only Infra Cockpit probe and allowlisted log tail configuration.
@@ -941,7 +985,49 @@ func (s *Server) handleAckTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"acked": true, "task_id": taskID})
 }
 
+func (s *Server) authorizeTaskAccess(w http.ResponseWriter, r *http.Request) bool {
+	id, bound := r.Context().Value(authIdentityKey{}).(DeviceIdentity)
+	if !bound {
+		// Operator static auth_token has full control-plane access.
+		return true
+	}
+	if id.Role != "" && id.Role != "user" && id.Role != "operator" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "forbidden", "error": "device role is not authorized to inspect task traces"})
+		return false
+	}
+	s.personaMu.Lock()
+	ownerID := s.deviceStatusOwnerID
+	if ownerID == "" {
+		ownerID = s.cockpitOwnerID
+	}
+	s.personaMu.Unlock()
+	if ownerID != "" && !strings.EqualFold(strings.TrimSpace(id.OwnerID), strings.TrimSpace(ownerID)) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "forbidden", "error": "task trace access is restricted to the owning principal"})
+		return false
+	}
+	if ownerID == "" && len(s.deviceTokens) > 1 {
+		// Fail closed on multi-owner deployments when no single task owner is bound.
+		owners := make(map[string]struct{})
+		for _, tok := range s.deviceTokens {
+			if tok.Role != "" && tok.Role != "user" {
+				continue
+			}
+			if o := strings.ToLower(strings.TrimSpace(tok.OwnerID)); o != "" {
+				owners[o] = struct{}{}
+			}
+		}
+		if len(owners) > 1 {
+			writeJSON(w, http.StatusForbidden, map[string]string{"code": "forbidden", "error": "task trace access requires single-owner binding"})
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeTaskAccess(w, r) {
+		return
+	}
 	taskID := r.PathValue("id")
 	if strings.TrimSpace(taskID) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "task id is required"})
