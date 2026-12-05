@@ -196,4 +196,20 @@ func TestGitHubWebhookReviewReworkAndLinkedIssues(t *testing.T) {
 	if len(captured) != 3 {
 		t.Fatalf("status_changed Backlog must be ignored, got len=%d", len(captured))
 	}
+
+	// 5. pull_request/closed is accepted ONLY when merged=true.
+	mergedPRBody := []byte(`{"action":"closed","repository":{"full_name":"example/personal-mesh"},"sender":{"login":"example"},"pull_request":{"number":102,"title":"Ship notifications","merged":true,"merged_by":{"login":"example"},"html_url":"https://github.com/example/personal-mesh/pull/102","user":{"login":"example"}}}`)
+	if code := send("pull_request", "d-pr-merged-1", mergedPRBody); code != http.StatusAccepted {
+		t.Fatalf("merged PR status=%d", code)
+	}
+	if len(captured) != 4 || captured[3].Metadata["merged"] != true || captured[3].Metadata["merged_by"] != "example" {
+		t.Fatalf("expected merged PR captured with merged metadata, got len=%d meta=%+v", len(captured), captured[len(captured)-1].Metadata)
+	}
+	unmergedPRBody := []byte(`{"action":"closed","repository":{"full_name":"example/personal-mesh"},"sender":{"login":"example"},"pull_request":{"number":103,"title":"Abandoned PR","merged":false,"user":{"login":"example"}}}`)
+	if code := send("pull_request", "d-pr-closed-1", unmergedPRBody); code != http.StatusAccepted {
+		t.Fatalf("unmerged closed PR status=%d", code)
+	}
+	if len(captured) != 4 {
+		t.Fatalf("unmerged closed PR must be ignored, got len=%d", len(captured))
+	}
 }

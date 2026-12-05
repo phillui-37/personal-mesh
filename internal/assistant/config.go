@@ -91,6 +91,7 @@ type Config struct {
 	GitHubWebhook      GitHubWebhookConfig      `json:"github_webhook,omitempty"`
 	GitHubPublisher    GitHubPublisherConfig    `json:"github_publisher,omitempty"`
 	PersonaDigest      PersonaDreamDigestConfig `json:"persona_digest,omitempty"`
+	Notifications      NotificationsConfig      `json:"notifications,omitempty"`
 	Cockpit            CockpitConfig            `json:"cockpit,omitempty"`
 	Housekeep          HousekeepConfig          `json:"housekeep,omitempty"`
 	DatabaseURLEnv     string               `json:"database_url_env,omitempty"`
@@ -251,6 +252,9 @@ func (c Config) Validate() error {
 		if len(c.GitHubPublisher.AllowedRepos) == 0 {
 			return errors.New("github_publisher requires at least one allowed_repo")
 		}
+	}
+	if err := c.Notifications.Validate(); err != nil {
+		return err
 	}
 	if c.PersonaDigest.Enabled {
 		if strings.TrimSpace(c.PersonaDigest.OwnerID) == "" || strings.TrimSpace(c.PersonaDigest.TelegramChatID) == "" {

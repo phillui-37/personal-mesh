@@ -99,9 +99,15 @@ func (c RuleFirstClassifier) Classify(ctx context.Context, stored StoredSignal) 
 		return ClassificationResult{Pool: contracts.PoolMechanical, Reason: "scheduled cron job"}, nil
 	}
 
-	// GitHub webhooks: triage/review/fix -> coding_standard; simple comments/summaries -> mechanical.
+	// GitHub webhooks: merged PR -> deterministic zero-cost notification; actionable PR/issue -> coding_standard.
 	if sig.Provider == "github" || strings.HasPrefix(kind, "github.") {
 		metaEvent := strings.ToLower(fmt.Sprint(body.Metadata["github_event"]))
+		metaAction := strings.ToLower(strings.TrimSpace(fmt.Sprint(body.Metadata["action"])))
+		if metaEvent == "pull_request" && metaAction == "closed" {
+			if merged, ok := body.Metadata["merged"].(bool); ok && merged {
+				return ClassificationResult{Pool: contracts.PoolDeterministic, Reason: "github pr merged notification"}, nil
+			}
+		}
 		if metaEvent == "pull_request" || metaEvent == "pull_request_review" || metaEvent == "check_suite" || metaEvent == "issues" {
 			return ClassificationResult{Pool: contracts.PoolCodingStandard, Reason: "github code/issue event"}, nil
 		}

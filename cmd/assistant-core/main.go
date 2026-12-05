@@ -431,6 +431,7 @@ func runContext(ctx context.Context, args []string) error {
 			GuardReviewer:    guardReviewer,
 			AllowedRepos:     allowedRepos,
 			Capabilities:     capabilityRegistry,
+			Notifications:    cfg.Notifications,
 		}
 		pools := map[string]assistant.PoolHandler{
 			contracts.PoolDeterministic:  buildBackendPoolHandlerWithOptions(store, nil, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
@@ -955,6 +956,7 @@ type backendPoolOptions struct {
 	GuardReviewer    assistant.IssueGuardReviewer
 	AllowedRepos     []string
 	Capabilities     *assistant.CapabilityRegistry
+	Notifications    assistant.NotificationsConfig
 }
 
 func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredentials) *assistant.CapabilityRegistry {
@@ -1270,6 +1272,52 @@ func buildBackendPoolHandlerWithOptions(
 			}
 			if strings.EqualFold(strings.TrimSpace(sig.Kind), "consumer_result") {
 				return handleDeterministicConsumerResult(ctx, store, sig, stored.Seq, now, logger, publisher, opts)
+			}
+			// Deterministic zero-cost PR merged lifecycle notification.
+			if ghMeta, ok := parseGitHubSignalMeta(sig); ok && ghMeta.Event == "pull_request" && ghMeta.Action == "closed" && ghMeta.Merged && ghMeta.Number > 0 {
+				actor := ghMeta.MergedBy
+				if actor == "" {
+					actor = ghMeta.Sender
+				}
+				if actor == "" {
+					actor = ghMeta.Author
+				}
+				taskID := fmt.Sprintf("task-pr-merged-%d", stored.Seq)
+				safeTitle := assistant.SanitizeNotificationLine(ghMeta.Title, 120)
+				msg := fmt.Sprintf("[PR Merged] %s#%d — %s", ghMeta.Repo, ghMeta.Number, safeTitle)
+				if actor != "" {
+					msg += fmt.Sprintf(" (merged by @%s)", assistant.SanitizeNotificationLine(actor, 40))
+				}
+				if strings.HasPrefix(ghMeta.HTMLURL, "https://github.com/") {
+					msg += "\n" + assistant.SanitizeNotificationLine(ghMeta.HTMLURL, 200)
+				}
+				notifyOutbox := assistant.BuildNotificationOutboxActions(opts.Notifications, assistant.NotifyEventPRMerged, stored.Seq, taskID, msg, "normal", nil, now)
+				task := &contracts.Task{
+					ID:             taskID,
+					Title:          fmt.Sprintf("PR merged %s#%d", ghMeta.Repo, ghMeta.Number),
+					Status:         contracts.TaskCompleted,
+					Summary:        msg,
+					ConversationID: sig.ConversationID,
+					Pool:           contracts.PoolDeterministic,
+					Revision:       1,
+					CreatedAt:      now,
+					UpdatedAt:      now,
+				}
+				return assistant.BackendOutcome{
+					Task:      task,
+					IsNewTask: true,
+					Events: []contracts.TaskEvent{{
+						ID:            fmt.Sprintf("ev-pr-merged-%d", stored.Seq),
+						TaskID:        taskID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    contracts.TaskNew,
+						ToStatus:      contracts.TaskCompleted,
+						Rationale:     "pr merged lifecycle notification",
+						CreatedAt:     now,
+					}},
+					Outbox: notifyOutbox,
+				}, nil
 			}
 			// Routine operational status events (node.ready, dagu.health): zero-cost noop.
 			logger.Info("deterministic backend signal handled", "source", sig.Source, "event_id", sig.EventID, "reason", cls.Reason)
@@ -1700,6 +1748,9 @@ func resolveDaguDelegateInput(sig contracts.Signal, rawInput json.RawMessage) (j
 	}
 	switch strings.ToLower(strings.TrimSpace(ghEvent)) {
 	case "pull_request":
+		if strings.EqualFold(strings.TrimSpace(fmt.Sprint(payload.Metadata["action"])), "closed") {
+			return nil, false
+		}
 		baseSHA, _ := payload.Metadata["base_sha"].(string)
 		headSHA, _ := payload.Metadata["head_sha"].(string)
 		if !isHex40(baseSHA) || !isHex40(headSHA) {
@@ -2183,11 +2234,19 @@ func handleDeterministicConsumerResult(
 				if replyAct, ok := buildChannelSafeReplyAction(seq, &pcp, parentSafeSummary, now); ok {
 					outbox = append(outbox, replyAct)
 				}
+				if pcp.Status == contracts.TaskCompleted || pcp.Status == contracts.TaskFailed {
+					notifyText := fmt.Sprintf("[Code Work %s] %s\n%s", pcp.Status, assistant.SanitizeNotificationLine(pcp.Title, 120), parentSafeSummary)
+					outbox = append(outbox, assistant.BuildNotificationOutboxActions(opts.Notifications, assistant.NotifyEventCodeWorkDone, seq, pcp.ID, notifyText, "normal", pcp.OriginChannel, now)...)
+				}
 			}
 		}
 	} else if !waiting {
 		if replyAct, ok := buildChannelSafeReplyAction(seq, &cp, safeReport, now); ok {
 			outbox = append(outbox, replyAct)
+		}
+		if cp.Status == contracts.TaskCompleted || cp.Status == contracts.TaskFailed {
+			notifyText := fmt.Sprintf("[Code Work %s] %s\n%s", cp.Status, assistant.SanitizeNotificationLine(cp.Title, 120), safeReport)
+			outbox = append(outbox, assistant.BuildNotificationOutboxActions(opts.Notifications, assistant.NotifyEventCodeWorkDone, seq, cp.ID, notifyText, "normal", cp.OriginChannel, now)...)
 		}
 	}
 
@@ -2225,10 +2284,14 @@ func handleDeterministicConsumerResult(
 
 type githubSignalMeta struct {
 	Event         string
+	Action        string
 	Repo          string
 	Number        int
 	Author        string
 	Sender        string
+	Merged        bool
+	MergedBy      string
+	HTMLURL       string
 	Title         string
 	Body          string
 	ContentSHA256 string
@@ -2247,9 +2310,13 @@ func parseGitHubSignalMeta(sig contracts.Signal) (githubSignalMeta, bool) {
 		return githubSignalMeta{}, false
 	}
 	ev, _ := payload.Metadata["github_event"].(string)
+	action, _ := payload.Metadata["action"].(string)
 	repo, _ := payload.Metadata["repo"].(string)
 	author, _ := payload.Metadata["author"].(string)
 	sender, _ := payload.Metadata["sender"].(string)
+	merged, _ := payload.Metadata["merged"].(bool)
+	mergedBy, _ := payload.Metadata["merged_by"].(string)
+	htmlURL, _ := payload.Metadata["html_url"].(string)
 	title, _ := payload.Metadata["title"].(string)
 	body, _ := payload.Metadata["body"].(string)
 	contentSHA, _ := payload.Metadata["issue_content_sha256"].(string)
@@ -2265,9 +2332,13 @@ func parseGitHubSignalMeta(sig contracts.Signal) (githubSignalMeta, bool) {
 	}
 	meta := githubSignalMeta{
 		Event:         strings.ToLower(strings.TrimSpace(ev)),
+		Action:        strings.ToLower(strings.TrimSpace(action)),
 		Repo:          repo,
 		Author:        strings.TrimSpace(author),
 		Sender:        strings.TrimSpace(sender),
+		Merged:        merged,
+		MergedBy:      strings.TrimSpace(mergedBy),
+		HTMLURL:       strings.TrimSpace(htmlURL),
 		Title:         strings.TrimSpace(title),
 		Body:          strings.TrimSpace(body),
 		ContentSHA256: strings.TrimSpace(contentSHA),

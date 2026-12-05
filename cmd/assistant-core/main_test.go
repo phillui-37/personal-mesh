@@ -1452,3 +1452,92 @@ func TestBuildRuntimeCapabilityRegistryAlignment(t *testing.T) {
 		t.Fatal("create_comment must not be accepted (publisher uses post_comment)")
 	}
 }
+
+func TestLifecycleNotificationsForCodeWorkDoneAndPRMerged(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Now().UTC()
+
+	notifyCfg := assistant.NotificationsConfig{
+		Enabled: true,
+		Targets: []assistant.NotificationTarget{
+			{Channel: "telegram", Address: "100001"},
+			{Channel: "discord", Address: "chan-builds"},
+		},
+	}
+
+	// 1. GitHub-triggered code work finishes (OriginChannel == nil) -> broadcasts to telegram + discord.
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
+		SchemaVersion: "1", Source: "seed", EventID: "seed-notify-cw", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
+	})
+	leased, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now.Add(time.Second))
+	if err != nil || leased == nil {
+		t.Fatalf("claim seed: %v %v", leased, err)
+	}
+	cwTask := &contracts.Task{
+		ID: "task-cw-notify", Title: "Implement example/personal-mesh issue #42", Status: contracts.TaskWaitingConsumer,
+		ConversationID: "github:example/personal-mesh#42", Revision: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	if _, err := store.CompleteLeasedSignal(ctx, leased.Seq, "w1", assistant.DecisionCommit{
+		SignalSource: leased.Signal.Source, SignalEventID: leased.Signal.EventID,
+		Task: cwTask, IsNewTask: true,
+		OutboxActions: []contracts.OutboxAction{{
+			ActionID: "act-cw-42", TaskID: cwTask.ID, Consumer: dagu.ConsumerName,
+			Operation: "enqueue_dag", Payload: json.RawMessage(`{"input":{"dag":"github-issue-fix"}}`),
+			Status: contracts.OutboxDelivered, CreatedAt: now,
+		}},
+		CommittedAt: now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	detHandler := buildBackendPoolHandlerWithOptions(
+		store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0),
+		backendPoolOptions{Notifications: notifyCfg},
+	)
+	resPayload, _ := json.Marshal(contracts.ConsumerResult{
+		ActionID: "act-cw-42", TaskID: cwTask.ID, Status: "succeeded", WorkerID: "xps-worker", ExternalRunID: "run-42",
+	})
+	cwOut, err := detHandler(ctx, assistant.StoredSignal{
+		Seq: 801,
+		Signal: contracts.Signal{
+			SchemaVersion: "1", Source: dagu.ConsumerName, EventID: "act-cw-42:succeeded",
+			Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: resPayload,
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
+	if err != nil {
+		t.Fatalf("consumer_result failed: %v", err)
+	}
+	if cwOut.Task == nil || cwOut.Task.Status != contracts.TaskCompleted {
+		t.Fatalf("expected completed task, got %+v", cwOut.Task)
+	}
+	if len(cwOut.Outbox) != 2 || cwOut.Outbox[0].Consumer != "reply.telegram" || cwOut.Outbox[1].Consumer != "reply.discord" {
+		t.Fatalf("expected telegram + discord notifications, got %+v", cwOut.Outbox)
+	}
+
+	// 2. PR merged webhook classifies as PoolDeterministic and broadcasts PR merged notification.
+	prSig := contracts.Signal{
+		SchemaVersion:  "1",
+		Source:         "github:example/personal-mesh",
+		EventID:        "gh-pr-merged-33",
+		Provider:       "github",
+		ConversationID: "github:example/personal-mesh#33",
+		Kind:           "github.webhook",
+		Lane:           contracts.LaneBackend,
+		Payload: json.RawMessage(`{"metadata":{"github_event":"pull_request","action":"closed","merged":true,"merged_by":"example","repo":"example/personal-mesh","number":33,"title":"Add notifications","html_url":"https://github.com/example/personal-mesh/pull/33"}}`),
+	}
+	cls, err := (assistant.RuleFirstClassifier{}).Classify(ctx, assistant.StoredSignal{Seq: 802, Signal: prSig})
+	if err != nil || cls.Pool != contracts.PoolDeterministic {
+		t.Fatalf("expected PR merged to classify as deterministic, got %+v err=%v", cls, err)
+	}
+	prOut, err := detHandler(ctx, assistant.StoredSignal{Seq: 802, Signal: prSig}, cls)
+	if err != nil {
+		t.Fatalf("pr_merged handler failed: %v", err)
+	}
+	if prOut.Task == nil || prOut.Task.Status != contracts.TaskCompleted {
+		t.Fatalf("expected completed audit task for pr_merged, got %+v", prOut.Task)
+	}
+	if len(prOut.Outbox) != 2 || !strings.Contains(string(prOut.Outbox[0].Payload), "[PR Merged] example/personal-mesh#33") {
+		t.Fatalf("expected 2 PR merged notifications, got %+v", prOut.Outbox)
+	}
+}
