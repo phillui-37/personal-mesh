@@ -130,8 +130,9 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 
 // ReceptionistOptions configures optional deterministic providers for Lane 1 commands.
 type ReceptionistOptions struct {
-	DeviceStatus      DeviceStatusProvider
-	AuthorizedOwnerID string
+	DeviceStatus       DeviceStatusProvider
+	AuthorizedOwnerID  string
+	RequireSingleOwner bool
 }
 
 // DefaultReceptionist returns a Lane 1 ReceptionistFunc that:
@@ -415,7 +416,12 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		}, nil
 
 	case "devices":
-		// Enforce single-owner fleet isolation for authenticated web/principal callers.
+		// Fail closed on multi-owner deployments or mismatched web principals.
+		if opts.RequireSingleOwner && strings.TrimSpace(opts.AuthorizedOwnerID) == "" {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /devices requires a single owning principal."},
+			}, nil
+		}
 		if opts.AuthorizedOwnerID != "" &&
 			strings.HasPrefix(strings.ToLower(strings.TrimSpace(sig.Source)), "web:") &&
 			!strings.EqualFold(strings.TrimSpace(sig.Actor), strings.TrimSpace(opts.AuthorizedOwnerID)) {

@@ -1022,3 +1022,54 @@ func TestSelectDaguStatusEndpointPairsURLAndToken(t *testing.T) {
 		t.Fatalf("fallback got (%q, %q), want consumer pair", u2, tok2)
 	}
 }
+
+func TestDevicesFailsClosedWithMultipleOwners(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Now().UTC()
+
+	deviceTokens := map[string]assistant.DeviceIdentity{
+		"tok-1": {OwnerID: "owner-1", DeviceID: "dev-1", Role: "user"},
+		"tok-2": {OwnerID: "owner-2", DeviceID: "dev-2", Role: "user"},
+	}
+	fleetOwner := singleOwnerID(deviceTokens)
+	if fleetOwner != "" {
+		t.Fatalf("expected empty singleOwnerID for multi-owner tokens, got %q", fleetOwner)
+	}
+	providerCalled := false
+	orch, err := assistant.NewTwoLaneOrchestrator(
+		store,
+		assistant.TwoLaneConfig{PollInterval: 5 * time.Millisecond},
+		assistant.DefaultReceptionistWithOptions(store, nil, nil, func() time.Time { return now }, assistant.ReceptionistOptions{
+			AuthorizedOwnerID:  fleetOwner,
+			RequireSingleOwner: len(deviceTokens) > 0,
+			DeviceStatus: func(_ context.Context) (assistant.DeviceFleetSnapshot, error) {
+				providerCalled = true
+				return assistant.DeviceFleetSnapshot{}, nil
+			},
+		}),
+		assistant.RuleFirstClassifier{},
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
+		SchemaVersion: "1",
+		Source:        "web:dev-1",
+		EventID:       "cmd-devices-multi-owner",
+		Provider:      "web",
+		Actor:         "owner-1",
+		Lane:          contracts.LaneInteractive,
+		ReplyTarget:   &contracts.ReplyTarget{Channel: "web", Address: "dev-1"},
+		Kind:          "user.message",
+		Payload:       json.RawMessage(`{"text":"/devices"}`),
+	})
+	if claimed, err := orch.StepLane(ctx, contracts.LaneInteractive, "l1"); err != nil || !claimed {
+		t.Fatalf("StepLane failed: claimed=%v err=%v", claimed, err)
+	}
+	if providerCalled {
+		t.Fatal("device status provider must not run when multiple distinct user owners are configured")
+	}
+}

@@ -394,8 +394,9 @@ func runContext(ctx context.Context, args []string) error {
 				},
 			},
 			assistant.DefaultReceptionistWithOptions(store, triageClient, contextNotesFn, nil, assistant.ReceptionistOptions{
-				DeviceStatus:      deviceProvider,
-				AuthorizedOwnerID: fleetOwner,
+				DeviceStatus:       deviceProvider,
+				AuthorizedOwnerID:  fleetOwner,
+				RequireSingleOwner: len(deviceTokens) > 0,
 			}),
 			assistant.RuleFirstClassifier{},
 			pools,
