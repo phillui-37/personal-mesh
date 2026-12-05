@@ -37,8 +37,10 @@ func NewServer(daemon *Daemon) http.Handler {
 	mux.HandleFunc("GET /local/status", server.status)
 	mux.HandleFunc("POST /local/chat", server.requireLocalGuard(server.sendChat))
 	mux.HandleFunc("GET /local/chat/replies", server.requireLocalGuard(server.listWebReplies))
+	mux.HandleFunc("POST /local/chat/replies/{id}/ack", server.requireLocalGuard(server.ackWebReply))
 	mux.HandleFunc("GET /local/tasks", server.requireLocalGuard(server.listTasks))
 	mux.HandleFunc("POST /local/tasks/{id}/action", server.requireLocalGuard(server.taskAction))
+	mux.HandleFunc("POST /local/tasks/{id}/ack", server.requireLocalGuard(server.ackTask))
 	mux.HandleFunc("GET /local/persona/base", server.requireLocalGuard(server.getPersonaBase))
 	mux.HandleFunc("PUT /local/persona/base", server.requireLocalGuard(server.putPersonaBase))
 	mux.HandleFunc("GET /local/cockpit/overview", server.requireLocalGuard(server.getCockpitOverview))
@@ -597,6 +599,32 @@ func (s *Server) listWebReplies(w http.ResponseWriter, r *http.Request) {
 		replies = []WebReplyItem{}
 	}
 	write(w, http.StatusOK, map[string]any{"replies": replies})
+}
+
+func (s *Server) ackWebReply(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "reply id is required"})
+		return
+	}
+	if err := s.d.AckLocalWebReply(r.Context(), id); err != nil {
+		writeUpstreamErr(w, err)
+		return
+	}
+	write(w, http.StatusOK, map[string]any{"acked": true, "action_id": id})
+}
+
+func (s *Server) ackTask(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "task id is required"})
+		return
+	}
+	if err := s.d.AckLocalTask(r.Context(), id); err != nil {
+		writeUpstreamErr(w, err)
+		return
+	}
+	write(w, http.StatusOK, map[string]any{"acked": true, "task_id": id})
 }
 
 func (s *Server) sendChat(w http.ResponseWriter, r *http.Request) {
