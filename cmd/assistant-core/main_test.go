@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/open-personal-ai/framework/adapters/consumers/dagu"
+	ghpub "github.com/open-personal-ai/framework/adapters/consumers/github"
 	"github.com/open-personal-ai/framework/adapters/emitters"
 	"github.com/open-personal-ai/framework/adapters/emitters/cron"
 	"github.com/open-personal-ai/framework/internal/assistant"
@@ -616,7 +617,7 @@ func TestDeterministicConsumerResultCompletesWebhookTaskWithoutReplyChannel(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	leased, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	leased, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, time.Now().UTC().Add(time.Second))
 	if err != nil || leased == nil {
 		t.Fatalf("claim seed signal: %v %v", leased, err)
 	}
@@ -735,7 +736,7 @@ func TestDeterministicConsumerResultMultiActionJoinAndReplyOrder(t *testing.T) {
 	}
 	// Persist step 2 result into store (simulating orchestrator commit).
 	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{SchemaVersion: "1", Source: dagu.ConsumerName, EventID: "act-dagu-1:succeeded", Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: d1Payload})
-	l2, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	l2, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, time.Now().UTC().Add(time.Second))
 	if _, err := store.CompleteLeasedSignal(ctx, l2.Seq, "w1", assistant.DecisionCommit{
 		SignalSource: l2.Signal.Source, SignalEventID: l2.Signal.EventID, Task: out1.Task, Events: out1.Events, CommittedAt: now,
 	}, nil); err != nil {
@@ -889,7 +890,7 @@ func TestDeterministicConsumerResultDeferredSiblingAndSafeParentReply(t *testing
 	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
 		SchemaVersion: "1", Source: "web:dev", EventID: "seed-psec", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
 	})
-	l2, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	l2, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, time.Now().UTC().Add(time.Second))
 	pSec := &contracts.Task{
 		ID: "task-psec", Title: "Parent secret guard", Status: contracts.TaskWaitingConsumer,
 		Summary:       "prior child failed: " + legacySecret,
@@ -939,7 +940,7 @@ func TestGitHubWebhookFallsBackToDeterministicDaguDelegateOnIgnore(t *testing.T)
 			ConversationID: "github:example/personal-mesh:issue:12",
 			Kind:           "github.webhook",
 			Lane:           contracts.LaneBackend,
-			Payload:        json.RawMessage(`{"metadata":{"github_event":"issues","repo":"example/personal-mesh","number":12,"title":"Live task view"}}`),
+			Payload:        json.RawMessage(`{"metadata":{"github_event":"issues","repo":"example/personal-mesh","number":12,"author":"example","sender":"example","title":"Live task view"}}`),
 		},
 	}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard, Reason: "github code/issue event"})
 	if err != nil {
@@ -1071,5 +1072,215 @@ func TestDevicesFailsClosedWithMultipleOwners(t *testing.T) {
 	}
 	if providerCalled {
 		t.Fatal("device status provider must not run when multiple distinct user owners are configured")
+	}
+}
+
+func TestGitHubStickyWorkerAffinityAndCircuitBreakerFallback(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Now().UTC()
+
+	breaker := assistant.NewWorkerCircuitBreaker(assistant.CircuitBreakerConfig{
+		FailureThreshold: 1,
+		Cooldown:         10 * time.Minute,
+	})
+	affinity := assistant.NewWorkerAffinityStore(t.TempDir())
+	if err := affinity.Set("github:example/personal-mesh#24", "macbook-pro", "github:example/personal-mesh#24", now); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := buildBackendPoolHandlerWithOptions(
+		store,
+		stubTriageModel{decision: assistant.TriageDecision{Decision: assistant.DecisionIgnore}},
+		nil,
+		nil,
+		assistant.PersonaDreamDigestConfig{},
+		logging.NewJSONLogger(io.Discard, 0),
+		backendPoolOptions{Breaker: breaker, Affinity: affinity},
+	)
+
+	reworkSig := contracts.Signal{
+		SchemaVersion:  "1",
+		Source:         "github:example/personal-mesh",
+		EventID:        "gh-rev-1",
+		Provider:       "github",
+		ConversationID: "github:example/personal-mesh#24",
+		Kind:           "github.webhook",
+		Lane:           contracts.LaneBackend,
+		Payload:        json.RawMessage(`{"metadata":{"github_event":"pull_request_review","review_state":"changes_requested","repo":"example/personal-mesh","number":24,"head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}`),
+	}
+
+	// 1. Healthy sticky worker -> routes to node=mac, coding=true with REUSE_WORKSPACE_KEY.
+	out1, err := handler(ctx, assistant.StoredSignal{Seq: 501, Signal: reworkSig}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+	if err != nil {
+		t.Fatalf("healthy affinity error: %v", err)
+	}
+	if len(out1.Outbox) != 1 {
+		t.Fatalf("expected 1 outbox action, got %d", len(out1.Outbox))
+	}
+	var intent1 contracts.WorkIntent
+	if err := json.Unmarshal(out1.Outbox[0].Payload, &intent1); err != nil {
+		t.Fatal(err)
+	}
+	if intent1.Constraints.WorkerSelector["node"] != "mac" || intent1.Constraints.WorkerSelector["coding"] != "true" {
+		t.Fatalf("expected sticky selector node=mac coding=true, got %+v", intent1.Constraints.WorkerSelector)
+	}
+	if !strings.Contains(string(intent1.Input), "REUSE_WORKSPACE_KEY=github-example-personal-mesh-24") {
+		t.Fatalf("expected REUSE_WORKSPACE_KEY in dagu input, got %s", string(intent1.Input))
+	}
+
+	// 2. Trip meltdown on macbook-pro -> falls back cleanly to general coding=true pool (no pinned node).
+	breaker.TripMeltdown("macbook-pro", "overheating", time.Now().UTC())
+	out2, err := handler(ctx, assistant.StoredSignal{Seq: 502, Signal: reworkSig}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+	if err != nil {
+		t.Fatalf("fallback affinity error: %v", err)
+	}
+	var intent2 contracts.WorkIntent
+	if err := json.Unmarshal(out2.Outbox[0].Payload, &intent2); err != nil {
+		t.Fatal(err)
+	}
+	if len(intent2.Constraints.WorkerSelector) != 0 {
+		t.Fatalf("expected empty selector override on circuit-open fallback, got %+v", intent2.Constraints.WorkerSelector)
+	}
+	if !strings.Contains(string(intent2.Input), "EXCLUDE_WORKERS=macbook-pro") {
+		t.Fatalf("expected EXCLUDE_WORKERS=macbook-pro on circuit-open fallback, got %s", string(intent2.Input))
+	}
+}
+
+func TestGitHubIssueScreeningGateAndOwnerApprovalDispatch(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+
+	var statusCalls []string
+	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		statusCalls = append(statusCalls, fmt.Sprintf("%s %s status=%v", r.Method, r.URL.Path, body["status"]))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ghAPI.Close()
+
+	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase:      ghAPI.URL,
+		Token:        "ghp-test",
+		AllowedRepos: []string{"example/personal-mesh"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	codingHandler := buildBackendPoolHandlerWithOptions(
+		store,
+		stubTriageModel{decision: assistant.TriageDecision{Decision: assistant.DecisionIgnore}},
+		pub,
+		nil,
+		assistant.PersonaDreamDigestConfig{},
+		logging.NewJSONLogger(io.Discard, 0),
+		backendPoolOptions{},
+	)
+	detHandler := buildBackendPoolHandlerWithOptions(
+		store,
+		nil,
+		pub,
+		nil,
+		assistant.PersonaDreamDigestConfig{},
+		logging.NewJSONLogger(io.Discard, 0),
+		backendPoolOptions{},
+	)
+
+	// 1. Nonsense/spam issue -> direct reject, zero task/outbox.
+	spamOut, err := codingHandler(ctx, assistant.StoredSignal{
+		Seq: 601,
+		Signal: contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         "github:example/personal-mesh",
+			EventID:        "gh-spam-1",
+			Provider:       "github",
+			ConversationID: "github:example/personal-mesh#101",
+			Kind:           "github.webhook",
+			Lane:           contracts.LaneBackend,
+			Payload:        json.RawMessage(`{"metadata":{"github_event":"issues","repo":"example/personal-mesh","number":101,"sender":"example","title":"asdf","body":"hi"}}`),
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spamOut.Task != nil || len(spamOut.Outbox) != 0 {
+		t.Fatalf("nonsense issue must be rejected directly, got task=%+v outbox=%d", spamOut.Task, len(spamOut.Outbox))
+	}
+
+	// 2. Destructive / external issue -> held in TaskWaitingApproval with cryptographic binding, zero Dagu outbox.
+	reviewOut, err := codingHandler(ctx, assistant.StoredSignal{
+		Seq: 602,
+		Signal: contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         "github:example/personal-mesh",
+			EventID:        "gh-ext-1",
+			Provider:       "github",
+			ConversationID: "github:example/personal-mesh#102",
+			Kind:           "github.webhook",
+			Lane:           contracts.LaneBackend,
+			Payload:        json.RawMessage(`{"metadata":{"github_event":"issues","repo":"example/personal-mesh","number":102,"sender":"stranger","title":"Add webhook metrics","body":"Please add Prometheus metrics"}}`),
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reviewOut.Task == nil || reviewOut.Task.Status != contracts.TaskWaitingApproval || len(reviewOut.Outbox) != 0 {
+		t.Fatalf("external issue must be held in waiting_approval without outbox, got task=%+v outbox=%d", reviewOut.Task, len(reviewOut.Outbox))
+	}
+	if reviewOut.Task.ApprovalBinding == nil || reviewOut.Task.ApprovalBinding.Action != "dispatch_github_issue" {
+		t.Fatalf("expected dispatch_github_issue approval binding, got %+v", reviewOut.Task.ApprovalBinding)
+	}
+
+	// 3. Persist the held task and simulate owner approval -> PoolDeterministic dispatches consumer.dagu + sets status In progress.
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{SchemaVersion: "1", Source: "seed", EventID: "seed-102", Lane: contracts.LaneBackend, Payload: []byte(`{}`)})
+	leased, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, time.Now().UTC().Add(time.Second))
+	if err != nil || leased == nil {
+		t.Fatalf("claim seed: %v %v", leased, err)
+	}
+	approvedTask := *reviewOut.Task
+	approvedTask.Status = contracts.TaskActive
+	approvedTask.Revision = 2
+	approvedBinding := *reviewOut.Task.ApprovalBinding
+	approvedBinding.TaskRevision = 2
+	approvedTask.ApprovalBinding = &approvedBinding
+	if _, err := store.CompleteLeasedSignal(ctx, leased.Seq, "w1", assistant.DecisionCommit{
+		SignalSource:  leased.Signal.Source,
+		SignalEventID: leased.Signal.EventID,
+		Task:          &approvedTask,
+		IsNewTask:     true,
+		CommittedAt:   time.Now().UTC(),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	approvalPayload, _ := json.Marshal(map[string]any{
+		"task_id":           approvedTask.ID,
+		"action":            approvedBinding.Action,
+		"approved":          true,
+		"expected_revision": 2,
+		"approval_binding":  approvedBinding,
+	})
+	execOut, err := detHandler(ctx, assistant.StoredSignal{
+		Seq: 603,
+		Signal: contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         "assistant:approval",
+			EventID:        "approve-102",
+			EventKind:      contracts.EventApproval,
+			ConversationID: approvedTask.ConversationID,
+			Payload:        approvalPayload,
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
+	if err != nil {
+		t.Fatalf("approved dispatch failed: %v", err)
+	}
+	if execOut.Task == nil || execOut.Task.Status != contracts.TaskWaitingConsumer || len(execOut.Outbox) != 1 || execOut.Outbox[0].Consumer != dagu.ConsumerName {
+		t.Fatalf("expected consumer.dagu dispatch on owner approval, got task=%+v outbox=%+v", execOut.Task, execOut.Outbox)
+	}
+	if len(statusCalls) != 1 || !strings.Contains(statusCalls[0], "/repos/example/personal-mesh/issues/102 status=In progress") {
+		t.Fatalf("expected GitHub issue status sync to In progress, got %+v", statusCalls)
 	}
 }

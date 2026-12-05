@@ -29,13 +29,15 @@ const (
 
 // DeviceInfo describes one mesh device/worker and its live task workload.
 type DeviceInfo struct {
-	ID       string       `json:"id"`
-	Role     string       `json:"role,omitempty"`
-	Status   DeviceStatus `json:"status"`
-	Working  int          `json:"working"`
-	Pending  int          `json:"pending"`
-	LastSeen *time.Time   `json:"last_seen,omitempty"`
-	ProbeOK  *bool        `json:"probe_ok,omitempty"`
+	ID           string       `json:"id"`
+	Role         string       `json:"role,omitempty"`
+	Status       DeviceStatus `json:"status"`
+	Health       string       `json:"health,omitempty"`
+	HealthReason string       `json:"health_reason,omitempty"`
+	Working      int          `json:"working"`
+	Pending      int          `json:"pending"`
+	LastSeen     *time.Time   `json:"last_seen,omitempty"`
+	ProbeOK      *bool        `json:"probe_ok,omitempty"`
 }
 
 // DeviceFleetSnapshot captures all known mesh devices and aggregate working/pending task counts.
@@ -138,6 +140,7 @@ func (t *DeviceActivityTracker) list(ownerFilter string) []trackedDevice {
 // DeviceFleetConfig configures live fleet status gathering for /devices.
 type DeviceFleetConfig struct {
 	Tracker        *DeviceActivityTracker
+	CircuitBreaker *WorkerCircuitBreaker
 	OwnerID        string
 	RouteProbeURLs map[string]string
 	ProbeTokens    map[string]string
@@ -271,6 +274,10 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 		info.ProbeOK = &okCopy
 		if pr.ok {
 			online[targetID] = true
+			// Keep liveness reachability separate from execution recovery: a healthy /healthz
+			// probe must NOT reset an open execution-failure or meltdown circuit breaker.
+		} else if cfg.CircuitBreaker != nil {
+			cfg.CircuitBreaker.RecordProbeFailure(targetID, "health probe failed", now)
 		}
 	}
 
@@ -412,7 +419,7 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 		}
 	}
 
-	// 4. Finalize idle / busy / offline status per device and sort deterministically.
+	// 4. Finalize idle / busy / offline status and health state per device and sort deterministically.
 	devices := make([]DeviceInfo, 0, len(byID))
 	for id, info := range byID {
 		switch {
@@ -422,6 +429,18 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 			info.Status = DeviceIdle
 		default:
 			info.Status = DeviceOffline
+		}
+		if info.Status == DeviceOffline {
+			info.Health = "offline"
+		} else {
+			info.Health = "healthy"
+		}
+		if cfg.CircuitBreaker != nil {
+			hs := cfg.CircuitBreaker.State(id, now)
+			if hs.Health != "healthy" {
+				info.Health = hs.Health
+				info.HealthReason = hs.Reason
+			}
 		}
 		devices = append(devices, *info)
 	}
@@ -579,8 +598,16 @@ func FormatDevicesSummary(snap DeviceFleetSnapshot) string {
 		case d.ProbeOK != nil && !*d.ProbeOK:
 			detail = " (probe down)"
 		}
-		fmt.Fprintf(&b, "\n- %s%s: %s | working: %d, pending: %d%s",
-			d.ID, rolePart, d.Status, d.Working, d.Pending, detail)
+		healthPart := ""
+		if d.Health == "unhealthy" || d.Health == "degraded" {
+			if d.HealthReason != "" {
+				healthPart = fmt.Sprintf(" [%s: %s]", d.Health, d.HealthReason)
+			} else {
+				healthPart = " [" + d.Health + "]"
+			}
+		}
+		fmt.Fprintf(&b, "\n- %s%s: %s%s | working: %d, pending: %d%s",
+			d.ID, rolePart, d.Status, healthPart, d.Working, d.Pending, detail)
 	}
 	return b.String()
 }

@@ -3,6 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -15,6 +19,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -362,11 +367,17 @@ func runContext(ctx context.Context, args []string) error {
 		mechClient := assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.TriageModel)
 		mechClient.HTTPClient = &http.Client{Timeout: 45 * time.Second}
 
+		workerBreaker := assistant.NewWorkerCircuitBreaker(assistant.CircuitBreakerConfig{})
+		affinityStore := assistant.NewWorkerAffinityStore(cfg.StateDir)
+		poolOpts := backendPoolOptions{
+			Breaker:  workerBreaker,
+			Affinity: affinityStore,
+		}
 		pools := map[string]assistant.PoolHandler{
-			contracts.PoolDeterministic:  buildBackendPoolHandler(store, nil, ghPublisher, snapshotStore, personaDigestCfg, logger),
-			contracts.PoolMechanical:     buildBackendPoolHandler(store, mechClient, ghPublisher, snapshotStore, personaDigestCfg, logger),
-			contracts.PoolCodingStandard: buildBackendPoolHandler(store, deepClient, ghPublisher, snapshotStore, personaDigestCfg, logger),
-			contracts.PoolDeepPlanner:    buildBackendPoolHandler(store, deepClient, ghPublisher, snapshotStore, personaDigestCfg, logger),
+			contracts.PoolDeterministic:  buildBackendPoolHandlerWithOptions(store, nil, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
+			contracts.PoolMechanical:     buildBackendPoolHandlerWithOptions(store, mechClient, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
+			contracts.PoolCodingStandard: buildBackendPoolHandlerWithOptions(store, deepClient, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
+			contracts.PoolDeepPlanner:    buildBackendPoolHandlerWithOptions(store, deepClient, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
 		}
 		daguURL, daguTok := selectDaguStatusEndpoint(cfg, daguCreds)
 		fleetOwner := singleOwnerID(deviceTokens)
@@ -378,8 +389,29 @@ func runContext(ctx context.Context, args []string) error {
 				ProbeTokens:    probeTokens,
 				DaguBaseURL:    daguURL,
 				DaguToken:      daguTok,
+				CircuitBreaker: workerBreaker,
 			}, time.Now().UTC())
 		}
+		stallWatchdog := &assistant.StallWatchdog{Breaker: workerBreaker}
+		go func() {
+			ticker := time.NewTicker(2 * time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case nowTick := <-ticker.C:
+					reports, serr := stallWatchdog.CheckStalledTasks(ctx, store, 30*time.Minute, nowTick.UTC())
+					if serr != nil {
+						logger.Warn("stall watchdog check failed", "error", serr.Error())
+						continue
+					}
+					for _, r := range reports {
+						logger.Warn("detected stalled task", "task_id", r.TaskID, "status", r.Status, "worker_id", r.WorkerID, "stalled_for", r.Stalled.String())
+					}
+				}
+			}
+		}()
 		twoLane, err = assistant.NewTwoLaneOrchestrator(
 			store,
 			assistant.TwoLaneConfig{
@@ -758,6 +790,11 @@ func serveDaemonFull(
 	}
 }
 
+type backendPoolOptions struct {
+	Breaker  *assistant.WorkerCircuitBreaker
+	Affinity *assistant.WorkerAffinityStore
+}
+
 func buildBackendPoolHandler(
 	store assistant.PriorityQueueStore,
 	model assistant.ModelClient,
@@ -765,6 +802,18 @@ func buildBackendPoolHandler(
 	snapshotStore assistant.SnapshotStore,
 	digestCfg assistant.PersonaDreamDigestConfig,
 	logger *slog.Logger,
+) assistant.PoolHandler {
+	return buildBackendPoolHandlerWithOptions(store, model, publisher, snapshotStore, digestCfg, logger, backendPoolOptions{})
+}
+
+func buildBackendPoolHandlerWithOptions(
+	store assistant.PriorityQueueStore,
+	model assistant.ModelClient,
+	publisher *ghpub.Publisher,
+	snapshotStore assistant.SnapshotStore,
+	digestCfg assistant.PersonaDreamDigestConfig,
+	logger *slog.Logger,
+	opts backendPoolOptions,
 ) assistant.PoolHandler {
 	return func(ctx context.Context, stored assistant.StoredSignal, cls assistant.ClassificationResult) (assistant.BackendOutcome, error) {
 		sig := stored.Signal
@@ -828,6 +877,64 @@ func buildBackendPoolHandler(
 				if err := assistant.VerifyApprovalBindingMatch(parent.ApprovalBinding, trustedPayload.ApprovalBinding, parent.Revision); err != nil {
 					return assistant.BackendOutcome{}, fmt.Errorf("verify approval binding for task %s: %w", parent.ID, err)
 				}
+				binding := *parent.ApprovalBinding
+				if strings.EqualFold(strings.TrimSpace(binding.Action), "dispatch_github_issue") {
+					decodedInput, err := base64.StdEncoding.DecodeString(strings.TrimSpace(binding.PayloadBase64))
+					if err != nil || len(bytes.TrimSpace(decodedInput)) == 0 {
+						return assistant.BackendOutcome{}, fmt.Errorf("decode approved github issue payload for task %s", parent.ID)
+					}
+					sum := sha256.Sum256(decodedInput)
+					actualHex := hex.EncodeToString(sum[:])
+					expectedHex := strings.ToLower(strings.TrimSpace(binding.PayloadSHA256))
+					if len(actualHex) != len(expectedHex) || subtle.ConstantTimeCompare([]byte(actualHex), []byte(expectedHex)) != 1 {
+						return assistant.BackendOutcome{}, fmt.Errorf("approved github issue payload digest mismatch for task %s", parent.ID)
+					}
+					actionID := fmt.Sprintf("act-dagu-%s-r%d", parent.ID, parent.Revision)
+					rawIntent, err := json.Marshal(contracts.WorkIntent{
+						SchemaVersion: "1",
+						ActionID:      actionID,
+						TaskID:        parent.ID,
+						Consumer:      dagu.ConsumerName,
+						Operation:     "enqueue_dag",
+						Input:         decodedInput,
+					})
+					if err != nil {
+						return assistant.BackendOutcome{}, fmt.Errorf("marshal approved dagu work intent: %w", err)
+					}
+					if publisher != nil {
+						if repo, num, ok := parseGitHubConversationRef(parent.ConversationID); ok {
+							syncGitHubIssueStatusBestEffort(ctx, publisher, repo, num, "In progress", logger)
+						}
+					}
+					cp := *parent
+					cp.Status = contracts.TaskWaitingConsumer
+					cp.Summary = fmt.Sprintf("Owner approved screened issue dispatch on %s", binding.Repo)
+					cp.Revision = parent.Revision + 1
+					cp.UpdatedAt = now
+					return assistant.BackendOutcome{
+						Task:      &cp,
+						IsNewTask: false,
+						Events: []contracts.TaskEvent{{
+							ID:            fmt.Sprintf("ev-dagu-%s-r%d-queued", cp.ID, cp.Revision),
+							TaskID:        cp.ID,
+							SignalSource:  sig.Source,
+							SignalEventID: sig.EventID,
+							FromStatus:    parent.Status,
+							ToStatus:      contracts.TaskWaitingConsumer,
+							Rationale:     cp.Summary,
+							CreatedAt:     now,
+						}},
+						Outbox: []contracts.OutboxAction{{
+							ActionID:  actionID,
+							TaskID:    cp.ID,
+							Consumer:  dagu.ConsumerName,
+							Operation: "enqueue_dag",
+							Payload:   rawIntent,
+							Status:    contracts.OutboxPending,
+							CreatedAt: now,
+						}},
+					}, nil
+				}
 				if publisher == nil {
 					return assistant.BackendOutcome{}, fmt.Errorf("no deterministic publisher configured for approved action %q (task %s)", trustedPayload.Action, parent.ID)
 				}
@@ -835,7 +942,6 @@ func buildBackendPoolHandler(
 				// enqueue a single deterministic consumer.github OutboxAction inside CompleteLeasedSignal.
 				// Dispatcher executes the GitHub REST call only after the revision is durably consumed,
 				// preventing duplicate publishes if this worker crashes mid-flight.
-				binding := *parent.ApprovalBinding
 				inputBytes, err := json.Marshal(binding)
 				if err != nil {
 					return assistant.BackendOutcome{}, fmt.Errorf("marshal approved binding: %w", err)
@@ -884,7 +990,7 @@ func buildBackendPoolHandler(
 				}, nil
 			}
 			if strings.EqualFold(strings.TrimSpace(sig.Kind), "consumer_result") {
-				return handleDeterministicConsumerResult(ctx, store, sig, stored.Seq, now, logger)
+				return handleDeterministicConsumerResult(ctx, store, sig, stored.Seq, now, logger, publisher, opts)
 			}
 			// Routine operational status events (node.ready, dagu.health): zero-cost noop.
 			logger.Info("deterministic backend signal handled", "source", sig.Source, "event_id", sig.EventID, "reason", cls.Reason)
@@ -904,6 +1010,93 @@ func buildBackendPoolHandler(
 				}
 			}
 		}
+		if parent != nil && parent.Status == contracts.TaskWaitingApproval {
+			logger.Info("holding task already waiting for owner approval", "task_id", parent.ID, "source", sig.Source)
+			return assistant.BackendOutcome{}, nil
+		}
+		if strings.EqualFold(strings.TrimSpace(sig.Provider), "github") {
+			if ghMeta, ok := parseGitHubSignalMeta(sig); ok && ghMeta.Event == "issues" && ghMeta.Number > 0 &&
+				(ghMeta.Title != "" || ghMeta.Body != "" || ghMeta.Author != "" || ghMeta.Sender != "") {
+				existingTitles := make([]string, 0, len(active))
+				for _, t := range active {
+					if parent != nil && t.ID == parent.ID {
+						continue
+					}
+					if strings.TrimSpace(t.Title) != "" {
+						existingTitles = append(existingTitles, t.Title)
+					}
+				}
+				screen := assistant.ScreenGitHubIssue(assistant.IssueScreeningInput{
+					Repo:           ghMeta.Repo,
+					Number:         ghMeta.Number,
+					Author:         ghMeta.Author,
+					Sender:         ghMeta.Sender,
+					Title:          ghMeta.Title,
+					Body:           ghMeta.Body,
+					ExistingTitles: existingTitles,
+				})
+				switch screen.Decision {
+				case assistant.ScreenReject:
+					logger.Info("rejected github issue during screening",
+						"repo", ghMeta.Repo, "issue", ghMeta.Number, "category", screen.Category, "reason", screen.Reason)
+					return assistant.BackendOutcome{}, nil
+				case assistant.ScreenReview:
+					daguInput, ok := resolveDaguDelegateInput(sig, nil)
+					if !ok {
+						return assistant.BackendOutcome{}, nil
+					}
+					// Bind the exact screened issue title+body snapshot into the approval payload digest.
+					contentDigest := ghMeta.ContentSHA256
+					if contentDigest == "" {
+						ch := sha256.New()
+						ch.Write([]byte(ghMeta.Title))
+						ch.Write([]byte{0})
+						ch.Write([]byte(ghMeta.Body))
+						contentDigest = hex.EncodeToString(ch.Sum(nil))
+					}
+					daguInput = appendDaguParam(daguInput, "ISSUE_CONTENT_SHA256", contentDigest)
+					sum := sha256.Sum256(daguInput)
+					taskID := fmt.Sprintf("task-bg-%d", stored.Seq)
+					title := githubWebhookTaskTitle(sig)
+					summary := fmt.Sprintf("Screened GitHub issue (%s): %s. Use /approve %s or /reject %s.", screen.Category, screen.Reason, taskID, taskID)
+					task := &contracts.Task{
+						ID:             taskID,
+						Title:          title,
+						Status:         contracts.TaskWaitingApproval,
+						OriginChannel:  sig.ReplyTarget,
+						Summary:        summary,
+						ConversationID: sig.ConversationID,
+						Pool:           cls.Pool,
+						Revision:       1,
+						ApprovalBinding: &contracts.ApprovalBinding{
+							Repo:          ghMeta.Repo,
+							HeadSHA:       contentDigest,
+							Action:        "dispatch_github_issue",
+							PayloadBase64: base64.StdEncoding.EncodeToString(daguInput),
+							PayloadSHA256: hex.EncodeToString(sum[:]),
+							TaskRevision:  1,
+						},
+						CreatedAt: now,
+						UpdatedAt: now,
+					}
+					return assistant.BackendOutcome{
+						Task:      task,
+						IsNewTask: true,
+						Events: []contracts.TaskEvent{{
+							ID:            fmt.Sprintf("ev-screen-%d-review", stored.Seq),
+							TaskID:        taskID,
+							SignalSource:  sig.Source,
+							SignalEventID: sig.EventID,
+							FromStatus:    contracts.TaskNew,
+							ToStatus:      contracts.TaskWaitingApproval,
+							Rationale:     summary,
+							CreatedAt:     now,
+						}},
+					}, nil
+				}
+			}
+		}
+
 		decision, err := model.Triage(ctx, assistant.TriageRequest{Signal: sig, ActiveTasks: active})
 		if err != nil {
 			return assistant.BackendOutcome{}, err
@@ -978,6 +1171,7 @@ func buildBackendPoolHandler(
 			})
 		}
 		delegated := false
+		var extraEvents []contracts.TaskEvent
 		if decision.Delegate != nil && decision.Delegate.Consumer != "" {
 			delegateInput := decision.Delegate.Input
 			canDelegate := true
@@ -991,8 +1185,8 @@ func buildBackendPoolHandler(
 					delegateInput = resolved
 				}
 			}
-			// Avoid re-enqueueing duplicate Dagu runs when an existing task is already waiting on consumer.
-			if canDelegate && parent != nil && parent.Status == contracts.TaskWaitingConsumer {
+			// Avoid re-enqueueing duplicate Dagu runs or bypassing an existing approval hold.
+			if canDelegate && parent != nil && (parent.Status == contracts.TaskWaitingConsumer || parent.Status == contracts.TaskWaitingApproval) {
 				canDelegate = false
 			}
 			if canDelegate {
@@ -1000,6 +1194,69 @@ func buildBackendPoolHandler(
 				if decision.Delegate.Consumer == dagu.ConsumerName && strings.EqualFold(strings.TrimSpace(sig.Provider), "github") {
 					// Never let untrusted LLM output override a trusted GitHub DAG's worker_selector.
 					constraints.WorkerSelector = nil
+					// Apply control-plane-verified sticky worker affinity for PR review/rework if worker is healthy.
+					if ghMeta, ok := parseGitHubSignalMeta(sig); ok {
+						if aff, found := lookupGitHubWorkerAffinity(opts.Affinity, sig.ConversationID, ghMeta); found &&
+							(ghMeta.Event == "pull_request" || ghMeta.Event == "pull_request_review") {
+							if opts.Breaker == nil || opts.Breaker.Allow(aff.WorkerID, now) {
+								constraints.WorkerSelector = map[string]string{
+									"node":   aff.NodeName,
+									"coding": "true",
+								}
+								delegateInput = appendDaguParam(delegateInput, "REUSE_WORKSPACE_KEY", aff.WorkspaceKey)
+								extraEvents = append(extraEvents, contracts.TaskEvent{
+									ID:            fmt.Sprintf("ev-bg-%d-affinity", stored.Seq),
+									TaskID:        taskID,
+									SignalSource:  sig.Source,
+									SignalEventID: sig.EventID,
+									FromStatus:    contracts.TaskActive,
+									ToStatus:      contracts.TaskWaitingConsumer,
+									Rationale:     fmt.Sprintf("sticky worker affinity applied: node=%s worker=%s", aff.NodeName, aff.WorkerID),
+									CreatedAt:     now,
+								})
+							} else {
+								if openWorkers := opts.Breaker.OpenWorkers(now); len(openWorkers) > 0 {
+									delegateInput = appendDaguParam(delegateInput, "EXCLUDE_WORKERS", strings.Join(openWorkers, ","))
+								}
+								extraEvents = append(extraEvents, contracts.TaskEvent{
+									ID:            fmt.Sprintf("ev-bg-%d-affinity-fallback", stored.Seq),
+									TaskID:        taskID,
+									SignalSource:  sig.Source,
+									SignalEventID: sig.EventID,
+									FromStatus:    contracts.TaskActive,
+									ToStatus:      contracts.TaskWaitingConsumer,
+									Rationale:     fmt.Sprintf("sticky worker %s circuit-open; falling back to coding=true pool", aff.WorkerID),
+									CreatedAt:     now,
+								})
+							}
+						} else if opts.Breaker != nil {
+							if openWorkers := opts.Breaker.OpenWorkers(now); len(openWorkers) > 0 {
+								delegateInput = appendDaguParam(delegateInput, "EXCLUDE_WORKERS", strings.Join(openWorkers, ","))
+							}
+						}
+						// Best-effort GitHub native Issue Status sync (restricted to trusted PR authors and bounded to 3 issues).
+						if publisher != nil {
+							switch ghMeta.Event {
+							case "issues":
+								if ghMeta.Number > 0 {
+									syncGitHubIssueStatusBestEffort(ctx, publisher, ghMeta.Repo, ghMeta.Number, "In progress", logger)
+								}
+							case "pull_request":
+								actor := ghMeta.Author
+								if actor == "" {
+									actor = ghMeta.Sender
+								}
+								if assistant.IsTrustedGitHubActor(actor, ghMeta.Repo, nil) {
+									for i, linkedNum := range ghMeta.LinkedIssues {
+										if i >= 3 {
+											break
+										}
+										syncGitHubIssueStatusBestEffort(ctx, publisher, ghMeta.Repo, linkedNum, "In review", logger)
+									}
+								}
+							}
+						}
+					}
 				}
 				rawIntent, _ := json.Marshal(contracts.WorkIntent{
 					SchemaVersion: "1",
@@ -1054,6 +1311,7 @@ func buildBackendPoolHandler(
 				})
 				cp.Status = targetStatus
 			}
+			events = append(events, extraEvents...)
 			return assistant.BackendOutcome{
 				Task:      &cp,
 				IsNewTask: false,
@@ -1083,6 +1341,7 @@ func buildBackendPoolHandler(
 		return assistant.BackendOutcome{
 			Task:      task,
 			IsNewTask: true,
+			Events:    extraEvents,
 			Outbox:    outbox,
 		}, nil
 	}
@@ -1132,6 +1391,20 @@ func resolveDaguDelegateInput(sig contracts.Signal, rawInput json.RawMessage) (j
 		out, err := json.Marshal(map[string]any{
 			"dag":    "github-pr-review",
 			"params": fmt.Sprintf("REPO=%s PR_NUMBER=%d BASE_SHA=%s HEAD_SHA=%s", repo, num, strings.TrimSpace(baseSHA), strings.TrimSpace(headSHA)),
+		})
+		return out, err == nil
+	case "pull_request_review":
+		reviewState, _ := payload.Metadata["review_state"].(string)
+		if !strings.EqualFold(strings.TrimSpace(reviewState), "changes_requested") {
+			return nil, false
+		}
+		headSHA, _ := payload.Metadata["head_sha"].(string)
+		if !isHex40(headSHA) {
+			return nil, false
+		}
+		out, err := json.Marshal(map[string]any{
+			"dag":    "github-issue-fix",
+			"params": fmt.Sprintf("REPO=%s PR_NUMBER=%d HEAD_SHA=%s REWORK=true", repo, num, strings.TrimSpace(headSHA)),
 		})
 		return out, err == nil
 	case "issues":
@@ -1198,6 +1471,10 @@ func githubWebhookTaskTitle(sig contracts.Signal) string {
 		case "pull_request":
 			if num > 0 && shortRepo != "" {
 				return fmt.Sprintf("Review %s PR #%d", shortRepo, num)
+			}
+		case "pull_request_review":
+			if num > 0 && shortRepo != "" {
+				return fmt.Sprintf("Rework %s PR #%d", shortRepo, num)
 			}
 		}
 		if strings.TrimSpace(title) != "" {
@@ -1355,6 +1632,8 @@ func handleDeterministicConsumerResult(
 	seq int64,
 	now time.Time,
 	logger *slog.Logger,
+	publisher *ghpub.Publisher,
+	opts backendPoolOptions,
 ) (assistant.BackendOutcome, error) {
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(sig.Source)), "reply.") {
 		return assistant.BackendOutcome{}, nil
@@ -1595,6 +1874,27 @@ func handleDeterministicConsumerResult(
 		}
 	}
 
+	if opts.Breaker != nil && strings.TrimSpace(res.WorkerID) != "" {
+		switch status {
+		case "succeeded":
+			opts.Breaker.RecordSuccess(res.WorkerID, now)
+		case "failed":
+			reason := strings.TrimSpace(res.Error)
+			if reason == "" {
+				reason = "worker execution failed"
+			}
+			opts.Breaker.RecordFailure(res.WorkerID, reason, now)
+		}
+	}
+	if opts.Affinity != nil && status == "succeeded" && strings.TrimSpace(res.WorkerID) != "" && strings.TrimSpace(cp.ConversationID) != "" {
+		_ = opts.Affinity.Set(cp.ConversationID, res.WorkerID, cp.ConversationID, now)
+	}
+	if publisher != nil && !waiting && (cp.Status == contracts.TaskFailed || cp.Status == contracts.TaskCancelled) {
+		if repo, num, ok := parseGitHubConversationRef(cp.ConversationID); ok && strings.HasPrefix(strings.ToLower(strings.TrimSpace(cp.Title)), "implement ") {
+			syncGitHubIssueStatusBestEffort(ctx, publisher, repo, num, "Todo", logger)
+		}
+	}
+
 	logger.Info("deterministic consumer_result applied",
 		"task_id", cp.ID, "action_id", actionID, "status", cp.Status, "waiting", waiting, "worker", res.WorkerID, "has_error", strings.TrimSpace(res.Error) != "")
 	return assistant.BackendOutcome{
@@ -1604,4 +1904,153 @@ func handleDeterministicConsumerResult(
 		Events:          events,
 		Outbox:          outbox,
 	}, nil
+}
+
+type githubSignalMeta struct {
+	Event         string
+	Repo          string
+	Number        int
+	Author        string
+	Sender        string
+	Title         string
+	Body          string
+	ContentSHA256 string
+	LinkedIssues  []int
+}
+
+func parseGitHubSignalMeta(sig contracts.Signal) (githubSignalMeta, bool) {
+	if !strings.EqualFold(strings.TrimSpace(sig.Provider), "github") {
+		return githubSignalMeta{}, false
+	}
+	var payload struct {
+		Text     string         `json:"text"`
+		Metadata map[string]any `json:"metadata"`
+	}
+	if err := json.Unmarshal(sig.Payload, &payload); err != nil || len(payload.Metadata) == 0 {
+		return githubSignalMeta{}, false
+	}
+	ev, _ := payload.Metadata["github_event"].(string)
+	repo, _ := payload.Metadata["repo"].(string)
+	author, _ := payload.Metadata["author"].(string)
+	sender, _ := payload.Metadata["sender"].(string)
+	title, _ := payload.Metadata["title"].(string)
+	body, _ := payload.Metadata["body"].(string)
+	contentSHA, _ := payload.Metadata["issue_content_sha256"].(string)
+	if strings.TrimSpace(title) == "" && strings.TrimSpace(payload.Text) != "" {
+		firstLine := strings.SplitN(strings.TrimSpace(payload.Text), "\n", 2)[0]
+		if idx := strings.Index(firstLine, ": "); idx >= 0 && idx+2 < len(firstLine) {
+			title = strings.TrimSpace(firstLine[idx+2:])
+		}
+	}
+	repo = strings.TrimSpace(repo)
+	if !isSafeGitHubRepo(repo) {
+		return githubSignalMeta{}, false
+	}
+	meta := githubSignalMeta{
+		Event:         strings.ToLower(strings.TrimSpace(ev)),
+		Repo:          repo,
+		Author:        strings.TrimSpace(author),
+		Sender:        strings.TrimSpace(sender),
+		Title:         strings.TrimSpace(title),
+		Body:          strings.TrimSpace(body),
+		ContentSHA256: strings.TrimSpace(contentSHA),
+	}
+	switch v := payload.Metadata["number"].(type) {
+	case float64:
+		meta.Number = int(v)
+	case int:
+		meta.Number = v
+	}
+	if rawLinked, ok := payload.Metadata["linked_issues"].([]any); ok {
+		for _, item := range rawLinked {
+			switch n := item.(type) {
+			case float64:
+				if int(n) > 0 {
+					meta.LinkedIssues = append(meta.LinkedIssues, int(n))
+				}
+			case int:
+				if n > 0 {
+					meta.LinkedIssues = append(meta.LinkedIssues, n)
+				}
+			}
+		}
+	}
+	return meta, meta.Event != ""
+}
+
+func parseGitHubConversationRef(convID string) (string, int, bool) {
+	trimmed := strings.TrimSpace(convID)
+	if !strings.HasPrefix(strings.ToLower(trimmed), "github:") {
+		return "", 0, false
+	}
+	rest := trimmed[len("github:"):]
+	idx := strings.LastIndexByte(rest, '#')
+	if idx <= 0 || idx+1 >= len(rest) {
+		return "", 0, false
+	}
+	repo := strings.TrimSpace(rest[:idx])
+	num, err := strconv.Atoi(strings.TrimSpace(rest[idx+1:]))
+	if err != nil || num <= 0 || !isSafeGitHubRepo(repo) {
+		return "", 0, false
+	}
+	return repo, num, true
+}
+
+func lookupGitHubWorkerAffinity(store *assistant.WorkerAffinityStore, convID string, meta githubSignalMeta) (assistant.WorkerAffinity, bool) {
+	if store == nil {
+		return assistant.WorkerAffinity{}, false
+	}
+	if aff, ok := store.Get(convID); ok {
+		return aff, true
+	}
+	repoLower := strings.ToLower(strings.TrimSpace(meta.Repo))
+	for _, issueNum := range meta.LinkedIssues {
+		if aff, ok := store.Get(fmt.Sprintf("github:%s#%d", repoLower, issueNum)); ok {
+			return aff, true
+		}
+	}
+	return assistant.WorkerAffinity{}, false
+}
+
+func appendDaguParam(raw json.RawMessage, key, val string) json.RawMessage {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(val) == "" {
+		return raw
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return raw
+	}
+	params, _ := m["params"].(string)
+	pair := fmt.Sprintf("%s=%s", strings.TrimSpace(key), strings.TrimSpace(val))
+	if strings.Contains(params, key+"=") {
+		return raw
+	}
+	if strings.TrimSpace(params) == "" {
+		m["params"] = pair
+	} else {
+		m["params"] = strings.TrimSpace(params) + " " + pair
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func syncGitHubIssueStatusBestEffort(ctx context.Context, publisher *ghpub.Publisher, repo string, issueNum int, status string, logger *slog.Logger) {
+	if publisher == nil || issueNum <= 0 || !isSafeGitHubRepo(repo) {
+		return
+	}
+	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := publisher.UpdateIssueStatus(sctx, repo, issueNum, status)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("best-effort github issue status sync failed", "repo", repo, "issue", issueNum, "status", status, "error", err.Error())
+		}
+		return
+	}
+	if logger != nil {
+		logger.Info("github issue status synced", "repo", repo, "issue", issueNum, "status", status, "http_status", res.HTTPStatus, "summary", res.Summary)
+	}
 }
