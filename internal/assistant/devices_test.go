@@ -160,3 +160,117 @@ func TestDevicesCommandIdleBusyOfflineAndTaskCounts(t *testing.T) {
 		t.Fatalf("synthetic verifier role should be excluded from /devices:\n%s", replyText)
 	}
 }
+
+func TestDevicesOwnerIsolationMultiActionRedirectAndPartial(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	store := assistant.NewMemoryStore()
+
+	// 1. Two-owner denial: web signal from another owner must be rejected before invoking provider.
+	providerCalled := false
+	orch, err := assistant.NewTwoLaneOrchestrator(
+		store,
+		assistant.TwoLaneConfig{PollInterval: 5 * time.Millisecond},
+		assistant.DefaultReceptionistWithOptions(store, nil, nil, func() time.Time { return now }, assistant.ReceptionistOptions{
+			AuthorizedOwnerID: "owner-1",
+			DeviceStatus: func(_ context.Context) (assistant.DeviceFleetSnapshot, error) {
+				providerCalled = true
+				return assistant.DeviceFleetSnapshot{}, nil
+			},
+		}),
+		assistant.RuleFirstClassifier{},
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
+		SchemaVersion: "1",
+		Source:        "web:intruder-dev",
+		EventID:       "cmd-devices-denied",
+		Provider:      "web",
+		Actor:         "owner-2",
+		Lane:          contracts.LaneInteractive,
+		ReplyTarget:   &contracts.ReplyTarget{Channel: "web", Address: "intruder-dev"},
+		Kind:          "user.message",
+		Payload:       json.RawMessage(`{"text":"/devices"}`),
+	})
+	if claimed, err := orch.StepLane(ctx, contracts.LaneInteractive, "l1"); err != nil || !claimed {
+		t.Fatalf("StepLane(denied) claimed=%v err=%v", claimed, err)
+	}
+	if providerCalled {
+		t.Fatal("device status provider must not be invoked for unauthorized owner")
+	}
+
+	// 2. Multi-action task with 2 linked Dagu runs (1 running + 1 queued) must NOT double-count,
+	//    injected HTTPClient must refuse 302 redirects, and 50 Dagu runs must set Partial=true.
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
+		SchemaVersion: "1", Source: "web:dev-a", EventID: "seed-multi-dev", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
+	})
+	l1, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	tm := &contracts.Task{ID: "task-multi-dev", Title: "Two runs", Status: contracts.TaskWaitingConsumer, Revision: 1, CreatedAt: now, UpdatedAt: now}
+	if _, err := store.CompleteLeasedSignal(ctx, l1.Seq, "w1", assistant.DecisionCommit{
+		SignalSource: l1.Signal.Source, SignalEventID: l1.Signal.EventID, Task: tm, IsNewTask: true,
+		OutboxActions: []contracts.OutboxAction{
+			{ActionID: "act-m-1", TaskID: tm.ID, Consumer: "consumer.dagu", Operation: "enqueue_dag", Payload: json.RawMessage(`{}`), Status: contracts.OutboxPending, CreatedAt: now},
+			{ActionID: "act-m-2", TaskID: tm.ID, Consumer: "consumer.dagu", Operation: "enqueue_dag", Payload: json.RawMessage(`{}`), Status: contracts.OutboxPending, CreatedAt: now},
+		},
+		CommittedAt: now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	redirectFollowed := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redirect":
+			http.Redirect(w, r, "/secret-target", http.StatusFound)
+		case "/secret-target":
+			redirectFollowed = true
+			w.WriteHeader(http.StatusOK)
+		case "/api/v1/dag-runs":
+			runs := make([]map[string]any, 0, 50)
+			runs = append(runs,
+				map[string]any{"dagRunId": "act-m-1", "statusLabel": "running", "workerId": "edge-1"},
+				map[string]any{"dagRunId": "act-m-2", "statusLabel": "queued", "workerId": "edge-1"},
+			)
+			for len(runs) < 50 {
+				runs = append(runs, map[string]any{"dagRunId": "done-old", "statusLabel": "succeeded", "workerId": "edge-1"})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"dagRuns": runs})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	tracker := assistant.NewDeviceActivityTracker(map[string]assistant.DeviceIdentity{
+		"t1": {OwnerID: "owner-1", DeviceID: "edge-worker", Role: "worker"},
+		"t2": {OwnerID: "owner-2", DeviceID: "other-owner-dev", Role: "user"},
+	})
+	snap, err := assistant.BuildDeviceFleetSnapshot(ctx, store, assistant.DeviceFleetConfig{
+		Tracker:        tracker,
+		OwnerID:        "owner-1",
+		RouteProbeURLs: map[string]string{"redir": srv.URL + "/redirect"},
+		DaguBaseURL:    srv.URL,
+		HTTPClient:     srv.Client(),
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if redirectFollowed {
+		t.Fatal("probe must not follow redirects even with injected HTTPClient")
+	}
+	if snap.TotalWorking != 1 || snap.TotalPending != 1 {
+		t.Fatalf("totals = (%d working, %d pending), want (1, 1) with no double counting", snap.TotalWorking, snap.TotalPending)
+	}
+	if !snap.Partial || !strings.Contains(assistant.FormatDevicesSummary(snap), "(partial)") {
+		t.Fatalf("expected Partial=true when Dagu hits page cap, snap=%+v", snap)
+	}
+	for _, d := range snap.Devices {
+		if d.ID == "other-owner-dev" {
+			t.Fatalf("owner-2 device leaked into owner-1 snapshot: %+v", snap.Devices)
+		}
+	}
+}

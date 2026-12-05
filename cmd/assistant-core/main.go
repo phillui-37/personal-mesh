@@ -368,17 +368,12 @@ func runContext(ctx context.Context, args []string) error {
 			contracts.PoolCodingStandard: buildBackendPoolHandler(store, deepClient, ghPublisher, snapshotStore, personaDigestCfg, logger),
 			contracts.PoolDeepPlanner:    buildBackendPoolHandler(store, deepClient, ghPublisher, snapshotStore, personaDigestCfg, logger),
 		}
-		daguURL := strings.TrimSpace(cfg.DaguBaseURL)
-		daguTok := strings.TrimSpace(daguCreds.reconcilerToken)
-		if daguURL == "" {
-			daguURL = strings.TrimSpace(cfg.Consumers.DaguBaseURL)
-		}
-		if daguTok == "" {
-			daguTok = strings.TrimSpace(daguCreds.consumerToken)
-		}
+		daguURL, daguTok := selectDaguStatusEndpoint(cfg, daguCreds)
+		fleetOwner := singleOwnerID(deviceTokens)
 		deviceProvider := func(dctx context.Context) (assistant.DeviceFleetSnapshot, error) {
 			return assistant.BuildDeviceFleetSnapshot(dctx, store, assistant.DeviceFleetConfig{
 				Tracker:        apiServer.DeviceTracker(),
+				OwnerID:        fleetOwner,
 				RouteProbeURLs: cfg.RouteProbeURLs,
 				ProbeTokens:    probeTokens,
 				DaguBaseURL:    daguURL,
@@ -399,7 +394,8 @@ func runContext(ctx context.Context, args []string) error {
 				},
 			},
 			assistant.DefaultReceptionistWithOptions(store, triageClient, contextNotesFn, nil, assistant.ReceptionistOptions{
-				DeviceStatus: deviceProvider,
+				DeviceStatus:      deviceProvider,
+				AuthorizedOwnerID: fleetOwner,
 			}),
 			assistant.RuleFirstClassifier{},
 			pools,
@@ -456,6 +452,16 @@ func runContext(ctx context.Context, args []string) error {
 type daguCredentials struct {
 	consumerToken   string
 	reconcilerToken string
+}
+
+func selectDaguStatusEndpoint(cfg assistant.Config, creds daguCredentials) (string, string) {
+	if u := strings.TrimSpace(cfg.DaguBaseURL); u != "" {
+		return u, strings.TrimSpace(creds.reconcilerToken)
+	}
+	if u := strings.TrimSpace(cfg.Consumers.DaguBaseURL); u != "" {
+		return u, strings.TrimSpace(creds.consumerToken)
+	}
+	return "", ""
 }
 
 func resolveDaguCredentials(cfg assistant.Config, secrets []string) (creds daguCredentials, redactionSecrets []string, err error) {

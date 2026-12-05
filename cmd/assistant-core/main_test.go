@@ -1002,3 +1002,23 @@ func TestGitHubWebhookStripsLLMWorkerSelector(t *testing.T) {
 		t.Fatalf("expected LLM worker_selector to be stripped for GitHub DAG, got %+v", intent.Constraints.WorkerSelector)
 	}
 }
+
+func TestSelectDaguStatusEndpointPairsURLAndToken(t *testing.T) {
+	cfg := assistant.Config{
+		DaguBaseURL: "http://127.0.0.1:8090",
+		Consumers:   assistant.ConsumerEndpoints{DaguBaseURL: "http://127.0.0.1:8091"},
+	}
+	creds := daguCredentials{
+		reconcilerToken: "",
+		consumerToken:   "consumer-secret-only",
+	}
+	u, tok := selectDaguStatusEndpoint(cfg, creds)
+	if u != "http://127.0.0.1:8090" || tok != "" {
+		t.Fatalf("got (%q, %q), must not send consumer token to reconciler URL", u, tok)
+	}
+	cfg.DaguBaseURL = ""
+	u2, tok2 := selectDaguStatusEndpoint(cfg, creds)
+	if u2 != "http://127.0.0.1:8091" || tok2 != "consumer-secret-only" {
+		t.Fatalf("fallback got (%q, %q), want consumer pair", u2, tok2)
+	}
+}

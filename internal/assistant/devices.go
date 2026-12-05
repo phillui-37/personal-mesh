@@ -23,6 +23,8 @@ const (
 	DeviceOffline DeviceStatus = "offline"
 
 	defaultDeviceStaleAfter = 3 * time.Minute
+	maxDevicesTaskScan      = 100
+	maxDevicesDaguScan      = 50
 )
 
 // DeviceInfo describes one mesh device/worker and its live task workload.
@@ -41,6 +43,7 @@ type DeviceFleetSnapshot struct {
 	Devices      []DeviceInfo `json:"devices"`
 	TotalWorking int          `json:"total_working"`
 	TotalPending int          `json:"total_pending"`
+	Partial      bool         `json:"partial,omitempty"`
 	CheckedAt    time.Time    `json:"checked_at"`
 }
 
@@ -51,6 +54,7 @@ type DeviceStatusProvider func(ctx context.Context) (DeviceFleetSnapshot, error)
 type DeviceActivityTracker struct {
 	mu      sync.RWMutex
 	roles   map[string]string
+	owners  map[string]string
 	lastSee map[string]time.Time
 }
 
@@ -59,6 +63,7 @@ type DeviceActivityTracker struct {
 func NewDeviceActivityTracker(deviceTokens map[string]DeviceIdentity) *DeviceActivityTracker {
 	t := &DeviceActivityTracker{
 		roles:   make(map[string]string),
+		owners:  make(map[string]string),
 		lastSee: make(map[string]time.Time),
 	}
 	for _, id := range deviceTokens {
@@ -74,6 +79,7 @@ func NewDeviceActivityTracker(deviceTokens map[string]DeviceIdentity) *DeviceAct
 			role = "user"
 		}
 		t.roles[devID] = role
+		t.owners[devID] = strings.TrimSpace(id.OwnerID)
 	}
 	return t
 }
@@ -101,18 +107,24 @@ func (t *DeviceActivityTracker) RecordSeen(deviceID string, at time.Time) {
 type trackedDevice struct {
 	ID       string
 	Role     string
+	OwnerID  string
 	LastSeen *time.Time
 }
 
-func (t *DeviceActivityTracker) list() []trackedDevice {
+func (t *DeviceActivityTracker) list(ownerFilter string) []trackedDevice {
 	if t == nil {
 		return nil
 	}
+	ownerFilter = strings.TrimSpace(ownerFilter)
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	out := make([]trackedDevice, 0, len(t.roles))
 	for id, role := range t.roles {
-		entry := trackedDevice{ID: id, Role: role}
+		owner := t.owners[id]
+		if ownerFilter != "" && owner != "" && !strings.EqualFold(owner, ownerFilter) {
+			continue
+		}
+		entry := trackedDevice{ID: id, Role: role, OwnerID: owner}
 		if ts, ok := t.lastSee[id]; ok {
 			cp := ts
 			entry.LastSeen = &cp
@@ -126,11 +138,13 @@ func (t *DeviceActivityTracker) list() []trackedDevice {
 // DeviceFleetConfig configures live fleet status gathering for /devices.
 type DeviceFleetConfig struct {
 	Tracker        *DeviceActivityTracker
+	OwnerID        string
 	RouteProbeURLs map[string]string
 	ProbeTokens    map[string]string
 	DaguBaseURL    string
 	DaguToken      string
 	StaleAfter     time.Duration
+	ProbeTimeout   time.Duration
 	HTTPClient     *http.Client
 }
 
@@ -140,8 +154,30 @@ type daguRunLite struct {
 	WorkerID    string `json:"workerId"`
 }
 
-// BuildDeviceFleetSnapshot collects device presence (activity tracker + route probes + Dagu workers)
-// and active/pending task counts without blocking interactive responsiveness.
+func safeNoRedirectClient(base *http.Client, timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 1500 * time.Millisecond
+	}
+	if base == nil {
+		return &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	cp := *base
+	if cp.Timeout <= 0 || cp.Timeout > timeout {
+		cp.Timeout = timeout
+	}
+	cp.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &cp
+}
+
+// BuildDeviceFleetSnapshot collects device presence (activity tracker + parallel route probes + Dagu runs)
+// and active/pending task counts under tight timeouts without blocking Lane 1.
 func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg DeviceFleetConfig, now time.Time) (DeviceFleetSnapshot, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -150,21 +186,17 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 	if staleAfter <= 0 {
 		staleAfter = defaultDeviceStaleAfter
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{
-			Timeout: 2 * time.Second,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+	probeTimeout := cfg.ProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = 1500 * time.Millisecond
 	}
+	client := safeNoRedirectClient(cfg.HTTPClient, probeTimeout)
 
 	byID := make(map[string]*DeviceInfo)
 	online := make(map[string]bool)
 
-	// 1. Seed configured devices and heartbeat freshness.
-	for _, td := range cfg.Tracker.list() {
+	// 1. Seed configured devices scoped to OwnerID (when provided) and check heartbeat freshness.
+	for _, td := range cfg.Tracker.list(cfg.OwnerID) {
 		info := &DeviceInfo{
 			ID:       td.ID,
 			Role:     td.Role,
@@ -177,129 +209,158 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 		byID[td.ID] = info
 	}
 
-	// 2. Probe configured route_probe_urls in parallel (e.g. edge/worker healthz endpoints).
-	if len(cfg.RouteProbeURLs) > 0 {
-		type probeRes struct {
-			route string
-			ok    bool
+	// 2. Run route probes AND Dagu active-run query concurrently under the same bounded deadline.
+	type probeRes struct {
+		route string
+		ok    bool
+	}
+	probeCh := make(chan probeRes, len(cfg.RouteProbeURLs))
+	var daguRuns []daguRunLite
+	var daguPartial bool
+	var wg sync.WaitGroup
+
+	for route, rawURL := range cfg.RouteProbeURLs {
+		rName := strings.TrimSpace(route)
+		u := strings.TrimSpace(rawURL)
+		if rName == "" || u == "" {
+			continue
 		}
-		results := make(chan probeRes, len(cfg.RouteProbeURLs))
-		var wg sync.WaitGroup
-		for route, rawURL := range cfg.RouteProbeURLs {
-			rName := strings.TrimSpace(route)
-			u := strings.TrimSpace(rawURL)
-			if rName == "" || u == "" {
-				continue
+		wg.Add(1)
+		go func(routeName, targetURL, tok string) {
+			defer wg.Done()
+			pctx, cancel := context.WithTimeout(ctx, probeTimeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(pctx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				probeCh <- probeRes{route: routeName, ok: false}
+				return
 			}
-			wg.Add(1)
-			go func(routeName, targetURL, tok string) {
-				defer wg.Done()
-				pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-				defer cancel()
-				req, err := http.NewRequestWithContext(pctx, http.MethodGet, targetURL, nil)
-				if err != nil {
-					results <- probeRes{route: routeName, ok: false}
-					return
-				}
-				if tok != "" {
-					req.Header.Set("Authorization", "Bearer "+tok)
-				}
-				resp, err := client.Do(req)
-				if err != nil {
-					results <- probeRes{route: routeName, ok: false}
-					return
-				}
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-				resp.Body.Close()
-				results <- probeRes{route: routeName, ok: resp.StatusCode >= 200 && resp.StatusCode < 300}
-			}(rName, u, strings.TrimSpace(cfg.ProbeTokens[rName]))
+			if tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				probeCh <- probeRes{route: routeName, ok: false}
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			probeCh <- probeRes{route: routeName, ok: resp.StatusCode >= 200 && resp.StatusCode < 300}
+		}(rName, u, strings.TrimSpace(cfg.ProbeTokens[rName]))
+	}
+
+	if base := strings.TrimRight(strings.TrimSpace(cfg.DaguBaseURL), "/"); base != "" {
+		wg.Add(1)
+		go func(daguBase, tok string) {
+			defer wg.Done()
+			daguRuns, daguPartial = fetchDaguActiveRuns(ctx, client, daguBase, tok, probeTimeout)
+		}(base, strings.TrimSpace(cfg.DaguToken))
+	}
+
+	wg.Wait()
+	close(probeCh)
+
+	for pr := range probeCh {
+		targetID := matchRouteToDevice(byID, pr.route)
+		info, exists := byID[targetID]
+		if !exists {
+			info = &DeviceInfo{ID: targetID, Role: "worker", Status: DeviceOffline}
+			byID[targetID] = info
 		}
-		wg.Wait()
-		close(results)
-		for pr := range results {
-			targetID := matchRouteToDevice(byID, pr.route)
-			info, exists := byID[targetID]
-			if !exists {
-				info = &DeviceInfo{ID: targetID, Role: "worker", Status: DeviceOffline}
-				byID[targetID] = info
-			}
-			okCopy := pr.ok
-			info.ProbeOK = &okCopy
-			if pr.ok {
-				online[targetID] = true
-			}
+		okCopy := pr.ok
+		info.ProbeOK = &okCopy
+		if pr.ok {
+			online[targetID] = true
 		}
 	}
 
-	// 3. Query Dagu active/queued runs (best-effort, bounded timeout) to get worker-level working/pending counts.
 	daguRunningByRunID := make(map[string]string) // dagRunId -> matched deviceID
 	daguQueuedByRunID := make(map[string]string)  // dagRunId -> matched deviceID
-	if base := strings.TrimRight(strings.TrimSpace(cfg.DaguBaseURL), "/"); base != "" {
-		runs := fetchDaguActiveRuns(ctx, client, base, strings.TrimSpace(cfg.DaguToken))
-		for _, r := range runs {
-			st := strings.ToLower(strings.TrimSpace(r.StatusLabel))
-			worker := strings.TrimSpace(r.WorkerID)
-			devID := ""
-			if worker != "" && !strings.EqualFold(worker, "none") {
-				devID = matchWorkerToDevice(byID, worker)
-				if _, exists := byID[devID]; !exists {
-					byID[devID] = &DeviceInfo{ID: devID, Role: "worker", Status: DeviceOffline}
-				}
+	for _, r := range daguRuns {
+		st := strings.ToLower(strings.TrimSpace(r.StatusLabel))
+		worker := strings.TrimSpace(r.WorkerID)
+		devID := ""
+		if worker != "" && !strings.EqualFold(worker, "none") {
+			devID = matchWorkerToDevice(byID, worker)
+			if _, exists := byID[devID]; !exists {
+				byID[devID] = &DeviceInfo{ID: devID, Role: "worker", Status: DeviceOffline}
 			}
-			switch st {
-			case "running":
-				if devID != "" {
-					online[devID] = true
-				}
-				if r.DAGRunID != "" {
-					daguRunningByRunID[r.DAGRunID] = devID
-				}
-			case "queued", "not_started":
-				if r.DAGRunID != "" {
-					daguQueuedByRunID[r.DAGRunID] = devID
-				}
+		}
+		switch st {
+		case "running":
+			if devID != "" {
+				online[devID] = true
+			}
+			if r.DAGRunID != "" {
+				daguRunningByRunID[r.DAGRunID] = devID
+			}
+		case "queued", "not_started":
+			if r.DAGRunID != "" {
+				daguQueuedByRunID[r.DAGRunID] = devID
 			}
 		}
 	}
 
-	// 4. Inspect non-terminal assistant tasks and attribute working/pending counts cleanly without double-counting.
+	// 3. Inspect non-terminal assistant tasks and attribute working/pending counts cleanly without double-counting.
 	totalWorking := 0
 	totalPending := 0
+	partial := daguPartial
 	consumedRuns := make(map[string]bool)
 
 	if store != nil {
-		activeTasks, err := store.ListTasks(ctx, TaskFilter{ExcludeTerminal: true, Limit: 100})
+		activeTasks, err := store.ListTasks(ctx, TaskFilter{ExcludeTerminal: true, Limit: maxDevicesTaskScan + 1})
 		if err != nil {
 			return DeviceFleetSnapshot{}, fmt.Errorf("list tasks for /devices: %w", err)
 		}
+		if len(activeTasks) > maxDevicesTaskScan {
+			partial = true
+			activeTasks = activeTasks[:maxDevicesTaskScan]
+		}
 		for _, task := range activeTasks {
+			actions, aerr := store.ListOutboxByTask(ctx, task.ID)
+			if aerr != nil {
+				return DeviceFleetSnapshot{}, fmt.Errorf("list outbox for task %s: %w", task.ID, aerr)
+			}
 			isWorking := task.Status == contracts.TaskActive
 			matchedDev := ""
+			linkedRunningCount := 0
+			linkedQueuedCount := 0
 
-			// Inspect outbox actions for matching Dagu run state or explicit worker selector.
-			if actions, aerr := store.ListOutboxByTask(ctx, task.ID); aerr == nil {
-				for _, act := range actions {
-					if dev, ok := daguRunningByRunID[act.ActionID]; ok {
-						isWorking = true
-						consumedRuns[act.ActionID] = true
-						if dev != "" {
-							matchedDev = dev
+			// Scan ALL outbox actions so multi-action tasks never double-count sibling runs.
+			for _, act := range actions {
+				if dev, ok := daguRunningByRunID[act.ActionID]; ok {
+					isWorking = true
+					consumedRuns[act.ActionID] = true
+					linkedRunningCount++
+					if dev != "" {
+						if byID[dev] != nil {
+							byID[dev].Working++
 						}
-						break
-					}
-					if dev, ok := daguQueuedByRunID[act.ActionID]; ok {
-						consumedRuns[act.ActionID] = true
-						if dev != "" && matchedDev == "" {
+						if matchedDev == "" {
 							matchedDev = dev
 						}
 					}
-					if matchedDev == "" && !strings.HasPrefix(strings.ToLower(act.Consumer), "reply.") {
-						var intent contracts.WorkIntent
-						if json.Unmarshal(act.Payload, &intent) == nil {
-							if node := strings.TrimSpace(intent.Constraints.WorkerSelector["node"]); node != "" {
-								if cand := matchRouteToDevice(byID, node); byID[cand] != nil {
-									matchedDev = cand
-								}
+					continue
+				}
+				if dev, ok := daguQueuedByRunID[act.ActionID]; ok {
+					consumedRuns[act.ActionID] = true
+					linkedQueuedCount++
+					if dev != "" {
+						if byID[dev] != nil {
+							byID[dev].Pending++
+						}
+						if matchedDev == "" {
+							matchedDev = dev
+						}
+					}
+					continue
+				}
+				if matchedDev == "" && !strings.HasPrefix(strings.ToLower(act.Consumer), "reply.") {
+					var intent contracts.WorkIntent
+					if json.Unmarshal(act.Payload, &intent) == nil {
+						if node := strings.TrimSpace(intent.Constraints.WorkerSelector["node"]); node != "" {
+							if cand := matchRouteToDevice(byID, node); byID[cand] != nil {
+								matchedDev = cand
 							}
 						}
 					}
@@ -312,6 +373,11 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 				}
 			}
 
+			if linkedRunningCount > 0 || linkedQueuedCount > 0 {
+				totalWorking += linkedRunningCount
+				totalPending += linkedQueuedCount
+				continue
+			}
 			if isWorking {
 				totalWorking++
 				if matchedDev != "" && byID[matchedDev] != nil {
@@ -346,7 +412,7 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 		}
 	}
 
-	// 5. Finalize idle / busy / offline status per device and sort deterministically.
+	// 4. Finalize idle / busy / offline status per device and sort deterministically.
 	devices := make([]DeviceInfo, 0, len(byID))
 	for id, info := range byID {
 		switch {
@@ -381,6 +447,7 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 		Devices:      devices,
 		TotalWorking: totalWorking,
 		TotalPending: totalPending,
+		Partial:      partial,
 		CheckedAt:    now,
 	}, nil
 }
@@ -435,35 +502,36 @@ func matchWorkerToDevice(byID map[string]*DeviceInfo, workerID string) string {
 	return key
 }
 
-func fetchDaguActiveRuns(ctx context.Context, client *http.Client, baseURL, token string) []daguRunLite {
-	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+func fetchDaguActiveRuns(ctx context.Context, client *http.Client, baseURL, token string, timeout time.Duration) ([]daguRunLite, bool) {
+	qctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(qctx, http.MethodGet, baseURL+"/api/v1/dag-runs?limit=50", nil)
+	url := fmt.Sprintf("%s/api/v1/dag-runs?limit=%d", baseURL, maxDevicesDaguScan)
+	req, err := http.NewRequestWithContext(qctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil
+		return nil, false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var payload struct {
 		DAGRuns []daguRunLite `json:"dagRuns"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil
+		return nil, false
 	}
-	return payload.DAGRuns
+	return payload.DAGRuns, len(payload.DAGRuns) >= maxDevicesDaguScan
 }
 
 // FormatDevicesSummary renders a concise, channel-safe plaintext view for /devices.
@@ -479,9 +547,13 @@ func FormatDevicesSummary(snap DeviceFleetSnapshot) string {
 			offline++
 		}
 	}
+	partialSuffix := ""
+	if snap.Partial {
+		partialSuffix = " (partial)"
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Devices: %d (%d busy, %d idle, %d offline) | Tasks: %d working, %d pending",
-		len(snap.Devices), busy, idle, offline, snap.TotalWorking, snap.TotalPending)
+	fmt.Fprintf(&b, "Devices: %d (%d busy, %d idle, %d offline) | Tasks: %d working, %d pending%s",
+		len(snap.Devices), busy, idle, offline, snap.TotalWorking, snap.TotalPending, partialSuffix)
 	if len(snap.Devices) == 0 {
 		b.WriteString("\nNo devices configured or observed yet.")
 		return b.String()
