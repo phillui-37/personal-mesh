@@ -969,6 +969,63 @@
         background: transparent;
       }
 
+      /* Memory Store Tags and Filters */
+      .memory-filter-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin: 12px 0 8px;
+      }
+
+      .memory-filter-bar input[type="search"] {
+        flex: 1 1 180px;
+        min-width: 140px;
+        margin: 0;
+      }
+
+      .memory-filter-bar select {
+        flex: 0 0 auto;
+        width: auto;
+        margin: 0;
+      }
+
+      .tag-filter-bar,
+      .tag-list {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        margin: 6px 0 8px;
+      }
+
+      .tag-chip {
+        margin: 0;
+        padding: 2px 9px;
+        min-height: 24px;
+        border-radius: 999px;
+        font-family: var(--font-mono);
+        font-size: 0.74rem;
+        font-weight: 550;
+        background: var(--surface);
+        border: 1px solid var(--border-strong);
+        color: var(--text-secondary);
+        cursor: pointer;
+        transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+      }
+
+      .tag-chip:hover:not(:disabled) {
+        background: var(--surface-hover);
+        border-color: var(--accent-border);
+        color: var(--text);
+      }
+
+      .tag-chip.active {
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+        color: var(--accent);
+      }
+
       @media (max-width: 1024px) {
         .status-grid {
           grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1333,6 +1390,8 @@
                         <option value="event">Event</option>
                         <option value="import">Import</option>
                       </select>
+                      <label for="tags">Tags (comma-separated, optional)</label>
+                      <input id="tags" name="tags" placeholder="e.g. infra, gpu, preference">
                       <label for="content-body">Remember</label>
                       <textarea id="content-body" name="content_body" required></textarea>
                       <div class="toolbar">
@@ -1343,7 +1402,22 @@
                   <div>
                     <details id="memories-collapse" class="panel-collapse" style="margin-top: 0;">
                       <summary id="memories-summary">Memories (0)</summary>
-                      <div id="memories" style="margin-top: 12px;"></div>
+                      <div class="memory-filter-bar">
+                        <input id="memories-search" type="search" placeholder="Search memories (subject, scope, body, tags)…">
+                        <select id="memories-type-filter" aria-label="Filter memories by type">
+                          <option value="">All types</option>
+                          <option value="fact">Fact</option>
+                          <option value="preference">Preference</option>
+                          <option value="project">Project</option>
+                          <option value="lesson">Lesson</option>
+                          <option value="promise">Promise</option>
+                          <option value="event">Event</option>
+                          <option value="import">Import</option>
+                        </select>
+                        <button id="memories-clear-filters" class="ghost" type="button" hidden>Clear filters</button>
+                      </div>
+                      <div id="memories-tag-filters" class="tag-filter-bar"></div>
+                      <div id="memories" style="margin-top: 8px;"></div>
                     </details>
                   </div>
                 </div>
@@ -1600,23 +1674,123 @@
         document.getElementById("status").replaceChildren(...cells);
       };
 
-      const renderMemories = (memories) => {
+      let cachedMemories = [];
+      let memorySearchQuery = "";
+      let memoryActiveTag = "";
+      let memoryTypeFilter = "";
+
+      const parseTagsInput = (raw) => {
+        const seen = new Set();
+        const out = [];
+        for (const part of String(raw || "").split(",")) {
+          const cleaned = part.trim().toLowerCase().replace(/^#+/, "").replace(/\s+/g, "-");
+          const t = Array.from(cleaned).slice(0, 48).join("");
+          if (!t || seen.has(t)) continue;
+          seen.add(t);
+          out.push(t);
+          if (out.length >= 16) break;
+        }
+        return out.sort();
+      };
+
+      const renderMemoriesView = () => {
         const target = document.getElementById("memories");
         const summary = document.getElementById("memories-summary");
-        if (summary) {
-          summary.textContent = `Memories (${memories.length})`;
+        const tagFiltersEl = document.getElementById("memories-tag-filters");
+        const clearBtn = document.getElementById("memories-clear-filters");
+
+        const allTags = new Set();
+        for (const m of cachedMemories) {
+          if (Array.isArray(m.tags)) {
+            for (const t of m.tags) {
+              const norm = String(t || "").trim().toLowerCase();
+              if (norm) allTags.add(norm);
+            }
+          }
         }
-        if (!memories.length) {
+        if (memoryActiveTag && !allTags.has(memoryActiveTag)) {
+          memoryActiveTag = "";
+        }
+
+        const q = memorySearchQuery.trim().toLowerCase();
+        const typeVal = memoryTypeFilter.trim().toLowerCase();
+        const hasFilter = Boolean(q || memoryActiveTag || typeVal);
+
+        if (clearBtn) clearBtn.hidden = !hasFilter;
+
+        if (tagFiltersEl) {
+          const sortedTags = [...allTags].sort();
+          const pills = sortedTags.map((tag) => {
+            const pill = element("button", "#" + tag, memoryActiveTag === tag ? "tag-chip active" : "tag-chip");
+            pill.type = "button";
+            pill.dataset.tag = tag;
+            pill.addEventListener("click", () => {
+              memoryActiveTag = memoryActiveTag === tag ? "" : tag;
+              renderMemoriesView();
+            });
+            return pill;
+          });
+          tagFiltersEl.replaceChildren(...pills);
+        }
+
+        const filtered = cachedMemories.filter((memory) => {
+          const tags = Array.isArray(memory.tags) ? memory.tags.map((t) => String(t || "").toLowerCase()) : [];
+          if (typeVal && String(memory.record_type || "").toLowerCase() !== typeVal) return false;
+          if (memoryActiveTag && !tags.includes(memoryActiveTag)) return false;
+          if (q) {
+            const hay = [
+              memory.subject || "",
+              memory.scope || "",
+              memory.content_body || "",
+              memory.record_type || "",
+              tags.join(" ")
+            ].join("\n").toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+
+        if (summary) {
+          summary.textContent = hasFilter
+            ? `Memories (${filtered.length} of ${cachedMemories.length})`
+            : `Memories (${cachedMemories.length})`;
+        }
+
+        if (!cachedMemories.length) {
           target.replaceChildren(emptyBox("No memories stored yet."));
           return;
         }
-        const cards = memories.map((memory) => {
+        if (!filtered.length) {
+          target.replaceChildren(emptyBox("No memories match the active filters."));
+          return;
+        }
+        const cards = filtered.map((memory) => {
           const card = element("article", "", "card");
           const head = element("div", "", "card-header");
-          const title = element("strong", `${memory.record_type || "memory"} · ${memory.scope || "global"}`);
+          const headingText = memory.subject
+            ? `${memory.record_type || "memory"} · ${memory.scope || "global"} · ${memory.subject}`
+            : `${memory.record_type || "memory"} · ${memory.scope || "global"}`;
+          const title = element("strong", headingText);
           const badge = element("span", String(memory.sync_state || "synced"), "badge");
           head.replaceChildren(title, badge);
           const body = element("p", String(memory.content_body || ""));
+          const children = [head, body];
+          if (Array.isArray(memory.tags) && memory.tags.length) {
+            const tagRow = element("div", "", "tag-list");
+            const chips = memory.tags.map((rawTag) => {
+              const t = String(rawTag || "").trim().toLowerCase();
+              const chip = element("button", "#" + t, memoryActiveTag === t ? "tag-chip active" : "tag-chip");
+              chip.type = "button";
+              chip.dataset.tag = t;
+              chip.addEventListener("click", () => {
+                memoryActiveTag = memoryActiveTag === t ? "" : t;
+                renderMemoriesView();
+              });
+              return chip;
+            });
+            tagRow.replaceChildren(...chips);
+            children.push(tagRow);
+          }
           const meta = element("div", `${memory.memory_id || ""} · rev ${memory.current_revision ?? 0}`, "card-meta");
           const btn = element("button", "Forget", "secondary forget");
           btn.type = "button";
@@ -1629,7 +1803,7 @@
               showMessage(error.message, true);
             }
           });
-          const children = [head, body, meta];
+          children.push(meta);
           if (memory.last_error) children.push(element("p", String(memory.last_error), "error"));
           children.push(btn);
           card.replaceChildren(...children);
@@ -1637,6 +1811,37 @@
         });
         target.replaceChildren(...cards);
       };
+
+      const renderMemories = (memories) => {
+        cachedMemories = Array.isArray(memories) ? memories : [];
+        renderMemoriesView();
+      };
+
+      const memSearchEl = document.getElementById("memories-search");
+      if (memSearchEl) {
+        memSearchEl.addEventListener("input", () => {
+          memorySearchQuery = String(memSearchEl.value || "");
+          renderMemoriesView();
+        });
+      }
+      const memTypeEl = document.getElementById("memories-type-filter");
+      if (memTypeEl) {
+        memTypeEl.addEventListener("change", () => {
+          memoryTypeFilter = String(memTypeEl.value || "");
+          renderMemoriesView();
+        });
+      }
+      const memClearEl = document.getElementById("memories-clear-filters");
+      if (memClearEl) {
+        memClearEl.addEventListener("click", () => {
+          memorySearchQuery = "";
+          memoryActiveTag = "";
+          memoryTypeFilter = "";
+          if (memSearchEl) memSearchEl.value = "";
+          if (memTypeEl) memTypeEl.value = "";
+          renderMemoriesView();
+        });
+      }
 
       const renderCandidates = (candidates) => {
         const target = document.getElementById("candidates");
@@ -2779,6 +2984,7 @@
               scope: values.get("scope"),
               subject: values.get("subject"),
               record_type: values.get("record_type"),
+              tags: parseTagsInput(values.get("tags")),
               content_body: values.get("content_body")
             })
           });

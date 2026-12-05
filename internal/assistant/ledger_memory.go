@@ -481,6 +481,7 @@ func (m *MemoryLedger) ApplyMutation(ctx context.Context, rawReq contracts.Memor
 			m.revisions[i].ContentBody = ""
 			m.revisions[i].ContentJSON = nil
 			m.revisions[i].ArtifactRefs = nil
+			m.revisions[i].Tags = nil
 			m.revisions[i].CorrectionReason = ""
 		}
 		for _, c := range m.conflicts {
@@ -501,6 +502,7 @@ func (m *MemoryLedger) ApplyMutation(ctx context.Context, rawReq contracts.Memor
 		existing.ContentBody = ""
 		existing.ContentJSON = nil
 		existing.ArtifactRefs = nil
+		existing.Tags = nil
 		existing.CorrectionReason = ""
 		existing.Pinned = false
 		existing.ForgottenAt = &now
@@ -758,8 +760,11 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 			excluded++
 			continue
 		}
+		if len(req.Tags) > 0 && !contracts.ClaimHasAllTags(c.Tags, req.Tags) {
+			continue
+		}
 		if kw != "" {
-			haystack := strings.ToLower(c.Scope + "\n" + c.Subject + "\n" + c.ContentBody)
+			haystack := strings.ToLower(c.Scope + "\n" + c.Subject + "\n" + c.ContentBody + "\n" + strings.Join(c.Tags, " "))
 			if !strings.Contains(haystack, kw) {
 				continue
 			}
@@ -1014,6 +1019,7 @@ func claimFromMutation(req contracts.MemoryMutationRequest, rev int64, recordedA
 		DataClass:         req.DataClass,
 		AllowedPurposes:   append([]string(nil), req.AllowedPurposes...),
 		PermittedRoutes:   append([]string(nil), req.PermittedRoutes...),
+		Tags:              append([]string(nil), req.Tags...),
 		Pinned:            req.Pinned,
 		ContentType:       req.ContentType,
 		ContentBody:       req.ContentBody,
@@ -1057,6 +1063,7 @@ func revisionFromMutation(req contracts.MemoryMutationRequest, rev int64, prior 
 		DataClass:         req.DataClass,
 		AllowedPurposes:   append([]string(nil), req.AllowedPurposes...),
 		PermittedRoutes:   append([]string(nil), req.PermittedRoutes...),
+		Tags:              append([]string(nil), req.Tags...),
 		Pinned:            req.Pinned,
 		ContentType:       req.ContentType,
 		ContentBody:       req.ContentBody,
@@ -1083,6 +1090,7 @@ func revisionFromMutation(req contracts.MemoryMutationRequest, rev int64, prior 
 func cloneSharedClaim(c contracts.SharedMemoryClaim) contracts.SharedMemoryClaim {
 	c.AllowedPurposes = append([]string(nil), c.AllowedPurposes...)
 	c.PermittedRoutes = append([]string(nil), c.PermittedRoutes...)
+	c.Tags = append([]string(nil), c.Tags...)
 	c.ContentJSON = cloneRawJSON(c.ContentJSON)
 	c.ArtifactRefs = append([]contracts.ArtifactHashRef(nil), c.ArtifactRefs...)
 	c.SourceSentAt = cloneTimePtr(c.SourceSentAt)
@@ -1098,6 +1106,7 @@ func cloneSharedClaim(c contracts.SharedMemoryClaim) contracts.SharedMemoryClaim
 func cloneSharedRevision(r contracts.SharedMemoryRevision) contracts.SharedMemoryRevision {
 	r.AllowedPurposes = append([]string(nil), r.AllowedPurposes...)
 	r.PermittedRoutes = append([]string(nil), r.PermittedRoutes...)
+	r.Tags = append([]string(nil), r.Tags...)
 	r.ContentJSON = cloneRawJSON(r.ContentJSON)
 	r.ArtifactRefs = append([]contracts.ArtifactHashRef(nil), r.ArtifactRefs...)
 	r.SourceSentAt = cloneTimePtr(r.SourceSentAt)

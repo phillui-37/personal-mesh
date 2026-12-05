@@ -36,7 +36,7 @@ func (s *SQLLedger) ExportLedger(ctx context.Context, ownerID string) (contracts
 		Tombstones: []contracts.MemoryTombstone{}, Receipts: []contracts.MemoryMutationReceipt{},
 		Conflicts: []contracts.MemoryConflict{}, Artifacts: []contracts.ArtifactHashRef{}}
 	rows, err := tx.QueryContext(ctx, `SELECT memory_id, owner_id, schema_version, record_type, scope, subject, current_revision,
-		claim_status, verification_state, data_class, allowed_purposes, permitted_routes, pinned, content_type, content_body,
+		claim_status, verification_state, data_class, allowed_purposes, permitted_routes, tags, pinned, content_type, content_body,
 		content_json, artifact_refs, actor, source_device_id, source_type, source_id, imported, source_sent_at, source_timezone,
 		event_at, valid_from, valid_to, due_at, completed_at, recorded_at, supersedes_id, correction_reason, forgotten_at
 		FROM memory_claims WHERE owner_id=$1 ORDER BY memory_id`, ownerID)
@@ -45,7 +45,7 @@ func (s *SQLLedger) ExportLedger(ctx context.Context, ownerID string) (contracts
 	if err := rows.Err(); err != nil { rows.Close(); return bundle, err }; rows.Close()
 	revisionRows, err := tx.QueryContext(ctx, `SELECT server_revision, memory_id, owner_id, schema_version, operation, base_revision, prior_revision,
 		device_id, client_mutation_id, payload_sha256, record_type, scope, subject, claim_status, verification_state, data_class,
-		allowed_purposes, permitted_routes, pinned, content_type, content_body, content_json, artifact_refs, actor, source_device_id,
+		allowed_purposes, permitted_routes, tags, pinned, content_type, content_body, content_json, artifact_refs, actor, source_device_id,
 		source_type, source_id, imported, source_sent_at, source_timezone, event_at, valid_from, valid_to, due_at, completed_at,
 		recorded_at, supersedes_id, correction_reason FROM memory_revisions WHERE owner_id=$1 ORDER BY server_revision,memory_id`, ownerID)
 	if err != nil { return bundle, err }
@@ -494,7 +494,7 @@ func (s *SQLLedger) ApplyMutation(ctx context.Context, rawReq contracts.MemoryMu
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE memory_revisions
-			 SET subject = '', content_body = NULL, content_json = NULL, artifact_refs = '[]'::jsonb, correction_reason = ''
+			 SET subject = '', content_body = NULL, content_json = NULL, artifact_refs = '[]'::jsonb, tags = '[]'::jsonb, correction_reason = ''
 			 WHERE memory_id = $1`,
 			req.MemoryID,
 		); err != nil {
@@ -534,7 +534,7 @@ func (s *SQLLedger) ApplyMutation(ctx context.Context, rawReq contracts.MemoryMu
 			ctx,
 			`UPDATE memory_claims
 			 SET current_revision = $1, claim_status = 'forgotten', subject = '', content_body = NULL,
-			     content_json = NULL, artifact_refs = '[]'::jsonb, correction_reason = '', pinned = FALSE, forgotten_at = $2
+			     content_json = NULL, artifact_refs = '[]'::jsonb, tags = '[]'::jsonb, correction_reason = '', pinned = FALSE, forgotten_at = $2
 			 WHERE memory_id = $3`,
 			revNum, now, req.MemoryID,
 		); err != nil {
@@ -600,6 +600,7 @@ func (s *SQLLedger) insertClaimAndRevisionTx(
 ) error {
 	purposesJSON := mustJSONOrEmptyArray(req.AllowedPurposes)
 	routesJSON := mustJSONOrEmptyArray(req.PermittedRoutes)
+	tagsJSON := mustJSONOrEmptyArray(req.Tags)
 	artifactsJSON := mustJSONOrEmptyArray(req.ArtifactRefs)
 	contentJSON := nullableJSONString(req.ContentJSON)
 	contentBody := nullableString(req.ContentBody)
@@ -608,15 +609,15 @@ func (s *SQLLedger) insertClaimAndRevisionTx(
 		ctx,
 		`INSERT INTO memory_claims (
 			memory_id, owner_id, schema_version, record_type, scope, subject, current_revision,
-			claim_status, verification_state, data_class, allowed_purposes, permitted_routes, pinned,
+			claim_status, verification_state, data_class, allowed_purposes, permitted_routes, tags, pinned,
 			content_type, content_body, content_json, artifact_refs,
 			actor, source_device_id, source_type, source_id, imported,
 			source_sent_at, source_timezone, event_at, valid_from, valid_to, due_at, completed_at,
 			recorded_at, supersedes_id, correction_reason
-		) VALUES ($1,$2,$3,$4,$5,$6,0,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)`,
+		) VALUES ($1,$2,$3,$4,$5,$6,0,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)`,
 		req.MemoryID, req.OwnerID, req.SchemaVersion, string(req.RecordType), req.Scope, req.Subject,
 		string(req.ClaimStatus), string(req.VerificationState), string(req.DataClass),
-		purposesJSON, routesJSON, req.Pinned,
+		purposesJSON, routesJSON, tagsJSON, req.Pinned,
 		req.ContentType, contentBody, contentJSON, artifactsJSON,
 		req.Actor, req.DeviceID, req.SourceType, req.SourceID, req.Imported,
 		req.SourceSentAt, req.SourceTimezone, req.EventAt, req.ValidFrom, req.ValidTo, req.DueAt, req.CompletedAt,
@@ -632,16 +633,16 @@ func (s *SQLLedger) insertClaimAndRevisionTx(
 			memory_id, owner_id, schema_version, operation, base_revision, prior_revision,
 			device_id, client_mutation_id, payload_sha256,
 			record_type, scope, subject, claim_status, verification_state, data_class,
-			allowed_purposes, permitted_routes, pinned, content_type, content_body, content_json, artifact_refs,
+			allowed_purposes, permitted_routes, tags, pinned, content_type, content_body, content_json, artifact_refs,
 			actor, source_device_id, source_type, source_id, imported,
 			source_sent_at, source_timezone, event_at, valid_from, valid_to, due_at, completed_at,
 			recorded_at, supersedes_id, correction_reason
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38)
 		RETURNING server_revision`,
 		req.MemoryID, req.OwnerID, req.SchemaVersion, string(req.Operation), req.BaseRevision, prior,
 		req.DeviceID, req.ClientMutationID, payloadHash,
 		string(req.RecordType), req.Scope, req.Subject, string(req.ClaimStatus), string(req.VerificationState), string(req.DataClass),
-		purposesJSON, routesJSON, req.Pinned, req.ContentType, contentBody, contentJSON, artifactsJSON,
+		purposesJSON, routesJSON, tagsJSON, req.Pinned, req.ContentType, contentBody, contentJSON, artifactsJSON,
 		req.Actor, req.DeviceID, req.SourceType, req.SourceID, req.Imported,
 		req.SourceSentAt, req.SourceTimezone, req.EventAt, req.ValidFrom, req.ValidTo, req.DueAt, req.CompletedAt,
 		now, req.SupersedesID, req.CorrectionReason,
@@ -671,6 +672,7 @@ func (s *SQLLedger) updateClaimAndInsertRevisionTx(
 ) error {
 	purposesJSON := mustJSONOrEmptyArray(req.AllowedPurposes)
 	routesJSON := mustJSONOrEmptyArray(req.PermittedRoutes)
+	tagsJSON := mustJSONOrEmptyArray(req.Tags)
 	artifactsJSON := mustJSONOrEmptyArray(req.ArtifactRefs)
 	contentJSON := nullableJSONString(req.ContentJSON)
 	contentBody := nullableString(req.ContentBody)
@@ -682,16 +684,16 @@ func (s *SQLLedger) updateClaimAndInsertRevisionTx(
 			memory_id, owner_id, schema_version, operation, base_revision, prior_revision,
 			device_id, client_mutation_id, payload_sha256,
 			record_type, scope, subject, claim_status, verification_state, data_class,
-			allowed_purposes, permitted_routes, pinned, content_type, content_body, content_json, artifact_refs,
+			allowed_purposes, permitted_routes, tags, pinned, content_type, content_body, content_json, artifact_refs,
 			actor, source_device_id, source_type, source_id, imported,
 			source_sent_at, source_timezone, event_at, valid_from, valid_to, due_at, completed_at,
 			recorded_at, supersedes_id, correction_reason
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38)
 		RETURNING server_revision`,
 		req.MemoryID, req.OwnerID, req.SchemaVersion, string(req.Operation), req.BaseRevision, prior,
 		req.DeviceID, req.ClientMutationID, payloadHash,
 		string(req.RecordType), req.Scope, req.Subject, string(req.ClaimStatus), string(req.VerificationState), string(req.DataClass),
-		purposesJSON, routesJSON, req.Pinned, req.ContentType, contentBody, contentJSON, artifactsJSON,
+		purposesJSON, routesJSON, tagsJSON, req.Pinned, req.ContentType, contentBody, contentJSON, artifactsJSON,
 		req.Actor, req.DeviceID, req.SourceType, req.SourceID, req.Imported,
 		req.SourceSentAt, req.SourceTimezone, req.EventAt, req.ValidFrom, req.ValidTo, req.DueAt, req.CompletedAt,
 		now, req.SupersedesID, req.CorrectionReason,
@@ -704,15 +706,15 @@ func (s *SQLLedger) updateClaimAndInsertRevisionTx(
 		`UPDATE memory_claims SET
 			schema_version = $1, record_type = $2, scope = $3, subject = $4, current_revision = $5,
 			claim_status = $6, verification_state = $7, data_class = $8,
-			allowed_purposes = $9, permitted_routes = $10, pinned = $11,
-			content_type = $12, content_body = $13, content_json = $14, artifact_refs = $15,
-			actor = $16, source_device_id = $17, source_type = $18, source_id = $19, imported = $20,
-			source_sent_at = $21, source_timezone = $22, event_at = $23, valid_from = $24, valid_to = $25,
-			due_at = $26, completed_at = $27, recorded_at = $28, supersedes_id = $29, correction_reason = $30
-		 WHERE memory_id = $31`,
+			allowed_purposes = $9, permitted_routes = $10, tags = $11, pinned = $12,
+			content_type = $13, content_body = $14, content_json = $15, artifact_refs = $16,
+			actor = $17, source_device_id = $18, source_type = $19, source_id = $20, imported = $21,
+			source_sent_at = $22, source_timezone = $23, event_at = $24, valid_from = $25, valid_to = $26,
+			due_at = $27, completed_at = $28, recorded_at = $29, supersedes_id = $30, correction_reason = $31
+		 WHERE memory_id = $32`,
 		req.SchemaVersion, string(req.RecordType), req.Scope, req.Subject, revNum,
 		string(req.ClaimStatus), string(req.VerificationState), string(req.DataClass),
-		purposesJSON, routesJSON, req.Pinned,
+		purposesJSON, routesJSON, tagsJSON, req.Pinned,
 		req.ContentType, contentBody, contentJSON, artifactsJSON,
 		req.Actor, req.DeviceID, req.SourceType, req.SourceID, req.Imported,
 		req.SourceSentAt, req.SourceTimezone, req.EventAt, req.ValidFrom, req.ValidTo,
@@ -763,7 +765,7 @@ func insertOutboxTx(ctx context.Context, tx *sql.Tx, ev contracts.DeviceOutboxEv
 func (s *SQLLedger) GetClaim(ctx context.Context, ownerID, memoryID string) (*contracts.SharedMemoryClaim, error) {
 	const q = `
 SELECT memory_id, owner_id, schema_version, record_type, scope, subject, current_revision,
-       claim_status, verification_state, data_class, allowed_purposes, permitted_routes, pinned,
+       claim_status, verification_state, data_class, allowed_purposes, permitted_routes, tags, pinned,
        content_type, content_body, content_json, artifact_refs,
        actor, source_device_id, source_type, source_id, imported,
        source_sent_at, source_timezone, event_at, valid_from, valid_to, due_at, completed_at,
@@ -787,7 +789,7 @@ func (s *SQLLedger) ListRevisions(ctx context.Context, ownerID, memoryID string)
 SELECT server_revision, memory_id, owner_id, schema_version, operation, base_revision, prior_revision,
        device_id, client_mutation_id, payload_sha256,
        record_type, scope, subject, claim_status, verification_state, data_class,
-       allowed_purposes, permitted_routes, pinned, content_type, content_body, content_json, artifact_refs,
+       allowed_purposes, permitted_routes, tags, pinned, content_type, content_body, content_json, artifact_refs,
        actor, source_device_id, source_type, source_id, imported,
        source_sent_at, source_timezone, event_at, valid_from, valid_to, due_at, completed_at,
        recorded_at, supersedes_id, correction_reason
@@ -843,7 +845,7 @@ func (s *SQLLedger) SyncSince(ctx context.Context, ownerID, deviceID string, sin
 SELECT server_revision, memory_id, owner_id, schema_version, operation, base_revision, prior_revision,
        device_id, client_mutation_id, payload_sha256,
        record_type, scope, subject, claim_status, verification_state, data_class,
-       allowed_purposes, permitted_routes, pinned, content_type, content_body, content_json, artifact_refs,
+       allowed_purposes, permitted_routes, tags, pinned, content_type, content_body, content_json, artifact_refs,
        actor, source_device_id, source_type, source_id, imported,
        source_sent_at, source_timezone, event_at, valid_from, valid_to, due_at, completed_at,
        recorded_at, supersedes_id, correction_reason
@@ -1037,7 +1039,7 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT memory_id, owner_id, schema_version, record_type, scope, subject, current_revision,
-		        claim_status, verification_state, data_class, allowed_purposes, permitted_routes, pinned,
+		        claim_status, verification_state, data_class, allowed_purposes, permitted_routes, tags, pinned,
 		        content_type, content_body, content_json, artifact_refs,
 		        actor, source_device_id, source_type, source_id, imported,
 		        source_sent_at, source_timezone, event_at, valid_from, valid_to, due_at, completed_at,
@@ -1048,7 +1050,7 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 		   AND ($3 = FALSE OR pinned = TRUE)
 		   AND (valid_from IS NULL OR valid_from <= $4)
 		   AND (valid_to IS NULL OR valid_to > $4)
-		   AND ($5 = '' OR fts @@ plainto_tsquery('english', $5) OR content_body ILIKE '%' || $5 || '%' OR subject ILIKE '%' || $5 || '%')
+		   AND ($5 = '' OR fts @@ plainto_tsquery('english', $5) OR content_body ILIKE '%' || $5 || '%' OR subject ILIKE '%' || $5 || '%' OR tags::text ILIKE '%' || $5 || '%')
 		ORDER BY pinned DESC, recorded_at DESC, current_revision DESC, memory_id ASC`,
 		req.OwnerID, req.Scope, req.PinnedOnly, atTime, strings.TrimSpace(req.Keyword),
 	)
@@ -1076,6 +1078,9 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 			if _, ok := typeFilter[c.RecordType]; !ok {
 				continue
 			}
+		}
+		if len(req.Tags) > 0 && !contracts.ClaimHasAllTags(c.Tags, req.Tags) {
+			continue
 		}
 		if !includeUnverified && (c.VerificationState == contracts.VerifyInferred || c.VerificationState == contracts.VerifyUnverified) {
 			excluded++
@@ -1333,6 +1338,7 @@ func scanSharedClaimRow(r rowScanner) (contracts.SharedMemoryClaim, error) {
 		dataClass   string
 		purposesRaw string
 		routesRaw   string
+		tagsRaw     string
 		contentBody sql.NullString
 		contentJSON sql.NullString
 		artifactsRaw string
@@ -1346,7 +1352,7 @@ func scanSharedClaimRow(r rowScanner) (contracts.SharedMemoryClaim, error) {
 	)
 	if err := r.Scan(
 		&c.MemoryID, &c.OwnerID, &c.SchemaVersion, &recType, &c.Scope, &c.Subject, &c.CurrentRevision,
-		&claimStatus, &verifyState, &dataClass, &purposesRaw, &routesRaw, &c.Pinned,
+		&claimStatus, &verifyState, &dataClass, &purposesRaw, &routesRaw, &tagsRaw, &c.Pinned,
 		&c.ContentType, &contentBody, &contentJSON, &artifactsRaw,
 		&c.Actor, &c.SourceDeviceID, &c.SourceType, &c.SourceID, &c.Imported,
 		&sourceSent, &c.SourceTimezone, &eventAt, &validFrom, &validTo, &dueAt, &completedAt,
@@ -1363,6 +1369,9 @@ func scanSharedClaimRow(r rowScanner) (contracts.SharedMemoryClaim, error) {
 	}
 	if routesRaw != "" {
 		_ = json.Unmarshal([]byte(routesRaw), &c.PermittedRoutes)
+	}
+	if tagsRaw != "" {
+		_ = json.Unmarshal([]byte(tagsRaw), &c.Tags)
 	}
 	if contentBody.Valid {
 		c.ContentBody = contentBody.String
@@ -1394,6 +1403,7 @@ func scanSharedRevisionRow(r rowScanner) (contracts.SharedMemoryRevision, error)
 		dataClass    string
 		purposesRaw  string
 		routesRaw    string
+		tagsRaw      string
 		contentBody  sql.NullString
 		contentJSON  sql.NullString
 		artifactsRaw string
@@ -1408,7 +1418,7 @@ func scanSharedRevisionRow(r rowScanner) (contracts.SharedMemoryRevision, error)
 		&rev.ServerRevision, &rev.MemoryID, &rev.OwnerID, &rev.SchemaVersion, &op, &rev.BaseRevision, &priorRev,
 		&rev.DeviceID, &rev.ClientMutationID, &rev.PayloadSHA256,
 		&recType, &rev.Scope, &rev.Subject, &claimStatus, &verifyState, &dataClass,
-		&purposesRaw, &routesRaw, &rev.Pinned, &rev.ContentType, &contentBody, &contentJSON, &artifactsRaw,
+		&purposesRaw, &routesRaw, &tagsRaw, &rev.Pinned, &rev.ContentType, &contentBody, &contentJSON, &artifactsRaw,
 		&rev.Actor, &rev.SourceDeviceID, &rev.SourceType, &rev.SourceID, &rev.Imported,
 		&sourceSent, &rev.SourceTimezone, &eventAt, &validFrom, &validTo, &dueAt, &completedAt,
 		&rev.RecordedAt, &rev.SupersedesID, &rev.CorrectionReason,
@@ -1429,6 +1439,9 @@ func scanSharedRevisionRow(r rowScanner) (contracts.SharedMemoryRevision, error)
 	}
 	if routesRaw != "" {
 		_ = json.Unmarshal([]byte(routesRaw), &rev.PermittedRoutes)
+	}
+	if tagsRaw != "" {
+		_ = json.Unmarshal([]byte(tagsRaw), &rev.Tags)
 	}
 	if contentBody.Valid {
 		rev.ContentBody = contentBody.String

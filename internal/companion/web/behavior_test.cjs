@@ -28,7 +28,7 @@ class Element {
 
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot"].includes(this.id));
+    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters"].includes(this.id));
     assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
     this.textContent = "";
   }
@@ -359,9 +359,64 @@ const run = async () => {
   assertError(/Invalid routine receipt/);
 
   const memoryForm = get("remember-form");
+  fill(memoryForm, {
+    scope: "infra",
+    subject: "GPU Pool",
+    record_type: "fact",
+    tags: " #GPU , Infra, gpu ",
+    content_body: "Keep local worker warm"
+  });
   enqueue("POST", "/local/memories", response(201, {}));
+  enqueue("GET", "/local/memories", response(200, {
+    memories: [
+      {
+        memory_id: "mem-1",
+        scope: "infra",
+        subject: "GPU Pool",
+        record_type: "fact",
+        tags: ["gpu", "infra", hostile],
+        content_body: "Keep local worker warm",
+        current_revision: 2,
+        sync_state: "synced"
+      },
+      {
+        memory_id: "mem-2",
+        scope: "daily",
+        subject: "Coffee",
+        record_type: "preference",
+        tags: ["personal"],
+        content_body: "Black coffee",
+        current_revision: 1,
+        sync_state: "synced"
+      }
+    ]
+  }));
   await memoryForm.dispatch("submit");
   assert.equal(memoryForm.wasReset, true);
+  const memPost = calls.findLast(({ method, url }) => method === "POST" && url === "/local/memories");
+  assert.deepEqual(JSON.parse(memPost.body).tags, ["gpu", "infra"]);
+  assert.equal(get("memories-summary").textContent, "Memories (2)");
+  assert.ok(get("memories").textContent.includes("#gpu"));
+  assert.ok(get("memories-tag-filters").textContent.includes(hostile));
+
+  // Verify live search, type filter, tag pill click, and clear filters update #memories-summary safely.
+  get("memories-search").value = "coffee";
+  get("memories-search").dispatch("input");
+  assert.equal(get("memories-summary").textContent, "Memories (1 of 2)");
+  assert.ok(get("memories").textContent.includes("Black coffee"));
+  assert.ok(!get("memories").textContent.includes("Keep local worker warm"));
+  assert.equal(get("memories-clear-filters").hidden, false);
+
+  get("memories-clear-filters").dispatch("click");
+  assert.equal(get("memories-summary").textContent, "Memories (2)");
+  assert.equal(get("memories-clear-filters").hidden, true);
+
+  get("memories-type-filter").value = "fact";
+  get("memories-type-filter").dispatch("change");
+  assert.equal(get("memories-summary").textContent, "Memories (1 of 2)");
+  assert.ok(get("memories").textContent.includes("Keep local worker warm"));
+  get("memories-clear-filters").dispatch("click");
+  assert.equal(get("memories-summary").textContent, "Memories (2)");
 
   // Verify Web Portal Chat, Tasks/Approvals rendering (XSS-safe), and Private Base Persona live editor.
   get("chat-input").value = "  hello assistant  ";

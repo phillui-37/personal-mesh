@@ -2,6 +2,7 @@ package contracts
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 )
@@ -150,6 +151,7 @@ type SharedMemoryClaim struct {
 	DataClass         DataClass         `json:"data_class"`
 	AllowedPurposes   []string          `json:"allowed_purposes,omitempty"`
 	PermittedRoutes   []string          `json:"permitted_routes,omitempty"`
+	Tags              []string          `json:"tags,omitempty"`
 	Pinned            bool              `json:"pinned,omitempty"`
 	ContentType       string            `json:"content_type"`
 	ContentBody       string            `json:"content_body,omitempty"`
@@ -193,6 +195,7 @@ type SharedMemoryRevision struct {
 	DataClass         DataClass         `json:"data_class"`
 	AllowedPurposes   []string          `json:"allowed_purposes,omitempty"`
 	PermittedRoutes   []string          `json:"permitted_routes,omitempty"`
+	Tags              []string          `json:"tags,omitempty"`
 	Pinned            bool              `json:"pinned,omitempty"`
 	ContentType       string            `json:"content_type"`
 	ContentBody       string            `json:"content_body,omitempty"`
@@ -235,6 +238,7 @@ type MemoryMutationRequest struct {
 	DataClass         DataClass         `json:"data_class,omitempty"`
 	AllowedPurposes   []string          `json:"allowed_purposes,omitempty"`
 	PermittedRoutes   []string          `json:"permitted_routes,omitempty"`
+	Tags              []string          `json:"tags,omitempty"`
 	Pinned            bool              `json:"pinned,omitempty"`
 	ContentType       string            `json:"content_type,omitempty"`
 	ContentBody       string            `json:"content_body,omitempty"`
@@ -333,6 +337,7 @@ type MemoryRetrieveRequest struct {
 	ModelRoute        string            `json:"model_route"`
 	Scope             string            `json:"scope,omitempty"`
 	RecordTypes       []ClaimRecordType `json:"record_types,omitempty"`
+	Tags              []string          `json:"tags,omitempty"`
 	Keyword           string            `json:"keyword,omitempty"`
 	PinnedOnly        bool              `json:"pinned_only,omitempty"`
 	IncludeUnverified *bool             `json:"include_unverified,omitempty"`
@@ -351,6 +356,7 @@ type MemoryRetrieveItem struct {
 	ClaimStatus       ClaimStatus       `json:"claim_status"`
 	VerificationState VerificationState `json:"verification_state"`
 	DataClass         DataClass         `json:"data_class"`
+	Tags              []string          `json:"tags,omitempty"`
 	Pinned            bool              `json:"pinned,omitempty"`
 	ContentBody       string            `json:"content_body,omitempty"`
 	ContentJSON       json.RawMessage   `json:"content_json,omitempty"`
@@ -468,4 +474,60 @@ func ContainsProhibitedSecret(s string) bool {
 		}
 	}
 	return false
+}
+
+// NormalizeMemoryTags trims, lowercases, deduplicates, bounds, and sorts optional memory tags.
+func NormalizeMemoryTags(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		for _, part := range strings.Split(item, ",") {
+			t := strings.ToLower(strings.TrimSpace(part))
+			t = strings.TrimLeft(t, "#")
+			if t == "" {
+				continue
+			}
+			t = strings.Join(strings.Fields(t), "-")
+			if runes := []rune(t); len(runes) > 48 {
+				t = string(runes[:48])
+			}
+			if _, dup := seen[t]; dup {
+				continue
+			}
+			seen[t] = struct{}{}
+			out = append(out, t)
+			if len(out) >= 16 {
+				break
+			}
+		}
+		if len(out) >= 16 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ClaimHasAllTags reports whether claimTags contains every tag in required (case-insensitive).
+func ClaimHasAllTags(claimTags, required []string) bool {
+	req := NormalizeMemoryTags(required)
+	if len(req) == 0 {
+		return true
+	}
+	have := make(map[string]struct{}, len(claimTags))
+	for _, t := range NormalizeMemoryTags(claimTags) {
+		have[t] = struct{}{}
+	}
+	for _, r := range req {
+		if _, ok := have[r]; !ok {
+			return false
+		}
+	}
+	return true
 }
