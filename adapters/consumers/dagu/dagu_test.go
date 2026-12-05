@@ -199,3 +199,37 @@ func TestDispatchHTTP500AlreadyExistsResumesPolling(t *testing.T) {
 		t.Fatalf("expected status probe + poll, got %d calls", statusCalls)
 	}
 }
+
+func TestDispatchHTTP500DoesNotRecoverOnEmptyOrMismatchedProbe(t *testing.T) {
+	action := daguTestAction(t, contracts.ConsumerConstraints{})
+	for _, tc := range []struct {
+		name      string
+		probeBody string
+	}{
+		{"empty_object", `{}`},
+		{"mismatched_run_id", `{"dagRunDetails":{"dagRunId":"other-run-id","statusLabel":"succeeded"}}`},
+		{"empty_status", fmt.Sprintf(`{"dagRunDetails":{"dagRunId":%q,"statusLabel":""}}`, action.ActionID)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dags/build/enqueue":
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"code":"internal_error","message":"enqueue failed"}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/dag-runs/build/"+action.ActionID:
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.probeBody))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			consumer := NewConsumer(Config{BaseURL: srv.URL, PollStatus: false})
+			res, err := consumer.Dispatch(context.Background(), action)
+			if err == nil {
+				t.Fatalf("expected enqueue error for %s probe, got result %+v", tc.name, res)
+			}
+		})
+	}
+}

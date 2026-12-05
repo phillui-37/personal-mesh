@@ -173,7 +173,9 @@ func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) 
 				url.PathEscape(in.DAG),
 				url.PathEscape(action.ActionID),
 			)
-			if probed, probeErr := c.fetchRunStatus(ctx, statusEndpoint); probeErr == nil {
+			if probed, probeErr := c.fetchRunStatus(ctx, statusEndpoint); probeErr == nil &&
+				strings.TrimSpace(probed.DAGRunID) == action.ActionID &&
+				normalizeDaguStatus(decodeDaguStatusValue(probed.StatusLabel, probed.Status)) != "" {
 				existingStatus = &probed
 			} else {
 				return nil, enqueueErr
