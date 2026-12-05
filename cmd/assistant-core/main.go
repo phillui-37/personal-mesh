@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -203,15 +204,19 @@ func runContext(ctx context.Context, args []string) error {
 		assistant.HandoffRoutineStore
 		SetRouteResolver(assistant.RouteEnvelopeResolver)
 	}
+	var sqlDB *sql.DB
+	var dbDialect assistant.DBDialect
 	if dsn == "" && cfg.StateDir != "" {
 		dsn = filepath.Join(cfg.StateDir, "assistant.db")
 	}
 	if dsn != "" {
-		db, _, err := assistant.OpenDatabase(ctx, dsn)
+		db, dialect, err := assistant.OpenDatabase(ctx, dsn)
 		if err != nil {
 			return fmt.Errorf("open assistant database: %s", strings.ReplaceAll(err.Error(), dsn, "[redacted]"))
 		}
 		defer db.Close()
+		sqlDB = db
+		dbDialect = dialect
 		store, err = assistant.NewSQLStore(db)
 		if err != nil {
 			return err
@@ -295,6 +300,42 @@ func runContext(ctx context.Context, args []string) error {
 	cronEmitter := cron.NewEmitter(emitters.FuncSink(store.IngestSignal), cronJobs, logger)
 
 	apiServer := assistant.NewServerWithOptions(store, ledger, authToken, deviceTokens, logger)
+	if sqlDB != nil {
+		hkCfg := cfg.Housekeep
+		apiServer.SetHousekeepRunner(func(hctx context.Context, dryRun bool) (assistant.HousekeepReport, error) {
+			return assistant.RunDBHousekeep(hctx, sqlDB, dbDialect, hkCfg, dryRun, time.Now().UTC())
+		})
+		if hkCfg.Enabled == nil || *hkCfg.Enabled {
+			intervalHours := hkCfg.IntervalHours
+			if intervalHours <= 0 {
+				intervalHours = 24
+			}
+			go func() {
+				ticker := time.NewTicker(time.Duration(intervalHours) * time.Hour)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case nowTick := <-ticker.C:
+						rep, herr := assistant.RunDBHousekeep(ctx, sqlDB, dbDialect, hkCfg, false, nowTick.UTC())
+						if herr != nil {
+							logger.Warn("scheduled db housekeeping failed", "dialect", dbDialect, "error", herr.Error())
+							continue
+						}
+						logger.Info("scheduled db housekeeping complete",
+							"dialect", rep.Dialect,
+							"signals_pruned", rep.ProcessedSignalsPruned,
+							"dlq_pruned", rep.DeadLetterSignalsPruned,
+							"outbox_pruned", rep.TerminalOutboxPruned,
+							"tasks_pruned", rep.TerminalTasksPruned,
+							"vacuum_ran", rep.VacuumRan,
+							"duration_ms", rep.DurationMS)
+					}
+				}
+			}()
+		}
+	}
 	webReplyFeed := assistant.NewWebReplyFeed(cfg.StateDir)
 	apiServer.SetWebReplyFeed(webReplyFeed)
 	apiServer.SetTaskAckStore(assistant.NewTaskAckStore(cfg.StateDir))

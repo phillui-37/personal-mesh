@@ -47,6 +47,7 @@ type Server struct {
 	deviceTracker        *DeviceActivityTracker
 	deviceStatusProvider DeviceStatusProvider
 	deviceStatusOwnerID  string
+	housekeepRunner      func(ctx context.Context, dryRun bool) (HousekeepReport, error)
 }
 
 // NewServer constructs an HTTP API handler backed by an embedded MemoryLedger for shared memory.
@@ -89,6 +90,7 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("GET /v1/devices", s.requireAuth(s.requireUserRole(s.handleListDevices)))
 	s.mux.HandleFunc("GET /v1/dlq", s.requireAuth(s.requireOperator(s.handleListDLQ)))
 	s.mux.HandleFunc("POST /v1/dlq/{seq}/replay", s.requireAuth(s.requireOperator(s.handleReplayDLQ)))
+	s.mux.HandleFunc("POST /v1/maintenance/housekeep", s.requireAuth(s.requireOperator(s.handleRunHousekeep)))
 	s.mux.HandleFunc("GET /v1/tasks", s.requireAuth(s.handleListTasks))
 	s.mux.HandleFunc("GET /v1/tasks/{id}", s.requireAuth(s.handleGetTask))
 	s.mux.HandleFunc("POST /v1/tasks/{id}/ack", s.requireAuth(s.requireUserRole(s.handleAckTask)))
@@ -166,6 +168,31 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.ServeHTTP(w, r)
+}
+
+// SetHousekeepRunner attaches an operator-triggered database retention & vacuum runner.
+func (s *Server) SetHousekeepRunner(fn func(ctx context.Context, dryRun bool) (HousekeepReport, error)) {
+	s.personaMu.Lock()
+	s.housekeepRunner = fn
+	s.personaMu.Unlock()
+}
+
+func (s *Server) handleRunHousekeep(w http.ResponseWriter, r *http.Request) {
+	s.personaMu.Lock()
+	runner := s.housekeepRunner
+	s.personaMu.Unlock()
+	if runner == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "housekeep_unavailable", "error": "database housekeeping is not configured (in-memory store)"})
+		return
+	}
+	dryRun := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("dry_run")), "true")
+	rep, err := runner(r.Context(), dryRun)
+	if err != nil {
+		s.logger.Error("database housekeeping failed", "dry_run", dryRun, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "housekeep_failed", "error": "database housekeeping failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
 }
 
 // SetDeviceStatusProvider binds the live fleet status provider and single owning principal for GET /v1/devices.
