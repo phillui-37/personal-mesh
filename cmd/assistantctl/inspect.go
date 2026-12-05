@@ -14,9 +14,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/open-personal-ai/framework/internal/hub"
-	"github.com/open-personal-ai/framework/pkg/config"
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/internal/hub"
+	"github.com/phillui-37/personal-mesh/pkg/config"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 var (

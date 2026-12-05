@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-personal-ai/framework/adapters/consumers/comfyui"
-	"github.com/open-personal-ai/framework/adapters/consumers/dagu"
-	"github.com/open-personal-ai/framework/adapters/consumers/reply"
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/adapters/consumers/comfyui"
+	"github.com/phillui-37/personal-mesh/adapters/consumers/dagu"
+	"github.com/phillui-37/personal-mesh/adapters/consumers/reply"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 func makeAction(actionID, taskID, consumer, op string, input any) contracts.OutboxAction {

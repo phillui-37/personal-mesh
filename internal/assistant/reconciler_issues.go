@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 // GitHubIssueSnapshot captures the current state of an open GitHub issue for dangling/backlog reconciliation.

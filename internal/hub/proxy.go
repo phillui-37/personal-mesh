@@ -19,8 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/open-personal-ai/framework/pkg/contracts"
-	"github.com/open-personal-ai/framework/pkg/logging"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/logging"
 )
 
 // MaxRequestBodyBytes bounds buffered OpenAI inference request bodies (16 MiB).

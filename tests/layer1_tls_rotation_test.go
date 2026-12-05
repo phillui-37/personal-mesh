@@ -25,11 +25,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-personal-ai/framework/internal/edge"
-	"github.com/open-personal-ai/framework/internal/hub"
-	"github.com/open-personal-ai/framework/pkg/config"
-	"github.com/open-personal-ai/framework/pkg/contracts"
-	"github.com/open-personal-ai/framework/pkg/logging"
+	"github.com/phillui-37/personal-mesh/internal/edge"
+	"github.com/phillui-37/personal-mesh/internal/hub"
+	"github.com/phillui-37/personal-mesh/pkg/config"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/logging"
 )
 
 type layer1CA struct {

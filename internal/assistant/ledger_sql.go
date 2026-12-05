@@ -11,7 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 // SQLLedger implements SharedMemoryStore against PostgreSQL using standard database/sql

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-personal-ai/framework/internal/assistant"
-	"github.com/open-personal-ai/framework/pkg/logging"
+	"github.com/phillui-37/personal-mesh/internal/assistant"
+	"github.com/phillui-37/personal-mesh/pkg/logging"
 )
 
 func TestServerDevicesEndpointAuthAndSnapshot(t *testing.T) {

@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-personal-ai/framework/pkg/config"
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/config"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 const (

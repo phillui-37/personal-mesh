@@ -8,8 +8,8 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/open-personal-ai/framework/adapters/emitters"
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/adapters/emitters"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 // Job defines a recurring scheduled signal (e.g., cron.daily_digest, cron.dream_cycle).

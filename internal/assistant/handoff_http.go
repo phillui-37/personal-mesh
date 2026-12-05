@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 func legacyUserRole(w http.ResponseWriter,r *http.Request) bool {

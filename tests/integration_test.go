@@ -12,14 +12,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-personal-ai/framework/adapters/guards"
-	"github.com/open-personal-ai/framework/internal/assistant"
-	"github.com/open-personal-ai/framework/internal/dreaming"
-	"github.com/open-personal-ai/framework/internal/edge"
-	"github.com/open-personal-ai/framework/internal/hub"
-	"github.com/open-personal-ai/framework/internal/memory"
-	"github.com/open-personal-ai/framework/pkg/contracts"
-	"github.com/open-personal-ai/framework/pkg/logging"
+	"github.com/phillui-37/personal-mesh/adapters/guards"
+	"github.com/phillui-37/personal-mesh/internal/assistant"
+	"github.com/phillui-37/personal-mesh/internal/dreaming"
+	"github.com/phillui-37/personal-mesh/internal/edge"
+	"github.com/phillui-37/personal-mesh/internal/hub"
+	"github.com/phillui-37/personal-mesh/internal/memory"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/logging"
 )
 
 func TestEndToEndHubEdgeAssistantAndDreaming(t *testing.T) {

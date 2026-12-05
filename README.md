@@ -1,11 +1,45 @@
-# Open-Source Model Hub & Signal-Driven Personal Assistant Framework
+# personal-mesh — Open-Source Model Hub & Signal-Driven Personal Assistant
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A self-hosted, vendor-independent, pure-Go (`go 1.24`) framework licensed under the [MIT License](LICENSE), implementing two cleanly decoupled layers:
 
 1. **Layer 1 — Distributed Model Hub (`model-hub` + `model-edge` + admission guards)**: OpenAI-compatible inference discovery, same-LAN direct routing, VPS fallback relay, and admission-guarded local GPU sharing.
-2. **Layer 2 — Signal-Driven Personal Assistant Core (`assistant-core` + `assistantctl`)**: channel-agnostic signal ingest, fast-path vs slow-path decision loop, transactional outbox with pluggable consumers, and hybrid long-term memory with 4-phase **Dreaming** consolidation.
+2. **Layer 2 — Signal-Driven Personal Assistant Core (`assistant-core`, `companiond`, `assistantctl`)**: channel-agnostic signal ingest, two-lane orchestrator, transactional outbox with pluggable consumers, cross-device shared memory ledger with tags/search, live Cockpit UI with audit trace viewer & SVG mesh flow diagram, and built-in PostgreSQL/SQLite retention & vacuum housekeeping.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for contribution workflow, trust boundaries, and security reporting.
+
+---
+
+## 5-Minute Local Quickstart (SQLite + Companion Cockpit)
+
+Run a complete local control plane (`assistant-core`) + companion Cockpit (`companiond`) with zero external database setup (automatic SQLite WAL mode) and verify a memory survives restart:
+
+```bash
+# 1. Generate independent local secrets outside the tracked repository
+export ASSISTANT_API_TOKEN="$(openssl rand -hex 24)"
+export COMPANION_AUTH_TOKEN="$(openssl rand -hex 24)"
+export HUB_CLIENT_TOKEN="$(openssl rand -hex 24)"
+
+# 2. Copy aligned example configs into a temporary local directory
+mkdir -p /tmp/personal-mesh-demo/assistant /tmp/personal-mesh-demo/companion
+sed 's|/var/lib/framework|/tmp/personal-mesh-demo/assistant|g; s|"DATABASE_URL"|""|g' \
+  deploy/config/assistant.example.json > /tmp/personal-mesh-demo/assistant.json
+sed 's|./data/companion|/tmp/personal-mesh-demo/companion|g' \
+  deploy/config/companion.example.json > /tmp/personal-mesh-demo/companion.json
+
+# 3. Start assistant-core (:14300) and companiond (:18090) in separate terminals
+go run ./cmd/assistant-core -config /tmp/personal-mesh-demo/assistant.json
+go run ./cmd/companiond -config /tmp/personal-mesh-demo/companion.json
+
+# 4. Open http://127.0.0.1:18090 or store & verify a tagged memory via CLI/curl
+curl -fsS -X POST 'http://127.0.0.1:18090/local/memories?sync=true' \
+  -H 'Content-Type: application/json' \
+  -d '{"operation":"create","scope":"quickstart","subject":"First note","record_type":"fact","tags":["demo","local"],"content_body":"Hello personal-mesh"}'
+curl -fsS 'http://127.0.0.1:18090/local/memories?tag=demo'
+```
+
+Restart `assistant-core` and re-run the `GET /local/memories?tag=demo` command to confirm durable SQLite persistence.
 
 ---
 
@@ -81,14 +115,14 @@ CRLF or LF; a lone CR or repeated newlines are rejected.
 
 Every external or internal input is normalized into a uniform `Signal` envelope (`POST /v1/signals`) — avoiding chat-app or slash-command lock-in:
 
-- **Signal vocabulary and emitters (`adapters/emitters/`)**: stateless HTTP adapters normalize Telegram and webhook input (Email/GitHub with optional HMAC-SHA256). Cron emitters produce scheduled signals such as `cron.daily_digest` and `cron.dream_cycle`. The vocabulary also includes consumer results and `node.ready`. The daemon handles consumer results and uses `node.ready` to wake waiting tasks. Daemon dispatch of `cron.dream_cycle` to Dreaming requires the dreaming-hook follow-up.
+- **Signal vocabulary and emitters (`adapters/emitters/`)**: stateless HTTP adapters normalize Telegram and webhook input. `adapters/emitters/github` **fails closed** (requiring both an HMAC-SHA256 secret and an allowlisted repo list), whereas the generic `adapters/emitters/webhook` adapter keeps HMAC optional unless configured (see [SECURITY.md](SECURITY.md) for webhook and hub-relay registration trust boundaries). Cron emitters produce scheduled signals such as `cron.daily_digest` and `cron.dream_cycle`.
 - **Single Logical Decision Loop**: enforces idempotency on `(source, event_id)`, validates every task state-machine transition, triages via Model Hub into `ignore`, `clarify`, `fast_reply`, or `delegate`, and commits signal completion + task transition + immutable `task_events` + `outbox_actions` in one atomic transaction.
 - **Transactional Outbox & Uniform Consumers (`adapters/consumers/`)**: delivers `WorkIntent` records using stable `action_id` across retries to uniform consumers (`consumer.dagu`, `consumer.comfyui`, `reply.telegram`, `reply.webhook`), preventing duplicate executions across crash/restart boundaries.
-- **Shared Long-Term Memory Ledger & Private Device API (M0/M1)**: `migrations/002_shared_memory_ledger.sql` and `internal/assistant` implement a versioned claim/revision ledger (`SharedMemoryStore`, `MemoryLedger`, `SQLLedger`) with `(device_id, client_mutation_id)` idempotency, conflict preservation, explicit `forget` content scrubbing + non-content tombstones, sensitivity/route-gated retrieval with `memory_retrieval_audit`, and per-device outbox sync over authenticated HTTP routes (`/v1/memory/mutations`, `/v1/memory/claims/{id}`, `/v1/memory/sync`, `/v1/memory/conflicts`, `/v1/memory/retrieve`, `/v1/memory/audits`, `/v1/devices/{device_id}/outbox`).
-- **M4 Recovery and Epoch Fencing**: ledger writes can carry `expected_ledger_epoch`; stale writes fail with `409 ledger_epoch_mismatch`. `ExportLedger` and `VerifyRestore` support verification of an isolated restored ledger, including retained history, tombstones, receipts, and attachment hashes. Companion outbox items preserve their original epoch and require explicit discard or reissue after epoch rotation.
-- **M5 Snapshot and Provenance**: `migrations/003_snapshot_and_provenance.sql` adds owner snapshots, governed aspect and slot decisions, digests, and turn-context manifests/traces. B exposes `/v1/snapshot`, `/v1/snapshot/compile`, `/v1/snapshot/aspect-proposals`, `/v1/snapshot/slots/{id}/decision`, `/v1/snapshot/rollback`, `/v1/snapshot/digests`, and `/v1/turns/{id}/manifest|trace`. `companiond` mirrors read, proposal, decision, rollback, digest, and trace calls under `/local/snapshot/*` and `/local/turns/*`, binding every request to its configured device identity. Governance is confirmed online by B; offline trace is unavailable.
-  - **M2 Handoffs and M3 Routines**: `migrations/004_handoff_and_routines.sql` adds durable, idempotent handoff receipts, dispatch fencing and uncertain-run reconciliation, worker claims kept separate from caller-owned verification, versioned timezone-aware routines, occurrence policies, and labelled result outbox events. B exposes `/v1/handoffs*` and `/v1/routines*`; companion clients use `/local/handoffs*` and `/local/routines`. These slices are offline-verified prototypes. They have not been deployed to the VPS; M0 capacity and live PostgreSQL checks remain gated on separate authorization.
-  - **Local Companion (`companiond`)**: `cmd/companiond` runs a loopback daemon with an embedded Web UI, durable local mutation outbox, disposable synchronized cache, candidate confirmation, conflict resolution, and local `/local/*` endpoints. Each companion config uses its own `owner_id`, `device_id`, `state_dir`, and device token; configure matching `device_tokens` entries on assistant-core so a token is bound to exactly one owner/device identity.
+- **Shared Long-Term Memory Ledger & Private Device API**: `migrations/002_shared_memory_ledger.sql` + `migrations/006_memory_tags.sql` and `internal/assistant` implement a control-plane-owned versioned claim/revision ledger (`SharedMemoryStore`, `MemoryLedger`, `SQLLedger`) with `(device_id, client_mutation_id)` idempotency, optional normalized tags, conflict preservation, explicit `forget` content scrubbing + non-content tombstones, sensitivity/route-gated retrieval with `memory_retrieval_audit`, and per-device outbox sync over authenticated HTTP routes (`/v1/memory/mutations`, `/v1/memory/claims/{id}`, `/v1/memory/sync`, `/v1/memory/conflicts`, `/v1/memory/retrieve`, `/v1/memory/audits`, `/v1/devices/{device_id}/outbox`).
+- **Recovery and Epoch Fencing**: ledger writes can carry `expected_ledger_epoch`; stale writes fail with `409 ledger_epoch_mismatch`. `ExportLedger` and `VerifyRestore` support verification of an isolated restored ledger, including retained history, tombstones, receipts, and attachment hashes. Companion outbox items preserve their original epoch and require explicit discard or reissue after epoch rotation.
+- **Snapshot and Provenance**: `migrations/003_snapshot_and_provenance.sql` adds owner snapshots, governed aspect and slot decisions, digests, and turn-context manifests/traces. The control plane exposes `/v1/snapshot`, `/v1/snapshot/compile`, `/v1/snapshot/aspect-proposals`, `/v1/snapshot/slots/{id}/decision`, `/v1/snapshot/rollback`, `/v1/snapshot/digests`, and `/v1/turns/{id}/manifest|trace`. `companiond` mirrors read, proposal, decision, rollback, digest, and trace calls under `/local/snapshot/*` and `/local/turns/*`, binding every request to its configured device identity.
+  - **Handoffs and Routines**: `migrations/004_handoff_and_routines.sql` adds durable, idempotent handoff receipts, dispatch fencing and uncertain-run reconciliation, worker claims kept separate from caller-owned verification, versioned timezone-aware routines, occurrence policies, and labelled result outbox events. The control plane exposes `/v1/handoffs*` and `/v1/routines*`; companion devices use `/local/handoffs*` and `/local/routines`.
+  - **Local Companion (`companiond`)**: `cmd/companiond` runs a loopback-only daemon with an embedded Cockpit Web UI, durable local mutation outbox, disposable synchronized cache, candidate confirmation, conflict resolution, live cross-node task monitor, audit trace drawer, animated SVG mesh flow diagram, and local `/local/*` endpoints. Each companion config uses its own `owner_id`, `device_id`, `state_dir`, and device token; configure matching `device_tokens` entries on `assistant-core` so a token is bound to exactly one owner/device identity.
 
 ### Local Companion and Two-Device M1 Proof
 
@@ -349,9 +383,9 @@ mock-upstream and restart proofs run in the Go `tests/` integration suite.
 
 ---
 
-## Testing & Verification (Intentionally Zero CI Lock-In)
+## Testing, CI & Publish Hygiene
 
-This repository intentionally omits CI/CD workflow files (no `.github/workflows/`, `.gitlab-ci.yml`, or vendor pipeline lock-in). All verification runs reproducibly on any workstation via native Go or automatic `podman` / `docker` fallback (`golang:1.24-alpine`):
+Public CI runs `.github/workflows/ci.yml` on every push and pull request (`check-publish.sh`, `go vet ./...`, `go test -count=1 ./...`, and `node internal/companion/web/behavior_test.cjs`). All checks also run identically on any local workstation via native Go or automatic `podman` / `docker` fallback (`golang:1.24-alpine`):
 
 ```bash
 # Linux / macOS / WSL
@@ -386,9 +420,10 @@ Before exporting updates from a private mono-repo into a public repository:
    ```
    Both scripts require all 12 shipped schemas and all four example configs
    (assistant, companion, edge, and hub). They check JSON syntax for all 16 files
-   and Draft 2020-12 metadata for each schema. The gate also rejects CI workflow
-   files, private keys and tokens, committed `.env` or secret files,
-   private/internal domains, hardcoded user home paths, and disallowed IPv4 addresses.
+   and Draft 2020-12 metadata for each schema. The gate allows only the thin public
+   `.github/workflows/ci.yml` workflow while rejecting arbitrary CI files, private
+   keys and tokens, committed `.env` or secret files, private/internal domains,
+   hardcoded user home paths, and disallowed IPv4 addresses.
    The offline Go suite checks both script inventories against the shipped files,
    validates each example through its production loader and `assistantctl config validate`,
    and exercises the edge example's file guard.

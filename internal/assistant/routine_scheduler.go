@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/open-personal-ai/framework/adapters/consumers/dagu"
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/adapters/consumers/dagu"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 var (

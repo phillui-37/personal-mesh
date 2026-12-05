@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/open-personal-ai/framework/internal/assistant"
+	"github.com/phillui-37/personal-mesh/internal/assistant"
 )
 
 func TestCockpitOverviewAndSafeLogViewer(t *testing.T) {

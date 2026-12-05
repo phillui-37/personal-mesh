@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-personal-ai/framework/pkg/config"
+	"github.com/phillui-37/personal-mesh/pkg/config"
 )
 
 // CronJobConfig configures a scheduled signal emitted by assistant-core.

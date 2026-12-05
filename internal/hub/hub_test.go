@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-personal-ai/framework/pkg/contracts"
-	"github.com/open-personal-ai/framework/pkg/logging"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/logging"
 )
 
 func boolPtr(b bool) *bool { return &b }

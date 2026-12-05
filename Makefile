@@ -34,6 +34,7 @@ test:
 build:
 	@mkdir -p "$(BIN_DIR)"
 	@if command -v go >/dev/null 2>&1; then \
+		set -e; \
 		for cmd in model-hub model-edge assistant-core assistantctl companiond; do \
 			if [ -d "./cmd/$$cmd" ]; then \
 				echo "Building $$cmd (native go)..."; \

@@ -14,10 +14,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/open-personal-ai/framework/internal/assistant"
-	"github.com/open-personal-ai/framework/internal/companion"
-	"github.com/open-personal-ai/framework/pkg/config"
-	"github.com/open-personal-ai/framework/pkg/logging"
+	"github.com/phillui-37/personal-mesh/internal/assistant"
+	"github.com/phillui-37/personal-mesh/internal/companion"
+	"github.com/phillui-37/personal-mesh/pkg/config"
+	"github.com/phillui-37/personal-mesh/pkg/logging"
 )
 
 func main() {

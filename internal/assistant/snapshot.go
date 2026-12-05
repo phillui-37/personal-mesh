@@ -9,7 +9,7 @@ import (
 	"time"
 	"regexp"
 
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 var (

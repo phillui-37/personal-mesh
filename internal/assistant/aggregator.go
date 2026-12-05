@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 // ChannelAdapter normalizes provider-specific inbound traffic into canonical ChannelMessages.

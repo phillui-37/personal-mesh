@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/open-personal-ai/framework/internal/dreaming"
+	"github.com/phillui-37/personal-mesh/internal/dreaming"
 )
 
 type SignalHistoryStore interface {

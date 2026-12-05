@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-personal-ai/framework/internal/dreaming"
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/internal/dreaming"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 func TestConfigValidateShippedExamples(t *testing.T) {

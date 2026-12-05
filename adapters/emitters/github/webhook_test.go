@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/open-personal-ai/framework/adapters/emitters/github"
-	"github.com/open-personal-ai/framework/internal/assistant"
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	gh "github.com/phillui-37/personal-mesh/adapters/emitters/github"
+	"github.com/phillui-37/personal-mesh/internal/assistant"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 func signBody(secret string, body []byte) string {

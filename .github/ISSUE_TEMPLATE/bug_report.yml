@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a reproducible defect or unexpected behavior in personal-mesh
+title: "fix(<area>): "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - control-plane (assistant-core)
+        - companion (companiond / Cockpit UI)
+        - model-hub / model-edge
+        - adapters (github / dagu / telegram / webhook)
+        - storage (PostgreSQL / SQLite / migrations)
+        - deploy / docs
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: Concise description of what went wrong.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Start service with...
+        2. Send request...
+        3. Observe error...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Public Repository Hygiene Confirmation
+      options:
+        - label: I confirm this report contains NO secrets, tokens, private domains/IPs, or personal/PII data.
+          required: true

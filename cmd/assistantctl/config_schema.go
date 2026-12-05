@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/open-personal-ai/framework/internal/assistant"
-	"github.com/open-personal-ai/framework/internal/companion"
-	"github.com/open-personal-ai/framework/internal/edge"
-	"github.com/open-personal-ai/framework/internal/hub"
+	"github.com/phillui-37/personal-mesh/internal/assistant"
+	"github.com/phillui-37/personal-mesh/internal/companion"
+	"github.com/phillui-37/personal-mesh/internal/edge"
+	"github.com/phillui-37/personal-mesh/internal/hub"
 )
 
 func validateConfigFile(path string, kind string) error {

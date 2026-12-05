@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-personal-ai/framework/adapters/emitters"
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/adapters/emitters"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 // ErrInvalidSignature is returned when HMAC-SHA256 verification fails.

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-personal-ai/framework/internal/assistant"
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/internal/assistant"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 func baseCreateReq(deviceID, mutID, body string) contracts.MemoryMutationRequest {

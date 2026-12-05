@@ -18,10 +18,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/open-personal-ai/framework/adapters/guards"
-	"github.com/open-personal-ai/framework/internal/hub"
-	"github.com/open-personal-ai/framework/pkg/contracts"
-	"github.com/open-personal-ai/framework/pkg/logging"
+	"github.com/phillui-37/personal-mesh/adapters/guards"
+	"github.com/phillui-37/personal-mesh/internal/hub"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/logging"
 )
 
 // Limit concurrent allowlisted ingress requests buffering up to MaxRequestBodyBytes before admission.

@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/open-personal-ai/framework/internal/memory"
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/internal/memory"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 const (
