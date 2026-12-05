@@ -176,19 +176,33 @@ foreach ($name in $requiredSchemas) {
     }
 }
 
-function Get-ExactJsonProperty {
+function ConvertFrom-StrictJson {
     param(
         [Parameter(Mandatory = $true)]
-        $Object,
+        [string]$Raw
+    )
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        return (ConvertFrom-Json -InputObject $Raw -AsHashtable -NoEnumerate -ErrorAction Stop)
+    }
+    Add-Type -AssemblyName System.Web.Extensions
+    $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $serializer.MaxJsonLength = [int]::MaxValue
+    return $serializer.DeserializeObject($Raw)
+}
+
+function Get-ExactDictionaryValue {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Collections.IDictionary]$Dict,
         [Parameter(Mandatory = $true)]
         [string]$Name
     )
-    foreach ($prop in $Object.PSObject.Properties) {
-        if ($prop.Name -ceq $Name) {
-            return $prop
+    foreach ($key in $Dict.Keys) {
+        if ($key -ceq $Name) {
+            return @{ Found = $true; Value = $Dict[$key] }
         }
     }
-    return $null
+    return @{ Found = $false; Value = $null }
 }
 
 $schemaFiles = Get-ChildItem -LiteralPath $specDir -Filter '*.json' -File -ErrorAction SilentlyContinue
@@ -206,23 +220,23 @@ foreach ($sf in $schemaFiles) {
             Add-Violation ("{0}: schema root must be a JSON object" -f $rel)
             continue
         }
-        $doc = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+        $doc = ConvertFrom-StrictJson -Raw $raw
         $validatedJsonCount++
         if ($sf.Name -like '*.schema.json') {
-            if ($null -eq $doc) {
+            if (-not ($doc -is [System.Collections.IDictionary])) {
                 Add-Violation ("{0}: schema root must be a JSON object" -f $rel)
                 continue
             }
-            $schemaProperty = Get-ExactJsonProperty -Object $doc -Name '$schema'
-            $titleProperty = Get-ExactJsonProperty -Object $doc -Name 'title'
-            $typeProperty = Get-ExactJsonProperty -Object $doc -Name 'type'
-            if ($null -eq $schemaProperty -or -not ($schemaProperty.Value -is [string]) -or
-                $schemaProperty.Value -cne 'https://json-schema.org/draft/2020-12/schema') {
-                $gotSchema = if ($null -eq $schemaProperty) { '' } else { [string]$schemaProperty.Value }
+            $schemaEntry = Get-ExactDictionaryValue -Dict $doc -Name '$schema'
+            $titleEntry = Get-ExactDictionaryValue -Dict $doc -Name 'title'
+            $typeEntry = Get-ExactDictionaryValue -Dict $doc -Name 'type'
+            if (-not $schemaEntry.Found -or -not ($schemaEntry.Value -is [string]) -or
+                $schemaEntry.Value -cne 'https://json-schema.org/draft/2020-12/schema') {
+                $gotSchema = if (-not $schemaEntry.Found) { '' } else { [string]$schemaEntry.Value }
                 Add-Violation ("{0}: expected draft 2020-12 `$schema, got '{1}'" -f $rel, $gotSchema)
             }
-            if ($null -eq $titleProperty -or -not ($titleProperty.Value -is [string]) -or [string]::IsNullOrWhiteSpace($titleProperty.Value) -or
-                $null -eq $typeProperty -or -not ($typeProperty.Value -is [string]) -or [string]::IsNullOrWhiteSpace($typeProperty.Value)) {
+            if (-not $titleEntry.Found -or -not ($titleEntry.Value -is [string]) -or [string]::IsNullOrWhiteSpace($titleEntry.Value) -or
+                -not $typeEntry.Found -or -not ($typeEntry.Value -is [string]) -or [string]::IsNullOrWhiteSpace($typeEntry.Value)) {
                 Add-Violation ("{0}: schema must define non-empty title and type" -f $rel)
             }
         }
@@ -257,7 +271,7 @@ foreach ($cf in $configFiles) {
             Add-Violation ("{0}: invalid JSON (empty file)" -f $rel)
             continue
         }
-        $null = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+        $null = ConvertFrom-StrictJson -Raw $raw
         $validatedJsonCount++
     }
     catch {
