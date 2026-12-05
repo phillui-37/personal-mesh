@@ -46,11 +46,12 @@ type BackendClassifier interface {
 
 // BackendOutcome is returned by a specialist worker pool handler in Lane 2.
 type BackendOutcome struct {
-	Task        *contracts.Task
-	IsNewTask   bool
-	Events      []contracts.TaskEvent
-	Outbox      []contracts.OutboxAction
-	FollowUp    *contracts.Signal
+	Task            *contracts.Task
+	IsNewTask       bool
+	AdditionalTasks []TaskCommitUpdate
+	Events          []contracts.TaskEvent
+	Outbox          []contracts.OutboxAction
+	FollowUp        *contracts.Signal
 }
 
 // PoolHandler executes a classified Lane 2 job inside its specialist pool.
@@ -429,13 +430,14 @@ func (o *TwoLaneOrchestrator) executeBackend(ctx context.Context, workerID strin
 		outcome.Task.Pool = cls.Pool
 	}
 	commit := DecisionCommit{
-		SignalSource:  stored.Signal.Source,
-		SignalEventID: stored.Signal.EventID,
-		Task:          outcome.Task,
-		IsNewTask:     outcome.IsNewTask,
-		Events:        outcome.Events,
-		OutboxActions: outcome.Outbox,
-		CommittedAt:   o.nowFn(),
+		SignalSource:    stored.Signal.Source,
+		SignalEventID:   stored.Signal.EventID,
+		Task:            outcome.Task,
+		IsNewTask:       outcome.IsNewTask,
+		AdditionalTasks: outcome.AdditionalTasks,
+		Events:          outcome.Events,
+		OutboxActions:   outcome.Outbox,
+		CommittedAt:     o.nowFn(),
 	}
 	_, err = o.store.CompleteLeasedSignal(ctx, stored.Seq, workerID, commit, outcome.FollowUp)
 	return err

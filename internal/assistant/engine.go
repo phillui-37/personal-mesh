@@ -961,6 +961,11 @@ func taskStep(sig contracts.Signal, task *contracts.Task, to contracts.TaskStatu
 	return ev
 }
 
+// DeterministicEventID returns the stable prefixed event ID used by the engine for action records.
+func DeterministicEventID(prefix string, parts ...string) string {
+	return deterministicID(prefix, parts...)
+}
+
 func deterministicID(prefix string, parts ...string) string {
 	h := sha256.New()
 	for _, p := range parts {

@@ -166,6 +166,8 @@ func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) 
 				EventID:       action.ActionID + ":" + result.Status,
 				EmittedAt:     now,
 				Kind:          "consumer_result",
+				Lane:          contracts.LaneBackend,
+				EventKind:     contracts.EventAgentResult,
 				Payload:       payload,
 			}
 		}

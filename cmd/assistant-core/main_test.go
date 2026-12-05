@@ -588,3 +588,367 @@ func TestResolveDaguDelegateInput(t *testing.T) {
 		t.Fatal("unsafe repo must be rejected")
 	}
 }
+
+type stubTriageModel struct {
+	decision assistant.TriageDecision
+}
+
+func (s stubTriageModel) Triage(_ context.Context, _ assistant.TriageRequest) (assistant.TriageDecision, error) {
+	return s.decision, nil
+}
+
+func TestDeterministicConsumerResultCompletesWebhookTaskWithoutReplyChannel(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Now().UTC()
+
+	// Seed a GitHub webhook task waiting on consumer.dagu (no OriginChannel).
+	_, _, err := store.IngestPrioritySignal(ctx, contracts.Signal{
+		SchemaVersion:  "1",
+		Source:         "github:example/personal-mesh",
+		EventID:        "gh-issue-13",
+		Provider:       "github",
+		ConversationID: "github:example/personal-mesh:issue:13",
+		Kind:           "github.webhook",
+		Lane:           contracts.LaneBackend,
+		Payload:        json.RawMessage(`{"metadata":{"github_event":"issues","repo":"example/personal-mesh","number":13}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leased, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	if err != nil || leased == nil {
+		t.Fatalf("claim seed signal: %v %v", leased, err)
+	}
+	task := &contracts.Task{
+		ID:             "task-bg-13",
+		Title:          "Implement personal-mesh issue #13",
+		Status:         contracts.TaskWaitingConsumer,
+		ConversationID: "github:example/personal-mesh:issue:13",
+		Pool:           contracts.PoolCodingStandard,
+		Revision:       1,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if _, err := store.CompleteLeasedSignal(ctx, leased.Seq, "w1", assistant.DecisionCommit{
+		SignalSource:  leased.Signal.Source,
+		SignalEventID: leased.Signal.EventID,
+		Task:          task,
+		IsNewTask:     true,
+		CommittedAt:   now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate consumer.dagu callback routed to LaneBackend -> PoolDeterministic.
+	resPayload, _ := json.Marshal(contracts.ConsumerResult{
+		ActionID:      "act-bg-13-delegate",
+		TaskID:        task.ID,
+		Status:        "succeeded",
+		ExternalRunID: "act-bg-13-delegate",
+		WorkerID:      "worker-edge",
+		Summary:       "Dagu DAG github-issue-fix succeeded",
+	})
+	handler := buildBackendPoolHandler(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0))
+	outcome, err := handler(ctx, assistant.StoredSignal{
+		Seq: 200,
+		Signal: contracts.Signal{
+			SchemaVersion: "1",
+			Source:        "consumer.dagu",
+			EventID:       "act-bg-13-delegate:succeeded",
+			Kind:          "consumer_result",
+			Lane:          contracts.LaneBackend,
+			Payload:       resPayload,
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic, Reason: "consumer_result"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if outcome.Task == nil || outcome.Task.Status != contracts.TaskCompleted {
+		t.Fatalf("outcome.Task = %+v, want status=completed", outcome.Task)
+	}
+	if len(outcome.Events) != 3 || outcome.Events[0].ID != "ev-cr-res-act-bg-13-delegate" || outcome.Events[1].ToStatus != contracts.TaskActive || outcome.Events[2].ToStatus != contracts.TaskCompleted {
+		t.Fatalf("events = %+v, want record+active+completed", outcome.Events)
+	}
+	if len(outcome.Outbox) != 0 {
+		t.Fatalf("expected 0 reply outbox actions for webhook task without OriginChannel, got %d", len(outcome.Outbox))
+	}
+}
+
+func TestDeterministicConsumerResultMultiActionJoinAndReplyOrder(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Now().UTC()
+
+	// Seed a task with BOTH a reply.web action and two non-reply consumer.dagu actions.
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
+		SchemaVersion: "1", Source: "web:dev", EventID: "seed-multi", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
+	})
+	leased, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	task := &contracts.Task{
+		ID:            "task-multi-1",
+		Title:         "Multi action task",
+		Status:        contracts.TaskWaitingConsumer,
+		OriginChannel: &contracts.ReplyTarget{Channel: "web", Address: "dev-1"},
+		Revision:      1,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if _, err := store.CompleteLeasedSignal(ctx, leased.Seq, "w1", assistant.DecisionCommit{
+		SignalSource:  leased.Signal.Source,
+		SignalEventID: leased.Signal.EventID,
+		Task:          task,
+		IsNewTask:     true,
+		OutboxActions: []contracts.OutboxAction{
+			{ActionID: "act-reply-1", TaskID: task.ID, Consumer: "reply.web", Operation: "send", Payload: json.RawMessage(`{}`), Status: contracts.OutboxPending, CreatedAt: now},
+			{ActionID: "act-dagu-1", TaskID: task.ID, Consumer: dagu.ConsumerName, Operation: "enqueue_dag", Payload: json.RawMessage(`{}`), Status: contracts.OutboxPending, CreatedAt: now},
+			{ActionID: "act-dagu-2", TaskID: task.ID, Consumer: dagu.ConsumerName, Operation: "enqueue_dag", Payload: json.RawMessage(`{}`), Status: contracts.OutboxPending, CreatedAt: now},
+		},
+		CommittedAt: now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := buildBackendPoolHandler(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0))
+
+	// 1. Reply callback arriving first must NOT complete the task while Dagu actions remain pending.
+	replyPayload, _ := json.Marshal(contracts.ConsumerResult{ActionID: "act-reply-1", TaskID: task.ID, Status: "succeeded"})
+	outReply, err := handler(ctx, assistant.StoredSignal{
+		Seq:    201,
+		Signal: contracts.Signal{SchemaVersion: "1", Source: "reply.web", EventID: "act-reply-1:succeeded", Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: replyPayload},
+	}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
+	if err != nil || outReply.Task != nil {
+		t.Fatalf("reply callback should be ignored, got task=%+v err=%v", outReply.Task, err)
+	}
+
+	// 2. First Dagu action succeeds -> task must stay waiting_consumer while act-dagu-2 is still pending.
+	d1Payload, _ := json.Marshal(contracts.ConsumerResult{ActionID: "act-dagu-1", TaskID: task.ID, Status: "succeeded", WorkerID: "w-1"})
+	out1, err := handler(ctx, assistant.StoredSignal{
+		Seq:    202,
+		Signal: contracts.Signal{SchemaVersion: "1", Source: dagu.ConsumerName, EventID: "act-dagu-1:succeeded", Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: d1Payload},
+	}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out1.Task == nil || out1.Task.Status != contracts.TaskWaitingConsumer || len(out1.Outbox) != 0 {
+		t.Fatalf("expected task to stay waiting_consumer after 1/2 dagu actions, got task=%+v outbox=%d", out1.Task, len(out1.Outbox))
+	}
+	// Persist step 2 result into store (simulating orchestrator commit).
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{SchemaVersion: "1", Source: dagu.ConsumerName, EventID: "act-dagu-1:succeeded", Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: d1Payload})
+	l2, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	if _, err := store.CompleteLeasedSignal(ctx, l2.Seq, "w1", assistant.DecisionCommit{
+		SignalSource: l2.Signal.Source, SignalEventID: l2.Signal.EventID, Task: out1.Task, Events: out1.Events, CommittedAt: now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Second Dagu action fails with a secret sentinel in Error -> task transitions to failed,
+	//    and the outbound reply MUST NOT contain the raw secret error string.
+	const secretSentinel = "SUPER_SECRET_TOKEN_SENTINEL_999"
+	d2Payload, _ := json.Marshal(contracts.ConsumerResult{
+		ActionID: "act-dagu-2", TaskID: task.ID, Status: "failed", WorkerID: "w-2",
+		Error: "upstream failed with bearer " + secretSentinel,
+	})
+	out2, err := handler(ctx, assistant.StoredSignal{
+		Seq:    203,
+		Signal: contracts.Signal{SchemaVersion: "1", Source: dagu.ConsumerName, EventID: "act-dagu-2:failed", Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: d2Payload},
+	}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out2.Task == nil || out2.Task.Status != contracts.TaskFailed {
+		t.Fatalf("expected task failed after 2nd action failed, got %+v", out2.Task)
+	}
+	if len(out2.Outbox) != 1 {
+		t.Fatalf("expected 1 channel-safe reply, got %d", len(out2.Outbox))
+	}
+	if strings.Contains(string(out2.Outbox[0].Payload), secretSentinel) || strings.Contains(out2.Task.Summary, secretSentinel) {
+		t.Fatalf("secret sentinel leaked into reply or summary: summary=%q payload=%s", out2.Task.Summary, string(out2.Outbox[0].Payload))
+	}
+}
+
+func TestDeterministicConsumerResultChildCompletesParentAndRepliesOnce(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Now().UTC()
+
+	// Seed parent + 2 children.
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
+		SchemaVersion: "1", Source: "web:dev", EventID: "seed-parent", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
+	})
+	leased, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	parent := &contracts.Task{
+		ID: "task-parent-1", Title: "Parent fan-out", Status: contracts.TaskWaitingConsumer,
+		OriginChannel: &contracts.ReplyTarget{Channel: "telegram", Address: "42"}, Revision: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	c1 := &contracts.Task{ID: "task-child-1", ParentTaskID: parent.ID, Title: "Child 1", Status: contracts.TaskWaitingConsumer, Revision: 1, CreatedAt: now, UpdatedAt: now}
+	c2 := &contracts.Task{ID: "task-child-2", ParentTaskID: parent.ID, Title: "Child 2", Status: contracts.TaskWaitingConsumer, Revision: 1, CreatedAt: now, UpdatedAt: now}
+	if _, err := store.CompleteLeasedSignal(ctx, leased.Seq, "w1", assistant.DecisionCommit{
+		SignalSource: leased.Signal.Source, SignalEventID: leased.Signal.EventID,
+		Task: parent, IsNewTask: true,
+		AdditionalTasks: []assistant.TaskCommitUpdate{{Task: c1, IsNewTask: true}, {Task: c2, IsNewTask: true}},
+		CommittedAt:     now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	orch, err := assistant.NewTwoLaneOrchestrator(
+		store,
+		assistant.TwoLaneConfig{PollInterval: 5 * time.Millisecond},
+		nil,
+		assistant.RuleFirstClassifier{},
+		map[string]assistant.PoolHandler{
+			contracts.PoolDeterministic: buildBackendPoolHandler(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0)),
+		},
+		logging.NewJSONLogger(io.Discard, 0),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Child 1 finishes -> parent stays waiting_consumer with 0 replies.
+	p1, _ := json.Marshal(contracts.ConsumerResult{ActionID: "act-c1", TaskID: c1.ID, Status: "succeeded", WorkerID: "w1", Summary: "c1 ok"})
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{SchemaVersion: "1", Source: dagu.ConsumerName, EventID: "act-c1:succeeded", Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: p1})
+	if claimed, err := orch.StepLane(ctx, contracts.LaneBackend, "b1"); err != nil || !claimed {
+		t.Fatalf("step child 1: claimed=%v err=%v", claimed, err)
+	}
+	pAfter1, _ := store.GetTask(ctx, parent.ID)
+	if pAfter1.Status != contracts.TaskWaitingConsumer {
+		t.Fatalf("parent after child 1 = %s, want waiting_consumer", pAfter1.Status)
+	}
+	if acts, _ := store.ListOutboxByTask(ctx, parent.ID); len(acts) != 0 {
+		t.Fatalf("expected 0 parent replies after 1/2 children, got %d", len(acts))
+	}
+
+	// Child 2 finishes -> parent transitions to completed and emits exactly 1 reply.
+	p2, _ := json.Marshal(contracts.ConsumerResult{ActionID: "act-c2", TaskID: c2.ID, Status: "succeeded", WorkerID: "w2", Summary: "c2 ok"})
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{SchemaVersion: "1", Source: dagu.ConsumerName, EventID: "act-c2:succeeded", Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: p2})
+	if claimed, err := orch.StepLane(ctx, contracts.LaneBackend, "b1"); err != nil || !claimed {
+		t.Fatalf("step child 2: claimed=%v err=%v", claimed, err)
+	}
+	pAfter2, _ := store.GetTask(ctx, parent.ID)
+	if pAfter2.Status != contracts.TaskCompleted {
+		t.Fatalf("parent after child 2 = %s, want completed", pAfter2.Status)
+	}
+	acts, _ := store.ListOutboxByTask(ctx, parent.ID)
+	if len(acts) != 1 || acts[0].Consumer != "reply.telegram" {
+		t.Fatalf("parent outbox after child 2 = %+v, want 1 reply.telegram action", acts)
+	}
+}
+
+func TestDeterministicConsumerResultDeferredSiblingAndSafeParentReply(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Now().UTC()
+	handler := buildBackendPoolHandler(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0))
+
+	// 1. Sibling action A deferred, sibling action B (later timestamp, different work) succeeds -> task must stay waiting.
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
+		SchemaVersion: "1", Source: "web:dev", EventID: "seed-def", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
+	})
+	l1, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	tDef := &contracts.Task{ID: "task-def-1", Title: "Deferred sibling", Status: contracts.TaskWaitingConsumer, Revision: 1, CreatedAt: now, UpdatedAt: now}
+	if _, err := store.CompleteLeasedSignal(ctx, l1.Seq, "w1", assistant.DecisionCommit{
+		SignalSource: l1.Signal.Source, SignalEventID: l1.Signal.EventID, Task: tDef, IsNewTask: true,
+		OutboxActions: []contracts.OutboxAction{
+			{ActionID: "act-a", TaskID: tDef.ID, Consumer: dagu.ConsumerName, Operation: "enqueue_dag", Payload: json.RawMessage(`{"input":{"dag":"job-a"}}`), Status: contracts.OutboxDelivered, CreatedAt: now},
+			{ActionID: "act-b", TaskID: tDef.ID, Consumer: dagu.ConsumerName, Operation: "enqueue_dag", Payload: json.RawMessage(`{"input":{"dag":"job-b"}}`), Status: contracts.OutboxDelivered, CreatedAt: now.Add(time.Second)},
+		},
+		CommittedAt: now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	aPayload, _ := json.Marshal(contracts.ConsumerResult{ActionID: "act-a", TaskID: tDef.ID, Status: "deferred", Summary: "worker busy"})
+	outA, err := handler(ctx, assistant.StoredSignal{
+		Seq: 209, Signal: contracts.Signal{SchemaVersion: "1", Source: dagu.ConsumerName, EventID: "act-a:deferred", Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: aPayload},
+	}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
+	if err != nil || outA.Task == nil || outA.Task.Status != contracts.TaskWaitingWorker {
+		t.Fatalf("defer act-a: task=%+v err=%v", outA.Task, err)
+	}
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{SchemaVersion: "1", Source: dagu.ConsumerName, EventID: "act-a:deferred", Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: aPayload})
+	lDef, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	if _, err := store.CompleteLeasedSignal(ctx, lDef.Seq, "w1", assistant.DecisionCommit{
+		SignalSource: lDef.Signal.Source, SignalEventID: lDef.Signal.EventID, Task: outA.Task, Events: outA.Events, CommittedAt: now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	bPayload, _ := json.Marshal(contracts.ConsumerResult{ActionID: "act-b", TaskID: tDef.ID, Status: "succeeded"})
+	outB, err := handler(ctx, assistant.StoredSignal{
+		Seq: 210, Signal: contracts.Signal{SchemaVersion: "1", Source: dagu.ConsumerName, EventID: "act-b:succeeded", Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: bPayload},
+	}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outB.Task == nil || outB.Task.Status != contracts.TaskWaitingWorker {
+		t.Fatalf("expected task to stay waiting_worker while deferred sibling act-a is unresolved, got %+v", outB.Task)
+	}
+
+	// 2. Parent with pre-upgrade raw secret in Summary + free-form secret in child Summary must NOT leak in final parent reply.
+	const legacySecret = "LEGACY_PREUPGRADE_SECRET_777"
+	const summarySecret = "CHILD_SUMMARY_SECRET_888"
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
+		SchemaVersion: "1", Source: "web:dev", EventID: "seed-psec", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
+	})
+	l2, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	pSec := &contracts.Task{
+		ID: "task-psec", Title: "Parent secret guard", Status: contracts.TaskWaitingConsumer,
+		Summary:       "prior child failed: " + legacySecret,
+		OriginChannel: &contracts.ReplyTarget{Channel: "web", Address: "dev-1"}, Revision: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	cSec := &contracts.Task{ID: "task-csec", ParentTaskID: pSec.ID, Title: "Final child", Status: contracts.TaskWaitingConsumer, Revision: 1, CreatedAt: now, UpdatedAt: now}
+	if _, err := store.CompleteLeasedSignal(ctx, l2.Seq, "w1", assistant.DecisionCommit{
+		SignalSource: l2.Signal.Source, SignalEventID: l2.Signal.EventID, Task: pSec, IsNewTask: true,
+		AdditionalTasks: []assistant.TaskCommitUpdate{{Task: cSec, IsNewTask: true}},
+		CommittedAt:     now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	cPayload, _ := json.Marshal(contracts.ConsumerResult{ActionID: "act-csec", TaskID: cSec.ID, Status: "succeeded", WorkerID: "w1", Summary: "leaked " + summarySecret})
+	outP, err := handler(ctx, assistant.StoredSignal{
+		Seq: 211, Signal: contracts.Signal{SchemaVersion: "1", Source: dagu.ConsumerName, EventID: "act-csec:succeeded", Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: cPayload},
+	}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outP.Outbox) != 1 {
+		t.Fatalf("expected 1 parent reply, got %d", len(outP.Outbox))
+	}
+	if strings.Contains(string(outP.Outbox[0].Payload), legacySecret) || strings.Contains(string(outP.Outbox[0].Payload), summarySecret) {
+		t.Fatalf("secret leaked into parent reply: %s", string(outP.Outbox[0].Payload))
+	}
+}
+
+func TestGitHubWebhookFallsBackToDeterministicDaguDelegateOnIgnore(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	handler := buildBackendPoolHandler(
+		store,
+		stubTriageModel{decision: assistant.TriageDecision{Decision: assistant.DecisionIgnore}},
+		nil,
+		nil,
+		assistant.PersonaDreamDigestConfig{},
+		logging.NewJSONLogger(io.Discard, 0),
+	)
+	outcome, err := handler(ctx, assistant.StoredSignal{
+		Seq: 178,
+		Signal: contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         "github:example/personal-mesh",
+			EventID:        "delivery-12",
+			Provider:       "github",
+			ConversationID: "github:example/personal-mesh:issue:12",
+			Kind:           "github.webhook",
+			Lane:           contracts.LaneBackend,
+			Payload:        json.RawMessage(`{"metadata":{"github_event":"issues","repo":"example/personal-mesh","number":12,"title":"Live task view"}}`),
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard, Reason: "github code/issue event"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if outcome.Task == nil || !outcome.IsNewTask || outcome.Task.Status != contracts.TaskWaitingConsumer {
+		t.Fatalf("outcome.Task = %+v (isNew=%v), want new waiting_consumer task", outcome.Task, outcome.IsNewTask)
+	}
+	if len(outcome.Outbox) != 1 || outcome.Outbox[0].Consumer != dagu.ConsumerName {
+		t.Fatalf("outbox = %+v, want 1 consumer.dagu action", outcome.Outbox)
+	}
+}

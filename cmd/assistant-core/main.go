@@ -857,7 +857,10 @@ func buildBackendPoolHandler(
 					Outbox:    outbox,
 				}, nil
 			}
-			// Routine operational status events (consumer_result, node.ready, dagu.health): zero-cost noop.
+			if strings.EqualFold(strings.TrimSpace(sig.Kind), "consumer_result") {
+				return handleDeterministicConsumerResult(ctx, store, sig, stored.Seq, now, logger)
+			}
+			// Routine operational status events (node.ready, dagu.health): zero-cost noop.
 			logger.Info("deterministic backend signal handled", "source", sig.Source, "event_id", sig.EventID, "reason", cls.Reason)
 			return assistant.BackendOutcome{}, nil
 		}
@@ -878,6 +881,23 @@ func buildBackendPoolHandler(
 		decision, err := model.Triage(ctx, assistant.TriageRequest{Signal: sig, ActiveTasks: active})
 		if err != nil {
 			return assistant.BackendOutcome{}, err
+		}
+		if parent == nil && strings.EqualFold(strings.TrimSpace(sig.Provider), "github") &&
+			(decision.Decision == assistant.DecisionIgnore || decision.Delegate == nil || strings.TrimSpace(decision.Delegate.Consumer) == "") {
+			if resolved, ok := resolveDaguDelegateInput(sig, nil); ok {
+				decision.Decision = assistant.DecisionDelegate
+				decision.Delegate = &assistant.DelegateSpec{
+					Consumer:  dagu.ConsumerName,
+					Operation: "enqueue_dag",
+					Input:     resolved,
+				}
+				if strings.TrimSpace(decision.TaskTitle) == "" {
+					decision.TaskTitle = githubWebhookTaskTitle(sig)
+				}
+				if strings.TrimSpace(decision.TaskSummary) == "" {
+					decision.TaskSummary = "Delegated actionable GitHub webhook to Dagu"
+				}
+			}
 		}
 		if decision.Decision == assistant.DecisionIgnore && parent == nil {
 			return assistant.BackendOutcome{}, nil
@@ -1118,4 +1138,439 @@ func isHex40(s string) bool {
 		}
 	}
 	return true
+}
+
+func githubWebhookTaskTitle(sig contracts.Signal) string {
+	var payload struct {
+		Metadata map[string]any `json:"metadata"`
+	}
+	if err := json.Unmarshal(sig.Payload, &payload); err == nil && len(payload.Metadata) > 0 {
+		ghEvent, _ := payload.Metadata["github_event"].(string)
+		repo, _ := payload.Metadata["repo"].(string)
+		title, _ := payload.Metadata["title"].(string)
+		num := 0
+		switch v := payload.Metadata["number"].(type) {
+		case float64:
+			num = int(v)
+		case int:
+			num = v
+		}
+		shortRepo := repo
+		if idx := strings.LastIndex(repo, "/"); idx >= 0 && idx+1 < len(repo) {
+			shortRepo = repo[idx+1:]
+		}
+		switch strings.ToLower(strings.TrimSpace(ghEvent)) {
+		case "issues":
+			if num > 0 && shortRepo != "" {
+				return fmt.Sprintf("Implement %s issue #%d", shortRepo, num)
+			}
+		case "pull_request":
+			if num > 0 && shortRepo != "" {
+				return fmt.Sprintf("Review %s PR #%d", shortRepo, num)
+			}
+		}
+		if strings.TrimSpace(title) != "" {
+			return strings.TrimSpace(title)
+		}
+	}
+	return "Handle GitHub webhook"
+}
+
+func isTerminalTaskStatus(st contracts.TaskStatus) bool {
+	return st == contracts.TaskCompleted || st == contracts.TaskFailed || st == contracts.TaskCancelled
+}
+
+func sameOutboxWork(a, b contracts.OutboxAction) bool {
+	if a.Consumer != b.Consumer || a.Operation != b.Operation {
+		return false
+	}
+	var ia, ib contracts.WorkIntent
+	if err := json.Unmarshal(a.Payload, &ia); err == nil && json.Unmarshal(b.Payload, &ib) == nil &&
+		(len(bytes.TrimSpace(ia.Input)) > 0 || len(bytes.TrimSpace(ib.Input)) > 0) {
+		return bytes.Equal(bytes.TrimSpace(ia.Input), bytes.TrimSpace(ib.Input))
+	}
+	return len(bytes.TrimSpace(a.Payload)) > 0 && bytes.Equal(bytes.TrimSpace(a.Payload), bytes.TrimSpace(b.Payload))
+}
+
+func joinTaskWork(
+	ctx context.Context,
+	store assistant.PriorityQueueStore,
+	taskID string,
+	currentActionID string,
+	updatedChild *contracts.Task,
+) (waiting bool, failed bool, childCount int, err error) {
+	children, err := store.ListTasks(ctx, assistant.TaskFilter{ParentTaskID: taskID})
+	if err != nil {
+		return false, false, 0, err
+	}
+	childCount = len(children)
+	for _, ch := range children {
+		if updatedChild != nil && ch.ID == updatedChild.ID {
+			ch = *updatedChild
+		}
+		if !isTerminalTaskStatus(ch.Status) {
+			waiting = true
+		}
+		if ch.Status == contracts.TaskFailed || ch.Status == contracts.TaskCancelled {
+			failed = true
+		}
+	}
+	actions, err := store.ListOutboxByTask(ctx, taskID)
+	if err != nil {
+		return false, false, childCount, err
+	}
+	events, err := store.ListTaskEvents(ctx, taskID)
+	if err != nil {
+		return false, false, childCount, err
+	}
+	byID := make(map[string]contracts.TaskEvent, len(events))
+	for _, ev := range events {
+		byID[ev.ID] = ev
+	}
+	for i, a := range actions {
+		if a.ActionID == currentActionID || strings.HasPrefix(strings.ToLower(strings.TrimSpace(a.Consumer)), "reply.") {
+			continue
+		}
+		if ev, ok := byID["ev-cr-res-"+a.ActionID]; ok {
+			if strings.HasPrefix(ev.Rationale, "consumer failed:") || strings.HasPrefix(ev.Rationale, "consumer cancelled:") {
+				failed = true
+			}
+			continue
+		}
+		// Upgrade compatibility: look up completion events keyed by the legacy single-lane Engine.
+		if ev, ok := byID[assistant.DeterministicEventID("result", a.ActionID)]; ok {
+			if strings.HasPrefix(ev.Rationale, "consumer failed:") || strings.HasPrefix(ev.Rationale, "consumer cancelled:") {
+				failed = true
+			}
+			continue
+		}
+		_, isDeferred := byID["ev-cr-def-"+a.ActionID]
+		if !isDeferred {
+			_, isDeferred = byID[assistant.DeterministicEventID("deferred", a.ActionID)]
+		}
+		if isDeferred {
+			// A deferred action stays waiting unless superseded by a newer replacement action for the same work.
+			superseded := false
+			for j, other := range actions {
+				if j == i || strings.HasPrefix(strings.ToLower(strings.TrimSpace(other.Consumer)), "reply.") {
+					continue
+				}
+				if other.CreatedAt.After(a.CreatedAt) && sameOutboxWork(a, other) {
+					superseded = true
+					break
+				}
+			}
+			if !superseded {
+				waiting = true
+			}
+			continue
+		}
+		if a.Status == contracts.OutboxFailed {
+			failed = true
+			continue
+		}
+		if a.Status == contracts.OutboxPending || a.Status == contracts.OutboxUncertain || a.Status == contracts.OutboxDelivered {
+			waiting = true
+		}
+	}
+	return waiting, failed, childCount, nil
+}
+
+func buildChannelSafeReplyAction(seq int64, task *contracts.Task, safeSummary string, now time.Time) (contracts.OutboxAction, bool) {
+	if task == nil || task.OriginChannel == nil {
+		return contracts.OutboxAction{}, false
+	}
+	ch := strings.TrimSpace(task.OriginChannel.Channel)
+	if ch == "" {
+		return contracts.OutboxAction{}, false
+	}
+	replyText := fmt.Sprintf("Task %s (%s) %s: %s", task.ID, task.Title, task.Status, safeSummary)
+	inputBytes, err := json.Marshal(assistant.ReplyPayload{
+		Channel: ch,
+		Address: strings.TrimSpace(task.OriginChannel.Address),
+		Text:    replyText,
+		Urgency: "normal",
+	})
+	if err != nil {
+		return contracts.OutboxAction{}, false
+	}
+	replyActionID := fmt.Sprintf("act-cr-%d-%s-reply", seq, task.ID)
+	rawIntent, err := json.Marshal(contracts.WorkIntent{
+		SchemaVersion: "1",
+		ActionID:      replyActionID,
+		TaskID:        task.ID,
+		Consumer:      "reply." + ch,
+		Operation:     "send",
+		Input:         inputBytes,
+	})
+	if err != nil {
+		return contracts.OutboxAction{}, false
+	}
+	return contracts.OutboxAction{
+		ActionID:  replyActionID,
+		TaskID:    task.ID,
+		Consumer:  "reply." + ch,
+		Operation: "send",
+		Payload:   rawIntent,
+		Status:    contracts.OutboxPending,
+		CreatedAt: now,
+	}, true
+}
+
+func handleDeterministicConsumerResult(
+	ctx context.Context,
+	store assistant.PriorityQueueStore,
+	sig contracts.Signal,
+	seq int64,
+	now time.Time,
+	logger *slog.Logger,
+) (assistant.BackendOutcome, error) {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(sig.Source)), "reply.") {
+		return assistant.BackendOutcome{}, nil
+	}
+	var res contracts.ConsumerResult
+	if err := json.Unmarshal(sig.Payload, &res); err != nil {
+		logger.Warn("ignoring malformed consumer_result payload", "source", sig.Source, "event_id", sig.EventID, "error", err.Error())
+		return assistant.BackendOutcome{}, nil
+	}
+	taskID := strings.TrimSpace(res.TaskID)
+	actionID := strings.TrimSpace(res.ActionID)
+	if taskID == "" || actionID == "" {
+		return assistant.BackendOutcome{}, nil
+	}
+	task, err := store.GetTask(ctx, taskID)
+	if errors.Is(err, assistant.ErrNotFound) {
+		return assistant.BackendOutcome{}, nil
+	}
+	if err != nil {
+		return assistant.BackendOutcome{}, fmt.Errorf("load task %s for consumer_result: %w", taskID, err)
+	}
+	if isTerminalTaskStatus(task.Status) {
+		return assistant.BackendOutcome{}, nil
+	}
+
+	// Never let a reply-delivery callback complete or fail delegated work.
+	taskActions, err := store.ListOutboxByTask(ctx, taskID)
+	if err != nil {
+		return assistant.BackendOutcome{}, fmt.Errorf("list outbox for task %s: %w", taskID, err)
+	}
+	for _, a := range taskActions {
+		if a.ActionID == actionID && strings.HasPrefix(strings.ToLower(strings.TrimSpace(a.Consumer)), "reply.") {
+			return assistant.BackendOutcome{}, nil
+		}
+	}
+
+	status := strings.ToLower(strings.TrimSpace(res.Status))
+	if status == "deferred" && task.Status == contracts.TaskWaitingWorker {
+		return assistant.BackendOutcome{}, nil
+	}
+
+	var target contracts.TaskStatus
+	switch status {
+	case "succeeded":
+		target = contracts.TaskCompleted
+	case "failed":
+		target = contracts.TaskFailed
+	case "cancelled":
+		target = contracts.TaskCancelled
+	case "deferred":
+		target = contracts.TaskWaitingWorker
+	default:
+		logger.Warn("ignoring unsupported consumer_result status", "task_id", taskID, "status", res.Status)
+		return assistant.BackendOutcome{}, nil
+	}
+
+	// Keep user-facing summary strictly structured and channel-safe (never forward raw res.Error or free-form res.Summary to chat).
+	safeParts := []string{fmt.Sprintf("consumer=%s status=%s", sig.Source, status)}
+	if w := strings.TrimSpace(res.WorkerID); w != "" {
+		safeParts = append(safeParts, "worker="+w)
+	}
+	if r := strings.TrimSpace(res.ExternalRunID); r != "" {
+		safeParts = append(safeParts, "run="+r)
+	}
+	safeReport := strings.Join(safeParts, " | ")
+
+	history, err := store.ListTaskEvents(ctx, task.ID)
+	if err != nil {
+		return assistant.BackendOutcome{}, fmt.Errorf("list task events for %s: %w", task.ID, err)
+	}
+	recordEventID := "ev-cr-res-" + actionID
+	if status == "deferred" {
+		recordEventID = "ev-cr-def-" + actionID
+	}
+	for _, ev := range history {
+		if ev.ID == recordEventID {
+			return assistant.BackendOutcome{}, nil
+		}
+	}
+
+	cp := *task
+	cur := cp.Status
+	var events []contracts.TaskEvent
+	addStep := func(to contracts.TaskStatus, rationale string) bool {
+		if !contracts.ValidTaskTransition(cur, to) {
+			return false
+		}
+		events = append(events, contracts.TaskEvent{
+			ID:            fmt.Sprintf("ev-cr-%d-%d-%s", seq, len(events), to),
+			TaskID:        cp.ID,
+			SignalSource:  sig.Source,
+			SignalEventID: sig.EventID,
+			FromStatus:    cur,
+			ToStatus:      to,
+			Rationale:     rationale,
+			CreatedAt:     now,
+		})
+		cur = to
+		return true
+	}
+
+	if status == "deferred" {
+		if !addStep(contracts.TaskWaitingWorker, "consumer deferred: "+safeReport) {
+			logger.Warn("cannot transition task to waiting_worker on deferred result", "task_id", cp.ID, "from", cur)
+			return assistant.BackendOutcome{}, nil
+		}
+		events[len(events)-1].ID = recordEventID
+		cp.Status = cur
+		cp.Revision = task.Revision + 1
+		cp.UpdatedAt = now
+		if strings.TrimSpace(cp.Summary) == "" {
+			cp.Summary = safeReport
+		} else {
+			cp.Summary = cp.Summary + "\n" + safeReport
+		}
+		logger.Info("deterministic consumer_result deferred", "task_id", cp.ID, "action_id", actionID, "worker", res.WorkerID)
+		return assistant.BackendOutcome{Task: &cp, IsNewTask: false, Events: events}, nil
+	}
+
+	// Record per-action completion event before checking multi-action / child join state.
+	events = append(events, contracts.TaskEvent{
+		ID:            recordEventID,
+		TaskID:        cp.ID,
+		SignalSource:  sig.Source,
+		SignalEventID: sig.EventID,
+		FromStatus:    cur,
+		ToStatus:      cur,
+		Rationale:     "consumer " + status + ": " + safeReport,
+		CreatedAt:     now,
+	})
+
+	waiting, anyFailed, _, err := joinTaskWork(ctx, store, cp.ID, actionID, nil)
+	if err != nil {
+		return assistant.BackendOutcome{}, fmt.Errorf("join task work for %s: %w", cp.ID, err)
+	}
+	if !waiting {
+		if anyFailed {
+			target = contracts.TaskFailed
+		}
+		if target == contracts.TaskCompleted && cur != contracts.TaskActive {
+			if !addStep(contracts.TaskActive, "consumer succeeded: "+safeReport) {
+				logger.Warn("cannot transition task to active on consumer_result", "task_id", cp.ID, "from", cur)
+				return assistant.BackendOutcome{}, nil
+			}
+		}
+		if !addStep(target, "all consumer work completed") {
+			logger.Warn("cannot transition task on consumer_result", "task_id", cp.ID, "from", cur, "to", target)
+			return assistant.BackendOutcome{}, nil
+		}
+	}
+
+	cp.Status = cur
+	cp.Revision = task.Revision + 1
+	cp.UpdatedAt = now
+	if strings.TrimSpace(cp.Summary) == "" {
+		cp.Summary = safeReport
+	} else {
+		cp.Summary = cp.Summary + "\n" + safeReport
+	}
+
+	var additional []assistant.TaskCommitUpdate
+	var outbox []contracts.OutboxAction
+
+	if !waiting && strings.TrimSpace(cp.ParentTaskID) != "" {
+		parent, err := store.GetTask(ctx, strings.TrimSpace(cp.ParentTaskID))
+		if err != nil && !errors.Is(err, assistant.ErrNotFound) {
+			return assistant.BackendOutcome{}, fmt.Errorf("load parent task %s: %w", cp.ParentTaskID, err)
+		}
+		if parent != nil && !isTerminalTaskStatus(parent.Status) {
+			pcp := *parent
+			childLine := fmt.Sprintf("child=%s status=%s | %s", cp.ID, cp.Status, safeReport)
+			if strings.TrimSpace(pcp.Summary) == "" {
+				pcp.Summary = childLine
+			} else {
+				pcp.Summary = pcp.Summary + "\n" + childLine
+			}
+			events = append(events, contracts.TaskEvent{
+				ID:            fmt.Sprintf("ev-cr-parent-%d-%s", seq, cp.ID),
+				TaskID:        pcp.ID,
+				SignalSource:  sig.Source,
+				SignalEventID: sig.EventID,
+				FromStatus:    pcp.Status,
+				ToStatus:      pcp.Status,
+				Rationale:     childLine,
+				CreatedAt:     now,
+			})
+			parentWaiting, parentFailed, parentChildren, err := joinTaskWork(ctx, store, pcp.ID, "", &cp)
+			if err != nil {
+				return assistant.BackendOutcome{}, fmt.Errorf("join parent task %s: %w", pcp.ID, err)
+			}
+			if !parentWaiting {
+				pTarget := contracts.TaskCompleted
+				if parentFailed {
+					pTarget = contracts.TaskFailed
+				}
+				pCur := pcp.Status
+				if pTarget == contracts.TaskCompleted && pCur != contracts.TaskActive && contracts.ValidTaskTransition(pCur, contracts.TaskActive) {
+					events = append(events, contracts.TaskEvent{
+						ID:            fmt.Sprintf("ev-cr-parent-%d-active", seq),
+						TaskID:        pcp.ID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    pCur,
+						ToStatus:      contracts.TaskActive,
+						Rationale:     "all children reported",
+						CreatedAt:     now,
+					})
+					pCur = contracts.TaskActive
+				}
+				if contracts.ValidTaskTransition(pCur, pTarget) {
+					events = append(events, contracts.TaskEvent{
+						ID:            fmt.Sprintf("ev-cr-parent-%d-%s", seq, pTarget),
+						TaskID:        pcp.ID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    pCur,
+						ToStatus:      pTarget,
+						Rationale:     "all consumer work completed",
+						CreatedAt:     now,
+					})
+					pCur = pTarget
+				}
+				pcp.Status = pCur
+			}
+			pcp.Revision = parent.Revision + 1
+			pcp.UpdatedAt = now
+			additional = append(additional, assistant.TaskCommitUpdate{Task: &pcp})
+			if !parentWaiting {
+				parentSafeSummary := fmt.Sprintf("all %d child task(s) finished (status=%s) | last=%s", parentChildren, pcp.Status, safeReport)
+				if replyAct, ok := buildChannelSafeReplyAction(seq, &pcp, parentSafeSummary, now); ok {
+					outbox = append(outbox, replyAct)
+				}
+			}
+		}
+	} else if !waiting {
+		if replyAct, ok := buildChannelSafeReplyAction(seq, &cp, safeReport, now); ok {
+			outbox = append(outbox, replyAct)
+		}
+	}
+
+	logger.Info("deterministic consumer_result applied",
+		"task_id", cp.ID, "action_id", actionID, "status", cp.Status, "waiting", waiting, "worker", res.WorkerID, "has_error", strings.TrimSpace(res.Error) != "")
+	return assistant.BackendOutcome{
+		Task:            &cp,
+		IsNewTask:       false,
+		AdditionalTasks: additional,
+		Events:          events,
+		Outbox:          outbox,
+	}, nil
 }
