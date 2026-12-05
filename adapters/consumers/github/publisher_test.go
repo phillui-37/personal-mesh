@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	ghpub "github.com/phillui-37/personal-mesh/adapters/consumers/github"
@@ -138,5 +139,66 @@ func TestGitHubPublisherUpdateIssueStatus(t *testing.T) {
 	}
 	if res.HTTPStatus != http.StatusUnprocessableEntity {
 		t.Fatalf("expected HTTPStatus=422, got %+v", res)
+	}
+}
+
+func TestResolveIssueFromMergedPRCommentsAndClosesIdempotently(t *testing.T) {
+	var commentsPosted []string
+	var closedCount int
+	var statusUpdates []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/example/personal-mesh/issues/34/comments":
+			var existing []map[string]string
+			for _, b := range commentsPosted {
+				existing = append(existing, map[string]string{"body": b})
+			}
+			_ = json.NewEncoder(w).Encode(existing)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/example/personal-mesh/issues/34/comments":
+			var body struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			commentsPosted = append(commentsPosted, body.Body)
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/example/personal-mesh/issues/34":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["state"] == "closed" {
+				closedCount++
+			}
+			if st, ok := body["status"].(string); ok {
+				statusUpdates = append(statusUpdates, st)
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase:      srv.URL,
+		Token:        "ghp-test",
+		AllowedRepos: []string{"example/personal-mesh"},
+		HTTPClient:   srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := pub.ResolveIssueFromMergedPR(context.Background(), "example/personal-mesh", 34, 39, "https://github.com/example/personal-mesh/pull/39"); err != nil {
+		t.Fatalf("first ResolveIssueFromMergedPR failed: %v", err)
+	}
+	// Replay must deduplicate the comment.
+	if err := pub.ResolveIssueFromMergedPR(context.Background(), "example/personal-mesh", 34, 39, "https://github.com/example/personal-mesh/pull/39"); err != nil {
+		t.Fatalf("replay ResolveIssueFromMergedPR failed: %v", err)
+	}
+	if len(commentsPosted) != 1 || !strings.Contains(commentsPosted[0], "PR #39") {
+		t.Fatalf("expected 1 deduplicated comment referencing PR #39, got %+v", commentsPosted)
+	}
+	if closedCount != 2 || len(statusUpdates) != 2 || statusUpdates[0] != "Done" {
+		t.Fatalf("expected issue closed and status synced to Done, closed=%d statuses=%+v", closedCount, statusUpdates)
 	}
 }

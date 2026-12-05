@@ -2530,31 +2530,6 @@
         }
       };
 
-      const refreshDevices = async () => {
-        const devSeq = ++devicesRefreshSeq;
-        try {
-          const snap = await request("/local/devices");
-          if (devSeq !== devicesRefreshSeq) return;
-          if (snap && Array.isArray(snap.devices)) {
-            cachedDevicesSnapshot = snap;
-            devicesUnavailableReason = "";
-          } else {
-            cachedDevicesSnapshot = { devices: [], total_working: 0, total_pending: 0, partial: false };
-            devicesUnavailableReason = "Device fleet status unavailable";
-          }
-          renderMeshFlow();
-          renderCodeWorkers();
-          renderTasks(cachedTasks);
-        } catch (error) {
-          if (devSeq !== devicesRefreshSeq) return;
-          cachedDevicesSnapshot = { devices: [], total_working: 0, total_pending: 0, partial: false };
-          devicesUnavailableReason = error?.message || "Device fleet status unavailable";
-          renderMeshFlow();
-          renderCodeWorkers();
-          renderTasks(cachedTasks);
-        }
-      };
-
       const formatWorkerAgo = (iso) => {
         if (!iso) return "";
         const ms = Date.now() - Date.parse(String(iso));
@@ -2633,6 +2608,31 @@
           return row;
         });
         container.replaceChildren(...rows);
+      };
+
+      const refreshDevices = async () => {
+        const devSeq = ++devicesRefreshSeq;
+        try {
+          const snap = await request("/local/devices");
+          if (devSeq !== devicesRefreshSeq) return;
+          if (snap && Array.isArray(snap.devices)) {
+            cachedDevicesSnapshot = snap;
+            devicesUnavailableReason = "";
+          } else {
+            cachedDevicesSnapshot = { devices: [], total_working: 0, total_pending: 0, partial: false };
+            devicesUnavailableReason = "Device fleet status unavailable";
+          }
+          renderMeshFlow();
+          renderCodeWorkers();
+          renderTasks(cachedTasks);
+        } catch (error) {
+          if (devSeq !== devicesRefreshSeq) return;
+          cachedDevicesSnapshot = { devices: [], total_working: 0, total_pending: 0, partial: false };
+          devicesUnavailableReason = error?.message || "Device fleet status unavailable";
+          renderMeshFlow();
+          renderCodeWorkers();
+          renderTasks(cachedTasks);
+        }
       };
 
       const ackWebReply = async (actionID) => {
@@ -3438,7 +3438,7 @@
         }
       };
 
-      document.getElementById("cockpit-refresh-btn").addEventListener("click", () => loadCockpitOverview());
+      document.getElementById("cockpit-refresh-btn").addEventListener("click", () => Promise.all([loadCockpitOverview(), refreshDevices()]));
       document.getElementById("cockpit-log-btn").addEventListener("click", () => loadCockpitLogs());
       document.getElementById("cockpit-log-wrap-btn").addEventListener("click", () => {
         const out = document.getElementById("cockpit-log-output");
@@ -3467,6 +3467,7 @@
           refreshHandoffs(),
           refreshRoutines(),
           refreshTasks(),
+          refreshDevices(),
           loadPersonaBase(),
           loadCockpitOverview()
         ]);
