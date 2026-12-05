@@ -137,11 +137,11 @@ type webhookEnvelope struct {
 		HTMLURL string `json:"html_url"`
 	} `json:"review"`
 	Issue *struct {
-		Number  int    `json:"number"`
-		Title   string `json:"title"`
-		Body    string `json:"body"`
-		Status  string `json:"status"`
-		HTMLURL string `json:"html_url"`
+		Number  int             `json:"number"`
+		Title   string          `json:"title"`
+		Body    string          `json:"body"`
+		Status  json.RawMessage `json:"status"`
+		HTMLURL string          `json:"html_url"`
 		User    struct {
 			Login string `json:"login"`
 		} `json:"user"`
@@ -249,6 +249,28 @@ func extractLinkedIssues(texts ...string) []int {
 	return out
 }
 
+func parseGitHubIssueStatus(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var asString string
+	if err := json.Unmarshal(raw, &asString); err == nil {
+		return strings.TrimSpace(asString)
+	}
+	var asObj struct {
+		Name     string `json:"name"`
+		Category string `json:"category"`
+	}
+	if err := json.Unmarshal(raw, &asObj); err == nil {
+		if n := strings.TrimSpace(asObj.Name); n != "" {
+			return n
+		}
+		return strings.TrimSpace(asObj.Category)
+	}
+	return ""
+}
+
 func isActionableGitHubAction(eventName string, env webhookEnvelope) bool {
 	act := strings.ToLower(strings.TrimSpace(env.Action))
 	switch strings.ToLower(strings.TrimSpace(eventName)) {
@@ -256,7 +278,7 @@ func isActionableGitHubAction(eventName string, env webhookEnvelope) bool {
 		if act == "opened" || act == "reopened" {
 			return true
 		}
-		return act == "status_changed" && env.Issue != nil && strings.EqualFold(strings.TrimSpace(env.Issue.Status), "todo")
+		return act == "status_changed" && env.Issue != nil && strings.EqualFold(parseGitHubIssueStatus(env.Issue.Status), "todo")
 	case "pull_request":
 		if act == "opened" || act == "synchronize" || act == "reopened" {
 			return true
@@ -337,7 +359,7 @@ func normalizeWebhook(eventName, deliveryID string, rawBody []byte, env webhookE
 		if author := strings.TrimSpace(iss.User.Login); author != "" {
 			meta["author"] = author
 		}
-		if issStatus := strings.TrimSpace(iss.Status); issStatus != "" {
+		if issStatus := parseGitHubIssueStatus(iss.Status); issStatus != "" {
 			meta["issue_status"] = issStatus
 		}
 		fullBody := strings.TrimSpace(iss.Body)

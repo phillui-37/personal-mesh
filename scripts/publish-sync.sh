@@ -192,10 +192,10 @@ fi
 
 FILE_COUNT="$(printf '%s\n' "${FILE_LIST}" | sed '/^$/d' | wc -l | tr -d ' ')"
 
-# Step 3: Double-check the exported tree itself contains zero CI workflows or private paths
+# Step 3: Double-check the exported tree itself contains no disallowed CI workflows or private paths
 echo "[3/4] Verifying exported tree ${TREE_SHA} (${FILE_COUNT} files)..."
-if printf '%s\n' "${FILE_LIST}" | grep -qE '(^|/)\.github/workflows/'; then
-  echo "ERROR: exported tree contains .github/workflows/; aborting." >&2
+if printf '%s\n' "${FILE_LIST}" | grep -E '(^|/)\.github/workflows/' | grep -vqE '(^|/)\.github/workflows/ci\.yml$'; then
+  echo "ERROR: exported tree contains disallowed .github/workflows/ file; aborting." >&2
   exit 1
 fi
 

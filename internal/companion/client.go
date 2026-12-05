@@ -598,15 +598,20 @@ type TaskDetailDoc struct {
 type DeviceFleetSnapshotDoc struct {
 	CheckedAt    time.Time `json:"checked_at"`
 	Devices      []struct {
-		ID           string     `json:"id"`
-		Role         string     `json:"role"`
-		Status       string     `json:"status"`
-		Health       string     `json:"health,omitempty"`
-		HealthReason string     `json:"health_reason,omitempty"`
-		Working      int        `json:"working"`
-		Pending      int        `json:"pending"`
-		LastSeenAt   *time.Time `json:"last_seen_at,omitempty"`
-		ProbeOK      *bool      `json:"probe_ok,omitempty"`
+		ID            string     `json:"id"`
+		Role          string     `json:"role"`
+		Status        string     `json:"status"`
+		Health        string     `json:"health,omitempty"`
+		HealthReason  string     `json:"health_reason,omitempty"`
+		Working       int        `json:"working"`
+		Pending       int        `json:"pending"`
+		LastSeenAt    *time.Time `json:"last_seen_at,omitempty"`
+		ProbeOK       *bool      `json:"probe_ok,omitempty"`
+		CodeWorker    bool       `json:"code_worker,omitempty"`
+		CurrentJob    string     `json:"current_job,omitempty"`
+		LastJob       string     `json:"last_job,omitempty"`
+		LastJobStatus string     `json:"last_job_status,omitempty"`
+		LastJobAt     *time.Time `json:"last_job_at,omitempty"`
 	} `json:"devices"`
 	TotalWorking int  `json:"total_working"`
 	TotalPending int  `json:"total_pending"`
