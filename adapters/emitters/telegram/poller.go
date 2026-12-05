@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -47,6 +48,12 @@ func OffsetFilePath(stateDir, accountID, token string) string {
 // after durable database commit. Poller advances its offset strictly after ingest succeeds.
 type ChannelIngestor func(ctx context.Context, msg contracts.ChannelMessage) error
 
+// BotCommand defines one Telegram slash-command entry registered via setMyCommands.
+type BotCommand struct {
+	Command     string `json:"command"`
+	Description string `json:"description"`
+}
+
 // PollerConfig configures outbound-only Telegram Bot API long-polling (zero inbound ports).
 type PollerConfig struct {
 	APIBase        string
@@ -55,6 +62,7 @@ type PollerConfig struct {
 	AllowedUserIDs []int64
 	PollTimeout    time.Duration
 	OffsetFile     string
+	Commands       []BotCommand
 	HTTPClient     *http.Client
 	Logger         *slog.Logger
 }
@@ -69,6 +77,7 @@ type Poller struct {
 	allowed    map[int64]bool
 	timeoutSec int
 	offsetFile string
+	commands   []BotCommand
 	client     *http.Client
 	logger     *slog.Logger
 	ingestor   ChannelIngestor
@@ -147,6 +156,7 @@ func NewPoller(cfg PollerConfig, ingestor ChannelIngestor) (*Poller, error) {
 		allowed:    allowed,
 		timeoutSec: timeoutSec,
 		offsetFile: strings.TrimSpace(cfg.OffsetFile),
+		commands:   append([]BotCommand(nil), cfg.Commands...),
 		client:     client,
 		logger:     logger,
 		ingestor:   ingestor,
@@ -166,8 +176,62 @@ func (p *Poller) Offset() int64 {
 	return p.offset
 }
 
+// SyncCommands registers the configured slash commands via Telegram Bot API setMyCommands
+// so typing "/" in Telegram shows the interactive command menu.
+func (p *Poller) SyncCommands(ctx context.Context) error {
+	if len(p.commands) == 0 {
+		return nil
+	}
+	payload, err := json.Marshal(struct {
+		Commands []BotCommand `json:"commands"`
+	}{Commands: p.commands})
+	if err != nil {
+		return fmt.Errorf("marshal telegram setMyCommands: %w", err)
+	}
+	url := fmt.Sprintf("%s/bot%s/setMyCommands", p.apiBase, p.token)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("build telegram setMyCommands request: %s", p.redact(err.Error()))
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("telegram setMyCommands request: %s", p.redact(err.Error()))
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("read telegram setMyCommands response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("telegram setMyCommands HTTP %d", resp.StatusCode)
+	}
+	var parsed struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description,omitempty"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return fmt.Errorf("decode telegram setMyCommands: %w", err)
+	}
+	if !parsed.OK {
+		return fmt.Errorf("telegram setMyCommands not ok: %s", p.redact(parsed.Description))
+	}
+	return nil
+}
+
 // Run polls Telegram until ctx is cancelled, backing off cleanly on transient network errors.
 func (p *Poller) Run(ctx context.Context) error {
+	if len(p.commands) > 0 {
+		go func() {
+			syncCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			if err := p.SyncCommands(syncCtx); err != nil {
+				p.logger.Warn("telegram setMyCommands failed", "error", p.redact(err.Error()))
+			} else {
+				p.logger.Info("telegram bot commands synced", "count", len(p.commands))
+			}
+		}()
+	}
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {

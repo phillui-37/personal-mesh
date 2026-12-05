@@ -537,6 +537,53 @@
         margin-bottom: 12px;
       }
 
+      /* Command Cheatsheet */
+      .cmd-cheatsheet {
+        margin: 0 0 var(--space-3);
+      }
+
+      .cmd-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 8px;
+        margin-top: 10px;
+      }
+
+      .cmd-chip {
+        margin: 0;
+        padding: 9px 11px;
+        min-height: 0;
+        text-align: left;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        color: var(--text);
+        cursor: pointer;
+        transition: border-color 120ms ease, background-color 120ms ease;
+      }
+
+      .cmd-chip:hover:not(:disabled) {
+        background: var(--surface-hover);
+        border-color: var(--accent-border);
+      }
+
+      .cmd-usage {
+        font-family: var(--font-mono);
+        font-size: 0.78rem;
+        font-weight: 600;
+        color: var(--accent);
+      }
+
+      .cmd-desc {
+        font-size: 0.76rem;
+        font-weight: 400;
+        color: var(--text-secondary);
+        line-height: 1.35;
+      }
+
       /* Service Telemetry Rows */
       .svc-list {
         display: flex;
@@ -1020,6 +1067,10 @@
                   </div>
                 </h2>
                 <div id="chat-feed" class="chat-transcript"></div>
+                <details id="chat-cheatsheet" class="panel-collapse cmd-cheatsheet">
+                  <summary>Command Cheatsheet (click to insert)</summary>
+                  <div id="chat-commands-list" class="cmd-grid"></div>
+                </details>
                 <form id="chat-form">
                   <label for="chat-input">Message or command (e.g. /status, /approve &lt;task_id&gt;)</label>
                   <textarea id="chat-input" name="text" required placeholder="Message your assistant…"></textarea>
@@ -2288,12 +2339,50 @@
         }
       });
 
+      const defaultCommands = [
+        { command: "status", usage: "/status", description: "Show active tasks and dead-letter signals" },
+        { command: "help", usage: "/help", description: "List available assistant commands and usage" },
+        { command: "approve", usage: "/approve <task_id> [note]", description: "Approve a task waiting for confirmation" },
+        { command: "reject", usage: "/reject <task_id> [note]", description: "Reject and cancel a waiting task" },
+        { command: "cancel", usage: "/cancel <task_id> [note]", description: "Cancel an active or queued task", aliases: ["stop"] },
+        { command: "start", usage: "/start", description: "Check assistant connection status" }
+      ];
+
+      const renderCommandCheatsheet = (commands) => {
+        const list = document.getElementById("chat-commands-list");
+        if (!list) return;
+        const specs = Array.isArray(commands) && commands.length ? commands : defaultCommands;
+        const buttons = specs.map((spec) => {
+          const btn = element("button", "", "cmd-chip");
+          btn.type = "button";
+          const usageText = String(spec.usage || ("/" + String(spec.command || "")));
+          const aliases = Array.isArray(spec.aliases) && spec.aliases.length
+            ? ` (alias: /${spec.aliases.join(", /")})`
+            : "";
+          const usageEl = element("span", usageText, "cmd-usage");
+          const descEl = element("span", String(spec.description || "") + aliases, "cmd-desc");
+          btn.replaceChildren(usageEl, descEl);
+          btn.addEventListener("click", () => {
+            const input = document.getElementById("chat-input");
+            if (!input) return;
+            const cmdName = "/" + String(spec.command || "").replace(/^\/+/, "");
+            const needsArg = usageText.includes("<");
+            input.value = needsArg ? cmdName + " " : cmdName;
+            if (typeof input.focus === "function") input.focus();
+            showMessage(`Inserted ${cmdName} into chat input.`);
+          });
+          return btn;
+        });
+        list.replaceChildren(...buttons);
+      };
+
       const loadCockpitOverview = async () => {
         const container = document.getElementById("cockpit-services");
         const monSlot = document.getElementById("cockpit-monitor-slot");
         const logSelect = document.getElementById("cockpit-log-service");
         try {
           const ov = await request("/local/cockpit/overview");
+          renderCommandCheatsheet(ov?.commands);
           const monURL = String(ov?.monitor_url || "").trim();
           if (monURL.startsWith("http://") || monURL.startsWith("https://")) {
             const link = document.createElement("a");
@@ -2340,6 +2429,7 @@
           });
           container.replaceChildren(...rows);
         } catch (error) {
+          renderCommandCheatsheet(defaultCommands);
           container.replaceChildren(emptyBox("Cockpit unavailable: " + error.message));
         }
       };

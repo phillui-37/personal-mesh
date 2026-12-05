@@ -399,6 +399,13 @@ func runContext(ctx context.Context, args []string) error {
 			return fmt.Errorf("init message aggregator: %w", aerr)
 		}
 		offsetFile := telegram.OffsetFilePath(cfg.StateDir, cfg.TelegramPoller.AccountID, pollerToken)
+		tgCommands := make([]telegram.BotCommand, 0, len(assistant.OwnerCommandCatalog()))
+		for _, spec := range assistant.OwnerCommandCatalog() {
+			tgCommands = append(tgCommands, telegram.BotCommand{
+				Command:     spec.Command,
+				Description: spec.Description,
+			})
+		}
 		tgPoller, err = telegram.NewPoller(telegram.PollerConfig{
 			APIBase:        cfg.TelegramPoller.APIBase,
 			Token:          pollerToken,
@@ -406,6 +413,7 @@ func runContext(ctx context.Context, args []string) error {
 			AllowedUserIDs: cfg.TelegramPoller.AllowedUserIDs,
 			PollTimeout:    time.Duration(cfg.TelegramPoller.PollTimeoutSeconds) * time.Second,
 			OffsetFile:     offsetFile,
+			Commands:       tgCommands,
 			Logger:         logger,
 		}, func(ictx context.Context, msg contracts.ChannelMessage) error {
 			_, ierr := agg.Ingest(ictx, msg)

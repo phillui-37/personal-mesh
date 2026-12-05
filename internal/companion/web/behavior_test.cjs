@@ -28,7 +28,7 @@ class Element {
 
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "tasks-list", "persona-meta", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot"].includes(this.id));
+    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot"].includes(this.id));
     assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
     this.textContent = "";
   }
@@ -116,6 +116,10 @@ const defaults = new Map([
     monitor_label: "Fleet Monitor",
     monitor_url: "http://127.0.0.1:18095",
     allowed_logs: ["assistant-core", "gateway"],
+    commands: [
+      { command: "status", usage: "/status", description: "Show active tasks" },
+      { command: "help", usage: "/help", description: hostile }
+    ],
     services: [{ name: "assistant-core", ok: true, latency_ms: 1 }]
   }]
 ]);
@@ -409,6 +413,8 @@ const run = async () => {
   }));
   await get("cockpit-log-btn").dispatch("click");
   assert.ok(get("cockpit-log-output").textContent.includes(hostile));
+  assert.ok(get("chat-commands-list").textContent.includes("/status"));
+  assert.ok(get("chat-commands-list").textContent.includes(hostile));
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");

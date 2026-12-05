@@ -53,6 +53,7 @@ type CockpitOverview struct {
 	Services     []CockpitServiceStatus `json:"services"`
 	AllowedLogs  []string               `json:"allowed_logs"`
 	AllowedDAGs  []string               `json:"allowed_dags"`
+	Commands     []OwnerCommandSpec     `json:"commands"`
 	CheckedAt    time.Time              `json:"checked_at"`
 }
 
@@ -178,6 +179,7 @@ func ProbeCockpitOverview(ctx context.Context, cfg CockpitConfig, client *http.C
 		Services:     statuses,
 		AllowedLogs:  logNames,
 		AllowedDAGs:  dags,
+		Commands:     OwnerCommandCatalog(),
 		CheckedAt:    time.Now().UTC(),
 	}
 }
