@@ -214,7 +214,7 @@ func (p *Poller) SyncCommands(ctx context.Context) error {
 		return fmt.Errorf("decode telegram setMyCommands: %w", err)
 	}
 	if !parsed.OK {
-		return fmt.Errorf("telegram setMyCommands not ok: %s", parsed.Description)
+		return fmt.Errorf("telegram setMyCommands not ok: %s", p.redact(parsed.Description))
 	}
 	return nil
 }
@@ -222,11 +222,15 @@ func (p *Poller) SyncCommands(ctx context.Context) error {
 // Run polls Telegram until ctx is cancelled, backing off cleanly on transient network errors.
 func (p *Poller) Run(ctx context.Context) error {
 	if len(p.commands) > 0 {
-		if err := p.SyncCommands(ctx); err != nil {
-			p.logger.Warn("telegram setMyCommands failed", "error", p.redact(err.Error()))
-		} else {
-			p.logger.Info("telegram bot commands synced", "count", len(p.commands))
-		}
+		go func() {
+			syncCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			if err := p.SyncCommands(syncCtx); err != nil {
+				p.logger.Warn("telegram setMyCommands failed", "error", p.redact(err.Error()))
+			} else {
+				p.logger.Info("telegram bot commands synced", "count", len(p.commands))
+			}
+		}()
 	}
 	backoff := time.Second
 	for {
