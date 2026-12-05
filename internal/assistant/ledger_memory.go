@@ -951,7 +951,7 @@ func (m *MemoryLedger) AckDeviceOutbox(_ context.Context, ownerID, deviceID stri
 	before := m.backupStateLocked()
 	var found bool
 	for _, ev := range m.outbox {
-		if ev.EventSeq == eventSeq && ev.OwnerID == ownerID {
+		if ev.EventSeq == eventSeq && ev.OwnerID == ownerID && (ev.TargetDeviceID == "" || ev.TargetDeviceID == deviceID) {
 			found = true
 			break
 		}

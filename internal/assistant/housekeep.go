@@ -157,8 +157,8 @@ func RunDBHousekeep(
 		},
 		{
 			name:      "device_outbox_events",
-			countSQL:  `SELECT COUNT(*) FROM device_outbox_events WHERE created_at < $1 AND event_seq IN (SELECT event_seq FROM device_outbox_acks)`,
-			deleteSQL: `DELETE FROM device_outbox_events WHERE created_at < $1 AND event_seq IN (SELECT event_seq FROM device_outbox_acks)`,
+			countSQL:  `SELECT COUNT(*) FROM device_outbox_events WHERE created_at < $1 AND target_device_id <> '' AND EXISTS (SELECT 1 FROM device_outbox_acks a WHERE a.event_seq = device_outbox_events.event_seq AND a.device_id = device_outbox_events.target_device_id)`,
+			deleteSQL: `DELETE FROM device_outbox_events WHERE created_at < $1 AND target_device_id <> '' AND EXISTS (SELECT 1 FROM device_outbox_acks a WHERE a.event_seq = device_outbox_events.event_seq AND a.device_id = device_outbox_events.target_device_id)`,
 			cutoff:    cutDevOutbox,
 			dest:      &rep.DeviceOutboxEventsPruned,
 		},

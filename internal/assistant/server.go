@@ -47,6 +47,8 @@ type Server struct {
 	deviceTracker        *DeviceActivityTracker
 	deviceStatusProvider DeviceStatusProvider
 	deviceStatusOwnerID  string
+	capabilityRegistry   *CapabilityRegistry
+	capabilityOwnerID    string
 	housekeepRunner      func(ctx context.Context, dryRun bool) (HousekeepReport, error)
 }
 
@@ -88,6 +90,7 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("GET /v1/cockpit/overview", s.requireAuth(s.requireUserRole(s.handleCockpitOverview)))
 	s.mux.HandleFunc("GET /v1/cockpit/logs", s.requireAuth(s.requireUserRole(s.handleCockpitLogs)))
 	s.mux.HandleFunc("GET /v1/devices", s.requireAuth(s.requireUserRole(s.handleListDevices)))
+	s.mux.HandleFunc("GET /v1/capabilities", s.requireAuth(s.requireUserRole(s.handleListCapabilities)))
 	s.mux.HandleFunc("GET /v1/dlq", s.requireAuth(s.requireOperator(s.handleListDLQ)))
 	s.mux.HandleFunc("POST /v1/dlq/{seq}/replay", s.requireAuth(s.requireOperator(s.handleReplayDLQ)))
 	s.mux.HandleFunc("POST /v1/maintenance/housekeep", s.requireAuth(s.requireOperator(s.handleRunHousekeep)))
@@ -193,6 +196,30 @@ func (s *Server) handleRunHousekeep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
+}
+
+// SetCapabilityRegistry binds the runtime capability/tool catalog for GET /v1/capabilities.
+func (s *Server) SetCapabilityRegistry(reg *CapabilityRegistry, ownerID string) {
+	s.personaMu.Lock()
+	s.capabilityRegistry = reg
+	s.capabilityOwnerID = strings.TrimSpace(ownerID)
+	s.personaMu.Unlock()
+}
+
+func (s *Server) handleListCapabilities(w http.ResponseWriter, r *http.Request) {
+	s.personaMu.Lock()
+	reg := s.capabilityRegistry
+	ownerID := s.capabilityOwnerID
+	s.personaMu.Unlock()
+	if !s.authorizePersonaOwner(w, r, ownerID) {
+		return
+	}
+	if reg == nil {
+		reg = NewCapabilityRegistry(nil)
+	}
+	cctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	writeJSON(w, http.StatusOK, reg.Snapshot(cctx))
 }
 
 // SetDeviceStatusProvider binds the live fleet status provider and single owning principal for GET /v1/devices.

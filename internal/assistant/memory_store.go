@@ -370,6 +370,9 @@ func (m *MemoryStore) RevertOutboxPending(_ context.Context, actionID string) er
 		if act.Attempts > 0 {
 			act.Attempts--
 		}
+		if now := time.Now().UTC(); act.CreatedAt.Before(now) {
+			act.CreatedAt = now
+		}
 	}
 	return nil
 }

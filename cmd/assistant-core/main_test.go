@@ -1422,3 +1422,33 @@ func TestLane2OffloadCompletesWaitingWorkerTaskWithoutDelegation(t *testing.T) {
 		t.Fatalf("expected blocked unlisted DAG offload to complete cleanly, got %+v", unregOut.Task)
 	}
 }
+
+func TestBuildRuntimeCapabilityRegistryAlignment(t *testing.T) {
+	// Reconciler-only DaguBaseURL must NOT advertise consumer.dagu.
+	reconcilerOnly := buildRuntimeCapabilityRegistry(assistant.Config{
+		DaguBaseURL:     "http://127.0.0.1:8090",
+		GitHubPublisher: assistant.GitHubPublisherConfig{Enabled: true},
+	}, daguCredentials{})
+	if ok, _ := reconcilerOnly.ValidateDelegate(&assistant.DelegateSpec{
+		Consumer:  dagu.ConsumerName,
+		Operation: "enqueue_dag",
+		Input:     json.RawMessage(`{"dag":"github-issue-fix"}`),
+	}); ok {
+		t.Fatal("reconciler-only DaguBaseURL must not advertise executable consumer.dagu")
+	}
+	// GitHub publisher capability must advertise post_comment (not create_comment).
+	if ok, reason := reconcilerOnly.ValidateDelegate(&assistant.DelegateSpec{
+		Consumer:  "consumer.github",
+		Operation: "post_comment",
+		Input:     json.RawMessage(`{}`),
+	}); !ok {
+		t.Fatalf("expected post_comment to be accepted, got %q", reason)
+	}
+	if ok, _ := reconcilerOnly.ValidateDelegate(&assistant.DelegateSpec{
+		Consumer:  "consumer.github",
+		Operation: "create_comment",
+		Input:     json.RawMessage(`{}`),
+	}); ok {
+		t.Fatal("create_comment must not be accepted (publisher uses post_comment)")
+	}
+}

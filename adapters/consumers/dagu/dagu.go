@@ -205,7 +205,9 @@ func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) 
 
 	status := normalizeDaguStatus(enqResp.Status)
 	if status == "" || status == "running" || status == "queued" {
-		status = "succeeded"
+		// Non-polling enqueue only confirms acceptance by Dagu; preserve nonterminal
+		// task state until reconciliation observes a terminal outcome.
+		status = "deferred"
 	}
 	summary := enqResp.Summary
 	if summary == "" {
@@ -238,6 +240,15 @@ func (c *Consumer) pollUntilTerminal(ctx context.Context, dag string, action con
 	for {
 		statusResp, err := c.fetchRunStatus(pollCtx, endpoint)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				return &contracts.ConsumerResult{
+					ActionID:      action.ActionID,
+					TaskID:        action.TaskID,
+					Status:        "deferred",
+					ExternalRunID: action.ActionID,
+					Summary:       fmt.Sprintf("Dagu DAG %s still running after poll window (%s); awaiting reconciliation", dag, c.pollTimeout),
+				}, nil
+			}
 			return nil, err
 		}
 
@@ -262,6 +273,17 @@ func (c *Consumer) pollUntilTerminal(ctx context.Context, dag string, action con
 
 		select {
 		case <-pollCtx.Done():
+			// Enqueue already succeeded; if only the bounded poll window elapsed (parent ctx still active),
+			// return deferred so the task stays nonterminal for reconciliation without burning delivery retries.
+			if errors.Is(pollCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				return &contracts.ConsumerResult{
+					ActionID:      action.ActionID,
+					TaskID:        action.TaskID,
+					Status:        "deferred",
+					ExternalRunID: action.ActionID,
+					Summary:       fmt.Sprintf("Dagu DAG %s still running after poll window (%s); awaiting reconciliation", dag, c.pollTimeout),
+				}, nil
+			}
 			return nil, fmt.Errorf("poll dagu run %s/%s: %w", dag, action.ActionID, pollCtx.Err())
 		case <-ticker.C:
 		}
@@ -306,7 +328,7 @@ func normalizeDaguStatus(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "succeeded", "success", "done", "completed":
 		return "succeeded"
-	case "failed", "error":
+	case "failed", "error", "rejected", "partially_succeeded":
 		return "failed"
 	case "cancelled", "canceled", "aborted":
 		return "cancelled"

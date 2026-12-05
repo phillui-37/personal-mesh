@@ -648,3 +648,15 @@ func (c *Client) GetDevices(ctx context.Context) (DeviceFleetSnapshotDoc, error)
 	}
 	return snap, nil
 }
+
+// GetCapabilities fetches the live MCP/skills-style assistant capability catalog from assistant-core.
+func (c *Client) GetCapabilities(ctx context.Context) (json.RawMessage, error) {
+	code, rawBody, err := c.call(ctx, http.MethodGet, "/v1/capabilities", nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireSuccess(rawBody, code, "get capabilities"); err != nil {
+		return nil, err
+	}
+	return json.RawMessage(rawBody), nil
+}

@@ -1302,13 +1302,13 @@ func (s *SQLLedger) PullDeviceOutbox(ctx context.Context, ownerID, deviceID stri
 }
 
 func (s *SQLLedger) AckDeviceOutbox(ctx context.Context, ownerID, deviceID string, eventSeq int64) error {
-	var foundOwner string
+	var foundOwner, targetDevice string
 	err := s.db.QueryRowContext(
 		ctx,
-		`SELECT owner_id FROM device_outbox_events WHERE event_seq = $1`,
+		`SELECT owner_id, target_device_id FROM device_outbox_events WHERE event_seq = $1`,
 		eventSeq,
-	).Scan(&foundOwner)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && foundOwner != ownerID) {
+	).Scan(&foundOwner, &targetDevice)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (foundOwner != ownerID || (targetDevice != "" && targetDevice != deviceID))) {
 		return ErrNotFound
 	}
 	if err != nil {

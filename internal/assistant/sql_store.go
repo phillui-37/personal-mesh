@@ -497,7 +497,9 @@ func (s *SQLStore) MarkOutboxUncertain(ctx context.Context, actionID string, _ t
 }
 
 func (s *SQLStore) RevertOutboxPending(ctx context.Context, actionID string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE outbox_actions SET status='pending', attempts=CASE WHEN attempts > 0 THEN attempts-1 ELSE 0 END WHERE action_id=$1 AND status='uncertain'`, actionID)
+	// Rotate deferred actions (e.g. quiet-hours replies) to the back of the pending queue
+	// so a burst of deferred replies cannot head-of-line block urgent replies or backend work.
+	_, err := s.db.ExecContext(ctx, `UPDATE outbox_actions SET status='pending', attempts=CASE WHEN attempts > 0 THEN attempts-1 ELSE 0 END, created_at=CASE WHEN created_at < $2 THEN $2 ELSE created_at END WHERE action_id=$1 AND status='uncertain'`, actionID, time.Now().UTC())
 	return err
 }
 

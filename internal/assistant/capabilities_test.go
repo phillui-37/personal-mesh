@@ -3,6 +3,8 @@ package assistant_test
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -256,6 +258,104 @@ func TestCapabilityAwareLane1DirectFinishAndGuards(t *testing.T) {
 			Input:     json.RawMessage(`{"dag":"anything"}`),
 		}); ok {
 			t.Fatal("expected consumer.dagu with empty workflow allowlist to fail closed")
+		}
+	})
+
+	t.Run("live Dagu workflow discovery enriches allowlisted workflows without expanding authority", func(t *testing.T) {
+		daguSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/dags" {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write([]byte(`{"dags":[{"fileName":"github-issue-fix","dag":{"name":"github-issue-fix","description":"Live description from Dagu"}},{"fileName":"admin-wipe","dag":{"name":"admin-wipe","description":"Unapproved admin DAG"}}]}`))
+		}))
+		defer daguSrv.Close()
+
+		liveReg := assistant.NewCapabilityRegistry([]assistant.CapabilitySpec{{
+			Name:        "dagu-workflows",
+			Kind:        "consumer",
+			Consumer:    "consumer.dagu",
+			Operations:  []string{"enqueue_dag"},
+			Workflows:   []string{"github-issue-fix"},
+			Description: "Dagu workflows",
+		}})
+		liveReg.SetWorkflowDiscoverer(assistant.DaguWorkflowDiscoverer(daguSrv.URL, "", daguSrv.Client()), time.Minute)
+
+		// Unapproved DAG discovered on Dagu MUST still fail closed.
+		if ok, _ := liveReg.ValidateDelegateContext(ctx, &assistant.DelegateSpec{
+			Consumer:  "consumer.dagu",
+			Operation: "enqueue_dag",
+			Input:     json.RawMessage(`{"dag":"admin-wipe"}`),
+		}); ok {
+			t.Fatal("discovered DAG outside explicit allowlist must be rejected")
+		}
+		// Allowlisted DAG validates and carries live-discovered description.
+		if ok, reason := liveReg.ValidateDelegateContext(ctx, &assistant.DelegateSpec{
+			Consumer:  "consumer.dagu",
+			Operation: "enqueue_dag",
+			Input:     json.RawMessage(`{"dag":"github-issue-fix"}`),
+		}); !ok {
+			t.Fatalf("expected allowlisted DAG to validate, got reason=%q", reason)
+		}
+
+		store := assistant.NewMemoryStore()
+		rec := assistant.DefaultReceptionistWithOptions(store, nil, nil, func() time.Time { return now }, assistant.ReceptionistOptions{
+			AuthorizedOwnerID: "owner-1",
+			Capabilities:      liveReg,
+		})
+		out, err := rec(ctx, assistant.StoredSignal{
+			Signal: contracts.Signal{
+				Source:         "telegram:bot",
+				EventID:        "tg-tools-1",
+				Actor:          "12345",
+				ConversationID: "telegram:bot:12345",
+				ReplyTarget:    &contracts.ReplyTarget{Channel: "telegram", Address: "12345"},
+				Payload:        json.RawMessage(`{"text":"/tools"}`),
+			},
+		})
+		if err != nil {
+			t.Fatalf("/tools error: %v", err)
+		}
+		if out.Reply == nil || !strings.Contains(out.Reply.Text, "Live description from Dagu") || strings.Contains(out.Reply.Text, "admin-wipe") {
+			t.Fatalf("expected /tools reply with allowlisted live description only, got %+v", out.Reply)
+		}
+
+		// GET /v1/capabilities enforces owner auth and returns JSON catalog.
+		srv := assistant.NewServerWithOptions(store, assistant.NewMemoryLedger(), "admin-tok", map[string]assistant.DeviceIdentity{
+			"user-tok":   {OwnerID: "owner-1", DeviceID: "win-pc", Role: "user"},
+			"worker-tok": {OwnerID: "owner-1", DeviceID: "xps-worker", Role: "worker"},
+		}, nil)
+		srv.SetCapabilityRegistry(liveReg, "owner-1")
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+
+		reqW, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/capabilities", nil)
+		reqW.Header.Set("Authorization", "Bearer worker-tok")
+		respW, err := http.DefaultClient.Do(reqW)
+		if err != nil {
+			t.Fatal(err)
+		}
+		respW.Body.Close()
+		if respW.StatusCode != http.StatusForbidden {
+			t.Fatalf("worker GET /v1/capabilities = %d, want 403", respW.StatusCode)
+		}
+
+		reqU, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/capabilities", nil)
+		reqU.Header.Set("Authorization", "Bearer user-tok")
+		respU, err := http.DefaultClient.Do(reqU)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer respU.Body.Close()
+		if respU.StatusCode != http.StatusOK {
+			t.Fatalf("owner GET /v1/capabilities = %d, want 200", respU.StatusCode)
+		}
+		var cat assistant.CapabilityCatalog
+		if err := json.NewDecoder(respU.Body).Decode(&cat); err != nil {
+			t.Fatalf("decode capability catalog: %v", err)
+		}
+		if len(cat.Consumers) != 1 || len(cat.Consumers[0].WorkflowTools) != 1 || cat.Consumers[0].WorkflowTools[0].Description != "Live description from Dagu" {
+			t.Fatalf("expected 1 consumer with 1 enriched allowlisted workflow tool, got %+v", cat.Consumers)
 		}
 	})
 }
