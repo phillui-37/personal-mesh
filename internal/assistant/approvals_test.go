@@ -282,3 +282,26 @@ func TestApprovalFailsClosedWithoutBinding(t *testing.T) {
 		t.Fatalf("unexpected ReplyPayload inside WorkIntent: %+v", rp)
 	}
 }
+
+func TestOwnerCommandCatalogAndHelpParity(t *testing.T) {
+	catalog := assistant.OwnerCommandCatalog()
+	if len(catalog) < 5 {
+		t.Fatalf("expected at least 5 commands, got %d", len(catalog))
+	}
+	helpText := assistant.FormatOwnerCommandsHelp()
+	for _, spec := range catalog {
+		cmd, ok := assistant.ParseOwnerCommand("/" + spec.Command)
+		if !ok || cmd.Kind != spec.Command {
+			t.Fatalf("ParseOwnerCommand(/%s) = (%+v, %v), want kind=%q", spec.Command, cmd, ok, spec.Command)
+		}
+		if !strings.Contains(helpText, spec.Usage) {
+			t.Fatalf("help text missing usage %q: %s", spec.Usage, helpText)
+		}
+		for _, alias := range spec.Aliases {
+			acmd, aok := assistant.ParseOwnerCommand("/" + alias)
+			if !aok || acmd.Kind != spec.Command {
+				t.Fatalf("ParseOwnerCommand(/%s) alias = (%+v, %v), want kind=%q", alias, acmd, aok, spec.Command)
+			}
+		}
+	}
+}

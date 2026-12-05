@@ -11,9 +11,69 @@ import (
 	"github.com/open-personal-ai/framework/pkg/contracts"
 )
 
+// OwnerCommandSpec describes one deterministic Lane 1 owner command.
+// This catalog is the single source of truth shared across command parsing,
+// /help replies, Telegram setMyCommands registration, and Cockpit UI cheatsheets.
+type OwnerCommandSpec struct {
+	Command     string   `json:"command"`
+	Usage       string   `json:"usage"`
+	Description string   `json:"description"`
+	Aliases     []string `json:"aliases,omitempty"`
+}
+
+// OwnerCommandCatalog returns the canonical aligned list of deterministic owner commands.
+func OwnerCommandCatalog() []OwnerCommandSpec {
+	return []OwnerCommandSpec{
+		{
+			Command:     "status",
+			Usage:       "/status",
+			Description: "Show active tasks and dead-letter signals",
+		},
+		{
+			Command:     "help",
+			Usage:       "/help",
+			Description: "List available assistant commands and usage",
+		},
+		{
+			Command:     "approve",
+			Usage:       "/approve <task_id> [note]",
+			Description: "Approve a task waiting for confirmation",
+		},
+		{
+			Command:     "reject",
+			Usage:       "/reject <task_id> [note]",
+			Description: "Reject and cancel a waiting task",
+		},
+		{
+			Command:     "cancel",
+			Usage:       "/cancel <task_id> [note]",
+			Description: "Cancel an active or queued task",
+			Aliases:     []string{"stop"},
+		},
+		{
+			Command:     "start",
+			Usage:       "/start",
+			Description: "Check assistant connection status",
+		},
+	}
+}
+
+// FormatOwnerCommandsHelp renders a concise plaintext command cheatsheet from OwnerCommandCatalog.
+func FormatOwnerCommandsHelp() string {
+	var b strings.Builder
+	b.WriteString("Available commands (deterministic, zero-cost):")
+	for _, spec := range OwnerCommandCatalog() {
+		fmt.Fprintf(&b, "\n- %s — %s", spec.Usage, spec.Description)
+		if len(spec.Aliases) > 0 {
+			fmt.Fprintf(&b, " (alias: /%s)", strings.Join(spec.Aliases, ", /"))
+		}
+	}
+	return b.String()
+}
+
 // OwnerCommand represents a deterministic control command issued by the owner in Lane 1.
 type OwnerCommand struct {
-	Kind   string // approve | reject | cancel | status | start
+	Kind   string // approve | reject | cancel | status | start | help
 	TaskID string
 	Note   string
 }
@@ -37,6 +97,8 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 	switch head {
 	case "start":
 		return OwnerCommand{Kind: "start"}, true
+	case "help":
+		return OwnerCommand{Kind: "help"}, true
 	case "status":
 		return OwnerCommand{Kind: "status"}, true
 	case "approve":
@@ -320,7 +382,12 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 	switch cmd.Kind {
 	case "start":
 		return TriageOutcome{
-			Reply: &ReplyPayload{Text: "已連線至 Personal Assistant Core。直接傳送訊息即可對話，或輸入 /status 檢視任務同待批項目。"},
+			Reply: &ReplyPayload{Text: "已連線至 Personal Assistant Core。直接傳送訊息即可對話，輸入 /status 檢視任務，或 /help 睇指令列表。"},
+		}, nil
+
+	case "help":
+		return TriageOutcome{
+			Reply: &ReplyPayload{Text: FormatOwnerCommandsHelp()},
 		}, nil
 
 	case "status":

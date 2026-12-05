@@ -2,6 +2,7 @@ package telegram_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -99,5 +100,42 @@ func TestOffsetFilePathIsolatesBots(t *testing.T) {
 	p2 := telegram.OffsetFilePath("/var/lib/assistant", "bot-a", "222:BBB")
 	if p1 == "" || p2 == "" || p1 == p2 {
 		t.Fatalf("expected distinct bot-scoped offset paths, got %q and %q", p1, p2)
+	}
+}
+
+func TestSyncCommandsRegistersSetMyCommands(t *testing.T) {
+	var gotPath string
+	var gotBody struct {
+		Commands []telegram.BotCommand `json:"commands"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	}))
+	defer srv.Close()
+
+	poller, err := telegram.NewPoller(telegram.PollerConfig{
+		APIBase:        srv.URL,
+		Token:          "secret-token-123",
+		AllowedUserIDs: []int64{42},
+		Commands: []telegram.BotCommand{
+			{Command: "status", Description: "Show active tasks"},
+			{Command: "help", Description: "List commands"},
+		},
+	}, func(context.Context, contracts.ChannelMessage) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := poller.SyncCommands(context.Background()); err != nil {
+		t.Fatalf("SyncCommands: %v", err)
+	}
+	if gotPath != "/botsecret-token-123/setMyCommands" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if len(gotBody.Commands) != 2 || gotBody.Commands[0].Command != "status" || gotBody.Commands[1].Command != "help" {
+		t.Fatalf("commands = %+v", gotBody.Commands)
 	}
 }

@@ -212,7 +212,8 @@ func classifyIngressLaneAndPriority(provider, evKind string, isDirect bool, text
 		strings.HasPrefix(lower, "approve ") || strings.HasPrefix(lower, "/approve") ||
 		strings.HasPrefix(lower, "reject ") || strings.HasPrefix(lower, "/reject") ||
 		strings.HasPrefix(lower, "cancel ") || strings.HasPrefix(lower, "/cancel") ||
-		lower == "stop" || lower == "cancel" {
+		strings.HasPrefix(lower, "/status") || strings.HasPrefix(lower, "/help") ||
+		lower == "stop" || lower == "cancel" || lower == "status" || lower == "help" {
 		return contracts.LaneInteractive, contracts.PriorityUrgent
 	}
 	if isDirect {
