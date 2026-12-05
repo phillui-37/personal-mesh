@@ -1493,7 +1493,7 @@ func TestLifecycleNotificationsForCodeWorkDoneAndPRMerged(t *testing.T) {
 
 	detHandler := buildBackendPoolHandlerWithOptions(
 		store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0),
-		backendPoolOptions{Notifications: notifyCfg},
+		backendPoolOptions{Notifications: notifyCfg, AllowedRepos: []string{"example/personal-mesh"}},
 	)
 	resPayload, _ := json.Marshal(contracts.ConsumerResult{
 		ActionID: "act-cw-42", TaskID: cwTask.ID, Status: "succeeded", WorkerID: "xps-worker", ExternalRunID: "run-42",
@@ -1539,5 +1539,34 @@ func TestLifecycleNotificationsForCodeWorkDoneAndPRMerged(t *testing.T) {
 	}
 	if len(prOut.Outbox) != 2 || !strings.Contains(string(prOut.Outbox[0].Payload), "[PR Merged] example/personal-mesh#33") {
 		t.Fatalf("expected 2 PR merged notifications, got %+v", prOut.Outbox)
+	}
+	// Verify every emitted TaskEvent satisfies contracts.ValidTaskTransition (matching SQLStore enforcement).
+	for _, ev := range prOut.Events {
+		if !contracts.ValidTaskTransition(ev.FromStatus, ev.ToStatus) {
+			t.Fatalf("pr_merged emitted invalid transition %s -> %s", ev.FromStatus, ev.ToStatus)
+		}
+	}
+
+	// 3. Verify manual /dispatch also emits strictly valid transitions (TaskNew -> TaskActive -> TaskWaitingConsumer).
+	dispSig := contracts.Signal{
+		SchemaVersion:  "1",
+		Source:         "assistant:dispatch",
+		EventID:        "disp-34",
+		Kind:           "backend.job",
+		Lane:           contracts.LaneBackend,
+		ConversationID: "github:example/personal-mesh#34",
+		Payload:        json.RawMessage(`{"action":"manual_dispatch_issue","pool_hint":"deterministic","repo":"example/personal-mesh","issue_number":34}`),
+	}
+	dispOut, err := detHandler(ctx, assistant.StoredSignal{Seq: 803, Signal: dispSig}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
+	if err != nil {
+		t.Fatalf("manual dispatch failed: %v", err)
+	}
+	if dispOut.Task == nil || dispOut.Task.Status != contracts.TaskWaitingConsumer || len(dispOut.Events) != 2 {
+		t.Fatalf("expected 2-step waiting_consumer dispatch, got task=%+v events=%+v", dispOut.Task, dispOut.Events)
+	}
+	for _, ev := range dispOut.Events {
+		if !contracts.ValidTaskTransition(ev.FromStatus, ev.ToStatus) {
+			t.Fatalf("manual dispatch emitted invalid transition %s -> %s", ev.FromStatus, ev.ToStatus)
+		}
 	}
 }
