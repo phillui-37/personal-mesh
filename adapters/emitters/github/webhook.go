@@ -112,11 +112,15 @@ type webhookEnvelope struct {
 		Login string `json:"login"`
 	} `json:"sender"`
 	PullRequest *struct {
-		Number  int    `json:"number"`
-		Title   string `json:"title"`
-		Body    string `json:"body"`
-		HTMLURL string `json:"html_url"`
-		User    struct {
+		Number   int    `json:"number"`
+		Title    string `json:"title"`
+		Body     string `json:"body"`
+		HTMLURL  string `json:"html_url"`
+		Merged   bool   `json:"merged"`
+		MergedBy *struct {
+			Login string `json:"login"`
+		} `json:"merged_by"`
+		User struct {
 			Login string `json:"login"`
 		} `json:"user"`
 		Base struct {
@@ -254,7 +258,10 @@ func isActionableGitHubAction(eventName string, env webhookEnvelope) bool {
 		}
 		return act == "status_changed" && env.Issue != nil && strings.EqualFold(strings.TrimSpace(env.Issue.Status), "todo")
 	case "pull_request":
-		return act == "opened" || act == "synchronize" || act == "reopened"
+		if act == "opened" || act == "synchronize" || act == "reopened" {
+			return true
+		}
+		return act == "closed" && env.PullRequest != nil && env.PullRequest.Merged
 	case "pull_request_review":
 		return act == "submitted" && env.Review != nil && strings.EqualFold(strings.TrimSpace(env.Review.State), "changes_requested")
 	case "issue_comment":
@@ -305,6 +312,10 @@ func normalizeWebhook(eventName, deliveryID string, rawBody []byte, env webhookE
 		meta["head_sha"] = pr.Head.SHA
 		meta["head_ref"] = pr.Head.Ref
 		meta["html_url"] = pr.HTMLURL
+		meta["merged"] = pr.Merged
+		if pr.MergedBy != nil && strings.TrimSpace(pr.MergedBy.Login) != "" {
+			meta["merged_by"] = strings.TrimSpace(pr.MergedBy.Login)
+		}
 		if linked := extractLinkedIssues(pr.Title, pr.Body); len(linked) > 0 {
 			meta["linked_issues"] = linked
 		}
