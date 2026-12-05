@@ -23,7 +23,7 @@
   "consumers": {
     "dagu_base_url": "http://127.0.0.1:8080",
     "dagu_token_env": "DAGU_API_TOKEN",
-    "dagu_poll_seconds": 2,
+    "dagu_poll_seconds": 30,
     "comfyui_base_url": "http://127.0.0.1:8188",
     "comfyui_guard_url": "http://127.0.0.1:14200/guard/status",
     "comfyui_worker_id": "node-workstation",

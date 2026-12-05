@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -124,4 +125,9 @@ func (d *Daemon) GetLocalTaskDetail(ctx context.Context, taskID string) (TaskDet
 // GetLocalDevices proxies GET /v1/devices for the live mesh flow diagram and node filter.
 func (d *Daemon) GetLocalDevices(ctx context.Context) (DeviceFleetSnapshotDoc, error) {
 	return d.client.GetDevices(ctx)
+}
+
+// GetLocalCapabilities proxies GET /v1/capabilities for local tools/skills discovery.
+func (d *Daemon) GetLocalCapabilities(ctx context.Context) (json.RawMessage, error) {
+	return d.client.GetCapabilities(ctx)
 }

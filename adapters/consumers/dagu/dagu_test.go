@@ -36,12 +36,14 @@ func TestDaguConsumerForwardsWorkerSelectorAndConstraints(t *testing.T) {
 		wantStatus  string
 		wantWorker  string
 	}{
-		{"accepted", http.StatusOK, "", "", "succeeded", "worker-xps"},
+		{"accepted", http.StatusOK, "", "", "deferred", "worker-xps"},
 		{"accepted_with_poll", http.StatusOK, "succeeded", "", "succeeded", "worker-xps"},
 		{"conflict", http.StatusConflict, "succeeded", "worker-windows", "succeeded", "worker-windows"},
 		{"unavailable", http.StatusServiceUnavailable, "", "", "deferred", ""},
 		{"poll_deferred", http.StatusOK, "deferred", "", "deferred", "worker-xps"},
 		{"poll_busy", http.StatusOK, "busy", "", "deferred", "worker-xps"},
+		{"poll_rejected", http.StatusOK, "rejected", "", "failed", "worker-xps"},
+		{"poll_partially_succeeded", http.StatusOK, "partially_succeeded", "", "failed", "worker-xps"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -231,5 +233,36 @@ func TestDispatchHTTP500DoesNotRecoverOnEmptyOrMismatchedProbe(t *testing.T) {
 				t.Fatalf("expected enqueue error for %s probe, got result %+v", tc.name, res)
 			}
 		})
+	}
+}
+
+func TestDaguPollWindowTimeoutReturnsDeferredInsteadOfError(t *testing.T) {
+	action := daguTestAction(t, contracts.ConsumerConstraints{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dags/build/enqueue":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"dagRunId":"act-dagu","status":"queued"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/dag-runs/build/"+action.ActionID:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"dagRunDetails":{"dagRunId":"act-dagu","status":1,"statusLabel":"running"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	consumer := NewConsumer(Config{
+		BaseURL:      srv.URL,
+		PollStatus:   true,
+		PollInterval: 5 * time.Millisecond,
+		PollTimeout:  25 * time.Millisecond,
+	})
+	res, err := consumer.Dispatch(context.Background(), action)
+	if err != nil {
+		t.Fatalf("expected deferred result on poll timeout, got error: %v", err)
+	}
+	if res == nil || res.Status != "deferred" || res.ExternalRunID != action.ActionID {
+		t.Fatalf("expected deferred result preserving run ID, got %+v", res)
 	}
 }

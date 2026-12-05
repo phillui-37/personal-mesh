@@ -43,6 +43,7 @@ func NewServer(daemon *Daemon) http.Handler {
 	mux.HandleFunc("POST /local/tasks/{id}/action", server.requireLocalGuard(server.taskAction))
 	mux.HandleFunc("POST /local/tasks/{id}/ack", server.requireLocalGuard(server.ackTask))
 	mux.HandleFunc("GET /local/devices", server.requireLocalGuard(server.getDevices))
+	mux.HandleFunc("GET /local/capabilities", server.requireLocalGuard(server.getCapabilities))
 	mux.HandleFunc("GET /local/persona/base", server.requireLocalGuard(server.getPersonaBase))
 	mux.HandleFunc("PUT /local/persona/base", server.requireLocalGuard(server.putPersonaBase))
 	mux.HandleFunc("GET /local/cockpit/overview", server.requireLocalGuard(server.getCockpitOverview))
@@ -729,6 +730,17 @@ func (s *Server) taskAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	write(w, http.StatusAccepted, receipt)
+}
+
+func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
+	raw, err := s.d.GetLocalCapabilities(r.Context())
+	if err != nil {
+		writeUpstreamErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
 }
 
 func (s *Server) getPersonaBase(w http.ResponseWriter, r *http.Request) {

@@ -40,6 +40,12 @@ func OwnerCommandCatalog() []OwnerCommandSpec {
 			Description: "Manually dispatch an open GitHub issue to coding workers",
 		},
 		{
+			Command:     "tools",
+			Usage:       "/tools",
+			Description: "List available tools, workflows, and capabilities",
+			Aliases:     []string{"skills", "capabilities"},
+		},
+		{
 			Command:     "help",
 			Usage:       "/help",
 			Description: "List available assistant commands and usage",
@@ -107,6 +113,8 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 	switch head {
 	case "start":
 		return OwnerCommand{Kind: "start"}, true
+	case "tools", "skills", "capabilities":
+		return OwnerCommand{Kind: "tools"}, true
 	case "help":
 		return OwnerCommand{Kind: "help"}, true
 	case "status":
@@ -205,8 +213,8 @@ func DefaultReceptionistWithOptions(
 				notes = append(notes, n...)
 			}
 		}
-		if opts.Capabilities != nil {
-			if manifest := opts.Capabilities.FormatForPrompt(); manifest != "" {
+		if opts.Capabilities != nil && canReadFleetStatus(sig, opts) {
+			if manifest := opts.Capabilities.FormatForPromptContext(ctx); manifest != "" {
 				notes = append(notes, manifest)
 			}
 		}
@@ -343,11 +351,14 @@ func DefaultReceptionistWithOptions(
 			// Capability-aware guard: never offload unsupported consumers/workflows
 			// into dead waiting_worker tasks. Complete directly in Lane 1.
 			if opts.Capabilities != nil {
-				if ok, reason := opts.Capabilities.ValidateDelegate(decision.Delegate); !ok {
+				if ok, reason := opts.Capabilities.ValidateDelegateContext(ctx, decision.Delegate); !ok {
 					if liveFleetSummary != "" {
 						return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Fleet status"), liveFleetSummary, "answered directly from live fleet status without worker offload"), nil
 					}
-					unsupportedText := fmt.Sprintf("目前未支援呢個背景操作（%s）。現時可用功能：%s。", reason, opts.Capabilities.SupportedSummary())
+					if IsCapabilityQuery(body.Text) && canReadFleetStatus(sig, opts) {
+						return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Assistant capabilities"), opts.Capabilities.FormatUserFacing(ctx), "answered directly from live capability catalog without worker offload"), nil
+					}
+					unsupportedText := fmt.Sprintf("目前未支援呢個背景操作（%s）。現時可用功能：%s（輸入 /tools 睇完整清單）。", reason, opts.Capabilities.SupportedSummary())
 					return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Unsupported action"), unsupportedText, "declined unsupported delegate in lane1: "+reason), nil
 				}
 			}
@@ -521,6 +532,18 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		return TriageOutcome{
 			Reply: &ReplyPayload{Text: "已連線至 Personal Assistant Core。直接傳送訊息即可對話，輸入 /status 檢視任務、/devices 檢視裝置狀態，或 /help 睇指令列表。"},
 		}, nil
+
+	case "tools":
+		if !canReadFleetStatus(sig, opts) {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /tools is restricted to the owning principal."},
+			}, nil
+		}
+		if opts.Capabilities == nil {
+			reg := NewCapabilityRegistry(nil)
+			return TriageOutcome{Reply: &ReplyPayload{Text: reg.FormatUserFacing(ctx)}}, nil
+		}
+		return TriageOutcome{Reply: &ReplyPayload{Text: opts.Capabilities.FormatUserFacing(ctx)}}, nil
 
 	case "help":
 		return TriageOutcome{

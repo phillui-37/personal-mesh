@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -171,5 +172,68 @@ func TestRunDBHousekeepPostgresRunsVacuumAnalyzeOutsideTx(t *testing.T) {
 		if !strings.HasPrefix(q, "VACUUM (ANALYZE)") {
 			t.Fatalf("unexpected postgres vacuum statement: %s", q)
 		}
+	}
+}
+
+func TestHousekeepPreservesBroadcastAndUnackedTargetOutboxEvents(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := EnsureSQLiteSchema(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
+	old := now.Add(-45 * 24 * time.Hour)
+
+	// 1) Broadcast event acked by dev-a only (must NOT be pruned).
+	// 2) Targeted event for dev-a acked by dev-b (must NOT be pruned).
+	// 3) Targeted event for dev-a acked by dev-a (MUST be pruned).
+	for _, stmt := range []string{
+		`INSERT INTO device_outbox_events(event_seq, event_id, owner_id, target_device_id, origin_kind, source_label, payload, created_at) VALUES (1, 'ev-bcast', 'owner-1', '', 'memory_sync', 'test', '{}', ?)`,
+		`INSERT INTO device_outbox_events(event_seq, event_id, owner_id, target_device_id, origin_kind, source_label, payload, created_at) VALUES (2, 'ev-wrong-ack', 'owner-1', 'dev-a', 'memory_sync', 'test', '{}', ?)`,
+		`INSERT INTO device_outbox_events(event_seq, event_id, owner_id, target_device_id, origin_kind, source_label, payload, created_at) VALUES (3, 'ev-target-acked', 'owner-1', 'dev-a', 'memory_sync', 'test', '{}', ?)`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ack := range []struct {
+		dev string
+		seq int64
+	}{
+		{"dev-a", 1},
+		{"dev-b", 2},
+		{"dev-a", 3},
+	} {
+		if _, err := db.ExecContext(ctx, `INSERT INTO device_outbox_acks(device_id, event_seq, acked_at) VALUES (?, ?, ?)`, ack.dev, ack.seq, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Also verify SQLLedger.AckDeviceOutbox rejects wrong target device (dev-b acking event targeted at dev-a).
+	sqlLedger, err := NewSQLLedger(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlLedger.AckDeviceOutbox(ctx, "owner-1", "dev-b", 2); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound when wrong device acks targeted event, got %v", err)
+	}
+
+	rep, err := RunDBHousekeep(ctx, db, DialectSQLite, HousekeepConfig{DeviceOutboxDays: 14}, false, now)
+	if err != nil {
+		t.Fatalf("housekeep failed: %v", err)
+	}
+	if rep.DeviceOutboxEventsPruned != 1 {
+		t.Fatalf("expected exactly 1 targeted+acked device_outbox_event pruned, got %d", rep.DeviceOutboxEventsPruned)
+	}
+	var remaining int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_outbox_events`).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 2 {
+		t.Fatalf("expected 2 events remaining (broadcast + wrong-device-ack), got %d", remaining)
 	}
 }

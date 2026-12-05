@@ -421,7 +421,9 @@ func runContext(ctx context.Context, args []string) error {
 		if len(cfg.IssueGuardModels) > 0 {
 			guardReviewer = assistant.NewOpenAIIssueGuardReviewer(cfg.ModelHubURL, hubToken)
 		}
-		capabilityRegistry := buildRuntimeCapabilityRegistry(cfg)
+		capabilityRegistry := buildRuntimeCapabilityRegistry(cfg, daguCreds)
+		fleetOwner := singleOwnerID(deviceTokens)
+		apiServer.SetCapabilityRegistry(capabilityRegistry, fleetOwner)
 		poolOpts := backendPoolOptions{
 			Breaker:          workerBreaker,
 			Affinity:         affinityStore,
@@ -437,7 +439,6 @@ func runContext(ctx context.Context, args []string) error {
 			contracts.PoolDeepPlanner:    buildBackendPoolHandlerWithOptions(store, deepClient, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
 		}
 		daguURL, daguTok := selectDaguStatusEndpoint(cfg, daguCreds)
-		fleetOwner := singleOwnerID(deviceTokens)
 		deviceProvider := func(dctx context.Context) (assistant.DeviceFleetSnapshot, error) {
 			return assistant.BuildDeviceFleetSnapshot(dctx, store, assistant.DeviceFleetConfig{
 				Tracker:        apiServer.DeviceTracker(),
@@ -956,16 +957,18 @@ type backendPoolOptions struct {
 	Capabilities     *assistant.CapabilityRegistry
 }
 
-func buildRuntimeCapabilityRegistry(cfg assistant.Config) *assistant.CapabilityRegistry {
+func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredentials) *assistant.CapabilityRegistry {
 	var specs []assistant.CapabilitySpec
-	if strings.TrimSpace(cfg.Consumers.DaguBaseURL) != "" || strings.TrimSpace(cfg.DaguBaseURL) != "" {
+	// Match dispatcher registration strictly: only advertise consumer.dagu when
+	// cfg.Consumers.DaguBaseURL is configured (not reconciler-only cfg.DaguBaseURL).
+	if strings.TrimSpace(cfg.Consumers.DaguBaseURL) != "" {
 		specs = append(specs, assistant.CapabilitySpec{
 			Name:        "dagu-workflows",
 			Kind:        "consumer",
 			Consumer:    dagu.ConsumerName,
 			Operations:  []string{"enqueue_dag"},
 			Workflows:   []string{"github-issue-fix", "github-pr-review"},
-			Description: "Run registered Dagu coding/review workflows on mesh workers",
+			Description: "Run registered Dagu workflows on mesh workers (live-discovered via Dagu API)",
 		})
 	}
 	if strings.TrimSpace(cfg.Consumers.ComfyUIBaseURL) != "" {
@@ -982,11 +985,15 @@ func buildRuntimeCapabilityRegistry(cfg assistant.Config) *assistant.CapabilityR
 			Name:        "github-actions",
 			Kind:        "consumer",
 			Consumer:    "consumer.github",
-			Operations:  []string{"create_comment", "apply_label", "close_issue", "merge_pr", "update_issue_status"},
+			Operations:  []string{"post_comment", "apply_label", "close_issue", "merge_pr", "update_issue_status"},
 			Description: "Execute approved GitHub repository actions on allowed repos",
 		})
 	}
-	return assistant.NewCapabilityRegistry(specs)
+	reg := assistant.NewCapabilityRegistry(specs)
+	if strings.TrimSpace(cfg.Consumers.DaguBaseURL) != "" {
+		reg.SetWorkflowDiscoverer(assistant.DaguWorkflowDiscoverer(cfg.Consumers.DaguBaseURL, daguCreds.consumerToken, nil), 60*time.Second)
+	}
+	return reg
 }
 
 func buildBackendPoolHandler(
@@ -1371,7 +1378,7 @@ func buildBackendPoolHandlerWithOptions(
 
 		var backendNotes []string
 		if opts.Capabilities != nil {
-			if manifest := opts.Capabilities.FormatForPrompt(); manifest != "" {
+			if manifest := opts.Capabilities.FormatForPromptContext(ctx); manifest != "" {
 				backendNotes = append(backendNotes, manifest)
 			}
 		}
@@ -1471,7 +1478,7 @@ func buildBackendPoolHandlerWithOptions(
 					Operation: decision.Delegate.Operation,
 					Input:     delegateInput,
 				}
-				if ok, reason := opts.Capabilities.ValidateDelegate(checkSpec); !ok {
+				if ok, reason := opts.Capabilities.ValidateDelegateContext(ctx, checkSpec); !ok {
 					logger.Warn("skipping unregistered capability delegation in lane2",
 						"source", sig.Source, "event_id", sig.EventID, "task_id", taskID, "reason", reason)
 					canDelegate = false
