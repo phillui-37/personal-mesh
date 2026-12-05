@@ -506,9 +506,15 @@ type CockpitOverview struct {
 		LatencyMS  int64  `json:"latency_ms"`
 		Error      string `json:"error,omitempty"`
 	} `json:"services"`
-	AllowedLogs []string  `json:"allowed_logs"`
-	AllowedDAGs []string  `json:"allowed_dags"`
-	CheckedAt   time.Time `json:"checked_at"`
+	AllowedLogs []string `json:"allowed_logs"`
+	AllowedDAGs []string `json:"allowed_dags"`
+	Commands    []struct {
+		Command     string   `json:"command"`
+		Usage       string   `json:"usage"`
+		Description string   `json:"description"`
+		Aliases     []string `json:"aliases,omitempty"`
+	} `json:"commands,omitempty"`
+	CheckedAt time.Time `json:"checked_at"`
 }
 
 // CockpitLogTail mirrors assistant-core GET /v1/cockpit/logs.
