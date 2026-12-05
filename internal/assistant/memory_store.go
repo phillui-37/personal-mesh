@@ -58,10 +58,18 @@ func (m *MemoryStore) insertSignalLocked(sig contracts.Signal) bool {
 	}
 
 	m.nextSeq++
+	priority, lane := effectiveSignalPriorityAndLane(sig)
+	sig.Priority = &priority
+	sig.Lane = lane
+	now := time.Now().UTC()
 	stored := &StoredSignal{
-		Seq:        m.nextSeq,
-		Signal:     cloneSignal(sig),
-		ReceivedAt: time.Now().UTC(),
+		Seq:         m.nextSeq,
+		Signal:      cloneSignal(sig),
+		ReceivedAt:  now,
+		Priority:    priority,
+		Lane:        lane,
+		AvailableAt: now,
+		MaxAttempts: defaultMaxSignalAttempts,
 	}
 	m.signals = append(m.signals, stored)
 	m.signalByKey[key] = stored

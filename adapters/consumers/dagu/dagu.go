@@ -152,6 +152,8 @@ func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) 
 	}
 
 	// 409 Conflict indicates dagRunId was already enqueued (idempotent retry after crash).
+	// Some Dagu v1 versions also return HTTP 500 when dagRunId already exists; probe the
+	// run status endpoint before failing so retries stay idempotent without duplicate runs.
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		return &contracts.ConsumerResult{
 			ActionID:      action.ActionID,
@@ -161,12 +163,35 @@ func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) 
 			Summary:       "dagu worker busy/unavailable",
 		}, nil
 	}
+	var existingStatus *dagRunStatusResponse
 	if resp.StatusCode != http.StatusConflict && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-		return nil, fmt.Errorf("dagu enqueue returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		enqueueErr := fmt.Errorf("dagu enqueue returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		if resp.StatusCode >= 500 {
+			statusEndpoint := fmt.Sprintf(
+				"%s/api/v1/dag-runs/%s/%s",
+				c.baseURL,
+				url.PathEscape(in.DAG),
+				url.PathEscape(action.ActionID),
+			)
+			if probed, probeErr := c.fetchRunStatus(ctx, statusEndpoint); probeErr == nil {
+				existingStatus = &probed
+			} else {
+				return nil, enqueueErr
+			}
+		} else {
+			return nil, enqueueErr
+		}
 	}
 
 	var enqResp enqueueResponse
-	_ = json.Unmarshal(respBody, &enqResp)
+	if existingStatus != nil {
+		enqResp.DAGRunID = existingStatus.DAGRunID
+		enqResp.WorkerID = existingStatus.WorkerID
+		enqResp.Status = decodeDaguStatusValue(existingStatus.StatusLabel, existingStatus.Status)
+		enqResp.Summary = existingStatus.Summary
+	} else {
+		_ = json.Unmarshal(respBody, &enqResp)
+	}
 
 	if c.pollStatus {
 		result, err := c.pollUntilTerminal(ctx, in.DAG, action)

@@ -544,11 +544,18 @@ func (s *SQLStore) AckOutboxWithResult(ctx context.Context, actionID string, del
 		if err := normalizeResultSignal(&sig); err != nil {
 			return false, err
 		}
-		args, err := signalInsertArgs(sig)
+		args, err := prioritySignalInsertArgs(sig)
 		if err != nil {
 			return false, err
 		}
-		if _, err := tx.ExecContext(ctx, insertSignalSQL, args...); err != nil {
+		const insertResultSignalSQL = `
+INSERT INTO signals (
+    schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload,
+    priority, lane, provider, account_id, conversation_id, thread_id, reply_to_id, event_kind
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+ON CONFLICT (source, event_id) DO NOTHING`
+		if _, err := tx.ExecContext(ctx, insertResultSignalSQL, args...); err != nil {
 			return false, fmt.Errorf("ingest consumer_result signal for %q: %w", actionID, err)
 		}
 	}

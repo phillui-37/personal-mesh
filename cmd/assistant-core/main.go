@@ -857,7 +857,10 @@ func buildBackendPoolHandler(
 					Outbox:    outbox,
 				}, nil
 			}
-			// Routine operational status events (consumer_result, node.ready, dagu.health): zero-cost noop.
+			if strings.EqualFold(strings.TrimSpace(sig.Kind), "consumer_result") {
+				return handleDeterministicConsumerResult(ctx, store, sig, stored.Seq, now, logger)
+			}
+			// Routine operational status events (node.ready, dagu.health): zero-cost noop.
 			logger.Info("deterministic backend signal handled", "source", sig.Source, "event_id", sig.EventID, "reason", cls.Reason)
 			return assistant.BackendOutcome{}, nil
 		}
@@ -878,6 +881,23 @@ func buildBackendPoolHandler(
 		decision, err := model.Triage(ctx, assistant.TriageRequest{Signal: sig, ActiveTasks: active})
 		if err != nil {
 			return assistant.BackendOutcome{}, err
+		}
+		if parent == nil && strings.EqualFold(strings.TrimSpace(sig.Provider), "github") &&
+			(decision.Decision == assistant.DecisionIgnore || decision.Delegate == nil || strings.TrimSpace(decision.Delegate.Consumer) == "") {
+			if resolved, ok := resolveDaguDelegateInput(sig, nil); ok {
+				decision.Decision = assistant.DecisionDelegate
+				decision.Delegate = &assistant.DelegateSpec{
+					Consumer:  dagu.ConsumerName,
+					Operation: "enqueue_dag",
+					Input:     resolved,
+				}
+				if strings.TrimSpace(decision.TaskTitle) == "" {
+					decision.TaskTitle = githubWebhookTaskTitle(sig)
+				}
+				if strings.TrimSpace(decision.TaskSummary) == "" {
+					decision.TaskSummary = "Delegated actionable GitHub webhook to Dagu"
+				}
+			}
 		}
 		if decision.Decision == assistant.DecisionIgnore && parent == nil {
 			return assistant.BackendOutcome{}, nil
@@ -1118,4 +1138,190 @@ func isHex40(s string) bool {
 		}
 	}
 	return true
+}
+
+func githubWebhookTaskTitle(sig contracts.Signal) string {
+	var payload struct {
+		Metadata map[string]any `json:"metadata"`
+	}
+	if err := json.Unmarshal(sig.Payload, &payload); err == nil && len(payload.Metadata) > 0 {
+		ghEvent, _ := payload.Metadata["github_event"].(string)
+		repo, _ := payload.Metadata["repo"].(string)
+		title, _ := payload.Metadata["title"].(string)
+		num := 0
+		switch v := payload.Metadata["number"].(type) {
+		case float64:
+			num = int(v)
+		case int:
+			num = v
+		}
+		shortRepo := repo
+		if idx := strings.LastIndex(repo, "/"); idx >= 0 && idx+1 < len(repo) {
+			shortRepo = repo[idx+1:]
+		}
+		switch strings.ToLower(strings.TrimSpace(ghEvent)) {
+		case "issues":
+			if num > 0 && shortRepo != "" {
+				return fmt.Sprintf("Implement %s issue #%d", shortRepo, num)
+			}
+		case "pull_request":
+			if num > 0 && shortRepo != "" {
+				return fmt.Sprintf("Review %s PR #%d", shortRepo, num)
+			}
+		}
+		if strings.TrimSpace(title) != "" {
+			return strings.TrimSpace(title)
+		}
+	}
+	return "Handle GitHub webhook"
+}
+
+func handleDeterministicConsumerResult(
+	ctx context.Context,
+	store assistant.PriorityQueueStore,
+	sig contracts.Signal,
+	seq int64,
+	now time.Time,
+	logger *slog.Logger,
+) (assistant.BackendOutcome, error) {
+	var res contracts.ConsumerResult
+	if err := json.Unmarshal(sig.Payload, &res); err != nil {
+		logger.Warn("ignoring malformed consumer_result payload", "source", sig.Source, "event_id", sig.EventID, "error", err.Error())
+		return assistant.BackendOutcome{}, nil
+	}
+	taskID := strings.TrimSpace(res.TaskID)
+	if taskID == "" {
+		return assistant.BackendOutcome{}, nil
+	}
+	task, err := store.GetTask(ctx, taskID)
+	if errors.Is(err, assistant.ErrNotFound) {
+		return assistant.BackendOutcome{}, nil
+	}
+	if err != nil {
+		return assistant.BackendOutcome{}, fmt.Errorf("load task %s for consumer_result: %w", taskID, err)
+	}
+	switch task.Status {
+	case contracts.TaskCompleted, contracts.TaskFailed, contracts.TaskCancelled:
+		return assistant.BackendOutcome{}, nil
+	}
+	status := strings.ToLower(strings.TrimSpace(res.Status))
+	if status == "deferred" && task.Status == contracts.TaskWaitingWorker {
+		return assistant.BackendOutcome{}, nil
+	}
+
+	var target contracts.TaskStatus
+	switch status {
+	case "succeeded":
+		target = contracts.TaskCompleted
+	case "failed":
+		target = contracts.TaskFailed
+	case "cancelled":
+		target = contracts.TaskCancelled
+	case "deferred":
+		target = contracts.TaskWaitingWorker
+	default:
+		logger.Warn("ignoring unsupported consumer_result status", "task_id", taskID, "status", res.Status)
+		return assistant.BackendOutcome{}, nil
+	}
+
+	parts := make([]string, 0, 4)
+	if s := strings.TrimSpace(res.Summary); s != "" {
+		parts = append(parts, s)
+	} else {
+		parts = append(parts, fmt.Sprintf("Consumer %s %s", sig.Source, status))
+	}
+	if w := strings.TrimSpace(res.WorkerID); w != "" {
+		parts = append(parts, "worker="+w)
+	}
+	if r := strings.TrimSpace(res.ExternalRunID); r != "" {
+		parts = append(parts, "run="+r)
+	}
+	if e := strings.TrimSpace(res.Error); e != "" {
+		parts = append(parts, "error="+e)
+	}
+	report := strings.Join(parts, " | ")
+
+	cp := *task
+	cur := cp.Status
+	var events []contracts.TaskEvent
+	addStep := func(to contracts.TaskStatus, rationale string) bool {
+		if !contracts.ValidTaskTransition(cur, to) {
+			return false
+		}
+		events = append(events, contracts.TaskEvent{
+			ID:            fmt.Sprintf("ev-cr-%d-%d-%s", seq, len(events), to),
+			TaskID:        cp.ID,
+			SignalSource:  sig.Source,
+			SignalEventID: sig.EventID,
+			FromStatus:    cur,
+			ToStatus:      to,
+			Rationale:     rationale,
+			CreatedAt:     now,
+		})
+		cur = to
+		return true
+	}
+
+	if target == contracts.TaskCompleted && cur != contracts.TaskActive {
+		if !addStep(contracts.TaskActive, "consumer succeeded: "+report) {
+			logger.Warn("cannot transition task to active on consumer_result", "task_id", cp.ID, "from", cur)
+			return assistant.BackendOutcome{}, nil
+		}
+	}
+	if !addStep(target, "consumer "+status+": "+report) {
+		logger.Warn("cannot transition task on consumer_result", "task_id", cp.ID, "from", cur, "to", target)
+		return assistant.BackendOutcome{}, nil
+	}
+
+	cp.Status = cur
+	cp.Revision = task.Revision + 1
+	cp.UpdatedAt = now
+	if strings.TrimSpace(cp.Summary) == "" {
+		cp.Summary = report
+	} else {
+		cp.Summary = cp.Summary + "\n" + report
+	}
+
+	var outbox []contracts.OutboxAction
+	if cp.OriginChannel != nil && strings.TrimSpace(cp.OriginChannel.Channel) != "" && target != contracts.TaskWaitingWorker {
+		ch := strings.TrimSpace(cp.OriginChannel.Channel)
+		replyText := fmt.Sprintf("Task %s (%s) %s: %s", cp.ID, cp.Title, target, report)
+		inputBytes, err := json.Marshal(assistant.ReplyPayload{
+			Channel: ch,
+			Address: strings.TrimSpace(cp.OriginChannel.Address),
+			Text:    replyText,
+			Urgency: "normal",
+		})
+		if err == nil {
+			replyActionID := fmt.Sprintf("act-cr-%d-reply", seq)
+			rawIntent, err := json.Marshal(contracts.WorkIntent{
+				SchemaVersion: "1",
+				ActionID:      replyActionID,
+				TaskID:        cp.ID,
+				Consumer:      "reply." + ch,
+				Operation:     "send",
+				Input:         inputBytes,
+			})
+			if err == nil {
+				outbox = append(outbox, contracts.OutboxAction{
+					ActionID:  replyActionID,
+					TaskID:    cp.ID,
+					Consumer:  "reply." + ch,
+					Operation: "send",
+					Payload:   rawIntent,
+					Status:    contracts.OutboxPending,
+					CreatedAt: now,
+				})
+			}
+		}
+	}
+
+	logger.Info("deterministic consumer_result applied",
+		"task_id", cp.ID, "action_id", res.ActionID, "status", cp.Status, "worker", res.WorkerID)
+	return assistant.BackendOutcome{
+		Task:      &cp,
+		IsNewTask: false,
+		Events:    events,
+		Outbox:    outbox,
+	}, nil
 }

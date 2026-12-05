@@ -588,3 +588,124 @@ func TestResolveDaguDelegateInput(t *testing.T) {
 		t.Fatal("unsafe repo must be rejected")
 	}
 }
+
+type stubTriageModel struct {
+	decision assistant.TriageDecision
+}
+
+func (s stubTriageModel) Triage(_ context.Context, _ assistant.TriageRequest) (assistant.TriageDecision, error) {
+	return s.decision, nil
+}
+
+func TestDeterministicConsumerResultCompletesWebhookTaskWithoutReplyChannel(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Now().UTC()
+
+	// Seed a GitHub webhook task waiting on consumer.dagu (no OriginChannel).
+	_, _, err := store.IngestPrioritySignal(ctx, contracts.Signal{
+		SchemaVersion:  "1",
+		Source:         "github:example/personal-mesh",
+		EventID:        "gh-issue-13",
+		Provider:       "github",
+		ConversationID: "github:example/personal-mesh:issue:13",
+		Kind:           "github.webhook",
+		Lane:           contracts.LaneBackend,
+		Payload:        json.RawMessage(`{"metadata":{"github_event":"issues","repo":"example/personal-mesh","number":13}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leased, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	if err != nil || leased == nil {
+		t.Fatalf("claim seed signal: %v %v", leased, err)
+	}
+	task := &contracts.Task{
+		ID:             "task-bg-13",
+		Title:          "Implement personal-mesh issue #13",
+		Status:         contracts.TaskWaitingConsumer,
+		ConversationID: "github:example/personal-mesh:issue:13",
+		Pool:           contracts.PoolCodingStandard,
+		Revision:       1,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if _, err := store.CompleteLeasedSignal(ctx, leased.Seq, "w1", assistant.DecisionCommit{
+		SignalSource:  leased.Signal.Source,
+		SignalEventID: leased.Signal.EventID,
+		Task:          task,
+		IsNewTask:     true,
+		CommittedAt:   now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate consumer.dagu callback routed to LaneBackend -> PoolDeterministic.
+	resPayload, _ := json.Marshal(contracts.ConsumerResult{
+		ActionID:      "act-bg-13-delegate",
+		TaskID:        task.ID,
+		Status:        "succeeded",
+		ExternalRunID: "act-bg-13-delegate",
+		WorkerID:      "worker-edge",
+		Summary:       "Dagu DAG github-issue-fix succeeded",
+	})
+	handler := buildBackendPoolHandler(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0))
+	outcome, err := handler(ctx, assistant.StoredSignal{
+		Seq: 200,
+		Signal: contracts.Signal{
+			SchemaVersion: "1",
+			Source:        "consumer.dagu",
+			EventID:       "act-bg-13-delegate:succeeded",
+			Kind:          "consumer_result",
+			Lane:          contracts.LaneBackend,
+			Payload:       resPayload,
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic, Reason: "consumer_result"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if outcome.Task == nil || outcome.Task.Status != contracts.TaskCompleted {
+		t.Fatalf("outcome.Task = %+v, want status=completed", outcome.Task)
+	}
+	if len(outcome.Events) != 2 || outcome.Events[0].ToStatus != contracts.TaskActive || outcome.Events[1].ToStatus != contracts.TaskCompleted {
+		t.Fatalf("events = %+v, want waiting_consumer->active->completed", outcome.Events)
+	}
+	if len(outcome.Outbox) != 0 {
+		t.Fatalf("expected 0 reply outbox actions for webhook task without OriginChannel, got %d", len(outcome.Outbox))
+	}
+}
+
+func TestGitHubWebhookFallsBackToDeterministicDaguDelegateOnIgnore(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	handler := buildBackendPoolHandler(
+		store,
+		stubTriageModel{decision: assistant.TriageDecision{Decision: assistant.DecisionIgnore}},
+		nil,
+		nil,
+		assistant.PersonaDreamDigestConfig{},
+		logging.NewJSONLogger(io.Discard, 0),
+	)
+	outcome, err := handler(ctx, assistant.StoredSignal{
+		Seq: 178,
+		Signal: contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         "github:example/personal-mesh",
+			EventID:        "delivery-12",
+			Provider:       "github",
+			ConversationID: "github:example/personal-mesh:issue:12",
+			Kind:           "github.webhook",
+			Lane:           contracts.LaneBackend,
+			Payload:        json.RawMessage(`{"metadata":{"github_event":"issues","repo":"example/personal-mesh","number":12,"title":"Live task view"}}`),
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard, Reason: "github code/issue event"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if outcome.Task == nil || !outcome.IsNewTask || outcome.Task.Status != contracts.TaskWaitingConsumer {
+		t.Fatalf("outcome.Task = %+v (isNew=%v), want new waiting_consumer task", outcome.Task, outcome.IsNewTask)
+	}
+	if len(outcome.Outbox) != 1 || outcome.Outbox[0].Consumer != dagu.ConsumerName {
+		t.Fatalf("outbox = %+v, want 1 consumer.dagu action", outcome.Outbox)
+	}
+}
