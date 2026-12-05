@@ -1285,20 +1285,44 @@ func buildBackendPoolHandlerWithOptions(
 			if strings.EqualFold(strings.TrimSpace(sig.Kind), "consumer_result") {
 				return handleDeterministicConsumerResult(ctx, store, sig, stored.Seq, now, logger, publisher, opts)
 			}
-			// Deterministic zero-cost PR merged lifecycle notification.
+			// Deterministic zero-cost PR merged lifecycle notification (+ trusted linked-issue reply & close).
 			if ghMeta, ok := parseGitHubSignalMeta(sig); ok && ghMeta.Event == "pull_request" && ghMeta.Action == "closed" && ghMeta.Merged && ghMeta.Number > 0 {
-				actor := ghMeta.MergedBy
-				if actor == "" {
-					actor = ghMeta.Sender
+				merger := ghMeta.MergedBy
+				if merger == "" {
+					merger = ghMeta.Sender
 				}
+				actor := merger
 				if actor == "" {
 					actor = ghMeta.Author
+				}
+				// Security: require BOTH PR author and merger to be trusted repo actors before
+				// commenting on and closing linked issues derived from PR title/body.
+				var closedIssues []string
+				if publisher != nil && len(ghMeta.LinkedIssues) > 0 &&
+					assistant.IsTrustedGitHubActor(ghMeta.Author, ghMeta.Repo, nil) &&
+					assistant.IsTrustedGitHubActor(merger, ghMeta.Repo, nil) {
+					for i, linkedNum := range ghMeta.LinkedIssues {
+						if i >= 3 {
+							break
+						}
+						rctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+						rerr := publisher.ResolveIssueFromMergedPR(rctx, ghMeta.Repo, linkedNum, ghMeta.Number, ghMeta.HTMLURL)
+						cancel()
+						if rerr != nil {
+							logger.Warn("resolve linked issue on pr merge failed", "repo", ghMeta.Repo, "pr", ghMeta.Number, "issue", linkedNum, "error", rerr.Error())
+							continue
+						}
+						closedIssues = append(closedIssues, fmt.Sprintf("#%d", linkedNum))
+					}
 				}
 				taskID := fmt.Sprintf("task-pr-merged-%d", stored.Seq)
 				safeTitle := assistant.SanitizeNotificationLine(ghMeta.Title, 120)
 				msg := fmt.Sprintf("[PR Merged] %s#%d — %s", ghMeta.Repo, ghMeta.Number, safeTitle)
 				if actor != "" {
 					msg += fmt.Sprintf(" (merged by @%s)", assistant.SanitizeNotificationLine(actor, 40))
+				}
+				if len(closedIssues) > 0 {
+					msg += "\nClosed issues: " + strings.Join(closedIssues, ", ")
 				}
 				if strings.HasPrefix(ghMeta.HTMLURL, "https://github.com/") {
 					msg += "\n" + assistant.SanitizeNotificationLine(ghMeta.HTMLURL, 200)

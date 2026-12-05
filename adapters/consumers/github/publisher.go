@@ -450,3 +450,39 @@ func (p *Publisher) ListOpenIssues(ctx context.Context, repo string, limit int) 
 	}
 	return out, nil
 }
+
+// ResolveIssueFromMergedPR posts a deduplicated comment referencing the merged PR
+// and closes the linked issue (with best-effort native Issue Status sync to "Done").
+func (p *Publisher) ResolveIssueFromMergedPR(ctx context.Context, repo string, issueNumber, prNumber int, prURL string) error {
+	repo = strings.TrimSpace(repo)
+	if !validRepoSlugRe.MatchString(repo) || !p.allowedRepos[strings.ToLower(repo)] {
+		return fmt.Errorf("repository %q is not allowlisted for GitHub publisher", repo)
+	}
+	if issueNumber <= 0 || prNumber <= 0 {
+		return errors.New("issueNumber and prNumber must be positive")
+	}
+	marker := fmt.Sprintf("<!-- personal-mesh:pr-merged:%d -->", prNumber)
+	exists, err := p.commentMarkerExists(ctx, repo, issueNumber, marker)
+	if err != nil {
+		return fmt.Errorf("check pr-merged comment marker on %s#%d: %w", repo, issueNumber, err)
+	}
+	if !exists {
+		body := fmt.Sprintf("Resolved by merged PR #%d.", prNumber)
+		if cleanURL := strings.TrimSpace(prURL); strings.HasPrefix(cleanURL, "https://github.com/") {
+			body = fmt.Sprintf("Resolved by merged PR #%d (%s).", prNumber, cleanURL)
+		}
+		if _, err := p.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, issueNumber), map[string]any{
+			"body": body + "\n\n" + marker,
+		}); err != nil {
+			return fmt.Errorf("comment merged PR #%d on %s#%d: %w", prNumber, repo, issueNumber, err)
+		}
+	}
+	if _, err := p.doJSON(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/issues/%d", repo, issueNumber), map[string]any{
+		"state":        "closed",
+		"state_reason": "completed",
+	}); err != nil {
+		return fmt.Errorf("close issue %s#%d after PR #%d merge: %w", repo, issueNumber, prNumber, err)
+	}
+	_, _ = p.UpdateIssueStatus(ctx, repo, issueNumber, "Done")
+	return nil
+}

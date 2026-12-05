@@ -1569,4 +1569,51 @@ func TestLifecycleNotificationsForCodeWorkDoneAndPRMerged(t *testing.T) {
 			t.Fatalf("manual dispatch emitted invalid transition %s -> %s", ev.FromStatus, ev.ToStatus)
 		}
 	}
+
+	// 4. PR merged with linked issues: trusted author + trusted merger comments & closes issue;
+	// untrusted external PR author does NOT close linked issues even if merged by owner.
+	var ghCalls []string
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ghCalls = append(ghCalls, r.Method+" "+r.URL.Path)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ghSrv.Close()
+	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase: ghSrv.URL, Token: "tok", AllowedRepos: []string{"example/personal-mesh"}, HTTPClient: ghSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	detWithPub := buildBackendPoolHandlerWithOptions(
+		store, nil, pub, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0),
+		backendPoolOptions{Notifications: notifyCfg, AllowedRepos: []string{"example/personal-mesh"}},
+	)
+	untrustedPR := contracts.Signal{
+		SchemaVersion: "1", Source: "github:example/personal-mesh", EventID: "gh-pr-untrusted-40",
+		Provider: "github", ConversationID: "github:example/personal-mesh#40", Kind: "github.webhook", Lane: contracts.LaneBackend,
+		Payload: json.RawMessage(`{"metadata":{"github_event":"pull_request","action":"closed","merged":true,"author":"external-user","merged_by":"example","repo":"example/personal-mesh","number":40,"title":"External PR","linked_issues":[34],"html_url":"https://github.com/example/personal-mesh/pull/40"}}`),
+	}
+	if _, err := detWithPub(ctx, assistant.StoredSignal{Seq: 804, Signal: untrustedPR}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic}); err != nil {
+		t.Fatalf("untrusted pr_merged failed: %v", err)
+	}
+	if len(ghCalls) != 0 {
+		t.Fatalf("untrusted PR author must not trigger issue close/comment, got calls=%+v", ghCalls)
+	}
+
+	trustedPR := contracts.Signal{
+		SchemaVersion: "1", Source: "github:example/personal-mesh", EventID: "gh-pr-trusted-41",
+		Provider: "github", ConversationID: "github:example/personal-mesh#41", Kind: "github.webhook", Lane: contracts.LaneBackend,
+		Payload: json.RawMessage(`{"metadata":{"github_event":"pull_request","action":"closed","merged":true,"author":"example","merged_by":"example","repo":"example/personal-mesh","number":41,"title":"Fix #34","linked_issues":[34],"html_url":"https://github.com/example/personal-mesh/pull/41"}}`),
+	}
+	trustedOut, err := detWithPub(ctx, assistant.StoredSignal{Seq: 805, Signal: trustedPR}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
+	if err != nil {
+		t.Fatalf("trusted pr_merged failed: %v", err)
+	}
+	if len(ghCalls) < 3 || !strings.Contains(string(trustedOut.Outbox[0].Payload), "Closed issues: #34") {
+		t.Fatalf("expected comment+close+status calls and Closed issues note, calls=%+v outbox=%+v", ghCalls, trustedOut.Outbox)
+	}
 }
