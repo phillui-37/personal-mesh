@@ -1307,6 +1307,14 @@
                 </div>
               </section>
 
+              <section id="code-workers-section">
+                <h2>
+                  <span>Code Workers Status</span>
+                  <span id="code-workers-summary" class="badge">Loading workers…</span>
+                </h2>
+                <div id="cockpit-code-workers" class="svc-list">Loading code workers…</div>
+              </section>
+
               <section id="cockpit-section">
                 <h2>
                   <span>Service Telemetry &amp; Probes</span>
@@ -2535,14 +2543,96 @@
             devicesUnavailableReason = "Device fleet status unavailable";
           }
           renderMeshFlow();
+          renderCodeWorkers();
           renderTasks(cachedTasks);
         } catch (error) {
           if (devSeq !== devicesRefreshSeq) return;
           cachedDevicesSnapshot = { devices: [], total_working: 0, total_pending: 0, partial: false };
           devicesUnavailableReason = error?.message || "Device fleet status unavailable";
           renderMeshFlow();
+          renderCodeWorkers();
           renderTasks(cachedTasks);
         }
+      };
+
+      const formatWorkerAgo = (iso) => {
+        if (!iso) return "";
+        const ms = Date.now() - Date.parse(String(iso));
+        if (!Number.isFinite(ms) || ms < 0) return "";
+        const sec = Math.floor(ms / 1000);
+        if (sec < 60) return `${sec}s ago`;
+        const min = Math.floor(sec / 60);
+        if (min < 60) return `${min}m ago`;
+        const hr = Math.floor(min / 60);
+        if (hr < 24) return `${hr}h ago`;
+        return `${Math.floor(hr / 24)}d ago`;
+      };
+
+      const renderCodeWorkers = () => {
+        const container = document.getElementById("cockpit-code-workers");
+        const summary = document.getElementById("code-workers-summary");
+        if (!container) return;
+        const devices = Array.isArray(cachedDevicesSnapshot?.devices) ? cachedDevicesSnapshot.devices : [];
+        const workers = devices.filter((d) => Boolean(d.code_worker) || String(d.role || "") === "worker");
+        if (!workers.length) {
+          if (summary) summary.textContent = devicesUnavailableReason ? "Unavailable" : "0 workers";
+          container.replaceChildren(emptyBox(devicesUnavailableReason || "No code workers reported yet."));
+          return;
+        }
+        const busyCount = workers.filter((w) => String(w.status || "") === "busy" || Number(w.working || 0) > 0).length;
+        const healthyCount = workers.filter((w) => String(w.health || "healthy") === "healthy" && String(w.status || "") !== "offline").length;
+        if (summary) {
+          summary.textContent = `${workers.length} workers · ${busyCount} busy · ${healthyCount} healthy`;
+        }
+        const rows = workers.map((w) => {
+          const row = element("div", "", "svc-row");
+          row.style.cursor = "pointer";
+          const st = String(w.status || "offline");
+          const health = String(w.health || (st === "offline" ? "degraded" : "healthy"));
+          const isHealthy = st !== "offline" && health === "healthy";
+
+          const left = element("span", "", "svc-name");
+          const dot = element("span", "", isHealthy ? "dot-ok" : "dot-down");
+          const titleWrap = element("span", "", "svc-name-text");
+          const nameLine = element("div", String(w.id || "worker"));
+          let jobLineText = "";
+          if (w.current_job) {
+            jobLineText = `Running: ${String(w.current_job)}`;
+          } else if (w.last_job) {
+            const lStatus = w.last_job_status ? ` · ${String(w.last_job_status)}` : "";
+            const ago = w.last_job_at ? formatWorkerAgo(w.last_job_at) : "";
+            const lTime = ago ? ` · ${ago}` : "";
+            jobLineText = `Last: ${String(w.last_job)}${lStatus}${lTime}`;
+          } else if (w.health_reason) {
+            jobLineText = String(w.health_reason);
+          } else {
+            jobLineText = "Ready for coding and review jobs";
+          }
+          const subLine = element("div", jobLineText, "cmd-desc");
+          titleWrap.replaceChildren(nameLine, subLine);
+          left.replaceChildren(dot, titleWrap);
+
+          const badgeText = `${st} · ${health} · w:${Number(w.working || 0)} p:${Number(w.pending || 0)}`;
+          const badge = element("span", badgeText, `badge ${isHealthy ? "ok" : "warn"}`);
+          row.replaceChildren(left, badge);
+          row.addEventListener("click", () => {
+            const filter = document.getElementById("tasks-node-filter");
+            if (filter) {
+              const val = String(w.id || "");
+              if (!Array.from(filter.options).some((o) => o.value === val)) {
+                const opt = document.createElement("option");
+                opt.value = val;
+                opt.textContent = val;
+                filter.appendChild(opt);
+              }
+              filter.value = val;
+              renderTasks(cachedTasks);
+              showMessage(`Filtered tasks to code worker ${val}.`);
+            }
+          });
+          return row;
+        });
+        container.replaceChildren(...rows);
       };
 
       const ackWebReply = async (actionID) => {

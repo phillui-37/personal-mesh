@@ -29,15 +29,20 @@ const (
 
 // DeviceInfo describes one mesh device/worker and its live task workload.
 type DeviceInfo struct {
-	ID           string       `json:"id"`
-	Role         string       `json:"role,omitempty"`
-	Status       DeviceStatus `json:"status"`
-	Health       string       `json:"health,omitempty"`
-	HealthReason string       `json:"health_reason,omitempty"`
-	Working      int          `json:"working"`
-	Pending      int          `json:"pending"`
-	LastSeen     *time.Time   `json:"last_seen,omitempty"`
-	ProbeOK      *bool        `json:"probe_ok,omitempty"`
+	ID            string       `json:"id"`
+	Role          string       `json:"role,omitempty"`
+	Status        DeviceStatus `json:"status"`
+	Health        string       `json:"health,omitempty"`
+	HealthReason  string       `json:"health_reason,omitempty"`
+	Working       int          `json:"working"`
+	Pending       int          `json:"pending"`
+	LastSeen      *time.Time   `json:"last_seen,omitempty"`
+	ProbeOK       *bool        `json:"probe_ok,omitempty"`
+	CodeWorker    bool         `json:"code_worker,omitempty"`
+	CurrentJob    string       `json:"current_job,omitempty"`
+	LastJob       string       `json:"last_job,omitempty"`
+	LastJobStatus string       `json:"last_job_status,omitempty"`
+	LastJobAt     *time.Time   `json:"last_job_at,omitempty"`
 }
 
 // DeviceFleetSnapshot captures all known mesh devices and aggregate working/pending task counts.
@@ -152,9 +157,13 @@ type DeviceFleetConfig struct {
 }
 
 type daguRunLite struct {
+	Name        string `json:"name"`
 	DAGRunID    string `json:"dagRunId"`
 	StatusLabel string `json:"statusLabel"`
 	WorkerID    string `json:"workerId"`
+	FinishedAt  string `json:"finishedAt"`
+	StartedAt   string `json:"startedAt"`
+	QueuedAt    string `json:"queuedAt"`
 }
 
 func safeNoRedirectClient(base *http.Client, timeout time.Duration) *http.Client {
@@ -288,17 +297,22 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 	for _, r := range daguRuns {
 		st := strings.ToLower(strings.TrimSpace(r.StatusLabel))
 		worker := strings.TrimSpace(r.WorkerID)
+		dagName := strings.TrimSpace(r.Name)
 		devID := ""
 		if worker != "" && !strings.EqualFold(worker, "none") {
 			devID = matchWorkerToDevice(byID, worker)
 			if _, exists := byID[devID]; !exists {
 				byID[devID] = &DeviceInfo{ID: devID, Role: "worker", Status: DeviceOffline}
 			}
+			byID[devID].CodeWorker = true
 		}
 		switch st {
 		case "running":
 			if devID != "" {
 				online[devID] = true
+				if byID[devID].CurrentJob == "" && dagName != "" {
+					byID[devID].CurrentJob = dagName
+				}
 			}
 			if r.DAGRunID != "" {
 				daguRunningByRunID[r.DAGRunID] = devID
@@ -307,6 +321,26 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 			if r.DAGRunID != "" {
 				daguQueuedByRunID[r.DAGRunID] = devID
 			}
+		default:
+			if devID != "" && dagName != "" && byID[devID].LastJob == "" {
+				byID[devID].LastJob = dagName
+				byID[devID].LastJobStatus = st
+				for _, tsRaw := range []string{r.FinishedAt, r.StartedAt, r.QueuedAt} {
+					if ts, perr := time.Parse(time.RFC3339, strings.TrimSpace(tsRaw)); perr == nil {
+						cp := ts.UTC()
+						byID[devID].LastJobAt = &cp
+						if now.Sub(cp) <= staleAfter {
+							online[devID] = true
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	for _, info := range byID {
+		if info.Role == "worker" {
+			info.CodeWorker = true
 		}
 	}
 

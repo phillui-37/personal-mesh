@@ -409,7 +409,7 @@ func (p *Publisher) ListOpenIssues(ctx context.Context, repo string, limit int) 
 	var raw []struct {
 		Number      int             `json:"number"`
 		Title       string          `json:"title"`
-		Status      string          `json:"status"`
+		Status      json.RawMessage `json:"status"`
 		UpdatedAt   time.Time       `json:"updated_at"`
 		PullRequest json.RawMessage `json:"pull_request"`
 	}
@@ -421,11 +421,30 @@ func (p *Publisher) ListOpenIssues(ctx context.Context, repo string, limit int) 
 		if len(bytes.TrimSpace(item.PullRequest)) > 0 {
 			continue
 		}
+		statusName := ""
+		if len(bytes.TrimSpace(item.Status)) > 0 {
+			var s string
+			if err := json.Unmarshal(item.Status, &s); err == nil {
+				statusName = strings.TrimSpace(s)
+			} else {
+				var obj struct {
+					Name     string `json:"name"`
+					Category string `json:"category"`
+				}
+				if err := json.Unmarshal(item.Status, &obj); err == nil {
+					if n := strings.TrimSpace(obj.Name); n != "" {
+						statusName = n
+					} else {
+						statusName = strings.TrimSpace(obj.Category)
+					}
+				}
+			}
+		}
 		out = append(out, OpenIssueInfo{
 			Repo:      repo,
 			Number:    item.Number,
 			Title:     strings.TrimSpace(item.Title),
-			Status:    strings.TrimSpace(item.Status),
+			Status:    statusName,
 			UpdatedAt: item.UpdatedAt,
 		})
 	}

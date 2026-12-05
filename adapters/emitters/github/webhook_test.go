@@ -212,4 +212,20 @@ func TestGitHubWebhookReviewReworkAndLinkedIssues(t *testing.T) {
 	if len(captured) != 4 {
 		t.Fatalf("unmerged closed PR must be ignored, got len=%d", len(captured))
 	}
+
+	// 6. Real GitHub native Issue Status object payload ({"category":"backlog","id":2,"name":"Backlog"} and {"name":"Todo"}).
+	objOpenedBody := []byte(`{"action":"opened","repository":{"full_name":"example/personal-mesh"},"sender":{"login":"example"},"issue":{"number":104,"title":"Object status issue","body":"Details","status":{"category":"backlog","id":2,"name":"Backlog"},"user":{"login":"example"}}}`)
+	if code := send("issues", "d-iss-obj-1", objOpenedBody); code != http.StatusAccepted {
+		t.Fatalf("object status opened status=%d, want 202", code)
+	}
+	if len(captured) != 5 || captured[4].Metadata["issue_status"] != "Backlog" {
+		t.Fatalf("expected object status Backlog captured, got len=%d meta=%+v", len(captured), captured[len(captured)-1].Metadata)
+	}
+	objTodoBody := []byte(`{"action":"status_changed","repository":{"full_name":"example/personal-mesh"},"sender":{"login":"example"},"issue":{"number":104,"title":"Object status issue","status":{"category":"todo","id":3,"name":"Todo"},"user":{"login":"example"}}}`)
+	if code := send("issues", "d-iss-obj-2", objTodoBody); code != http.StatusAccepted {
+		t.Fatalf("object status_changed Todo status=%d, want 202", code)
+	}
+	if len(captured) != 6 || captured[5].Metadata["issue_status"] != "Todo" {
+		t.Fatalf("expected object status Todo captured, got len=%d", len(captured))
+	}
 }
