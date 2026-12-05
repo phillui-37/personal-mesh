@@ -586,3 +586,65 @@ func (c *Client) GetCockpitLogs(ctx context.Context, service string, lines int) 
 	}
 	return tail, nil
 }
+
+// TaskDetailDoc mirrors assistant-core GET /v1/tasks/{id}.
+type TaskDetailDoc struct {
+	Task   contracts.Task           `json:"task"`
+	Events []contracts.TaskEvent    `json:"events"`
+	Outbox []contracts.OutboxAction `json:"outbox"`
+}
+
+// DeviceFleetSnapshotDoc mirrors assistant-core GET /v1/devices.
+type DeviceFleetSnapshotDoc struct {
+	CheckedAt    time.Time `json:"checked_at"`
+	Devices      []struct {
+		ID           string     `json:"id"`
+		Role         string     `json:"role"`
+		Status       string     `json:"status"`
+		Health       string     `json:"health,omitempty"`
+		HealthReason string     `json:"health_reason,omitempty"`
+		Working      int        `json:"working"`
+		Pending      int        `json:"pending"`
+		LastSeenAt   *time.Time `json:"last_seen_at,omitempty"`
+		ProbeOK      *bool      `json:"probe_ok,omitempty"`
+	} `json:"devices"`
+	TotalWorking int  `json:"total_working"`
+	TotalPending int  `json:"total_pending"`
+	Partial      bool `json:"partial"`
+}
+
+// GetTaskDetail fetches full task detail, audit events, and outbox actions from assistant-core.
+func (c *Client) GetTaskDetail(ctx context.Context, taskID string) (TaskDetailDoc, error) {
+	var detail TaskDetailDoc
+	id := strings.TrimSpace(taskID)
+	if id == "" {
+		return detail, errors.New("task_id is required")
+	}
+	code, rawBody, err := c.call(ctx, http.MethodGet, "/v1/tasks/"+url.PathEscape(id), nil)
+	if err != nil {
+		return detail, err
+	}
+	if err := requireSuccess(rawBody, code, "get task detail"); err != nil {
+		return detail, err
+	}
+	if err := decodeResponse(rawBody, &detail); err != nil {
+		return detail, err
+	}
+	return detail, nil
+}
+
+// GetDevices fetches live cross-node device fleet status and workload counts from assistant-core.
+func (c *Client) GetDevices(ctx context.Context) (DeviceFleetSnapshotDoc, error) {
+	var snap DeviceFleetSnapshotDoc
+	code, rawBody, err := c.call(ctx, http.MethodGet, "/v1/devices", nil)
+	if err != nil {
+		return snap, err
+	}
+	if err := requireSuccess(rawBody, code, "get devices"); err != nil {
+		return snap, err
+	}
+	if err := decodeResponse(rawBody, &snap); err != nil {
+		return snap, err
+	}
+	return snap, nil
+}

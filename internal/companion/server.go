@@ -39,8 +39,10 @@ func NewServer(daemon *Daemon) http.Handler {
 	mux.HandleFunc("GET /local/chat/replies", server.requireLocalGuard(server.listWebReplies))
 	mux.HandleFunc("POST /local/chat/replies/{id}/ack", server.requireLocalGuard(server.ackWebReply))
 	mux.HandleFunc("GET /local/tasks", server.requireLocalGuard(server.listTasks))
+	mux.HandleFunc("GET /local/tasks/{id}", server.requireLocalGuard(server.getTaskDetail))
 	mux.HandleFunc("POST /local/tasks/{id}/action", server.requireLocalGuard(server.taskAction))
 	mux.HandleFunc("POST /local/tasks/{id}/ack", server.requireLocalGuard(server.ackTask))
+	mux.HandleFunc("GET /local/devices", server.requireLocalGuard(server.getDevices))
 	mux.HandleFunc("GET /local/persona/base", server.requireLocalGuard(server.getPersonaBase))
 	mux.HandleFunc("PUT /local/persona/base", server.requireLocalGuard(server.putPersonaBase))
 	mux.HandleFunc("GET /local/cockpit/overview", server.requireLocalGuard(server.getCockpitOverview))
@@ -683,6 +685,29 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		tasks = []contracts.Task{}
 	}
 	write(w, http.StatusOK, map[string]any{"tasks": tasks})
+}
+
+func (s *Server) getTaskDetail(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "task id is required"})
+		return
+	}
+	detail, err := s.d.GetLocalTaskDetail(r.Context(), id)
+	if err != nil {
+		writeUpstreamErr(w, err)
+		return
+	}
+	write(w, http.StatusOK, detail)
+}
+
+func (s *Server) getDevices(w http.ResponseWriter, r *http.Request) {
+	snap, err := s.d.GetLocalDevices(r.Context())
+	if err != nil {
+		writeUpstreamErr(w, err)
+		return
+	}
+	write(w, http.StatusOK, snap)
 }
 
 func (s *Server) taskAction(w http.ResponseWriter, r *http.Request) {

@@ -115,3 +115,13 @@ func (d *Daemon) GetLocalCockpitOverview(ctx context.Context) (CockpitOverview, 
 func (d *Daemon) GetLocalCockpitLogs(ctx context.Context, service string, lines int) (CockpitLogTail, error) {
 	return d.client.GetCockpitLogs(ctx, service, lines)
 }
+
+// GetLocalTaskDetail proxies GET /v1/tasks/{id} for the click-to-audit trace viewer.
+func (d *Daemon) GetLocalTaskDetail(ctx context.Context, taskID string) (TaskDetailDoc, error) {
+	return d.client.GetTaskDetail(ctx, taskID)
+}
+
+// GetLocalDevices proxies GET /v1/devices for the live mesh flow diagram and node filter.
+func (d *Daemon) GetLocalDevices(ctx context.Context) (DeviceFleetSnapshotDoc, error) {
+	return d.client.GetDevices(ctx)
+}

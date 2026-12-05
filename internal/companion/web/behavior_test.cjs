@@ -28,7 +28,7 @@ class Element {
 
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters"].includes(this.id));
+    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
     assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
     this.textContent = "";
   }
@@ -109,6 +109,12 @@ const defaults = new Map([
   ["/local/handoffs", { handoffs: [] }],
   ["/local/routines", { routines: [], stale: false }],
   ["/local/tasks", { tasks: [] }],
+  ["/local/devices", {
+    devices: [{ id: "worker-alpha", role: "worker", status: "busy", health: "healthy", working: 1, pending: 0 }],
+    total_working: 1,
+    total_pending: 0,
+    partial: false
+  }],
   ["/local/chat/replies", { replies: [] }],
   ["/local/persona/base", { editable: true, content: "Initial base persona", sha256: "abc123def456", bytes: 20 }],
   ["/local/cockpit/overview", {
@@ -460,7 +466,46 @@ const run = async () => {
   });
   assert.ok(get("persona-meta").textContent.includes("deadbeef1234"));
 
-  // Verify Infra Cockpit overview & allowlisted log tail viewer (XSS-safe).
+  // Verify Infra Cockpit overview, live SVG mesh diagram, click-to-inspect trace drawer & allowlisted log tail viewer (XSS-safe).
+  enqueue("GET", "/local/tasks/task-approve-1", response(200, {
+    task: {
+      id: "task-approve-1",
+      title: hostile,
+      status: "waiting_approval",
+      pool: "coding_standard",
+      summary: "worker=worker-alpha | " + hostile,
+      revision: 2,
+      created_at: "2026-12-06T03:00:00Z",
+      updated_at: "2026-12-06T03:05:00Z"
+    },
+    events: [{
+      id: "ev-trace-1",
+      task_id: "task-approve-1",
+      signal_source: "github:example/personal-mesh",
+      from_status: "new",
+      to_status: "waiting_approval",
+      rationale: "Screened: " + hostile,
+      created_at: "2026-12-06T03:05:00Z"
+    }],
+    outbox: [{
+      action_id: "act-trace-1",
+      consumer: "consumer.dagu",
+      operation: "enqueue_dag",
+      status: "failed",
+      attempts: 1,
+      last_error: "err: " + hostile,
+      created_at: "2026-12-06T03:05:00Z"
+    }]
+  }));
+  await vm.runInContext('openTaskTrace("task-approve-1")', context);
+  assert.equal(get("task-trace-drawer").hidden, false);
+  assert.ok(get("task-trace-events").textContent.includes("Screened: " + hostile));
+  assert.ok(get("task-trace-outbox").textContent.includes("err: " + hostile));
+  get("task-trace-close").dispatch("click");
+  assert.equal(get("task-trace-drawer").hidden, true);
+  assert.ok(get("mesh-flow-canvas").textContent.includes("Control Plane Hub"));
+  assert.ok(get("mesh-flow-canvas").textContent.includes("worker-alpha"));
+
   get("cockpit-log-service").value = "assistant-core";
   enqueue("GET", "/local/cockpit/logs?service=assistant-core&lines=80", response(200, {
     service: "assistant-core",
