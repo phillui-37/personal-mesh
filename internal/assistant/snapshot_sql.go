@@ -739,12 +739,12 @@ func (s *SQLLedger) DecideSlot(ctx context.Context, request contracts.SlotDecisi
 		err = tx.QueryRowContext(ctx, `INSERT INTO memory_revisions(memory_id, owner_id, schema_version,
 			operation, base_revision, prior_revision, device_id, client_mutation_id, payload_sha256,
 			record_type, scope, subject, claim_status, verification_state, data_class, allowed_purposes,
-			permitted_routes, pinned, content_type, content_body, content_json, artifact_refs, actor,
+			permitted_routes, tags, pinned, content_type, content_body, content_json, artifact_refs, actor,
 			source_device_id, source_type, source_id, imported, source_timezone, event_at, valid_from,
 			valid_to, due_at, completed_at, recorded_at, supersedes_id, correction_reason)
 			SELECT memory_id, owner_id, schema_version, 'correct', current_revision, current_revision,
 			$3,$4,$5,'preference',scope,subject,claim_status,'user_verified',data_class,allowed_purposes,
-			permitted_routes,TRUE,content_type,content_body,content_json,artifact_refs,actor,source_device_id,
+			permitted_routes,tags,TRUE,content_type,content_body,content_json,artifact_refs,actor,source_device_id,
 			source_type,source_id,imported,source_timezone,event_at,valid_from,valid_to,due_at,completed_at,
 			$6,supersedes_id,correction_reason FROM memory_claims
 			WHERE owner_id=$1 AND memory_id=$2 RETURNING server_revision`,

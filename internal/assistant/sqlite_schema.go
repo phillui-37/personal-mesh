@@ -40,6 +40,21 @@ func EnsureSQLiteSchema(ctx context.Context, db *sql.DB) error {
 			}
 		}
 	}
+	// Backfill 006 memory tags columns for existing SQLite databases.
+	var hasTags bool
+	if err := tx.QueryRowContext(ctx, `SELECT instr(sql, 'tags') > 0 FROM sqlite_schema WHERE type='table' AND name='memory_claims'`).Scan(&hasTags); err != nil {
+		return err
+	}
+	if !hasTags {
+		for _, stmt := range []string{
+			`ALTER TABLE memory_claims ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE memory_revisions ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+	}
 	return tx.Commit()
 }
 
@@ -280,6 +295,7 @@ CREATE TABLE IF NOT EXISTS memory_claims (
                        )),
     allowed_purposes   TEXT NOT NULL DEFAULT '[]',
     permitted_routes   TEXT NOT NULL DEFAULT '[]',
+    tags               TEXT NOT NULL DEFAULT '[]',
     pinned             BOOLEAN NOT NULL DEFAULT FALSE,
     content_type       TEXT NOT NULL DEFAULT 'text/plain',
     content_body       TEXT,
@@ -373,6 +389,7 @@ CREATE TABLE IF NOT EXISTS memory_revisions (
                        )),
     allowed_purposes   TEXT NOT NULL DEFAULT '[]',
     permitted_routes   TEXT NOT NULL DEFAULT '[]',
+    tags               TEXT NOT NULL DEFAULT '[]',
     pinned             BOOLEAN NOT NULL DEFAULT FALSE,
     content_type       TEXT NOT NULL DEFAULT 'text/plain',
     content_body       TEXT,

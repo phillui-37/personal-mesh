@@ -43,7 +43,7 @@ type fakeClaimRow struct {
 	memoryID, ownerID, schemaVersion, recordType, scope, subject string
 	currentRevision                                              int64
 	claimStatus, verificationState, dataClass                    string
-	allowedPurposes, permittedRoutes                             string
+	allowedPurposes, permittedRoutes, tags                       string
 	pinned                                                       bool
 	contentType                                                  string
 	contentBody, contentJSON                                     any
@@ -65,7 +65,7 @@ type fakeRevisionRow struct {
 	priorRevision                                                any
 	deviceID, clientMutationID, payloadSHA256                    string
 	recordType, scope, subject, claimStatus, verificationState   string
-	dataClass, allowedPurposes, permittedRoutes                  string
+	dataClass, allowedPurposes, permittedRoutes, tags            string
 	pinned                                                       bool
 	contentType                                                  string
 	contentBody, contentJSON                                     any
@@ -300,6 +300,7 @@ func (c *fakeLedgerConn) query(query string, args []driver.NamedValue) (driver.R
 			contentType:       "application/x-tombstone",
 			allowedPurposes:   "[]",
 			permittedRoutes:   "[]",
+			tags:              "[]",
 			artifactRefs:      "[]",
 			actor:             args[12].Value.(string),
 			sourceDeviceID:    args[13].Value.(string),
@@ -330,26 +331,27 @@ func (c *fakeLedgerConn) query(query string, args []driver.NamedValue) (driver.R
 			dataClass:         args[14].Value.(string),
 			allowedPurposes:   args[15].Value.(string),
 			permittedRoutes:   args[16].Value.(string),
-			pinned:            args[17].Value.(bool),
-			contentType:       args[18].Value.(string),
-			contentBody:       args[19].Value,
-			contentJSON:       args[20].Value,
-			artifactRefs:      args[21].Value.(string),
-			actor:             args[22].Value.(string),
-			sourceDeviceID:    args[23].Value.(string),
-			sourceType:        args[24].Value.(string),
-			sourceID:          args[25].Value.(string),
-			imported:          args[26].Value.(bool),
-			sourceSentAt:      args[27].Value,
-			sourceTimezone:    args[28].Value.(string),
-			eventAt:           args[29].Value,
-			validFrom:         args[30].Value,
-			validTo:           args[31].Value,
-			dueAt:             args[32].Value,
-			completedAt:       args[33].Value,
-			recordedAt:        args[34].Value.(time.Time),
-			supersedesID:      args[35].Value.(string),
-			correctionReason:  args[36].Value.(string),
+			tags:              args[17].Value.(string),
+			pinned:            args[18].Value.(bool),
+			contentType:       args[19].Value.(string),
+			contentBody:       args[20].Value,
+			contentJSON:       args[21].Value,
+			artifactRefs:      args[22].Value.(string),
+			actor:             args[23].Value.(string),
+			sourceDeviceID:    args[24].Value.(string),
+			sourceType:        args[25].Value.(string),
+			sourceID:          args[26].Value.(string),
+			imported:          args[27].Value.(bool),
+			sourceSentAt:      args[28].Value,
+			sourceTimezone:    args[29].Value.(string),
+			eventAt:           args[30].Value,
+			validFrom:         args[31].Value,
+			validTo:           args[32].Value,
+			dueAt:             args[33].Value,
+			completedAt:       args[34].Value,
+			recordedAt:        args[35].Value.(time.Time),
+			supersedesID:      args[36].Value.(string),
+			correctionReason:  args[37].Value.(string),
 		}
 		c.state.revisions = append(c.state.revisions, rev)
 		return &fakeRows{cols: []string{"server_revision"}, data: [][]driver.Value{{rev.serverRevision}}}, nil
@@ -474,26 +476,27 @@ func (c *fakeLedgerConn) ExecContext(_ context.Context, query string, args []dri
 			dataClass:         args[8].Value.(string),
 			allowedPurposes:   args[9].Value.(string),
 			permittedRoutes:   args[10].Value.(string),
-			pinned:            args[11].Value.(bool),
-			contentType:       args[12].Value.(string),
-			contentBody:       args[13].Value,
-			contentJSON:       args[14].Value,
-			artifactRefs:      args[15].Value.(string),
-			actor:             args[16].Value.(string),
-			sourceDeviceID:    args[17].Value.(string),
-			sourceType:        args[18].Value.(string),
-			sourceID:          args[19].Value.(string),
-			imported:          args[20].Value.(bool),
-			sourceSentAt:      args[21].Value,
-			sourceTimezone:    args[22].Value.(string),
-			eventAt:           args[23].Value,
-			validFrom:         args[24].Value,
-			validTo:           args[25].Value,
-			dueAt:             args[26].Value,
-			completedAt:       args[27].Value,
-			recordedAt:        args[28].Value.(time.Time),
-			supersedesID:      args[29].Value.(string),
-			correctionReason:  args[30].Value.(string),
+			tags:              args[11].Value.(string),
+			pinned:            args[12].Value.(bool),
+			contentType:       args[13].Value.(string),
+			contentBody:       args[14].Value,
+			contentJSON:       args[15].Value,
+			artifactRefs:      args[16].Value.(string),
+			actor:             args[17].Value.(string),
+			sourceDeviceID:    args[18].Value.(string),
+			sourceType:        args[19].Value.(string),
+			sourceID:          args[20].Value.(string),
+			imported:          args[21].Value.(bool),
+			sourceSentAt:      args[22].Value,
+			sourceTimezone:    args[23].Value.(string),
+			eventAt:           args[24].Value,
+			validFrom:         args[25].Value,
+			validTo:           args[26].Value,
+			dueAt:             args[27].Value,
+			completedAt:       args[28].Value,
+			recordedAt:        args[29].Value.(time.Time),
+			supersedesID:      args[30].Value.(string),
+			correctionReason:  args[31].Value.(string),
 		}
 		return driver.RowsAffected(1), nil
 
@@ -514,6 +517,7 @@ func (c *fakeLedgerConn) ExecContext(_ context.Context, query string, args []dri
 		cl.contentBody = nil
 		cl.contentJSON = nil
 		cl.artifactRefs = "[]"
+		cl.tags = "[]"
 		cl.correctionReason = ""
 		cl.pinned = false
 		cl.forgottenAt = now
@@ -527,6 +531,7 @@ func (c *fakeLedgerConn) ExecContext(_ context.Context, query string, args []dri
 				c.state.revisions[i].contentBody = nil
 				c.state.revisions[i].contentJSON = nil
 				c.state.revisions[i].artifactRefs = "[]"
+				c.state.revisions[i].tags = "[]"
 				c.state.revisions[i].correctionReason = ""
 			}
 		}
@@ -638,7 +643,7 @@ func (c *fakeLedgerConn) ExecContext(_ context.Context, query string, args []dri
 func claimColumns() []string {
 	return []string{
 		"memory_id", "owner_id", "schema_version", "record_type", "scope", "subject", "current_revision",
-		"claim_status", "verification_state", "data_class", "allowed_purposes", "permitted_routes", "pinned",
+		"claim_status", "verification_state", "data_class", "allowed_purposes", "permitted_routes", "tags", "pinned",
 		"content_type", "content_body", "content_json", "artifact_refs",
 		"actor", "source_device_id", "source_type", "source_id", "imported",
 		"source_sent_at", "source_timezone", "event_at", "valid_from", "valid_to", "due_at", "completed_at",
@@ -649,7 +654,7 @@ func claimColumns() []string {
 func claimToRowValues(cl fakeClaimRow) []driver.Value {
 	return []driver.Value{
 		cl.memoryID, cl.ownerID, cl.schemaVersion, cl.recordType, cl.scope, cl.subject, cl.currentRevision,
-		cl.claimStatus, cl.verificationState, cl.dataClass, cl.allowedPurposes, cl.permittedRoutes, cl.pinned,
+		cl.claimStatus, cl.verificationState, cl.dataClass, cl.allowedPurposes, cl.permittedRoutes, cl.tags, cl.pinned,
 		cl.contentType, cl.contentBody, cl.contentJSON, cl.artifactRefs,
 		cl.actor, cl.sourceDeviceID, cl.sourceType, cl.sourceID, cl.imported,
 		cl.sourceSentAt, cl.sourceTimezone, cl.eventAt, cl.validFrom, cl.validTo, cl.dueAt, cl.completedAt,
@@ -662,7 +667,7 @@ func revisionColumns() []string {
 		"server_revision", "memory_id", "owner_id", "schema_version", "operation", "base_revision", "prior_revision",
 		"device_id", "client_mutation_id", "payload_sha256",
 		"record_type", "scope", "subject", "claim_status", "verification_state", "data_class",
-		"allowed_purposes", "permitted_routes", "pinned", "content_type", "content_body", "content_json", "artifact_refs",
+		"allowed_purposes", "permitted_routes", "tags", "pinned", "content_type", "content_body", "content_json", "artifact_refs",
 		"actor", "source_device_id", "source_type", "source_id", "imported",
 		"source_sent_at", "source_timezone", "event_at", "valid_from", "valid_to", "due_at", "completed_at",
 		"recorded_at", "supersedes_id", "correction_reason",
@@ -674,7 +679,7 @@ func revisionToRowValues(r fakeRevisionRow) []driver.Value {
 		r.serverRevision, r.memoryID, r.ownerID, r.schemaVersion, r.operation, r.baseRevision, r.priorRevision,
 		r.deviceID, r.clientMutationID, r.payloadSHA256,
 		r.recordType, r.scope, r.subject, r.claimStatus, r.verificationState, r.dataClass,
-		r.allowedPurposes, r.permittedRoutes, r.pinned, r.contentType, r.contentBody, r.contentJSON, r.artifactRefs,
+		r.allowedPurposes, r.permittedRoutes, r.tags, r.pinned, r.contentType, r.contentBody, r.contentJSON, r.artifactRefs,
 		r.actor, r.sourceDeviceID, r.sourceType, r.sourceID, r.imported,
 		r.sourceSentAt, r.sourceTimezone, r.eventAt, r.validFrom, r.validTo, r.dueAt, r.completedAt,
 		r.recordedAt, r.supersedesID, r.correctionReason,

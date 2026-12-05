@@ -78,6 +78,11 @@ func validateMutationRequest(req contracts.MemoryMutationRequest) (contracts.Mem
 	out.SupersedesID = strings.TrimSpace(out.SupersedesID)
 	out.CorrectionReason = strings.TrimSpace(out.CorrectionReason)
 	out.ContentType = strings.TrimSpace(out.ContentType)
+	// Check raw tags for prohibited secrets BEFORE lowercasing/whitespace normalization.
+	if contracts.ContainsProhibitedSecret(strings.Join(out.Tags, " ")) {
+		return out, ErrSecretProhibited
+	}
+	out.Tags = contracts.NormalizeMemoryTags(out.Tags)
 
 	if out.OwnerID == "" || out.DeviceID == "" || out.ClientMutationID == "" || out.Actor == "" {
 		return out, fmt.Errorf("%w: owner_id, device_id, client_mutation_id, and actor are required", ErrInvalidMutation)
@@ -225,7 +230,7 @@ func retrieveItemFromClaim(c contracts.SharedMemoryClaim) contracts.MemoryRetrie
 	return contracts.MemoryRetrieveItem{
 		MemoryID: c.MemoryID, ServerRevision: c.CurrentRevision, RecordType: c.RecordType,
 		Scope: c.Scope, Subject: c.Subject, ClaimStatus: c.ClaimStatus,
-		VerificationState: c.VerificationState, DataClass: c.DataClass, Pinned: c.Pinned,
+		VerificationState: c.VerificationState, DataClass: c.DataClass, Tags: append([]string(nil), c.Tags...), Pinned: c.Pinned,
 		ContentBody: c.ContentBody, ContentJSON: c.ContentJSON, ArtifactRefs: c.ArtifactRefs,
 		SourceType: c.SourceType, SourceDeviceID: c.SourceDeviceID, SourceSentAt: c.SourceSentAt,
 		SourceTimezone: c.SourceTimezone, EventAt: c.EventAt, DueAt: c.DueAt,

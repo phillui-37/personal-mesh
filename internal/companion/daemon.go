@@ -83,6 +83,9 @@ func (d *Daemon) prepareMutationLocked(
 ) (LocalOutboxItem, []LocalOutboxItem, error) {
 	request.OwnerID = d.cfg.OwnerID
 	request.DeviceID = d.cfg.DeviceID
+	if contracts.ContainsProhibitedSecret(strings.Join(request.Tags, " ")) {
+		return LocalOutboxItem{}, nil, errors.New("prohibited secret material in memory tags")
+	}
 	if request.Actor == "" {
 		request.Actor = d.cfg.Actor
 	}
@@ -128,6 +131,14 @@ func (d *Daemon) prepareMutationLocked(
 		request.Operation != contracts.MutationForget {
 		if current, exists := cache.Claims[request.MemoryID]; exists {
 			enrichMutationFromClaim(&request, current)
+		}
+	}
+	if request.Tags != nil {
+		norm := contracts.NormalizeMemoryTags(request.Tags)
+		if norm == nil {
+			request.Tags = []string{}
+		} else {
+			request.Tags = norm
 		}
 	}
 
@@ -188,6 +199,9 @@ func enrichMutationFromClaim(
 	}
 	if len(request.PermittedRoutes) == 0 {
 		request.PermittedRoutes = claim.PermittedRoutes
+	}
+	if request.Tags == nil {
+		request.Tags = claim.Tags
 	}
 	if !request.Pinned && claim.Pinned {
 		request.Pinned = true
@@ -648,6 +662,7 @@ func claimFromRevision(revision contracts.SharedMemoryRevision) contracts.Shared
 		DataClass:         revision.DataClass,
 		AllowedPurposes:   revision.AllowedPurposes,
 		PermittedRoutes:   revision.PermittedRoutes,
+		Tags:              revision.Tags,
 		Pinned:            revision.Pinned,
 		ContentType:       revision.ContentType,
 		ContentBody:       revision.ContentBody,
@@ -810,6 +825,7 @@ func applyMutationToClaim(
 	claim.DataClass = request.DataClass
 	claim.AllowedPurposes = request.AllowedPurposes
 	claim.PermittedRoutes = request.PermittedRoutes
+	claim.Tags = contracts.NormalizeMemoryTags(request.Tags)
 	claim.Pinned = request.Pinned
 	claim.ContentType = request.ContentType
 	claim.ContentBody = request.ContentBody

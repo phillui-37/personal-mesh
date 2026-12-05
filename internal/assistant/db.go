@@ -76,8 +76,16 @@ func OpenDatabase(ctx context.Context, dsn string) (*sql.DB, DBDialect, error) {
 		db.SetMaxOpenConns(10)
 		db.SetMaxIdleConns(2)
 	}
-	if err = db.PingContext(ctx); err == nil && dialect == DialectSQLite {
-		err = EnsureSQLiteSchema(ctx, db)
+	if err = db.PingContext(ctx); err == nil {
+		if dialect == DialectSQLite {
+			err = EnsureSQLiteSchema(ctx, db)
+		} else {
+			var hasTable, hasTags bool
+			if qerr := db.QueryRowContext(ctx, `SELECT to_regclass('public.memory_claims') IS NOT NULL,
+				EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'memory_claims' AND column_name = 'tags')`).Scan(&hasTable, &hasTags); qerr == nil && hasTable && !hasTags {
+				err = errors.New("database schema missing memory_claims.tags; apply migrations/006_memory_tags.sql")
+			}
+		}
 	}
 	if err != nil {
 		db.Close()

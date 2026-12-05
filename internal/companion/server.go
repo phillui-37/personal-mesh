@@ -163,11 +163,37 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 	write(w, http.StatusOK, status)
 }
 
-func (s *Server) memories(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) memories(w http.ResponseWriter, r *http.Request) {
 	memories, err := s.d.ListMemories()
 	if err != nil {
 		write(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	tagFilter := contracts.NormalizeMemoryTags(r.URL.Query()["tag"])
+	scopeFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
+	typeFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("record_type")))
+	if q != "" || len(tagFilter) > 0 || scopeFilter != "" || typeFilter != "" {
+		filtered := make([]MemoryView, 0, len(memories))
+		for _, m := range memories {
+			if scopeFilter != "" && strings.ToLower(strings.TrimSpace(m.Scope)) != scopeFilter {
+				continue
+			}
+			if typeFilter != "" && strings.ToLower(strings.TrimSpace(string(m.RecordType))) != typeFilter {
+				continue
+			}
+			if len(tagFilter) > 0 && !contracts.ClaimHasAllTags(m.Tags, tagFilter) {
+				continue
+			}
+			if q != "" {
+				haystack := strings.ToLower(m.Scope + "\n" + m.Subject + "\n" + m.ContentBody + "\n" + string(m.RecordType) + "\n" + strings.Join(m.Tags, " "))
+				if !strings.Contains(haystack, q) {
+					continue
+				}
+			}
+			filtered = append(filtered, m)
+		}
+		memories = filtered
 	}
 	write(w, http.StatusOK, map[string]any{"memories": memories})
 }

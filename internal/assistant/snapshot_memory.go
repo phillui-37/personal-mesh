@@ -611,6 +611,7 @@ func (m *MemoryLedger) DecideSlot(ctx context.Context, request contracts.SlotDec
 			PayloadSHA256: hash, RecordType: contracts.ClaimRecordPreference, Scope: updatedClaim.Scope,
 			Subject: updatedClaim.Subject, ClaimStatus: contracts.ClaimSupported, VerificationState: contracts.VerifyUserVerified,
 			DataClass: updatedClaim.DataClass, AllowedPurposes: updatedClaim.AllowedPurposes, PermittedRoutes: updatedClaim.PermittedRoutes,
+			Tags: append([]string(nil), updatedClaim.Tags...),
 			Pinned: true, ContentType: updatedClaim.ContentType, ContentBody: updatedClaim.ContentBody,
 			ContentJSON: updatedClaim.ContentJSON, ArtifactRefs: updatedClaim.ArtifactRefs, Actor: updatedClaim.Actor,
 			SourceDeviceID: updatedClaim.SourceDeviceID, SourceType: updatedClaim.SourceType, SourceID: updatedClaim.SourceID,
