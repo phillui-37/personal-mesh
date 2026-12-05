@@ -14,14 +14,28 @@ Checks framework/ for:
 #>
 [CmdletBinding()]
 param(
-    [string]$FrameworkDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+    [string]$FrameworkDir = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if ([string]::IsNullOrEmpty($FrameworkDir)) {
+    $scriptDir = $PSScriptRoot
+    if ([string]::IsNullOrEmpty($scriptDir)) {
+        $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+    }
+    $FrameworkDir = Join-Path $scriptDir '..'
+}
 $FrameworkDir = (Resolve-Path -LiteralPath $FrameworkDir).Path
 $violations = [System.Collections.Generic.List[string]]::new()
+
+function Get-RelativePosixPath {
+    param([string]$BaseDir, [string]$FullPath)
+    $baseUri = [System.Uri]::new(($BaseDir.TrimEnd([char[]]@('\', '/')) + [System.IO.Path]::DirectorySeparatorChar))
+    $fullUri = [System.Uri]::new($FullPath)
+    return [System.Uri]::UnescapeDataString($baseUri.MakeRelativeUri($fullUri).ToString()).Replace('\', '/').TrimStart('/')
+}
 
 function Add-Violation {
     param([string]$Message)
@@ -47,7 +61,7 @@ $allFiles = Get-ChildItem -LiteralPath $FrameworkDir -Recurse -Force -File | Whe
 
 # 1. Check forbidden paths (CI workflows, committed .env, private key files, secret files)
 foreach ($file in $allFiles) {
-    $rel = [System.IO.Path]::GetRelativePath($FrameworkDir, $file.FullName).Replace('\', '/')
+    $rel = Get-RelativePosixPath -BaseDir $FrameworkDir -FullPath $file.FullName
 
     if ($rel -match '(^|/)\.github/workflows(/|$)' -or
         $rel -match '(^|/)\.gitlab-ci\.ya?ml$' -or
@@ -90,7 +104,7 @@ $userHomePathRx   = '(?i)(' + 'C:\\Users\\' + '|/Users/|/home/)(?!<)[A-Za-z0-9._
 
 $scannedTextFiles = 0
 foreach ($file in $allFiles) {
-    $rel = [System.IO.Path]::GetRelativePath($FrameworkDir, $file.FullName).Replace('\', '/')
+    $rel = Get-RelativePosixPath -BaseDir $FrameworkDir -FullPath $file.FullName
     if ($file.Extension -in @('.png', '.jpg', '.jpeg', '.gif', '.ico', '.pdf', '.zip', '.gz', '.exe', '.bin')) {
         Add-Violation "Binary file prohibited: $rel (extension)"
         continue
@@ -165,15 +179,21 @@ foreach ($name in $requiredSchemas) {
 $schemaFiles = Get-ChildItem -LiteralPath $specDir -Filter '*.json' -File -ErrorAction SilentlyContinue
 $validatedJsonCount = 0
 foreach ($sf in $schemaFiles) {
-    $rel = [System.IO.Path]::GetRelativePath($FrameworkDir, $sf.FullName).Replace('\', '/')
+    $rel = Get-RelativePosixPath -BaseDir $FrameworkDir -FullPath $sf.FullName
     try {
-        $doc = Get-Content -LiteralPath $sf.FullName -Raw -Encoding UTF8 | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        $doc = Get-Content -LiteralPath $sf.FullName -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
         $validatedJsonCount++
         if ($sf.Name -like '*.schema.json') {
-            if ($doc['$schema'] -ne 'https://json-schema.org/draft/2020-12/schema') {
-                Add-Violation ("{0}: expected draft 2020-12 `$schema, got '{1}'" -f $rel, $doc['$schema'])
+            $schemaProperty = $doc.PSObject.Properties['$schema']
+            $titleProperty = $doc.PSObject.Properties['title']
+            $typeProperty = $doc.PSObject.Properties['type']
+            $schemaValue = if ($null -eq $schemaProperty) { $null } else { $schemaProperty.Value }
+            $titleValue = if ($null -eq $titleProperty) { $null } else { $titleProperty.Value }
+            $typeValue = if ($null -eq $typeProperty) { $null } else { $typeProperty.Value }
+            if ($schemaValue -ne 'https://json-schema.org/draft/2020-12/schema') {
+                Add-Violation ("{0}: expected draft 2020-12 `$schema, got '{1}'" -f $rel, $schemaValue)
             }
-            if ([string]::IsNullOrWhiteSpace([string]$doc['title']) -or [string]::IsNullOrWhiteSpace([string]$doc['type'])) {
+            if ([string]::IsNullOrWhiteSpace([string]$titleValue) -or [string]::IsNullOrWhiteSpace([string]$typeValue)) {
                 Add-Violation ("{0}: schema must define non-empty title and type" -f $rel)
             }
         }
@@ -201,9 +221,9 @@ foreach ($name in $requiredConfigs) {
 
 $configFiles = Get-ChildItem -LiteralPath $configDir -Filter '*.json' -File -ErrorAction SilentlyContinue
 foreach ($cf in $configFiles) {
-    $rel = [System.IO.Path]::GetRelativePath($FrameworkDir, $cf.FullName).Replace('\', '/')
+    $rel = Get-RelativePosixPath -BaseDir $FrameworkDir -FullPath $cf.FullName
     try {
-        $null = Get-Content -LiteralPath $cf.FullName -Raw -Encoding UTF8 | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        $null = Get-Content -LiteralPath $cf.FullName -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
         $validatedJsonCount++
     }
     catch {
