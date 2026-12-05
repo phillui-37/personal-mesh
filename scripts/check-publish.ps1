@@ -14,14 +14,28 @@ Checks framework/ for:
 #>
 [CmdletBinding()]
 param(
-    [string]$FrameworkDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+    [string]$FrameworkDir = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if ([string]::IsNullOrEmpty($FrameworkDir)) {
+    $scriptDir = $PSScriptRoot
+    if ([string]::IsNullOrEmpty($scriptDir)) {
+        $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+    }
+    $FrameworkDir = Join-Path $scriptDir '..'
+}
 $FrameworkDir = (Resolve-Path -LiteralPath $FrameworkDir).Path
 $violations = [System.Collections.Generic.List[string]]::new()
+
+function Get-RelativePosixPath {
+    param([string]$BaseDir, [string]$FullPath)
+    $baseUri = [System.Uri]::new(($BaseDir.TrimEnd([char[]]@('\', '/')) + [System.IO.Path]::DirectorySeparatorChar))
+    $fullUri = [System.Uri]::new($FullPath)
+    return [System.Uri]::UnescapeDataString($baseUri.MakeRelativeUri($fullUri).ToString()).Replace('\', '/').TrimStart('/')
+}
 
 function Add-Violation {
     param([string]$Message)
@@ -47,7 +61,7 @@ $allFiles = Get-ChildItem -LiteralPath $FrameworkDir -Recurse -Force -File | Whe
 
 # 1. Check forbidden paths (CI workflows, committed .env, private key files, secret files)
 foreach ($file in $allFiles) {
-    $rel = [System.IO.Path]::GetRelativePath($FrameworkDir, $file.FullName).Replace('\', '/')
+    $rel = Get-RelativePosixPath -BaseDir $FrameworkDir -FullPath $file.FullName
 
     if ($rel -match '(^|/)\.github/workflows(/|$)' -or
         $rel -match '(^|/)\.gitlab-ci\.ya?ml$' -or
@@ -90,7 +104,7 @@ $userHomePathRx   = '(?i)(' + 'C:\\Users\\' + '|/Users/|/home/)(?!<)[A-Za-z0-9._
 
 $scannedTextFiles = 0
 foreach ($file in $allFiles) {
-    $rel = [System.IO.Path]::GetRelativePath($FrameworkDir, $file.FullName).Replace('\', '/')
+    $rel = Get-RelativePosixPath -BaseDir $FrameworkDir -FullPath $file.FullName
     if ($file.Extension -in @('.png', '.jpg', '.jpeg', '.gif', '.ico', '.pdf', '.zip', '.gz', '.exe', '.bin')) {
         Add-Violation "Binary file prohibited: $rel (extension)"
         continue
@@ -162,18 +176,67 @@ foreach ($name in $requiredSchemas) {
     }
 }
 
+function ConvertFrom-StrictJson {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Raw
+    )
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        return (ConvertFrom-Json -InputObject $Raw -AsHashtable -NoEnumerate -ErrorAction Stop)
+    }
+    Add-Type -AssemblyName System.Web.Extensions
+    $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $serializer.MaxJsonLength = [int]::MaxValue
+    return $serializer.DeserializeObject($Raw)
+}
+
+function Get-ExactDictionaryValue {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Collections.IDictionary]$Dict,
+        [Parameter(Mandatory = $true)]
+        [string]$Name
+    )
+    foreach ($key in $Dict.psbase.Keys) {
+        if ($key -ceq $Name) {
+            return @{ Found = $true; Value = $Dict[$key] }
+        }
+    }
+    return @{ Found = $false; Value = $null }
+}
+
 $schemaFiles = Get-ChildItem -LiteralPath $specDir -Filter '*.json' -File -ErrorAction SilentlyContinue
 $validatedJsonCount = 0
 foreach ($sf in $schemaFiles) {
-    $rel = [System.IO.Path]::GetRelativePath($FrameworkDir, $sf.FullName).Replace('\', '/')
+    $rel = Get-RelativePosixPath -BaseDir $FrameworkDir -FullPath $sf.FullName
     try {
-        $doc = Get-Content -LiteralPath $sf.FullName -Raw -Encoding UTF8 | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        $raw = Get-Content -LiteralPath $sf.FullName -Raw -Encoding UTF8 -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            Add-Violation ("{0}: invalid JSON (empty file)" -f $rel)
+            continue
+        }
+        $trimmed = $raw.TrimStart()
+        if ($sf.Name -like '*.schema.json' -and -not $trimmed.StartsWith('{')) {
+            Add-Violation ("{0}: schema root must be a JSON object" -f $rel)
+            continue
+        }
+        $doc = ConvertFrom-StrictJson -Raw $raw
         $validatedJsonCount++
         if ($sf.Name -like '*.schema.json') {
-            if ($doc['$schema'] -ne 'https://json-schema.org/draft/2020-12/schema') {
-                Add-Violation ("{0}: expected draft 2020-12 `$schema, got '{1}'" -f $rel, $doc['$schema'])
+            if (-not ($doc -is [System.Collections.IDictionary])) {
+                Add-Violation ("{0}: schema root must be a JSON object" -f $rel)
+                continue
             }
-            if ([string]::IsNullOrWhiteSpace([string]$doc['title']) -or [string]::IsNullOrWhiteSpace([string]$doc['type'])) {
+            $schemaEntry = Get-ExactDictionaryValue -Dict $doc -Name '$schema'
+            $titleEntry = Get-ExactDictionaryValue -Dict $doc -Name 'title'
+            $typeEntry = Get-ExactDictionaryValue -Dict $doc -Name 'type'
+            if (-not $schemaEntry.Found -or -not ($schemaEntry.Value -is [string]) -or
+                $schemaEntry.Value -cne 'https://json-schema.org/draft/2020-12/schema') {
+                $gotSchema = if (-not $schemaEntry.Found) { '' } else { [string]$schemaEntry.Value }
+                Add-Violation ("{0}: expected draft 2020-12 `$schema, got '{1}'" -f $rel, $gotSchema)
+            }
+            if (-not $titleEntry.Found -or -not ($titleEntry.Value -is [string]) -or [string]::IsNullOrWhiteSpace($titleEntry.Value) -or
+                -not $typeEntry.Found -or -not ($typeEntry.Value -is [string]) -or [string]::IsNullOrWhiteSpace($typeEntry.Value)) {
                 Add-Violation ("{0}: schema must define non-empty title and type" -f $rel)
             }
         }
@@ -201,9 +264,14 @@ foreach ($name in $requiredConfigs) {
 
 $configFiles = Get-ChildItem -LiteralPath $configDir -Filter '*.json' -File -ErrorAction SilentlyContinue
 foreach ($cf in $configFiles) {
-    $rel = [System.IO.Path]::GetRelativePath($FrameworkDir, $cf.FullName).Replace('\', '/')
+    $rel = Get-RelativePosixPath -BaseDir $FrameworkDir -FullPath $cf.FullName
     try {
-        $null = Get-Content -LiteralPath $cf.FullName -Raw -Encoding UTF8 | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        $raw = Get-Content -LiteralPath $cf.FullName -Raw -Encoding UTF8 -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            Add-Violation ("{0}: invalid JSON (empty file)" -f $rel)
+            continue
+        }
+        $null = ConvertFrom-StrictJson -Raw $raw
         $validatedJsonCount++
     }
     catch {
