@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://open-personal-ai.example.invalid/schemas/v1/consumer-result.schema.json",
+  "title": "Consumer Result",
+  "description": "Structured execution outcome returned by a downstream consumer and emitted back to assistant-core (matches contracts.ConsumerResult).",
+  "type": "object",
+  "required": [
+    "action_id",
+    "task_id",
+    "status"
+  ],
+  "properties": {
+    "action_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Matches the originating WorkIntent action_id."
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Matches the parent assistant task_id."
+    },
+    "status": {
+      "type": "string",
+      "enum": ["succeeded", "failed", "deferred", "cancelled"],
+      "description": "Execution outcome status reported by the consumer."
+    },
+    "external_run_id": {
+      "type": "string",
+      "description": "Optional external execution identifier (for example, Dagu dagRunId)."
+    },
+    "worker_id": {
+      "type": "string",
+      "description": "Optional identifier of the worker node that executed the work."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise human-readable summary of execution output."
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/artifact_ref"
+      },
+      "description": "Optional list of produced artifact paths and SHA-256 digests."
+    },
+    "error": {
+      "type": ["string", "null"],
+      "description": "Optional error detail when status is failed or deferred."
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "artifact_ref": {
+      "type": "object",
+      "description": "Content-addressed artifact reference (matches contracts.ArtifactRef).",
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-fA-F0-9]{64}$"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

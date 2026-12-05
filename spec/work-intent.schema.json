@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://open-personal-ai.example.invalid/schemas/v1/work-intent.schema.json",
+  "title": "Consumer Work Intent",
+  "description": "Durable outbox action payload dispatched by assistant-core to a downstream consumer (matches contracts.WorkIntent).",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "action_id",
+    "task_id",
+    "consumer",
+    "operation",
+    "constraints",
+    "input"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1",
+      "description": "Schema major version identifier."
+    },
+    "action_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable idempotency key preserved across outbox retries and mapped to downstream run IDs."
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Identifier of the parent assistant task."
+    },
+    "consumer": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target consumer name (for example: consumer.dagu, consumer.comfyui, reply.telegram, reply.webhook)."
+    },
+    "operation": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Consumer-specific operation verb (for example: enqueue_dag, run_workflow, send_reply)."
+    },
+    "constraints": {
+      "$ref": "#/$defs/consumer_constraints"
+    },
+    "input": {
+      "type": "object",
+      "description": "Consumer-specific operation parameters."
+    },
+    "expected_output": {
+      "type": "object",
+      "description": "Optional output expectations such as summary_required or artifact_hashes_required."
+    },
+    "supplied_memory_revisions": {
+      "type": "array",
+      "description": "Exact shared-memory revisions intentionally supplied for this handoff.",
+      "items": {
+        "type": "object",
+        "required": ["memory_id", "server_revision"],
+        "properties": {
+          "memory_id": { "type": "string", "minLength": 1 },
+          "server_revision": { "type": "integer", "minimum": 1 },
+          "data_class": { "type": "string", "enum": ["public", "personal", "sensitive", "restricted"] }
+        },
+        "additionalProperties": false
+      }
+    },
+    "acceptance_checks": {
+      "type": "array",
+      "description": "Caller-owned verification checks required before marking the handoff successful.",
+      "items": { "type": "string", "minLength": 1 }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "consumer_constraints": {
+      "type": "object",
+      "description": "Execution policy and placement constraints (matches contracts.ConsumerConstraints).",
+      "required": ["data_policy"],
+      "properties": {
+        "data_policy": {
+          "type": "string",
+          "minLength": 1,
+          "examples": ["local_only", "hybrid", "cloud"],
+          "description": "Data handling boundary enforced by the consumer and model router."
+        },
+        "deadline_at": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "Optional RFC 3339 execution deadline."
+        },
+        "worker_selector": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional key-value labels selecting an eligible worker or node."
+        },
+        "allowed_tools": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Explicitly permitted downstream tools for this handoff."
+        },
+        "allowed_destinations": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Explicitly permitted external destinations for this handoff."
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

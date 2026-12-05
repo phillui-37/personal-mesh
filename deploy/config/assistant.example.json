@@ -1,0 +1,39 @@
+{
+  "listen_addr": "127.0.0.1:14300",
+  "allow_non_loopback": false,
+  "auth_token_env": "ASSISTANT_API_TOKEN",
+  "model_hub_url": "http://127.0.0.1:14000",
+  "model_hub_token_env": "HUB_CLIENT_TOKEN",
+  "default_model": "pool/local-fast",
+  "database_url_env": "DATABASE_URL",
+  "poll_interval_ms": 1000,
+  "dispatch_interval_ms": 1000,
+  "max_outbox_attempts": 5,
+  "log_level": "info",
+  "debug_log_bodies": false,
+  "consumers": {
+    "dagu_base_url": "http://127.0.0.1:8080",
+    "dagu_token_env": "DAGU_API_TOKEN",
+    "dagu_poll_seconds": 2,
+    "comfyui_base_url": "http://127.0.0.1:8188",
+    "comfyui_guard_url": "http://127.0.0.1:14200/guard/status",
+    "comfyui_worker_id": "node-workstation",
+    "comfyui_token_env": "COMFYUI_API_TOKEN",
+    "telegram_api_base": "https://api.telegram.org",
+    "telegram_token_env": "TELEGRAM_BOT_TOKEN",
+    "reply_webhook_url": "https://hooks.example.invalid/assistant-reply",
+    "reply_webhook_token_env": "WEBHOOK_HMAC_SECRET",
+    "quiet_hours_start": "22:00",
+    "quiet_hours_end": "07:00"
+  },
+  "cron_jobs": [
+    {
+      "name": "daily_digest",
+      "interval_seconds": 86400
+    },
+    {
+      "name": "dream_cycle",
+      "interval_seconds": 86400
+    }
+  ]
+}

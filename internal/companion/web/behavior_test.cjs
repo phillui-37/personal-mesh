@@ -1,0 +1,420 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+const script = process.argv.includes("--stdin")
+  ? fs.readFileSync(0, "utf8")
+  : html.match(/<script>([\s\S]+?)<\/script>/)[1];
+const hostile = "<img src=x onerror=alert(1)>";
+
+class Element {
+  children = [];
+  dataset = {};
+  listeners = new Map();
+  value = "";
+  ownText = "";
+  disabled = false;
+
+  get textContent() {
+    return this.ownText + this.children.map((child) => child.textContent).join("");
+  }
+
+  set textContent(value) {
+    this.ownText = String(value);
+    this.children = [];
+  }
+
+  set innerHTML(value) {
+    assert.ok(this.id, "created nodes must use textContent");
+    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "tasks-list", "persona-meta", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot"].includes(this.id));
+    assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
+    this.textContent = "";
+  }
+
+  replaceChildren(...children) {
+    this.ownText = "";
+    this.children = children;
+  }
+
+  addEventListener(type, listener) {
+    assert.ok(!this.listeners.has(type));
+    this.listeners.set(type, listener);
+  }
+
+  dispatch(type) {
+    assert.ok(!this.disabled);
+    const listener = this.listeners.get(type);
+    assert.ok(listener, "missing " + type + " handler");
+    const event = { currentTarget: this, preventDefault() {} };
+    const result = listener(event);
+    event.currentTarget = null;
+    return result;
+  }
+
+  querySelector(selector) {
+    assert.equal(selector, 'button[type="submit"]');
+    assert.ok(this.submitButton);
+    return this.submitButton;
+  }
+
+  querySelectorAll() {
+    return [];
+  }
+
+  reset() {
+    this.wasReset = true;
+  }
+}
+
+const ids = new Map();
+for (const [, id, attrs] of html.matchAll(/<[\w-]+[^>]*\bid="([^"]+)"([^>]*)>/g)) {
+  const node = new Element();
+  node.id = id;
+  node.value = attrs.match(/\bvalue="([^"]*)"/)?.[1] ?? "";
+  node.disabled = /\bdisabled=/.test(attrs);
+  ids.set(id, node);
+}
+const get = (id) => {
+  assert.ok(ids.has(id), "missing element #" + id);
+  return ids.get(id);
+};
+for (const [, id, contents] of html.matchAll(/<form id="([^"]+)">([\s\S]*?)<\/form>/g)) {
+  const form = get(id);
+  form.fields = new Map();
+  for (const [, fieldID, name] of contents.matchAll(/\bid="([^"]+)" name="([^"]+)"/g)) {
+    form.fields.set(name, get(fieldID));
+  }
+  if (/<button[^>]*type="submit"/.test(contents)) form.submitButton = new Element();
+}
+const formValues = (form) => Object.fromEntries(
+  [...form.fields].map(([name, field]) => [name, field.value])
+);
+const fill = (form, values) => {
+  for (const [name, value] of Object.entries(values)) {
+    assert.ok(form.fields.has(name), "missing field " + name);
+    form.fields.get(name).value = value;
+  }
+};
+
+const calls = [];
+const planned = [];
+const defaults = new Map([
+  ["/local/status", {}],
+  ["/local/memories", {}],
+  ["/local/candidates", {}],
+  ["/local/conflicts", {}],
+  ["/local/outbox", {}],
+  ["/local/handoffs", { handoffs: [] }],
+  ["/local/routines", { routines: [], stale: false }],
+  ["/local/tasks", { tasks: [] }],
+  ["/local/chat/replies", { replies: [] }],
+  ["/local/persona/base", { editable: true, content: "Initial base persona", sha256: "abc123def456", bytes: 20 }],
+  ["/local/cockpit/overview", {
+    enabled: true,
+    monitor_label: "Fleet Monitor",
+    monitor_url: "http://127.0.0.1:18095",
+    allowed_logs: ["assistant-core", "gateway"],
+    services: [{ name: "assistant-core", ok: true, latency_ms: 1 }]
+  }]
+]);
+const response = (status, data) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => data
+});
+const enqueue = (method, url, result) => planned.push({ method, url, result });
+const fetch = async (url, options) => {
+  const method = options.method || "GET";
+  calls.push({ method, url, body: options.body });
+  const next = planned[0];
+  if (next?.method === method && next.url === url) {
+    planned.shift();
+    if (next.result instanceof Error) throw next.result;
+    return next.result;
+  }
+  assert.ok(method === "GET" && defaults.has(url), "unexpected fetch " + method + " " + url);
+  return response(200, defaults.get(url));
+};
+
+let nextID = 0;
+const context = vm.createContext({
+  document: {
+    getElementById: get,
+    createElement: () => new Element(),
+    querySelectorAll: () => []
+  },
+  fetch,
+  FormData: class {
+    constructor(form) {
+      this.values = formValues(form);
+    }
+
+    get(name) {
+      return this.values[name] ?? null;
+    }
+  },
+  crypto: { randomUUID: () => String(++nextID) }
+});
+vm.runInContext(script, context, { filename: "index.html inline script" });
+
+// Use real event handlers for writes and lookups; call the list refresh
+// functions directly to control overlapping GET responses.
+const refresh = (name) => vm.runInContext(name + "()", context);
+const message = get("message");
+const assertError = (pattern) => {
+  assert.equal(message.className, "error");
+  assert.match(message.textContent, pattern);
+  assert.doesNotMatch(message.textContent, /undefined/);
+};
+
+const handoffForm = get("handoff-form");
+const requestID = get("handoff-request");
+const retry = get("retry-handoff-request");
+const canonicalID = "h_00000000000000000000000000000001";
+const sha256 = "a".repeat(64);
+const template = {
+  contract_version: "1", dagu_dag: "daily-check", allowed_tools: ["tool-a", "tool-b"],
+  allowed_destinations: ["output"], acceptance_checks: ["verify"]
+};
+const templateFields = {
+  dagu_dag: "daily-check", allowed_tools: "tool-a, tool-b",
+  allowed_destinations: "output", acceptance_checks: "verify"
+};
+const record = {
+  client_request_id: "ui-1", handoff_id: canonicalID, status: "accepted",
+  last_error: hostile, offer: { deadline: hostile },
+  handoff: {
+    state: "verified", claim: { worker_id: hostile, output_refs: [{ uri: hostile }] },
+    verification: { verdict: hostile, checks: [] }, verifier_device_id: "caller"
+  }
+};
+const pending = { client_request_id: "ui-2", status: "pending" };
+const rejected = { client_request_id: "rejected", status: "rejected" };
+const detail = (receipt) => ({ record: receipt, handoff: receipt.handoff, stale: !!receipt.handoff_id });
+const lastPost = () => calls.findLast(({ method }) => method === "POST");
+const lookup = (id) => {
+  get("handoff-lookup-id").value = id;
+  return get("handoff-lookup-form").dispatch("submit");
+};
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+};
+const reversed = async (url, startOld, startNew, oldData, check) => {
+  const oldResponse = deferred();
+  enqueue("GET", url, oldResponse.promise);
+  const oldRequest = startOld();
+  await startNew();
+  check();
+  oldResponse.resolve(response(200, oldData));
+  await oldRequest;
+  check();
+};
+
+const run = async () => {
+  // Let the initial page refresh complete before arranging deferred responses.
+  await new Promise(setImmediate);
+  assert.equal(message.textContent, "");
+  assert.equal(requestID.value, "ui-1");
+  assert.equal(retry.disabled, true);
+
+  fill(handoffForm, {
+    ...templateFields, task_id: "task-1", promise_id: "promise-1",
+    deadline: " 2030-01-02T03:04:05Z ",
+    input_refs: JSON.stringify([{ uri: "artifact:input", sha256 }]),
+    supplied_memory_revisions: '[{"memory_id":"memory-1","server_revision":3}]'
+  });
+  const handoffPayload = {
+    ...template, client_request_id: "ui-1", task_id: "task-1", promise_id: "promise-1",
+    deadline: "2030-01-02T03:04:05Z", input_refs: [{ uri: "artifact:input", sha256 }],
+    supplied_memory_revisions: [{ memory_id: "memory-1", server_revision: 3 }]
+  };
+
+  const handoffs = get("handoffs");
+  await reversed("/local/handoffs", () => refresh("refreshHandoffs"), async () => {
+    enqueue("POST", "/local/handoffs", response(201, record));
+    enqueue("GET", "/local/handoffs", response(200, { handoffs: [record, rejected] }));
+    await handoffForm.dispatch("submit");
+  }, { handoffs: [] }, () => {
+    assert.ok(handoffs.textContent.includes(hostile));
+    assert.ok(handoffs.textContent.includes("Unverified worker claim: {\"worker_id\":\"" + hostile));
+    assert.ok(handoffs.textContent.includes("Verifier verdict: " + hostile));
+    assert.ok(handoffs.textContent.includes("Handoff: none (rejected)"));
+  });
+  assert.deepEqual(JSON.parse(lastPost().body), handoffPayload);
+  assert.match(message.textContent, /B confirmed handoff h_/);
+  assert.equal(requestID.value, "ui-2");
+  assert.equal(retry.disabled, false);
+
+  const rowButton = handoffs.children[0].children.find((child) => child.dataset.id);
+  enqueue("GET", "/local/handoffs/ui-1?by=client_request_id", response(200, detail(record)));
+  await rowButton.dispatch("click");
+  assert.equal(calls.at(-1).url, "/local/handoffs/ui-1?by=client_request_id");
+  const detailPanel = get("handoff-detail");
+  assert.ok(detailPanel.textContent.includes("stale: true"));
+  assert.ok(detailPanel.textContent.includes("Worker: " + hostile));
+  assert.ok(detailPanel.textContent.includes("Verdict: " + hostile));
+
+  fill(handoffForm, { task_id: "task-2" });
+  const offlinePayload = { ...handoffPayload, client_request_id: "ui-2", task_id: "task-2" };
+  enqueue("POST", "/local/handoffs", response(202, pending));
+  await handoffForm.dispatch("submit");
+  assert.deepEqual(JSON.parse(lastPost().body), offlinePayload);
+  assert.match(message.textContent, /Pending local receipt ui-2/);
+  assert.equal(requestID.value, "ui-3");
+
+  fill(handoffForm, { task_id: "different-task", deadline: "invalid" });
+  const edited = formValues(handoffForm);
+  enqueue("POST", "/local/handoffs", response(200, pending));
+  await retry.dispatch("click");
+  assert.deepEqual(JSON.parse(lastPost().body), offlinePayload);
+  assert.match(message.textContent, /Pending local receipt ui-2/);
+  assert.deepEqual(formValues(handoffForm), edited);
+
+  const beforeValidation = calls.length;
+  await handoffForm.dispatch("submit");
+  assertError(/UTC deadline/);
+  assert.equal(calls.length, beforeValidation);
+  assert.deepEqual(formValues(handoffForm), edited);
+
+  fill(handoffForm, { deadline: "2030-01-02T03:04:05Z" });
+  const unchanged = formValues(handoffForm);
+  for (const [result, error] of [
+    [response(409, { error: "idempotency mismatch" }), /HTTP 409.*idempotency mismatch/],
+    [response(503, { error: "unavailable" }), /HTTP 503.*unavailable/],
+    [new Error("Network unavailable"), /Network unavailable/],
+    [response(201, { status: "accepted", client_request_id: "ui-3" }), /Invalid handoff receipt/],
+    [response(202, { ...record, client_request_id: "ui-3" }), /Invalid handoff receipt/],
+    [response(201, { ...record, client_request_id: "unrelated" }), /Handoff receipt client_request_id does not match/],
+    [{ ...response(200), json: async () => JSON.parse("{") }, /HTTP 200.*Invalid JSON/]
+  ]) {
+    enqueue("POST", "/local/handoffs", result);
+    await handoffForm.dispatch("submit");
+    assertError(error);
+    assert.equal(requestID.value, "ui-3");
+    assert.deepEqual(formValues(handoffForm), unchanged);
+  }
+
+  enqueue("POST", "/local/handoffs", response(201, { ...record, client_request_id: "unrelated" }));
+  await retry.dispatch("click");
+  assert.deepEqual(JSON.parse(lastPost().body), offlinePayload);
+  assertError(/Handoff receipt client_request_id does not match/);
+  assert.equal(requestID.value, "ui-3");
+  assert.deepEqual(formValues(handoffForm), unchanged);
+
+  for (const id of ["../evil", "a/b", "..", ".", "", "a".repeat(129)]) {
+    const beforeLookup = calls.length;
+    await lookup(id);
+    assert.equal(calls.length, beforeLookup);
+    assert.match(detailPanel.textContent, /Enter a valid handoff ID/);
+  }
+  enqueue("GET", "/local/handoffs/manual%3Aid", response(200, detail(pending)));
+  await lookup("  manual:id  ");
+  assert.equal(calls.at(-1).url, "/local/handoffs/manual%3Aid");
+  assert.ok(detailPanel.textContent.includes("Client request: ui-2"));
+
+  const olderDetail = deferred();
+  enqueue("GET", "/local/handoffs/old", olderDetail.promise);
+  const oldDetailRequest = lookup("old");
+  enqueue("GET", "/local/handoffs/new", response(200, detail(rejected)));
+  await lookup("new");
+  olderDetail.resolve(response(200, detail(record)));
+  await oldDetailRequest;
+  assert.ok(detailPanel.textContent.includes("Handoff: none (rejected)"));
+  assert.ok(!detailPanel.textContent.includes(hostile));
+
+  const routineForm = get("routine-form");
+  fill(routineForm, {
+    ...templateFields, schedule: "daily 09:00", timezone: " UTC ", deadline_seconds: "3600",
+    overlap_policy: "queue", missed_run_policy: "run_once", worker_unavailable_policy: "fallback",
+    permitted_fallback: "local-worker"
+  });
+  const routinePayload = {
+    schedule: "daily 09:00", timezone: "UTC", deadline_seconds: 3600, overlap_policy: "queue",
+    missed_run_policy: "run_once", worker_unavailable_policy: "fallback",
+    permitted_fallback: "local-worker", handoff_template: template
+  };
+  const routine = { ...routinePayload, routine_id: hostile, version: 1 };
+  const routines = get("routines");
+  await reversed("/local/routines", () => refresh("refreshRoutines"), async () => {
+    enqueue("POST", "/local/routines", response(201, routine));
+    enqueue("GET", "/local/routines", response(200, { routines: [routine], stale: false }));
+    await routineForm.dispatch("submit");
+  }, { routines: [], stale: true }, () => {
+    assert.ok(routines.textContent.includes(hostile));
+    assert.ok(!routines.textContent.includes("Stale cache"));
+  });
+  assert.deepEqual(JSON.parse(lastPost().body), routinePayload);
+  assert.match(message.textContent, /^B created routine .*version 1/);
+
+  enqueue("POST", "/local/routines", response(201, { routine_id: "routine-1" }));
+  await routineForm.dispatch("submit");
+  assertError(/Invalid routine receipt/);
+
+  const memoryForm = get("remember-form");
+  enqueue("POST", "/local/memories", response(201, {}));
+  await memoryForm.dispatch("submit");
+  assert.equal(memoryForm.wasReset, true);
+
+  // Verify Web Portal Chat, Tasks/Approvals rendering (XSS-safe), and Private Base Persona live editor.
+  get("chat-input").value = "  hello assistant  ";
+  enqueue("POST", "/local/chat", response(202, { seq: 9, inserted: true, lane: "interactive" }));
+  enqueue("GET", "/local/tasks", response(200, {
+    tasks: [{
+      id: "task-approve-1",
+      title: hostile,
+      status: "waiting_approval",
+      summary: hostile,
+      approval_binding: { action: "merge_pr", repo: "phillui-37/personal_ai_infra" }
+    }]
+  }));
+  enqueue("GET", "/local/chat/replies", response(200, {
+    replies: [{
+      action_id: "act-web-1",
+      task_id: "task-approve-1",
+      device_id: "win-pc",
+      text: "Reply: " + hostile,
+      delivered_at: "2026-12-06T03:30:00Z"
+    }]
+  }));
+  await get("chat-form").dispatch("submit");
+  assert.equal(get("chat-input").value, "");
+  assert.ok(get("tasks-list").textContent.includes("waiting_approval"));
+  assert.ok(get("chat-feed").textContent.includes("Reply: " + hostile));
+
+  get("persona-content").value = "Updated private base persona";
+  enqueue("PUT", "/local/persona/base", response(200, {
+    editable: true,
+    content: "Updated private base persona",
+    sha256: "deadbeef1234",
+    bytes: 28
+  }));
+  await get("persona-form").dispatch("submit");
+  const lastPut = calls.findLast(({ method }) => method === "PUT");
+  assert.equal(lastPut.url, "/local/persona/base");
+  assert.deepEqual(JSON.parse(lastPut.body), {
+    content: "Updated private base persona",
+    expected_sha256: "abc123def456"
+  });
+  assert.ok(get("persona-meta").textContent.includes("deadbeef1234"));
+
+  // Verify Infra Cockpit overview & allowlisted log tail viewer (XSS-safe).
+  get("cockpit-log-service").value = "assistant-core";
+  enqueue("GET", "/local/cockpit/logs?service=assistant-core&lines=80", response(200, {
+    service: "assistant-core",
+    lines: ["boot ok", hostile]
+  }));
+  await get("cockpit-log-btn").dispatch("click");
+  assert.ok(get("cockpit-log-output").textContent.includes(hostile));
+
+  assert.deepEqual(planned, []);
+  console.log("Companion Web UI behavior checks passed");
+};
+
+run().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

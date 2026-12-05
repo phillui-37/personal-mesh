@@ -1,0 +1,242 @@
+package assistant
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"github.com/open-personal-ai/framework/pkg/contracts"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSQLiteRealDatabaseFullPersistenceAcrossReopen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "state", "assistant.db")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func() (*sql.DB, *SQLLedger, *SQLStore) {
+		t.Helper()
+		db, dialect, err := OpenDatabase(ctx, path)
+		must(err)
+		if dialect != DialectSQLite {
+			t.Fatal(dialect)
+		}
+		ledger, err := NewSQLLedger(db)
+		must(err)
+		ledger.SetRouteResolver(testRouteResolver())
+		store, err := NewSQLStore(db)
+		must(err)
+		return db, ledger, store
+	}
+	db, ledger, store := open()
+	defer func() { db.Close() }()
+	var mode, epoch string
+	must(db.QueryRow("PRAGMA journal_mode").Scan(&mode))
+	if mode != "wal" {
+		t.Fatal(mode)
+	}
+	must(db.QueryRow("SELECT ledger_epoch FROM memory_ledger_meta").Scan(&epoch))
+	now := time.Now().UTC()
+	_, err := store.IngestSignal(ctx, contracts.Signal{Source: "test", EventID: "in", Kind: "message"})
+	must(err)
+	parent := contracts.Task{ID: "parent", Status: contracts.TaskActive, CreatedAt: now, UpdatedAt: now}
+	child := contracts.Task{ID: "parent" + childIDSeparator + "task-123456789abcdef0", ParentTaskID: "parent", Status: contracts.TaskCompleted, CreatedAt: now, UpdatedAt: now}
+	commit := DecisionCommit{SignalSource: "test", SignalEventID: "in", Task: &parent, IsNewTask: true, AdditionalTasks: []TaskCommitUpdate{{Task: &child, IsNewTask: true}}, Events: []contracts.TaskEvent{{ID: "event", TaskID: "parent", FromStatus: contracts.TaskNew, ToStatus: contracts.TaskActive, CreatedAt: now}}, OutboxActions: []contracts.OutboxAction{{ActionID: "action", TaskID: "parent", Consumer: "reply.email", Payload: []byte("{}"), Status: "pending", CreatedAt: now}}}
+	_, err = store.CommitDecision(ctx, commit)
+	must(err)
+	_, err = store.AckOutboxWithResult(ctx, "action", now, &contracts.Signal{Source: "consumer", EventID: "ack", Kind: "consumer_result", Payload: []byte("{}")})
+	must(err)
+	req := contracts.MemoryMutationRequest{OwnerID: "owner", DeviceID: "device", ClientMutationID: "create", Operation: contracts.MutationCreate, MemoryID: "memory", RecordType: contracts.ClaimRecordPreference, Scope: "work", ClaimStatus: contracts.ClaimSupported, VerificationState: contracts.VerifyObserved, DataClass: contracts.DataClassPublic, ContentType: "text/plain", ContentBody: "evidence", Actor: "user", SourceType: "conversation", SourceID: "session", AllowedPurposes: []string{"assist"}}
+	_, err = ledger.ApplyMutation(ctx, req)
+	must(err)
+	sync, err := ledger.SyncSince(ctx, "owner", "reader", 0, 10, true)
+	must(err)
+	if len(sync.Revisions) != 1 {
+		t.Fatal(sync)
+	}
+	retrieved, err := ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{RequestID: "q", OwnerID: "owner", Purpose: "assist", ModelRoute: "local", Keyword: "evidence"})
+	must(err)
+	if len(retrieved.Items) != 1 {
+		t.Fatal(retrieved)
+	}
+	_, err = ledger.Compile(ctx, contracts.CompileRequest{OwnerID: "owner", DeviceID: "worker", ExpectedLedgerEpoch: epoch, CommandID: "compile", CompiledByModel: "worker", ThroughRevision: 1, Patches: []contracts.SnapshotPatch{{Op: contracts.OpAddCandidate, SlotID: "slot", Key: "layout", ValueCode: "compact", Scope: "work", Aspect: contracts.AspectWork, Kind: contracts.SlotAdaptivePreferences, Tag: contracts.TagObservedPattern, Tier: contracts.Tier1, Sources: []contracts.SnapshotSource{{MemoryID: "memory", ServerRevision: 1}}}}})
+	must(err)
+	_, err = ledger.DecideSlot(ctx, contracts.SlotDecision{Write: contracts.Write{Identity: contracts.Identity{OwnerID: "owner", DeviceID: "user"}, ExpectedLedgerEpoch: epoch, CommandID: "adopt", ParentVersion: 1}, SlotID: "slot", Decision: "adopt"})
+	must(err)
+	query := contracts.SnapshotQuery{Identity: contracts.Identity{OwnerID: "owner", DeviceID: "reader"}, Purpose: "assist", ModelRoute: "local", TaskTags: []string{"work"}}
+	snapshot, err := ledger.ReadSnapshot(ctx, query)
+	must(err)
+	if snapshot.SnapshotVersion != 2 || len(snapshot.Slots) != 1 {
+		t.Fatal(snapshot)
+	}
+	digest, err := ledger.PublishSnapshotDigest(ctx, "owner")
+	must(err)
+	if digest == nil {
+		t.Fatal("missing digest")
+	}
+	manifest, err := ledger.RecordManifest(ctx, contracts.TurnContextManifest{
+		OwnerID: "owner", DeviceID: "worker", LedgerEpoch: epoch,
+		TurnID: "turn", RequestID: "request", ModelRoute: "local", Purpose: "assist",
+		SnapshotVersion: 1, LoadedAspects: []contracts.AspectID{contracts.AspectCore},
+		Materials: []contracts.TurnMaterial{{
+			Aspect: contracts.AspectCore, Scope: "work", MaterialID: "material", Kind: "revision", RefID: "opaque",
+			SHA256:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			Sources: []contracts.SnapshotSource{{MemoryID: "memory", ServerRevision: 1}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.RecordManifest(ctx, manifest); err != nil {
+		t.Fatalf("manifest replay: %v", err)
+	}
+	req.ClientMutationID = "advance"
+	req.Operation = contracts.MutationCorrect
+	req.BaseRevision = 1
+	req.ContentBody = "updated evidence"
+	_, err = ledger.ApplyMutation(ctx, req)
+	must(err)
+	req.ClientMutationID = "stale"
+	req.DeviceID = "other"
+	req.ContentBody = "conflicting evidence"
+	_, err = ledger.ApplyMutation(ctx, req)
+	if !errors.Is(err, ErrEditConflict) {
+		t.Fatalf("stale mutation: %v", err)
+	}
+	_, err = ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{
+		OwnerID: "owner", DeviceID: "user", ClientMutationID: "forget", SchemaVersion: "1",
+		Operation: contracts.MutationForget, MemoryID: "memory", Actor: "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := DeviceIdentity{OwnerID: "owner", DeviceID: "device", Role: "user"}
+	at := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	routine, err := ledger.CreateRoutine(ctx, identity, testRoutineDefinition("08:00", "catch_up"), at.Add(-24*time.Hour))
+	must(err)
+	occs, err := ledger.Materialize(ctx, identity, routine.RoutineID, at)
+	must(err)
+	if len(occs) != 1 {
+		t.Fatal(occs)
+	}
+	occurrence, err := ledger.PrepareOccurrence(ctx, identity, routine.RoutineID, at, true, false, at)
+	must(err)
+	ticket, err := ledger.BeginDispatch(ctx, identity, *occurrence.HandoffID, at)
+	if err != nil || !ticket.MayPost {
+		t.Fatalf("dispatch: %+v %v", ticket, err)
+	}
+	dispatched, err := ledger.Observe(ctx, identity, ticket, RunObservation{Found: true, Status: "running"}, at)
+	if err != nil || dispatched.State != "dispatched" {
+		t.Fatalf("observe: %+v %v", dispatched, err)
+	}
+	worker := DeviceIdentity{OwnerID: identity.OwnerID, DeviceID: "worker-device", Role: "worker"}
+	claim := contracts.WorkerClaim{DaguDAG: dispatched.DaguDAG, DaguRunID: dispatched.DaguRunID, WorkerID: "worker-a", OutputRefs: []contracts.ArtifactHashRef{}}
+	claimed, err := ledger.Claim(ctx, worker, dispatched.HandoffID, claim, RunObservation{Found: true, WorkerID: "worker-a", Status: "succeeded"}, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := DeviceIdentity{OwnerID: identity.OwnerID, DeviceID: "verifier-device", Role: "verifier"}
+	ref := contracts.ArtifactHashRef{URI: "artifact:result", SHA256: strings.Repeat("a", 64)}
+	_, err = ledger.Verify(ctx, verifier, claimed.HandoffID, contracts.Verification{Verdict: "verified", Checks: []contracts.CheckEvidence{
+		{Check: "safe", Passed: true, Evidence: []contracts.ArtifactHashRef{ref}},
+		{Check: "result", Passed: true, Evidence: []contracts.ArtifactHashRef{ref}},
+	}}, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := ledger.PullDeviceOutbox(ctx, identity.OwnerID, identity.DeviceID, 0, 20, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, event := range events {
+		seen[event.EventID] = true
+	}
+	if !seen["handoff_result:"+claimed.HandoffID] || !seen["routine_result:"+routine.RoutineID+":"+at.Format(time.RFC3339)] {
+		t.Fatalf("terminal event set = %v", seen)
+	}
+
+	offer := testHandoffOffer(at.Add(time.Minute))
+	late, _, err := ledger.Submit(ctx, identity, offer, at)
+	must(err)
+	must(ledger.Sweep(ctx, identity, offer.Deadline.Add(time.Second)))
+	before, err := ledger.ExportLedger(ctx, "owner")
+	must(err)
+	must(db.Close())
+	db, ledger, store = open()
+	after, err := ledger.ExportLedger(ctx, "owner")
+	must(err)
+	must(ledger.VerifyRestore(ctx, after, nil))
+	if !reflect.DeepEqual(before, after) || len(after.Tombstones) != 1 {
+		t.Fatal(after)
+	}
+	expired, err := ledger.GetHandoff(ctx, identity, late.HandoffID)
+	must(err)
+	if expired.State != "expired" {
+		t.Fatal(expired)
+	}
+	var occurrenceState string
+	must(db.QueryRowContext(ctx, "SELECT state FROM routine_occurrences WHERE routine_id=$1 AND handoff_id=$2", routine.RoutineID, claimed.HandoffID).Scan(&occurrenceState))
+	if occurrenceState != "succeeded" {
+		t.Fatal(occurrenceState)
+	}
+	if len(after.Revisions) != 3 || len(after.Conflicts) != 1 {
+		t.Fatal(after)
+	}
+	handoff, err := ledger.GetHandoff(ctx, identity, claimed.HandoffID)
+	must(err)
+	if handoff.State != "verified" {
+		t.Fatal(handoff)
+	}
+	active, err := store.ListTasks(ctx, TaskFilter{ExcludeTerminal: true})
+	must(err)
+	if len(active) != 1 || active[0].ID != "parent" {
+		t.Fatal(active)
+	}
+	children, err := store.ListTasks(ctx, TaskFilter{ParentTaskID: "parent"})
+	must(err)
+	if len(children) != 1 || children[0].ParentTaskID != "parent" {
+		t.Fatal(children)
+	}
+	taskEvents, err := store.ListTaskEvents(ctx, "parent")
+	must(err)
+	if len(taskEvents) != 1 {
+		t.Fatal(taskEvents)
+	}
+	action, err := store.GetOutboxAction(ctx, "action")
+	must(err)
+	if action.Status != "delivered" {
+		t.Fatal(action)
+	}
+	history, err := store.ListProcessedSignalsSince(ctx, time.Time{}, 10)
+	must(err)
+	if len(history) != 1 || history[0].DecisionTaskID != "parent" {
+		t.Fatal(history)
+	}
+	trace, err := ledger.Trace(ctx, contracts.TurnTraceQuery{
+		Identity: contracts.Identity{OwnerID: "owner", DeviceID: "user"},
+		TurnID:   "turn", LedgerEpoch: epoch, Passage: "invented",
+	})
+	if err != nil || len(trace.SuppliedContext) != 1 ||
+		trace.SuppliedContext[0].Display != "[forgotten]" || trace.SuppliedContext[0].Material != nil ||
+		len(trace.BestEffortAttribution) != 0 {
+		t.Fatalf("forgotten trace: %#v, %v", trace, err)
+	}
+	digests, err := ledger.ListDigests(ctx, contracts.DigestQuery{Identity: query.Identity})
+	must(err)
+	if len(digests.Digests) != 1 || digests.Digests[0].DigestID != digest.DigestID {
+		t.Fatal(digests)
+	}
+	read, err := ledger.ReadSnapshot(ctx, query)
+	if err != nil || read.SnapshotVersion != 2 || len(read.Slots) != 0 {
+		t.Fatalf("read after forget: %#v, %v", read, err)
+	}
+}

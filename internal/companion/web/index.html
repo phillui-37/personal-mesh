@@ -1,0 +1,2614 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Assistant Cockpit</title>
+    <style>
+      :root {
+        --radius-lg: 14px;
+        --radius-md: 10px;
+        --radius-sm: 8px;
+        --radius-xs: 6px;
+        --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif;
+        --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+        --space-1: 4px;
+        --space-2: 8px;
+        --space-3: 12px;
+        --space-4: 16px;
+        --space-5: 20px;
+        --space-6: 24px;
+      }
+
+      #cockpit-shell {
+        color-scheme: dark;
+        --bg: #09090b;
+        --bg-subtle: #0e0e11;
+        --surface: #121215;
+        --surface-elevated: #18181b;
+        --surface-hover: #202024;
+        --input-bg: #0c0c0f;
+        --terminal-bg: #050507;
+        --terminal-bar: #111114;
+        --terminal-text: #d4d4d8;
+        --border: rgba(255, 255, 255, 0.08);
+        --border-strong: rgba(255, 255, 255, 0.14);
+        --text: #fafafa;
+        --text-secondary: #a1a1aa;
+        --text-muted: #71717a;
+        --accent: #818cf8;
+        --accent-solid: #6366f1;
+        --accent-solid-hover: #4f46e5;
+        --accent-soft: rgba(129, 140, 248, 0.14);
+        --accent-border: rgba(129, 140, 248, 0.32);
+        --ok: #10b981;
+        --ok-text: #6ee7b7;
+        --ok-bg: rgba(16, 185, 129, 0.12);
+        --ok-border: rgba(16, 185, 129, 0.30);
+        --warn: #f59e0b;
+        --warn-text: #fcd34d;
+        --warn-bg: rgba(245, 158, 11, 0.12);
+        --warn-border: rgba(245, 158, 11, 0.32);
+        --err: #f43f5e;
+        --err-text: #fda4af;
+        --err-bg: rgba(244, 63, 94, 0.12);
+        --err-border: rgba(244, 63, 94, 0.32);
+        --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.45);
+        --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35);
+        --header-glass: rgba(12, 12, 15, 0.84);
+        min-height: 100vh;
+        background:
+          radial-gradient(ellipse 80% 45% at 50% -12%, rgba(99, 102, 241, 0.11), transparent 65%),
+          var(--bg);
+        color: var(--text);
+        font-family: var(--font-sans);
+        font-size: 14px;
+        line-height: 1.5;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+      }
+
+      #cockpit-shell[data-theme="light"] {
+        color-scheme: light;
+        --bg: #fafafa;
+        --bg-subtle: #f4f4f5;
+        --surface: #ffffff;
+        --surface-elevated: #f8f8fa;
+        --surface-hover: #f1f1f4;
+        --input-bg: #ffffff;
+        --terminal-bg: #111114;
+        --terminal-bar: #1c1c21;
+        --terminal-text: #e4e4e7;
+        --border: rgba(24, 24, 27, 0.09);
+        --border-strong: rgba(24, 24, 27, 0.16);
+        --text: #18181b;
+        --text-secondary: #52525b;
+        --text-muted: #71717a;
+        --accent: #4338ca;
+        --accent-solid: #4f46e5;
+        --accent-solid-hover: #4338ca;
+        --accent-soft: rgba(79, 70, 229, 0.09);
+        --accent-border: rgba(79, 70, 229, 0.25);
+        --ok: #059669;
+        --ok-text: #047857;
+        --ok-bg: rgba(5, 150, 105, 0.10);
+        --ok-border: rgba(5, 150, 105, 0.28);
+        --warn: #d97706;
+        --warn-text: #b45309;
+        --warn-bg: rgba(217, 119, 6, 0.10);
+        --warn-border: rgba(217, 119, 6, 0.30);
+        --err: #e11d48;
+        --err-text: #be123c;
+        --err-bg: rgba(225, 29, 72, 0.10);
+        --err-border: rgba(225, 29, 72, 0.28);
+        --shadow-float: 0 10px 28px rgba(24, 24, 27, 0.09);
+        --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.05);
+        --header-glass: rgba(255, 255, 255, 0.86);
+        background:
+          radial-gradient(ellipse 80% 45% at 50% -12%, rgba(79, 70, 229, 0.06), transparent 65%),
+          var(--bg);
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: #09090b;
+      }
+
+      .app-container {
+        max-width: 1320px;
+        margin: 0 auto;
+        padding: var(--space-4) var(--space-6) 64px;
+      }
+
+      /* Sticky Topbar */
+      header.topbar {
+        position: sticky;
+        top: 0;
+        z-index: 30;
+        background: var(--header-glass);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .topbar-inner {
+        max-width: 1320px;
+        margin: 0 auto;
+        padding: 12px var(--space-6);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-3);
+      }
+
+      .topbar-left {
+        display: flex;
+        align-items: center;
+        gap: var(--space-5);
+        min-width: 0;
+        flex: 1 1 auto;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        flex-shrink: 0;
+      }
+
+      .brand-dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--ok);
+        box-shadow: 0 0 0 3px var(--ok-bg);
+      }
+
+      .brand-dot.offline {
+        background: var(--err);
+        box-shadow: 0 0 0 3px var(--err-bg);
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 0.96rem;
+        font-weight: 650;
+        letter-spacing: -0.02em;
+        color: var(--text);
+        white-space: nowrap;
+      }
+
+      /* Workspace Navigation */
+      nav.workspace-nav {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        overflow-x: auto;
+        scrollbar-width: none;
+        padding: 2px;
+        background: var(--surface-elevated);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+      }
+
+      nav.workspace-nav::-webkit-scrollbar {
+        display: none;
+      }
+
+      .nav-tab {
+        margin: 0;
+        padding: 6px 12px;
+        min-height: 32px;
+        border: 1px solid transparent;
+        border-radius: var(--radius-sm);
+        background: transparent;
+        color: var(--text-secondary);
+        font-size: 0.84rem;
+        font-weight: 550;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        white-space: nowrap;
+        cursor: pointer;
+        transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+      }
+
+      .nav-tab:hover:not(:disabled) {
+        color: var(--text);
+        background: var(--surface-hover);
+        opacity: 1;
+      }
+
+      .nav-tab[aria-current="page"] {
+        background: var(--surface);
+        border-color: var(--border-strong);
+        color: var(--text);
+        box-shadow: var(--shadow-card);
+      }
+
+      .nav-count {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 18px;
+        height: 18px;
+        padding: 0 5px;
+        border-radius: 999px;
+        font-family: var(--font-mono);
+        font-size: 0.72rem;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        background: var(--warn-bg);
+        border: 1px solid var(--warn-border);
+        color: var(--warn-text);
+      }
+
+      .nav-count[hidden] {
+        display: none;
+      }
+
+      .topbar-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      /* KPI Strip */
+      .kpi-bar {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        padding: 12px 14px;
+        margin-bottom: var(--space-5);
+        box-shadow: var(--shadow-card);
+      }
+
+      .status-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 10px;
+      }
+
+      .kpi-cell {
+        min-width: 0;
+        background: var(--surface-elevated);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .kpi-cell.kpi-warn {
+        border-color: var(--warn-border);
+        background: var(--warn-bg);
+      }
+
+      .kpi-cell.kpi-ok {
+        border-color: var(--ok-border);
+      }
+
+      .kpi-label {
+        font-size: 0.72rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--text-muted);
+      }
+
+      .kpi-value-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+
+      .kpi-value {
+        min-width: 0;
+        font-size: 0.92rem;
+        font-weight: 600;
+        color: var(--text);
+        font-variant-numeric: tabular-nums;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+      }
+
+      .kpi-value.mono {
+        font-family: var(--font-mono);
+        font-size: 0.82rem;
+        font-weight: 500;
+      }
+
+      .kpi-copy-btn {
+        margin: 0;
+        padding: 3px 8px;
+        min-height: 24px;
+        font-size: 0.72rem;
+        font-weight: 550;
+        border-radius: var(--radius-xs);
+        background: var(--surface);
+        border: 1px solid var(--border-strong);
+        color: var(--text-secondary);
+        flex-shrink: 0;
+      }
+
+      .kpi-copy-btn:hover:not(:disabled) {
+        color: var(--text);
+        background: var(--surface-hover);
+      }
+
+      .kpi-epoch-fallback {
+        margin-top: 4px;
+        font-family: var(--font-mono);
+        font-size: 0.74rem;
+        color: var(--text-secondary);
+        overflow-wrap: anywhere;
+        user-select: all;
+      }
+
+      .status-banner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-top: 8px;
+        min-height: 20px;
+      }
+
+      #message {
+        font-size: 0.84rem;
+        color: var(--accent);
+        overflow-wrap: anywhere;
+      }
+
+      #message.error {
+        color: var(--err-text);
+      }
+
+      /* Workspace Views */
+      .workspace-view[hidden] {
+        display: none;
+      }
+
+      .view-stack {
+        display: flex;
+        flex-direction: column;
+        gap: var(--space-5);
+      }
+
+      .operate-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+        gap: var(--space-5);
+        align-items: start;
+      }
+
+      .two-col-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: var(--space-5);
+        align-items: start;
+      }
+
+      .columns {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: var(--space-3);
+      }
+
+      /* Sections and Cards */
+      section {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        padding: var(--space-5);
+        box-shadow: var(--shadow-card);
+        min-width: 0;
+      }
+
+      h2 {
+        margin: 0 0 var(--space-4);
+        font-size: 0.98rem;
+        font-weight: 630;
+        letter-spacing: -0.015em;
+        color: var(--text);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-2);
+      }
+
+      h3 {
+        margin: var(--space-4) 0 var(--space-2);
+        font-size: 0.88rem;
+        font-weight: 620;
+        color: var(--text);
+      }
+
+      h3:first-child {
+        margin-top: 0;
+      }
+
+      h4 {
+        margin: 0 0 8px;
+        font-size: 0.84rem;
+        font-weight: 620;
+        color: var(--text-secondary);
+      }
+
+      p {
+        margin: 0 0 10px;
+      }
+
+      p:last-child {
+        margin-bottom: 0;
+      }
+
+      .card,
+      form {
+        background: var(--surface-elevated);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: var(--space-4);
+        margin: 10px 0;
+        min-width: 0;
+      }
+
+      .card:first-child,
+      form:first-child {
+        margin-top: 0;
+      }
+
+      .card.approval-card {
+        border-left: 3px solid var(--warn);
+        background: linear-gradient(90deg, var(--warn-bg), var(--surface-elevated) 38%);
+      }
+
+      .card-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+
+      .card-meta {
+        font-family: var(--font-mono);
+        font-size: 0.76rem;
+        color: var(--text-muted);
+        overflow-wrap: anywhere;
+      }
+
+      .empty-state {
+        padding: 20px 16px;
+        border: 1px dashed var(--border-strong);
+        border-radius: var(--radius-md);
+        color: var(--text-secondary);
+        font-size: 0.86rem;
+        text-align: center;
+      }
+
+      /* Chat Workspace */
+      .chat-transcript {
+        max-height: 440px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        margin-bottom: var(--space-4);
+        padding-right: 4px;
+      }
+
+      .chat-msg {
+        background: var(--surface-elevated);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: 12px 14px;
+      }
+
+      .chat-msg pre {
+        margin: 8px 0 6px;
+        font-family: var(--font-sans);
+        font-size: 0.94rem;
+        line-height: 1.55;
+        background: transparent;
+        border: 0;
+        padding: 0;
+        color: var(--text);
+      }
+
+      .mobile-approval-shortcut {
+        display: none;
+        margin-bottom: 12px;
+      }
+
+      /* Service Telemetry Rows */
+      .svc-list {
+        display: flex;
+        flex-direction: column;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        overflow: hidden;
+        background: var(--surface-elevated);
+      }
+
+      .svc-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: center;
+        gap: 12px;
+        padding: 11px 14px;
+        border-bottom: 1px solid var(--border);
+        transition: background-color 120ms ease;
+      }
+
+      .svc-row:last-child {
+        border-bottom: 0;
+      }
+
+      .svc-row:hover {
+        background: var(--surface-hover);
+      }
+
+      .svc-name {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+        font-weight: 560;
+        color: var(--text);
+      }
+
+      .svc-name-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .dot-ok,
+      .dot-down {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        flex-shrink: 0;
+      }
+
+      .dot-ok {
+        background: var(--ok);
+        box-shadow: 0 0 0 3px var(--ok-bg);
+      }
+
+      .dot-down {
+        background: var(--err);
+        box-shadow: 0 0 0 3px var(--err-bg);
+      }
+
+      /* Log Terminal */
+      .terminal-box {
+        background: var(--terminal-bg);
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-md);
+        overflow: hidden;
+        margin-top: var(--space-4);
+      }
+
+      .terminal-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 10px 14px;
+        background: var(--terminal-bar);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      }
+
+      .terminal-bar label {
+        margin: 0;
+        color: #a1a1aa;
+      }
+
+      .terminal-bar select {
+        width: auto;
+        min-width: 190px;
+        padding: 6px 10px;
+        background: #09090b;
+        color: #fafafa;
+        border-color: rgba(255, 255, 255, 0.16);
+      }
+
+      #cockpit-log-output {
+        margin: 0;
+        padding: 14px 16px;
+        max-height: 420px;
+        overflow: auto;
+        background: transparent;
+        border: 0;
+        border-radius: 0;
+        font-family: var(--font-mono);
+        font-size: 0.8rem;
+        line-height: 1.55;
+        color: var(--terminal-text);
+        white-space: pre;
+        overflow-wrap: normal;
+      }
+
+      #cockpit-log-output[data-wrap="true"] {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+
+      /* Monitor Link */
+      .monitor-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 12px;
+        min-height: 34px;
+        border-radius: var(--radius-sm);
+        background: var(--accent-soft);
+        border: 1px solid var(--accent-border);
+        color: var(--accent);
+        text-decoration: none;
+        font-size: 0.82rem;
+        font-weight: 560;
+        transition: background-color 120ms ease;
+      }
+
+      .monitor-link:hover {
+        background: var(--surface-hover);
+      }
+
+      /* Forms and Controls */
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin-top: 10px;
+      }
+
+      .form-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px 14px;
+      }
+
+      .form-field {
+        min-width: 0;
+      }
+
+      .form-field.full {
+        grid-column: 1 / -1;
+      }
+
+      label {
+        display: block;
+        margin: 8px 0 4px;
+        font-size: 0.8rem;
+        font-weight: 560;
+        color: var(--text-secondary);
+      }
+
+      input,
+      select,
+      textarea,
+      button {
+        font: inherit;
+      }
+
+      input,
+      select,
+      textarea {
+        width: 100%;
+        padding: 8px 11px;
+        background: var(--input-bg);
+        color: var(--text);
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-sm);
+        transition: border-color 120ms ease;
+      }
+
+      input:focus-visible,
+      select:focus-visible,
+      textarea:focus-visible,
+      button:focus-visible,
+      a:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      textarea {
+        min-height: 84px;
+        resize: vertical;
+      }
+
+      button {
+        margin: 6px 6px 0 0;
+        padding: 7px 13px;
+        min-height: 34px;
+        border: 1px solid transparent;
+        border-radius: var(--radius-sm);
+        background: var(--accent-solid);
+        color: #ffffff;
+        font-size: 0.84rem;
+        font-weight: 560;
+        cursor: pointer;
+        transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+      }
+
+      button:hover:not(:disabled) {
+        background: var(--accent-solid-hover);
+      }
+
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+
+      button.secondary {
+        background: var(--surface-elevated);
+        border-color: var(--border-strong);
+        color: var(--text);
+      }
+
+      button.secondary:hover:not(:disabled) {
+        background: var(--surface-hover);
+      }
+
+      button.ghost {
+        margin: 0;
+        background: transparent;
+        border-color: var(--border);
+        color: var(--text-secondary);
+      }
+
+      button.ghost:hover:not(:disabled) {
+        background: var(--surface-hover);
+        color: var(--text);
+      }
+
+      button.danger {
+        background: var(--err-bg);
+        border-color: var(--err-border);
+        color: var(--err-text);
+      }
+
+      button.danger:hover:not(:disabled) {
+        background: var(--err);
+        color: #ffffff;
+      }
+
+      /* Badges, Pre, Tables */
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 9px;
+        border-radius: 999px;
+        background: var(--surface);
+        border: 1px solid var(--border-strong);
+        color: var(--text-secondary);
+        font-family: var(--font-mono);
+        font-size: 0.74rem;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .badge-ok {
+        background: var(--ok-bg);
+        border-color: var(--ok-border);
+        color: var(--ok-text);
+      }
+
+      .badge-down {
+        background: var(--err-bg);
+        border-color: var(--err-border);
+        color: var(--err-text);
+      }
+
+      .badge-warn {
+        background: var(--warn-bg);
+        border-color: var(--warn-border);
+        color: var(--warn-text);
+      }
+
+      .error {
+        color: var(--err-text);
+      }
+
+      pre {
+        overflow-wrap: anywhere;
+        white-space: pre-wrap;
+        font-family: var(--font-mono);
+        font-size: 0.8rem;
+        background: var(--input-bg);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        padding: 10px 12px;
+        margin: 8px 0;
+        color: var(--text-secondary);
+      }
+
+      .table-wrap {
+        overflow-x: auto;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.84rem;
+      }
+
+      th,
+      td {
+        text-align: left;
+        padding: 9px 12px;
+        border-bottom: 1px solid var(--border);
+        vertical-align: top;
+      }
+
+      tr:last-child td {
+        border-bottom: 0;
+      }
+
+      th {
+        background: var(--surface-elevated);
+        color: var(--text-muted);
+        font-weight: 600;
+        font-size: 0.74rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+      }
+
+      small {
+        color: var(--text-muted);
+        font-size: 0.78rem;
+      }
+
+      a {
+        color: var(--accent);
+      }
+
+      details.panel-collapse {
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        background: var(--surface-elevated);
+        padding: 10px 14px;
+        margin: 10px 0;
+      }
+
+      details.panel-collapse > summary {
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 0.88rem;
+        color: var(--text);
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      details.panel-collapse > summary::after {
+        content: "+";
+        font-family: var(--font-mono);
+        color: var(--text-muted);
+      }
+
+      details.panel-collapse[open] > summary::after {
+        content: "−";
+      }
+
+      details.panel-collapse > form {
+        border: 0;
+        padding: 12px 0 2px;
+        margin: 0;
+        background: transparent;
+      }
+
+      @media (max-width: 1024px) {
+        .status-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .operate-grid,
+        .two-col-grid {
+          grid-template-columns: 1fr;
+        }
+        .mobile-approval-shortcut {
+          display: block;
+        }
+      }
+
+      @media (max-width: 640px) {
+        .app-container {
+          padding: var(--space-3) var(--space-3) 48px;
+        }
+        .topbar-inner {
+          padding: 10px var(--space-3);
+        }
+        .status-grid,
+        .form-grid {
+          grid-template-columns: 1fr;
+        }
+        .nav-tab,
+        button {
+          min-height: 40px;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          transition: none !important;
+          animation: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="cockpit-shell" data-theme="dark">
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="topbar-left">
+            <div class="brand">
+              <span id="brand-dot" class="brand-dot" aria-hidden="true"></span>
+              <h1>Assistant Cockpit</h1>
+            </div>
+            <nav class="workspace-nav" aria-label="Cockpit workspaces">
+              <button id="nav-operate" class="nav-tab" type="button" aria-current="page">
+                <span>Operate</span>
+                <span id="nav-approvals-badge" class="nav-count" hidden>0</span>
+              </button>
+              <button id="nav-infra" class="nav-tab" type="button">
+                <span>Infrastructure</span>
+              </button>
+              <button id="nav-workflows" class="nav-tab" type="button">
+                <span>Workflows</span>
+              </button>
+              <button id="nav-knowledge" class="nav-tab" type="button">
+                <span>Knowledge</span>
+                <span id="nav-conflicts-badge" class="nav-count" hidden>0</span>
+              </button>
+            </nav>
+          </div>
+          <div class="topbar-actions">
+            <span id="cockpit-monitor-slot"></span>
+            <button id="theme-toggle" class="ghost" type="button">Use light theme</button>
+            <button id="sync-now" type="button" style="margin: 0;">Sync Now</button>
+          </div>
+        </div>
+      </header>
+
+      <div class="app-container">
+        <div class="kpi-bar" aria-label="Device status summary">
+          <div id="status" class="status-grid">Loading status…</div>
+          <div class="status-banner">
+            <span id="message" role="status" aria-live="polite"></span>
+          </div>
+        </div>
+
+        <main>
+          <!-- VIEW 1: OPERATE (Chat + Tasks & Approvals) -->
+          <div id="view-operate" class="workspace-view">
+            <div class="mobile-approval-shortcut">
+              <button id="mobile-jump-approvals" class="secondary" type="button" style="width: 100%; margin: 0;">Jump to Tasks &amp; Approvals</button>
+            </div>
+            <div class="operate-grid">
+              <section id="chat-section">
+                <h2>
+                  <span>Assistant Chat</span>
+                  <div class="toolbar" style="margin: 0;">
+                    <button id="chat-status-btn" class="secondary" type="button" style="margin: 0;">Quick /status</button>
+                    <button id="chat-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh</button>
+                  </div>
+                </h2>
+                <div id="chat-feed" class="chat-transcript"></div>
+                <form id="chat-form">
+                  <label for="chat-input">Message or command (e.g. /status, /approve &lt;task_id&gt;)</label>
+                  <textarea id="chat-input" name="text" required placeholder="Message your assistant…"></textarea>
+                  <div class="toolbar">
+                    <button id="chat-send-btn" type="submit">Send</button>
+                  </div>
+                </form>
+              </section>
+
+              <section id="tasks-section">
+                <h2>
+                  <span>Tasks &amp; Approvals</span>
+                  <button id="tasks-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh</button>
+                </h2>
+                <div id="tasks-list"></div>
+              </section>
+            </div>
+          </div>
+
+          <!-- VIEW 2: INFRASTRUCTURE (Service Telemetry + Log Viewer) -->
+          <div id="view-infra" class="workspace-view" hidden>
+            <div class="view-stack">
+              <section id="cockpit-section">
+                <h2>
+                  <span>Service Telemetry &amp; Probes</span>
+                  <button id="cockpit-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh Probes</button>
+                </h2>
+                <div id="cockpit-services" class="svc-list">Loading services…</div>
+
+                <div class="terminal-box">
+                  <div class="terminal-bar">
+                    <div class="toolbar" style="margin: 0;">
+                      <label for="cockpit-log-service">Service Log Tail</label>
+                      <select id="cockpit-log-service" name="service">
+                        <option value="assistant-core">assistant-core</option>
+                      </select>
+                    </div>
+                    <div class="toolbar" style="margin: 0;">
+                      <button id="cockpit-log-wrap-btn" class="ghost" type="button">Wrap lines</button>
+                      <button id="cockpit-log-copy-btn" class="ghost" type="button">Copy logs</button>
+                      <button id="cockpit-log-btn" type="button" style="margin: 0;">Load Logs</button>
+                    </div>
+                  </div>
+                  <pre id="cockpit-log-output">Select a service and click Load Logs.</pre>
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <!-- VIEW 3: WORKFLOWS (Handoffs + Routines + Outbox) -->
+          <div id="view-workflows" class="workspace-view" hidden>
+            <div class="view-stack">
+              <section>
+                <h2>Routine / Handoff Outbox &amp; Epoch Review</h2>
+                <h3>Mutation review</h3>
+                <div id="mutations"></div>
+                <h3>Unread events</h3>
+                <div id="outbox"></div>
+              </section>
+
+              <section>
+                <h2>Handoffs</h2>
+                <form id="handoff-lookup-form">
+                  <label for="handoff-lookup-id">Look up by client request ID or handoff ID</label>
+                  <div class="toolbar" style="margin-top: 6px;">
+                    <input id="handoff-lookup-id" type="text" style="flex: 1 1 260px;">
+                    <button class="secondary" type="submit" style="margin: 0;">Look up / Refresh</button>
+                  </div>
+                </form>
+
+                <article id="handoff-detail-panel" class="card" hidden>
+                  <h3>Handoff Detail</h3>
+                  <div id="handoff-detail" aria-live="polite"></div>
+                </article>
+
+                <div id="handoffs"></div>
+
+                <details class="panel-collapse">
+                  <summary>Submit new handoff</summary>
+                  <form id="handoff-form">
+                    <div class="form-grid">
+                      <div class="form-field">
+                        <label for="handoff-request">Client request ID</label>
+                        <input id="handoff-request" name="client_request_id" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" aria-describedby="handoff-retry">
+                        <small id="handoff-retry">Keep this ID and the same fields when retrying.</small>
+                      </div>
+                      <div class="form-field" style="display: flex; align-items: flex-end;">
+                        <button id="new-handoff-request" class="secondary" type="button">Generate new request ID</button>
+                      </div>
+                      <div class="form-field">
+                        <label for="handoff-task">Task ID (required if no promise ID)</label>
+                        <input id="handoff-task" name="task_id" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
+                      </div>
+                      <div class="form-field">
+                        <label for="handoff-promise">Promise ID (required if no task ID)</label>
+                        <input id="handoff-promise" name="promise_id" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
+                      </div>
+                      <div class="form-field">
+                        <label for="handoff-deadline">Deadline (UTC, YYYY-MM-DDTHH:MM:SSZ)</label>
+                        <input id="handoff-deadline" name="deadline" required placeholder="YYYY-MM-DDTHH:MM:SSZ">
+                      </div>
+                      <div class="form-field">
+                        <label for="handoff-dag">Workflow DAG</label>
+                        <input id="handoff-dag" name="dagu_dag" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
+                      </div>
+                      <div class="form-field">
+                        <label for="handoff-tools">Allowed tools (comma-separated)</label>
+                        <input id="handoff-tools" name="allowed_tools">
+                      </div>
+                      <div class="form-field">
+                        <label for="handoff-destinations">Allowed destinations (comma-separated)</label>
+                        <input id="handoff-destinations" name="allowed_destinations">
+                      </div>
+                      <div class="form-field full">
+                        <label for="handoff-checks">Acceptance checks (comma-separated)</label>
+                        <input id="handoff-checks" name="acceptance_checks" required>
+                      </div>
+                      <div class="form-field">
+                        <label for="handoff-inputs">Input references (JSON array with uri and sha256)</label>
+                        <textarea id="handoff-inputs" name="input_refs" placeholder="[]"></textarea>
+                      </div>
+                      <div class="form-field">
+                        <label for="handoff-revisions">Supplied memory revisions (JSON array with memory_id and server_revision)</label>
+                        <textarea id="handoff-revisions" name="supplied_memory_revisions" placeholder="[]"></textarea>
+                      </div>
+                    </div>
+                    <div class="toolbar">
+                      <button type="submit">Submit handoff</button>
+                      <button id="retry-handoff-request" class="secondary" type="button" disabled="disabled">Retry last request</button>
+                    </div>
+                  </form>
+                </details>
+              </section>
+
+              <section>
+                <h2>Routines</h2>
+                <div id="routines"></div>
+
+                <details class="panel-collapse">
+                  <summary>Create new routine</summary>
+                  <form id="routine-form">
+                    <div class="form-grid">
+                      <div class="form-field">
+                        <label for="routine-schedule">Schedule (daily HH:MM)</label>
+                        <input id="routine-schedule" name="schedule" required pattern="daily ([01][0-9]|2[0-3]):[0-5][0-9]" placeholder="daily 09:00">
+                      </div>
+                      <div class="form-field">
+                        <label for="routine-timezone">Timezone (UTC or IANA name)</label>
+                        <input id="routine-timezone" name="timezone" required value="UTC">
+                      </div>
+                      <div class="form-field">
+                        <label for="routine-deadline">Deadline in seconds</label>
+                        <input id="routine-deadline" name="deadline_seconds" type="number" min="1" max="604800" step="1" required>
+                      </div>
+                      <div class="form-field">
+                        <label for="routine-dag">Workflow DAG</label>
+                        <input id="routine-dag" name="dagu_dag" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
+                      </div>
+                      <div class="form-field">
+                        <label for="routine-overlap">Overlap policy</label>
+                        <select id="routine-overlap" name="overlap_policy">
+                          <option value="skip">skip</option>
+                          <option value="queue">queue</option>
+                          <option value="cancel_previous">cancel previous</option>
+                        </select>
+                      </div>
+                      <div class="form-field">
+                        <label for="routine-missed">Missed run policy</label>
+                        <select id="routine-missed" name="missed_run_policy">
+                          <option value="skip">skip</option>
+                          <option value="run_once">run once</option>
+                          <option value="catch_up">catch up</option>
+                        </select>
+                      </div>
+                      <div class="form-field">
+                        <label for="routine-unavailable">Worker unavailable policy</label>
+                        <select id="routine-unavailable" name="worker_unavailable_policy">
+                          <option value="defer">defer</option>
+                          <option value="fail">fail</option>
+                          <option value="fallback">fallback</option>
+                        </select>
+                      </div>
+                      <div class="form-field">
+                        <label for="routine-fallback">Permitted fallback (required for fallback policy)</label>
+                        <input id="routine-fallback" name="permitted_fallback" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
+                      </div>
+                      <div class="form-field">
+                        <label for="routine-tools">Allowed tools (comma-separated)</label>
+                        <input id="routine-tools" name="allowed_tools">
+                      </div>
+                      <div class="form-field">
+                        <label for="routine-destinations">Allowed destinations (comma-separated)</label>
+                        <input id="routine-destinations" name="allowed_destinations">
+                      </div>
+                      <div class="form-field full">
+                        <label for="routine-checks">Acceptance checks (comma-separated)</label>
+                        <input id="routine-checks" name="acceptance_checks" required>
+                      </div>
+                    </div>
+                    <div class="toolbar">
+                      <button type="submit">Create routine</button>
+                    </div>
+                  </form>
+                </details>
+              </section>
+            </div>
+          </div>
+
+          <!-- VIEW 4: KNOWLEDGE (Conflicts + Candidates + Persona + Memory + Governance) -->
+          <div id="view-knowledge" class="workspace-view" hidden>
+            <div class="view-stack">
+              <div class="two-col-grid">
+                <section id="conflicts-section">
+                  <h2>Sync Conflicts</h2>
+                  <div id="conflicts"></div>
+                </section>
+
+                <section id="candidates-section">
+                  <h2>Candidate Confirmations</h2>
+                  <div id="candidates"></div>
+                </section>
+              </div>
+
+              <section id="persona-section">
+                <h2>
+                  <span>Private Base Persona (Lane 1 only)</span>
+                  <span id="persona-meta" class="badge">Loading base persona…</span>
+                </h2>
+                <form id="persona-form">
+                  <label for="persona-content">Base Persona Markdown (hot-reloads Lane 1 replies; never enters Lane 2 workers or Git)</label>
+                  <textarea id="persona-content" name="content" style="min-height: 220px; font-family: var(--font-mono);"></textarea>
+                  <div class="toolbar">
+                    <button id="persona-save-btn" type="submit" disabled="disabled">Save &amp; Hot-Reload</button>
+                    <button id="persona-reload-btn" class="secondary" type="button">Reload from server</button>
+                  </div>
+                </form>
+              </section>
+
+              <section>
+                <h2>Memory Store</h2>
+                <div class="two-col-grid">
+                  <div>
+                    <h3>Remember</h3>
+                    <form id="remember-form">
+                      <label for="scope">Scope</label>
+                      <input id="scope" name="scope" required>
+                      <label for="subject">Subject</label>
+                      <input id="subject" name="subject">
+                      <label for="record-type">Record type</label>
+                      <select id="record-type" name="record_type">
+                        <option value="fact">Fact</option>
+                        <option value="preference">Preference</option>
+                        <option value="project">Project</option>
+                        <option value="lesson">Lesson</option>
+                        <option value="promise">Promise</option>
+                        <option value="event">Event</option>
+                        <option value="import">Import</option>
+                      </select>
+                      <label for="content-body">Remember</label>
+                      <textarea id="content-body" name="content_body" required></textarea>
+                      <div class="toolbar">
+                        <button type="submit">Save locally</button>
+                      </div>
+                    </form>
+                  </div>
+                  <div>
+                    <h3>Memories</h3>
+                    <div id="memories"></div>
+                  </div>
+                </div>
+              </section>
+
+              <div class="two-col-grid">
+                <section>
+                  <h2>Snapshot</h2>
+                  <div class="form-grid">
+                    <div class="form-field">
+                      <label for="snapshot-aspect">Aspect</label>
+                      <input id="snapshot-aspect" list="snapshot-aspects" value="core">
+                      <datalist id="snapshot-aspects"><option value="core"></option><option value="work"></option><option value="personal_dev"></option><option value="daily"></option></datalist>
+                    </div>
+                    <div class="form-field">
+                      <label for="snapshot-purpose">Purpose</label>
+                      <input id="snapshot-purpose" value="assist">
+                    </div>
+                    <div class="form-field full">
+                      <label for="snapshot-route">Model route</label>
+                      <input id="snapshot-route">
+                    </div>
+                  </div>
+                  <div class="toolbar">
+                    <button id="load-snapshot" type="button">Load live snapshot</button>
+                  </div>
+                  <div id="snapshot-slots" style="margin-top: 12px;"></div>
+                  <h3>Pending aspect proposals</h3>
+                  <div id="aspect-proposals"></div>
+                </section>
+
+                <section>
+                  <h2>Changes &amp; Turn Trace</h2>
+                  <label for="digest-after">Digests after version</label>
+                  <div class="toolbar" style="margin-top: 6px;">
+                    <input id="digest-after" type="number" min="0" value="0" style="flex: 1 1 120px;">
+                    <button id="load-digests" class="secondary" type="button" style="margin: 0;">Load digests</button>
+                  </div>
+                  <div id="digests" style="margin-top: 10px;"></div>
+
+                  <h3>Rollback</h3>
+                  <label for="rollback-target">Target version</label>
+                  <div class="toolbar" style="margin-top: 6px;">
+                    <input id="rollback-target" type="number" min="1" style="flex: 1 1 120px;">
+                    <button id="rollback-snapshot" class="danger" type="button" style="margin: 0;">Rollback</button>
+                  </div>
+
+                  <h3>Turn Trace</h3>
+                  <label for="trace-turn">Turn ID</label>
+                  <input id="trace-turn">
+                  <label for="trace-passage">Optional passage</label>
+                  <textarea id="trace-passage"></textarea>
+                  <div class="toolbar">
+                    <button id="load-trace" class="secondary" type="button">Load live trace</button>
+                  </div>
+                  <div id="trace-result" style="margin-top: 10px;"></div>
+                </section>
+              </div>
+            </div>
+          </div>
+        </main>
+      </div>
+    </div>
+
+    <script>
+      "use strict";
+
+      const setAttr = (node, name, value) => {
+        if (node && typeof node.setAttribute === "function") node.setAttribute(name, value);
+      };
+
+      const removeAttr = (node, name) => {
+        if (node && typeof node.removeAttribute === "function") node.removeAttribute(name);
+      };
+
+      const element = (tag, text = "", className = "") => {
+        const node = document.createElement(tag);
+        node.textContent = text;
+        if (className) node.className = className;
+        return node;
+      };
+
+      const labeledValue = (label, value) => {
+        const row = element("div");
+        row.replaceChildren(element("strong", label + ":"), element("span", " " + (value ?? "")));
+        return row;
+      };
+
+      const emptyBox = (text) => element("div", text, "empty-state");
+
+      const copyText = async (text) => {
+        if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(text);
+          return true;
+        }
+        return false;
+      };
+
+      // Theme management (safely guarded for non-browser test runners)
+      const shellEl = document.getElementById("cockpit-shell");
+      const themeToggleBtn = document.getElementById("theme-toggle");
+      const applyTheme = (theme) => {
+        const next = theme === "light" ? "light" : "dark";
+        if (shellEl && shellEl.dataset) shellEl.dataset.theme = next;
+        if (themeToggleBtn) {
+          themeToggleBtn.textContent = next === "dark" ? "Use light theme" : "Use dark theme";
+        }
+        try {
+          if (typeof localStorage !== "undefined" && localStorage) {
+            localStorage.setItem("assistant-cockpit-theme", next);
+          }
+        } catch {}
+      };
+      try {
+        if (typeof localStorage !== "undefined" && localStorage) {
+          const savedTheme = localStorage.getItem("assistant-cockpit-theme");
+          if (savedTheme === "light" || savedTheme === "dark") applyTheme(savedTheme);
+        }
+      } catch {}
+      themeToggleBtn.addEventListener("click", () => {
+        const current = shellEl?.dataset?.theme === "light" ? "light" : "dark";
+        applyTheme(current === "dark" ? "light" : "dark");
+      });
+
+      // Workspace view navigation (keeps all DOM nodes mounted for state & test preservation)
+      const views = {
+        operate: { tab: document.getElementById("nav-operate"), panel: document.getElementById("view-operate") },
+        infra: { tab: document.getElementById("nav-infra"), panel: document.getElementById("view-infra") },
+        workflows: { tab: document.getElementById("nav-workflows"), panel: document.getElementById("view-workflows") },
+        knowledge: { tab: document.getElementById("nav-knowledge"), panel: document.getElementById("view-knowledge") }
+      };
+      const switchView = (name) => {
+        if (!views[name]) return;
+        Object.entries(views).forEach(([key, entry]) => {
+          const active = key === name;
+          entry.panel.hidden = !active;
+          if (active) setAttr(entry.tab, "aria-current", "page");
+          else removeAttr(entry.tab, "aria-current");
+        });
+      };
+      Object.entries(views).forEach(([key, entry]) => {
+        entry.tab.addEventListener("click", () => switchView(key));
+      });
+      document.getElementById("mobile-jump-approvals").addEventListener("click", () => {
+        const tasksEl = document.getElementById("tasks-section");
+        if (tasksEl && typeof tasksEl.scrollIntoView === "function") tasksEl.scrollIntoView({ behavior: "smooth" });
+      });
+
+      const requestWithMeta = async (path, options = {}) => {
+        const response = await fetch(path, {
+          ...options,
+          headers: {
+            "Content-Type": "application/json",
+            ...(options.headers || {})
+          }
+        });
+        const data = await response.json().catch(() => {
+          if (response.ok) throw new Error(`HTTP ${response.status}: Invalid JSON response.`);
+        });
+        if (!response.ok) {
+          const error = new Error(`HTTP ${response.status}: ${data?.error || response.statusText || "Request failed"}`);
+          error.status = response.status;
+          throw error;
+        }
+        return { status: response.status, data };
+      };
+      const request = async (path, options) => (await requestWithMeta(path, options)).data;
+
+      const showMessage = (message, isError = false) => {
+        const target = document.getElementById("message");
+        target.textContent = message;
+        target.className = isError ? "error" : "";
+      };
+
+      let snapshotVersionState = "";
+      const setSnapshotVersion = (version) => {
+        snapshotVersionState = String(version || "");
+        if (document.body && document.body.dataset) {
+          document.body.dataset.snapshotVersion = snapshotVersionState;
+        }
+      };
+
+      const makeKpiCell = (label, value, opts = {}) => {
+        const cell = element("div", "", "kpi-cell" + (opts.variant ? " " + opts.variant : ""));
+        const lbl = element("span", label, "kpi-label");
+        const valRow = element("div", "", "kpi-value-row");
+        const val = element("span", String(value ?? ""), "kpi-value" + (opts.mono ? " mono" : ""));
+        if (opts.title) val.title = String(opts.title);
+        const rowChildren = [val];
+        if (opts.copyValue) {
+          const copyBtn = element("button", "Copy", "kpi-copy-btn");
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", async () => {
+            try {
+              const ok = await copyText(String(opts.copyValue));
+              if (ok) {
+                copyBtn.textContent = "Copied";
+                showMessage("Copied ledger epoch to clipboard.");
+              } else {
+                const fb = element("div", String(opts.copyValue), "kpi-epoch-fallback");
+                cell.replaceChildren(lbl, valRow, fb);
+                showMessage("Clipboard unavailable; full epoch shown for manual selection.");
+              }
+            } catch {
+              const fb = element("div", String(opts.copyValue), "kpi-epoch-fallback");
+              cell.replaceChildren(lbl, valRow, fb);
+              showMessage("Clipboard unavailable; full epoch shown for manual selection.");
+            }
+          });
+          rowChildren.push(copyBtn);
+        }
+        if (opts.onAction && opts.actionLabel) {
+          const btn = element("button", opts.actionLabel, "kpi-copy-btn");
+          btn.type = "button";
+          btn.addEventListener("click", opts.onAction);
+          rowChildren.push(btn);
+        }
+        valRow.replaceChildren(...rowChildren);
+        cell.replaceChildren(lbl, valRow);
+        return cell;
+      };
+
+      const renderStatus = (status) => {
+        const online = Boolean(status?.online);
+        const brandDot = document.getElementById("brand-dot");
+        if (brandDot) brandDot.className = online ? "brand-dot" : "brand-dot offline";
+
+        const epoch = String(status?.ledger_epoch || "unknown");
+        const conflicts = Number(status?.open_conflict_count || 0);
+        const pending = Number(status?.pending_outbox_count || 0);
+        const candidates = Number(status?.pending_candidate_count || 0);
+        const unread = Number(status?.unread_outbox_count || 0);
+
+        const conflictsBadge = document.getElementById("nav-conflicts-badge");
+        if (conflictsBadge) {
+          conflictsBadge.textContent = String(conflicts);
+          conflictsBadge.hidden = conflicts <= 0;
+        }
+
+        const cells = [
+          makeKpiCell("Device", status?.device_id || "unknown", { mono: true, title: status?.device_id || "" }),
+          makeKpiCell("Connection", online ? "Online" : "Offline", { variant: online ? "kpi-ok" : "kpi-warn" }),
+          makeKpiCell("Ledger Epoch", epoch, { mono: true, title: epoch, copyValue: epoch !== "unknown" ? epoch : "" }),
+          makeKpiCell("Revision", `${status?.cursor_revision ?? 0} / ${status?.latest_revision ?? 0}`, { mono: true }),
+          makeKpiCell("Pending Outbox", pending, { variant: pending > 0 ? "kpi-warn" : "" }),
+          makeKpiCell("Conflicts", conflicts, {
+            variant: conflicts > 0 ? "kpi-warn" : "",
+            actionLabel: conflicts > 0 ? "Review" : "",
+            onAction: conflicts > 0 ? () => switchView("knowledge") : null
+          }),
+          makeKpiCell("Candidates", candidates, { variant: candidates > 0 ? "kpi-warn" : "" }),
+          makeKpiCell("Unread Events", unread)
+        ];
+        document.getElementById("status").replaceChildren(...cells);
+      };
+
+      const renderMemories = (memories) => {
+        const target = document.getElementById("memories");
+        if (!memories.length) {
+          target.replaceChildren(emptyBox("No memories stored yet."));
+          return;
+        }
+        const cards = memories.map((memory) => {
+          const card = element("article", "", "card");
+          const head = element("div", "", "card-header");
+          const title = element("strong", `${memory.record_type || "memory"} · ${memory.scope || "global"}`);
+          const badge = element("span", String(memory.sync_state || "synced"), "badge");
+          head.replaceChildren(title, badge);
+          const body = element("p", String(memory.content_body || ""));
+          const meta = element("div", `${memory.memory_id || ""} · rev ${memory.current_revision ?? 0}`, "card-meta");
+          const btn = element("button", "Forget", "secondary forget");
+          btn.type = "button";
+          btn.dataset.id = String(memory.memory_id || "");
+          btn.addEventListener("click", async () => {
+            try {
+              await request(`/local/memories/${encodeURIComponent(btn.dataset.id)}/forget?sync=true`, { method: "POST" });
+              await refresh();
+            } catch (error) {
+              showMessage(error.message, true);
+            }
+          });
+          const children = [head, body, meta];
+          if (memory.last_error) children.push(element("p", String(memory.last_error), "error"));
+          children.push(btn);
+          card.replaceChildren(...children);
+          return card;
+        });
+        target.replaceChildren(...cards);
+      };
+
+      const renderCandidates = (candidates) => {
+        const target = document.getElementById("candidates");
+        const pending = candidates.filter((candidate) => candidate.status === "pending");
+        if (!pending.length) {
+          target.replaceChildren(emptyBox("No pending candidate confirmations."));
+          return;
+        }
+        const cards = pending.map((candidate) => {
+          const card = element("article", "", "card");
+          const head = element("div", "", "card-header");
+          head.replaceChildren(
+            element("strong", `${candidate.record_type || "candidate"} · ${candidate.scope || "global"}`),
+            element("span", String(candidate.verification_state || "inferred"), "badge badge-warn")
+          );
+          const body = element("p", String(candidate.content_body || ""));
+          const meta = element("div", `Source: ${candidate.source_type || "unknown"}`, "card-meta");
+          const bar = element("div", "", "toolbar");
+          const confirmBtn = element("button", "Confirm as user verified", "confirm-candidate");
+          confirmBtn.type = "button";
+          confirmBtn.dataset.id = String(candidate.candidate_id || "");
+          confirmBtn.addEventListener("click", async () => {
+            try {
+              await request(`/local/candidates/${encodeURIComponent(confirmBtn.dataset.id)}/confirm`, { method: "POST" });
+              await refresh();
+            } catch (error) {
+              showMessage(error.message, true);
+            }
+          });
+          const dismissBtn = element("button", "Dismiss", "secondary dismiss-candidate");
+          dismissBtn.type = "button";
+          dismissBtn.dataset.id = String(candidate.candidate_id || "");
+          dismissBtn.addEventListener("click", async () => {
+            try {
+              await request(`/local/candidates/${encodeURIComponent(dismissBtn.dataset.id)}/dismiss`, { method: "POST" });
+              await refresh();
+            } catch (error) {
+              showMessage(error.message, true);
+            }
+          });
+          bar.replaceChildren(confirmBtn, dismissBtn);
+          card.replaceChildren(head, body, meta, bar);
+          return card;
+        });
+        target.replaceChildren(...cards);
+      };
+
+      const renderConflicts = (conflicts) => {
+        const target = document.getElementById("conflicts");
+        if (!conflicts.length) {
+          target.replaceChildren(emptyBox("No open sync conflicts."));
+          return;
+        }
+        const cards = conflicts.map((entry) => {
+          const card = element("article", "", "card approval-card");
+          const head = element("div", "", "card-header");
+          head.replaceChildren(
+            element("h3", `Conflict ${entry.conflict?.conflict_id || ""}`),
+            element("span", "action required", "badge badge-warn")
+          );
+
+          const serverCol = element("div", "", "card");
+          serverCol.replaceChildren(
+            element("h4", "Server Current"),
+            element("p", String(entry.server_claim?.content_body || "Current claim unavailable")),
+            element("div", `Revision ${entry.server_claim?.current_revision || entry.conflict?.current_revision || 0}`, "card-meta")
+          );
+
+          const localCol = element("div", "", "card");
+          localCol.replaceChildren(
+            element("h4", "Local Proposed"),
+            element("p", String(entry.proposed_payload?.content_body || "")),
+            element("div", String(entry.proposed_payload?.device_id || entry.conflict?.device_id || ""), "card-meta")
+          );
+
+          const cols = element("div", "", "columns");
+          cols.replaceChildren(serverCol, localCol);
+
+          const form = element("form", "", "resolve-form");
+          form.dataset.id = String(entry.conflict?.conflict_id || "");
+          const contentLabel = element("label", "Resolved content");
+          const textarea = element("textarea");
+          textarea.name = "content_body";
+          textarea.required = true;
+          textarea.value = String(entry.proposed_payload?.content_body || entry.server_claim?.content_body || "");
+          const noteLabel = element("label", "Resolution note");
+          const noteInput = element("input");
+          noteInput.name = "resolution_note";
+          const submitBtn = element("button", "Resolve conflict");
+          submitBtn.type = "submit";
+          form.replaceChildren(contentLabel, textarea, noteLabel, noteInput, submitBtn);
+          form.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            try {
+              await request(`/local/conflicts/${encodeURIComponent(form.dataset.id)}/resolve`, {
+                method: "POST",
+                body: JSON.stringify({
+                  content_body: textarea.value,
+                  resolution_note: noteInput.value
+                })
+              });
+              showMessage(`Resolved conflict ${form.dataset.id}.`);
+              await refresh();
+            } catch (error) {
+              showMessage(error.message, true);
+            }
+          });
+
+          card.replaceChildren(head, cols, form);
+          return card;
+        });
+        target.replaceChildren(...cards);
+      };
+
+      const renderOutbox = (events) => {
+        const target = document.getElementById("outbox");
+        const unread = events.filter((event) => !event.acked);
+        if (!unread.length) {
+          target.replaceChildren(emptyBox("No unread routine or handoff events."));
+          return;
+        }
+        const cards = unread.map((event) => {
+          const card = element("article", "", "card");
+          const head = element("div", "", "card-header");
+          const originLabel = event.origin_kind === "routine_result"
+            ? "Routine result"
+            : event.origin_kind === "handoff_result"
+              ? "Handoff result"
+              : String(event.origin_kind || "event");
+          head.replaceChildren(
+            element("strong", String(event.source_label || "Event")),
+            element("span", originLabel, "badge")
+          );
+          const meta = element("div", `Origin: ${event.origin_kind || ""} · Event: ${event.event_id || ""}`, "card-meta");
+          const pre = element("pre", event.payload ? JSON.stringify(event.payload, null, 2) : "");
+          const ackBtn = element("button", "Ack", "ack-event secondary");
+          ackBtn.type = "button";
+          ackBtn.dataset.seq = String(event.event_seq ?? "");
+          ackBtn.addEventListener("click", async () => {
+            try {
+              await request(`/local/outbox/${encodeURIComponent(ackBtn.dataset.seq)}/ack`, { method: "POST" });
+              await refresh();
+            } catch (error) {
+              showMessage(error.message, true);
+            }
+          });
+          card.replaceChildren(head, meta, pre, ackBtn);
+          return card;
+        });
+        target.replaceChildren(...cards);
+      };
+
+      const handoffLabel = (record) => record.handoff_id ||
+        (record.status === "pending" ? "pending" : `none (${record.status})`);
+
+      const renderHandoffDetail = (target, { record, handoff, stale }) => {
+        const worker = element("div", "", "card");
+        worker.id = "handoff-worker-claim";
+        const claim = handoff?.claim;
+        worker.replaceChildren(element("h4", "Unverified worker claim"), ...(claim ? [
+          labeledValue("Worker", claim.worker_id),
+          labeledValue("Workflow run", `${claim.dagu_dag} / ${claim.dagu_run_id}`),
+          element("div", "Claimed outputs"),
+          element("pre", JSON.stringify(claim.output_refs, null, 2))
+        ] : [element("p", "No worker claim.")]));
+
+        const verifier = element("div", "", "card");
+        verifier.id = "handoff-verifier-verdict";
+        const verification = handoff?.verification;
+        verifier.replaceChildren(element("h4", "Caller-owned verifier verdict"), ...(verification ? [
+          labeledValue("Verdict", verification.verdict),
+          labeledValue("Verifier device", handoff.verifier_device_id),
+          element("div", "Acceptance checks and evidence"),
+          element("pre", JSON.stringify(verification.checks, null, 2))
+        ] : [element("p", "No verifier verdict.")]));
+
+        const columns = element("div", "", "columns");
+        columns.replaceChildren(worker, verifier);
+        target.replaceChildren(
+          element("span", stale ? "stale: true · cached receipt" :
+            record.handoff_id ? "stale: false · fresh from B" : "stale: false · local receipt", "badge"),
+          labeledValue("Client request", record.client_request_id),
+          labeledValue("Handoff", handoffLabel(record)),
+          labeledValue("Local receipt", record.status),
+          ...(handoff ? [labeledValue("B state", handoff.state)] : []),
+          ...(record.last_error ? [element("p", record.last_error, "error")] : []),
+          columns
+        );
+      };
+
+      let handoffDetailSequence = 0;
+      const handoffDetail = document.getElementById("handoff-detail");
+      const handoffDetailPanel = document.getElementById("handoff-detail-panel");
+      const loadHandoffDetail = async (id, byClientRequestID = false) => {
+        const sequence = ++handoffDetailSequence;
+        handoffDetailPanel.hidden = false;
+        handoffDetail.textContent = `Loading ${id}…`;
+        try {
+          const query = byClientRequestID ? "?by=client_request_id" : "";
+          const result = await request(`/local/handoffs/${encodeURIComponent(id)}${query}`);
+          if (sequence === handoffDetailSequence) renderHandoffDetail(handoffDetail, result);
+        } catch (error) {
+          if (sequence !== handoffDetailSequence) return;
+          const message = error.status === 404 ? `Handoff ${id} was not found. ${error.message}` : error.message;
+          handoffDetail.replaceChildren(element("p", message, "error"));
+        }
+      };
+
+      document.getElementById("handoff-lookup-form").addEventListener("submit", (event) => {
+        event.preventDefault();
+        const id = document.getElementById("handoff-lookup-id").value.trim();
+        if (!/^[A-Za-z0-9._:-]{1,128}$/.test(id) || id === "." || id === "..") {
+          ++handoffDetailSequence;
+          handoffDetailPanel.hidden = false;
+          handoffDetail.replaceChildren(element("p",
+            "Enter a valid handoff ID or client request ID (1–128 characters: A–Z, a–z, 0–9, ., _, :, -).", "error"));
+          return;
+        }
+        return loadHandoffDetail(id);
+      });
+
+      const renderHandoffs = (records) => {
+        const cards = records.map((record) => {
+          const card = element("article", "", "card");
+          const button = element("button", "Details / Refresh", "secondary handoff-details");
+          button.type = "button";
+          button.dataset.id = record.client_request_id;
+          button.addEventListener("click", () => loadHandoffDetail(button.dataset.id, true));
+          card.replaceChildren(
+            element("span", record.status, "badge"),
+            labeledValue("Client request", record.client_request_id),
+            labeledValue("Handoff", handoffLabel(record)),
+            labeledValue("Deadline", record.offer?.deadline),
+            labeledValue("Unverified worker claim", record.handoff?.claim ? JSON.stringify(record.handoff.claim) : "Not claimed"),
+            labeledValue("Verifier verdict", record.handoff?.verification?.verdict || "Not verified"),
+            ...(record.last_error ? [element("p", record.last_error, "error")] : []),
+            button
+          );
+          return card;
+        });
+        document.getElementById("handoffs").replaceChildren(...(cards.length ? cards : [emptyBox("No handoffs recorded.")]));
+      };
+
+      const renderRoutines = (routines, stale) => {
+        const cards = routines.map((routine) => {
+          const card = element("article", "", "card");
+          card.replaceChildren(
+            element("strong", `${routine.routine_id} · version ${routine.version}`),
+            labeledValue("Timezone", routine.timezone),
+            labeledValue("Schedule", routine.schedule),
+            labeledValue("Overlap", routine.overlap_policy),
+            labeledValue("Missed run", routine.missed_run_policy),
+            labeledValue("Worker unavailable", routine.worker_unavailable_policy)
+          );
+          return card;
+        });
+        document.getElementById("routines").replaceChildren(
+          ...(stale ? [element("span", "Stale cache · offline", "badge badge-warn")] : []),
+          ...(cards.length ? cards : [emptyBox("No scheduled routines.")])
+        );
+      };
+
+      let handoffListSequence = 0;
+      const refreshHandoffs = async () => {
+        const sequence = ++handoffListSequence;
+        const { handoffs } = await request("/local/handoffs");
+        if (sequence === handoffListSequence) renderHandoffs(handoffs);
+      };
+
+      let routineListSequence = 0;
+      const refreshRoutines = async () => {
+        const sequence = ++routineListSequence;
+        const { routines, stale } = await request("/local/routines");
+        if (sequence === routineListSequence) renderRoutines(routines, stale);
+      };
+
+      const safeIdentifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+      const templateFields = (values) => {
+        const identifiers = (name, label, required = false) => {
+          const raw = values.get(name).trim();
+          const list = raw ? raw.split(",").map((item) => item.trim()) : [];
+          if ((required && !list.length) || list.length > 64 ||
+            list.some((item) => !safeIdentifier.test(item)) || new Set(list).size !== list.length) {
+            throw new Error(label + " must contain " + (required ? "1 to 64" : "up to 64") + " unique identifiers.");
+          }
+          return list;
+        };
+        return {
+          contract_version: "1",
+          dagu_dag: values.get("dagu_dag"),
+          allowed_tools: identifiers("allowed_tools", "Allowed tools"),
+          allowed_destinations: identifiers("allowed_destinations", "Allowed destinations"),
+          acceptance_checks: identifiers("acceptance_checks", "Acceptance checks", true)
+        };
+      };
+
+      const optionalJSONArray = (values, name, label) => {
+        const raw = values.get(name).trim();
+        let parsed;
+        try {
+          parsed = raw ? JSON.parse(raw) : [];
+        } catch {
+          throw new Error(label + " contains invalid JSON.");
+        }
+        if (!Array.isArray(parsed) || parsed.length > 64 ||
+          parsed.some((entry) => !entry || typeof entry !== "object" || Array.isArray(entry))) {
+          throw new Error(label + " must be a JSON array of up to 64 objects.");
+        }
+        return parsed;
+      };
+
+      const handoffRequestID = document.getElementById("handoff-request");
+      const handoffForm = document.getElementById("handoff-form");
+      const submitHandoffButton = handoffForm.querySelector('button[type="submit"]');
+      const newHandoffButton = document.getElementById("new-handoff-request");
+      const retryHandoffButton = document.getElementById("retry-handoff-request");
+      let lastHandoffBody;
+      const generateHandoffID = () => { handoffRequestID.value = "ui-" + crypto.randomUUID(); };
+      generateHandoffID();
+      newHandoffButton.addEventListener("click", generateHandoffID);
+
+      const submitHandoff = async (getBody, retry = false) => {
+        submitHandoffButton.disabled = true;
+        newHandoffButton.disabled = true;
+        retryHandoffButton.disabled = true;
+        try {
+          const body = getBody();
+          const { status, data: record } = await requestWithMeta("/local/handoffs", { method: "POST", body });
+          const pending = (status === 200 || status === 202) && record?.status === "pending";
+          const confirmed = (status === 200 || status === 201) && record?.status === "accepted" &&
+            typeof record.handoff_id === "string" && record.handoff_id.trim() !== "";
+          if ((!pending && !confirmed) || typeof record.client_request_id !== "string" ||
+            record.client_request_id.trim() === "") {
+            throw new Error("Invalid handoff receipt from the server.");
+          }
+          const submittedRequestID = JSON.parse(body).client_request_id;
+          if (submittedRequestID !== undefined && record.client_request_id !== submittedRequestID) {
+            throw new Error("Handoff receipt client_request_id does not match the submitted request.");
+          }
+          lastHandoffBody = body;
+          if (!retry) generateHandoffID();
+          const receipt = pending
+            ? "Pending local receipt " + record.client_request_id + ". Queued until B reconnects and sync runs."
+            : "B confirmed handoff " + record.handoff_id + " (" + record.status + ").";
+          showMessage(receipt);
+          await refreshHandoffs().catch((error) => showMessage(receipt + " List refresh failed. " + error.message, true));
+        } catch (error) {
+          showMessage(error.message, true);
+        } finally {
+          submitHandoffButton.disabled = false;
+          newHandoffButton.disabled = false;
+          retryHandoffButton.disabled = !lastHandoffBody;
+        }
+      };
+
+      retryHandoffButton.addEventListener("click", () => submitHandoff(() => lastHandoffBody, true));
+      handoffForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const values = new FormData(event.currentTarget);
+        return submitHandoff(() => {
+          const taskID = values.get("task_id");
+          const promiseID = values.get("promise_id");
+          if (!taskID && !promiseID) throw new Error("Enter a task ID or promise ID.");
+          const deadline = values.get("deadline").trim();
+          const instant = new Date(deadline);
+          if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(deadline) ||
+            !Number.isFinite(instant.getTime()) || instant.toISOString().replace(".000Z", "Z") !== deadline ||
+            deadline === "0001-01-01T00:00:00Z") {
+            throw new Error("Enter the UTC deadline as YYYY-MM-DDTHH:MM:SSZ.");
+          }
+          const inputRefs = optionalJSONArray(values, "input_refs", "Input references");
+          if (inputRefs.some(({ uri, sha256 }) =>
+            typeof uri !== "string" || !uri || typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256))) {
+            throw new Error("Each input reference needs a URI and a lowercase SHA-256 hash.");
+          }
+          const revisions = optionalJSONArray(values, "supplied_memory_revisions", "Supplied memory revisions");
+          if (revisions.some(({ memory_id, server_revision }) =>
+            typeof memory_id !== "string" || !memory_id || !Number.isSafeInteger(server_revision) || server_revision < 1)) {
+            throw new Error("Each supplied memory revision needs a memory ID and a positive integer server revision.");
+          }
+          return JSON.stringify({
+            ...templateFields(values),
+            client_request_id: values.get("client_request_id"),
+            task_id: taskID,
+            promise_id: promiseID,
+            deadline,
+            input_refs: inputRefs,
+            supplied_memory_revisions: revisions
+          });
+        });
+      });
+
+      document.getElementById("routine-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const button = form.querySelector('button[type="submit"]');
+        const values = new FormData(form);
+        button.disabled = true;
+        try {
+          const timezone = values.get("timezone").trim();
+          if (!timezone) throw new Error("Enter a timezone.");
+          const unavailable = values.get("worker_unavailable_policy");
+          const fallback = values.get("permitted_fallback");
+          if (unavailable === "fallback" && !fallback) throw new Error("Enter the permitted fallback identifier.");
+          if (unavailable !== "fallback" && fallback) throw new Error("Clear the permitted fallback or select the fallback policy.");
+          const routine = await request("/local/routines", {
+            method: "POST",
+            body: JSON.stringify({
+              schedule: values.get("schedule"),
+              timezone,
+              deadline_seconds: Number(values.get("deadline_seconds")),
+              overlap_policy: values.get("overlap_policy"),
+              missed_run_policy: values.get("missed_run_policy"),
+              worker_unavailable_policy: unavailable,
+              permitted_fallback: fallback || undefined,
+              handoff_template: templateFields(values)
+            })
+          });
+          if (typeof routine?.routine_id !== "string" || !routine.routine_id.trim() ||
+            !Number.isInteger(routine.version) || routine.version < 1) {
+            throw new Error("Invalid routine receipt from the server.");
+          }
+          const receipt = "B created routine " + routine.routine_id + " (version " + routine.version + ").";
+          showMessage(receipt);
+          await refreshRoutines().catch((error) => showMessage(receipt + " List refresh failed. " + error.message, true));
+        } catch (error) {
+          if (error.status === 502 || error.status === 503) {
+            showMessage("Routine creation requires online B. No local routine was created. " + error.message, true);
+            await refreshRoutines().catch(() => {});
+          } else {
+            showMessage(error.message, true);
+          }
+        } finally {
+          button.disabled = false;
+        }
+      });
+
+      const renderMutations = (items) => {
+        const target = document.getElementById("mutations");
+        const review = items.filter((item) => item.state === "epoch_review");
+        if (!review.length) {
+          target.replaceChildren(emptyBox("No mutations require epoch review."));
+          return;
+        }
+        const cards = review.map((item) => {
+          const card = element("article", "", "card approval-card");
+          const badge = element("span", "epoch review", "badge badge-warn");
+          const body = element("p", String(item.request?.content_body || item.request?.memory_id || ""));
+          const meta = element("div", `Queued epoch: ${item.request?.expected_ledger_epoch || "unknown"}`, "card-meta");
+          const bar = element("div", "", "toolbar");
+          const discardBtn = element("button", "Discard", "discard-mutation secondary");
+          discardBtn.type = "button";
+          const reissueBtn = element("button", "Reissue", "reissue-mutation");
+          reissueBtn.type = "button";
+          const submitDecision = async (decision) => {
+            try {
+              await request(`/local/mutations/${encodeURIComponent(item.local_id)}/epoch-review`, {
+                method: "POST",
+                body: JSON.stringify({ decision, base_revision: Number(item.server_revision || 0) })
+              });
+              await refresh();
+            } catch (error) {
+              showMessage(error.message, true);
+            }
+          };
+          discardBtn.addEventListener("click", () => submitDecision("discard"));
+          reissueBtn.addEventListener("click", () => submitDecision("reissue"));
+          bar.replaceChildren(reissueBtn, discardBtn);
+          card.replaceChildren(badge, body, meta, bar);
+          return card;
+        });
+        target.replaceChildren(...cards);
+      };
+
+      const refreshTasks = async () => {
+        try {
+          const [taskData, replyData] = await Promise.all([
+            request("/local/tasks"),
+            request("/local/chat/replies").catch(() => ({ replies: [] }))
+          ]);
+          const items = Array.isArray(taskData?.tasks) ? taskData.tasks : [];
+          const replies = Array.isArray(replyData?.replies) ? replyData.replies : [];
+          renderChatFeed(replies, items);
+          renderTasks(items);
+        } catch (error) {
+          const list = document.getElementById("tasks-list");
+          list.replaceChildren(emptyBox("Tasks unavailable while offline: " + error.message));
+        }
+      };
+
+      const renderChatFeed = (replies, tasks) => {
+        const feed = document.getElementById("chat-feed");
+        const nearBottom = typeof feed.scrollHeight === "number" && typeof feed.clientHeight === "number"
+          ? (feed.scrollHeight - feed.scrollTop - feed.clientHeight < 48)
+          : false;
+
+        if (replies.length) {
+          const nodes = replies.slice(0, 20).map((rep) => {
+            const card = element("article", "", "chat-msg");
+            const head = element("div", "", "card-header");
+            head.replaceChildren(
+              element("strong", "Assistant" + (rep.task_id ? " · " + String(rep.task_id) : "")),
+              element("span", String(rep.delivered_at || ""), "card-meta")
+            );
+            const body = element("pre", String(rep.text || ""));
+            card.replaceChildren(head, body);
+            return card;
+          });
+          feed.replaceChildren(...nodes);
+          if (nearBottom && typeof feed.scrollHeight === "number") feed.scrollTop = feed.scrollHeight;
+          return;
+        }
+        const recent = tasks.slice(0, 12);
+        if (!recent.length) {
+          feed.replaceChildren(emptyBox("No recent assistant replies yet. Send a message or run /status below."));
+          return;
+        }
+        const nodes = recent.map((task) => {
+          const card = element("article", "", "chat-msg");
+          const head = element("div", "", "card-header");
+          head.replaceChildren(
+            element("strong", String(task.title || task.id || "")),
+            element("span", String(task.status || "unknown"), "badge")
+          );
+          const body = element("pre", String(task.summary || ""));
+          const meta = element("div", "Task " + String(task.id || "") + (task.conversation_id ? " · " + String(task.conversation_id) : ""), "card-meta");
+          card.replaceChildren(head, body, meta);
+          return card;
+        });
+        feed.replaceChildren(...nodes);
+      };
+
+      const sendTaskAction = async (taskID, action) => {
+        try {
+          await request(`/local/tasks/${encodeURIComponent(taskID)}/action`, {
+            method: "POST",
+            body: JSON.stringify({ action })
+          });
+          showMessage(`Sent /${action} for ${taskID}.`);
+          await refreshTasks();
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      };
+
+      const renderTasks = (tasks) => {
+        const target = document.getElementById("tasks-list");
+        const waitingCount = tasks.filter((task) => task.status === "waiting_approval").length;
+        const approvalsBadge = document.getElementById("nav-approvals-badge");
+        if (approvalsBadge) {
+          approvalsBadge.textContent = String(waitingCount);
+          approvalsBadge.hidden = waitingCount <= 0;
+        }
+        const mobileBtn = document.getElementById("mobile-jump-approvals");
+        if (mobileBtn) {
+          mobileBtn.textContent = waitingCount > 0
+            ? `Review ${waitingCount} pending approval${waitingCount === 1 ? "" : "s"}`
+            : "Jump to Tasks & Approvals";
+        }
+
+        if (!tasks.length) {
+          target.replaceChildren(emptyBox("No active tasks or pending approvals."));
+          return;
+        }
+
+        const ordered = [...tasks].sort((a, b) => {
+          const aw = a.status === "waiting_approval" ? 0 : 1;
+          const bw = b.status === "waiting_approval" ? 0 : 1;
+          return aw - bw;
+        });
+
+        const nodes = ordered.map((task) => {
+          const isWaiting = task.status === "waiting_approval";
+          const card = element("article", "", isWaiting ? "card approval-card" : "card");
+          const head = element("div", "", "card-header");
+          const title = element("h3", String(task.title || task.id || ""));
+          const badgeClass = isWaiting
+            ? "badge badge-warn"
+            : task.status === "completed"
+              ? "badge badge-ok"
+              : task.status === "failed"
+                ? "badge badge-down"
+                : "badge";
+          const badge = element("span", String(task.status || "unknown") + (task.pool ? " · " + String(task.pool) : ""), badgeClass);
+          head.replaceChildren(title, badge);
+
+          const summary = element("pre", String(task.summary || ""));
+          const parts = ["ID: " + String(task.id || "")];
+          if (task.approval_binding && task.approval_binding.action) {
+            parts.push("Action: " + String(task.approval_binding.action) + (task.approval_binding.repo ? " @ " + String(task.approval_binding.repo) : ""));
+          }
+          const meta = element("div", parts.join(" · "), "card-meta");
+          const children = [head, summary, meta];
+
+          const id = String(task.id || "");
+          if (isWaiting) {
+            const bar = element("div", "", "toolbar");
+            const approveBtn = element("button", "Approve");
+            approveBtn.type = "button";
+            approveBtn.addEventListener("click", () => sendTaskAction(id, "approve"));
+            const rejectBtn = element("button", "Reject", "secondary");
+            rejectBtn.type = "button";
+            rejectBtn.addEventListener("click", () => sendTaskAction(id, "reject"));
+            bar.replaceChildren(approveBtn, rejectBtn);
+            children.push(bar);
+          } else if (!["completed", "failed", "cancelled"].includes(String(task.status || ""))) {
+            const bar = element("div", "", "toolbar");
+            const cancelBtn = element("button", "Cancel", "secondary");
+            cancelBtn.type = "button";
+            cancelBtn.addEventListener("click", () => sendTaskAction(id, "cancel"));
+            bar.replaceChildren(cancelBtn);
+            children.push(bar);
+          }
+          card.replaceChildren(...children);
+          return card;
+        });
+        target.replaceChildren(...nodes);
+      };
+
+      let personaSHA = "";
+      let personaLoaded = false;
+      const loadPersonaBase = async () => {
+        const meta = document.getElementById("persona-meta");
+        const area = document.getElementById("persona-content");
+        const saveBtn = document.getElementById("persona-save-btn");
+        saveBtn.disabled = true;
+        personaLoaded = false;
+        try {
+          const doc = await request("/local/persona/base");
+          personaSHA = String(doc?.sha256 || "");
+          area.value = String(doc?.content || "");
+          if (!doc?.editable || !personaSHA) {
+            meta.textContent = "Not configured on server (read-only)";
+            saveBtn.disabled = true;
+          } else {
+            personaLoaded = true;
+            saveBtn.disabled = false;
+            const shortSHA = personaSHA.slice(0, 12);
+            meta.textContent = `Editable · ${Number(doc?.bytes || 0)} bytes · sha256:${shortSHA}`;
+          }
+        } catch (error) {
+          saveBtn.disabled = true;
+          meta.textContent = "Persona unavailable: " + error.message;
+        }
+      };
+
+      document.getElementById("chat-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const input = document.getElementById("chat-input");
+        const text = String(input.value || "").trim();
+        if (!text) return;
+        try {
+          const receipt = await request("/local/chat", {
+            method: "POST",
+            body: JSON.stringify({ text })
+          });
+          form.reset();
+          input.value = "";
+          showMessage(`Sent message (seq ${receipt.seq ?? "?"}, lane ${receipt.lane || "interactive"}).`);
+          await refreshTasks();
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("chat-status-btn").addEventListener("click", async () => {
+        try {
+          await request("/local/chat", {
+            method: "POST",
+            body: JSON.stringify({ text: "/status" })
+          });
+          showMessage("Requested /status.");
+          await refreshTasks();
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("chat-refresh-btn").addEventListener("click", () => refreshTasks());
+      document.getElementById("tasks-refresh-btn").addEventListener("click", () => refreshTasks());
+      document.getElementById("persona-reload-btn").addEventListener("click", () => loadPersonaBase());
+
+      document.getElementById("persona-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (!personaLoaded || !personaSHA) {
+          showMessage("Reload base persona before saving.", true);
+          return;
+        }
+        const area = document.getElementById("persona-content");
+        const saveBtn = document.getElementById("persona-save-btn");
+        saveBtn.disabled = true;
+        try {
+          const doc = await request("/local/persona/base", {
+            method: "PUT",
+            body: JSON.stringify({
+              content: String(area.value || ""),
+              expected_sha256: personaSHA
+            })
+          });
+          personaSHA = String(doc?.sha256 || "");
+          area.value = String(doc?.content || "");
+          const shortSHA = personaSHA ? personaSHA.slice(0, 12) : "empty";
+          document.getElementById("persona-meta").textContent = `Editable · ${Number(doc?.bytes || 0)} bytes · sha256:${shortSHA}`;
+          showMessage("Base persona saved and hot-reloaded in Lane 1.");
+        } catch (error) {
+          showMessage(error.message, true);
+        } finally {
+          saveBtn.disabled = !(personaLoaded && personaSHA);
+        }
+      });
+
+      const loadCockpitOverview = async () => {
+        const container = document.getElementById("cockpit-services");
+        const monSlot = document.getElementById("cockpit-monitor-slot");
+        const logSelect = document.getElementById("cockpit-log-service");
+        try {
+          const ov = await request("/local/cockpit/overview");
+          const monURL = String(ov?.monitor_url || "").trim();
+          if (monURL.startsWith("http://") || monURL.startsWith("https://")) {
+            const link = document.createElement("a");
+            link.className = "monitor-link";
+            link.href = monURL;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = String(ov?.monitor_label || "Fleet Telemetry") + " ↗";
+            monSlot.replaceChildren(link);
+          } else {
+            monSlot.replaceChildren();
+          }
+
+          const allowedLogs = Array.isArray(ov?.allowed_logs) ? ov.allowed_logs : [];
+          if (allowedLogs.length) {
+            const prev = String(logSelect.value || "");
+            const opts = allowedLogs.map((name) => {
+              const opt = document.createElement("option");
+              opt.value = String(name);
+              opt.textContent = String(name);
+              return opt;
+            });
+            logSelect.replaceChildren(...opts);
+            logSelect.value = allowedLogs.includes(prev) ? prev : String(allowedLogs[0]);
+          }
+
+          const svcs = Array.isArray(ov?.services) ? ov.services : [];
+          if (!svcs.length) {
+            container.replaceChildren(emptyBox(ov?.enabled ? "No probed services configured." : "Cockpit probes disabled on server."));
+            return;
+          }
+          const rows = svcs.map((svc) => {
+            const row = element("div", "", "svc-row");
+            const left = element("span", "", "svc-name");
+            const dot = element("span", "", svc.ok ? "dot-ok" : "dot-down");
+            const name = element("span", String(svc.name || "service"), "svc-name-text");
+            left.replaceChildren(dot, name);
+            const badge = element("span",
+              svc.ok ? `UP · ${Number(svc.latency_ms || 0)}ms` : `DOWN · ${String(svc.error || svc.http_status || "err")}`,
+              svc.ok ? "badge badge-ok" : "badge badge-down"
+            );
+            row.replaceChildren(left, badge);
+            return row;
+          });
+          container.replaceChildren(...rows);
+        } catch (error) {
+          container.replaceChildren(emptyBox("Cockpit unavailable: " + error.message));
+        }
+      };
+
+      const loadCockpitLogs = async () => {
+        const out = document.getElementById("cockpit-log-output");
+        const svc = String(document.getElementById("cockpit-log-service").value || "assistant-core");
+        out.textContent = `Loading logs for ${svc}…`;
+        try {
+          const data = await request(`/local/cockpit/logs?service=${encodeURIComponent(svc)}&lines=80`);
+          const lines = Array.isArray(data?.lines) ? data.lines : [];
+          out.textContent = lines.length ? lines.join("\n") : `(no log lines for ${svc})`;
+        } catch (error) {
+          out.textContent = "Log load failed: " + error.message;
+        }
+      };
+
+      document.getElementById("cockpit-refresh-btn").addEventListener("click", () => loadCockpitOverview());
+      document.getElementById("cockpit-log-btn").addEventListener("click", () => loadCockpitLogs());
+      document.getElementById("cockpit-log-wrap-btn").addEventListener("click", () => {
+        const out = document.getElementById("cockpit-log-output");
+        const btn = document.getElementById("cockpit-log-wrap-btn");
+        const wrapped = out.dataset.wrap === "true";
+        out.dataset.wrap = wrapped ? "false" : "true";
+        btn.textContent = wrapped ? "Wrap lines" : "Unwrap lines";
+      });
+      document.getElementById("cockpit-log-copy-btn").addEventListener("click", async () => {
+        const out = document.getElementById("cockpit-log-output");
+        try {
+          const ok = await copyText(out.textContent || "");
+          showMessage(ok ? "Copied log output to clipboard." : "Clipboard unavailable in this browser.");
+        } catch {
+          showMessage("Clipboard unavailable in this browser.");
+        }
+      });
+
+      const refresh = async () => {
+        const [status, memories, candidates, conflicts, outbox] = await Promise.all([
+          request("/local/status"),
+          request("/local/memories"),
+          request("/local/candidates"),
+          request("/local/conflicts"),
+          request("/local/outbox"),
+          refreshHandoffs(),
+          refreshRoutines(),
+          refreshTasks(),
+          loadPersonaBase(),
+          loadCockpitOverview()
+        ]);
+        renderStatus(status);
+        renderMemories(memories.memories || []);
+        renderCandidates(candidates.candidates || []);
+        renderConflicts(conflicts.conflicts || []);
+        renderOutbox(outbox.events || []);
+        renderMutations(outbox.mutations || []);
+      };
+
+      const snapshotQuery = () => new URLSearchParams({
+        aspect: document.getElementById("snapshot-aspect").value,
+        purpose: document.getElementById("snapshot-purpose").value,
+        model_route: document.getElementById("snapshot-route").value
+      });
+
+      const governance = async (path, payload) => {
+        const status = await request("/local/status");
+        const response = await request(path, {
+          method: "POST",
+          body: JSON.stringify({ ...payload, write: {
+            identity: { owner_id: status.owner_id, device_id: status.device_id },
+            expected_ledger_epoch: status.ledger_epoch,
+            command_id: `ui-${crypto.randomUUID()}`,
+            parent_version: Number(snapshotVersionState || 0)
+          } })
+        });
+        setSnapshotVersion(response.snapshot_version || "");
+        await loadSnapshot();
+      };
+
+      const loadSnapshot = async () => {
+        const result = await request(`/local/snapshot?${snapshotQuery()}`);
+        setSnapshotVersion(result.snapshot_version || "");
+        const slots = result.slots || [];
+        const slotsEl = document.getElementById("snapshot-slots");
+        if (!slots.length) {
+          slotsEl.replaceChildren(emptyBox("No live snapshot slots."));
+        } else {
+          const wrap = element("div", "", "table-wrap");
+          const table = element("table");
+          const thead = element("thead");
+          const headRow = element("tr");
+          headRow.replaceChildren(...["Aspect", "Key", "Value", "State", "Sources", "Actions"].map((h) => element("th", h)));
+          thead.replaceChildren(headRow);
+          const tbody = element("tbody");
+          const rows = slots.map((slot) => {
+            const tr = element("tr");
+            const sourcesTd = element("td");
+            const srcNodes = (slot.sources || []).map((source) =>
+              element("div", `${source.memory_id} @ ${source.server_revision}`, "card-meta")
+            );
+            sourcesTd.replaceChildren(...srcNodes);
+            const actionsTd = element("td");
+            const btns = ["adopt", "reject", "pin"].map((decision) => {
+              const btn = element("button", decision[0].toUpperCase() + decision.slice(1), "slot-decision secondary");
+              btn.type = "button";
+              btn.addEventListener("click", async () => {
+                try {
+                  await governance(`/local/snapshot/slots/${encodeURIComponent(slot.slot_id)}/decision`, {
+                    slot_id: slot.slot_id,
+                    decision
+                  });
+                } catch (error) {
+                  showMessage(error.message, true);
+                }
+              });
+              return btn;
+            });
+            actionsTd.replaceChildren(...btns);
+            tr.replaceChildren(
+              element("td", String(slot.aspect || "")),
+              element("td", String(slot.key || "")),
+              element("td", String(slot.value_code || "")),
+              element("td", String(slot.state || "")),
+              sourcesTd,
+              actionsTd
+            );
+            return tr;
+          });
+          tbody.replaceChildren(...rows);
+          table.replaceChildren(thead, tbody);
+          wrap.replaceChildren(table);
+          slotsEl.replaceChildren(wrap);
+        }
+
+        const proposals = await request("/local/snapshot/aspect-proposals");
+        const pending = (proposals.proposals || []).filter((proposal) => proposal.status === "pending");
+        const propEl = document.getElementById("aspect-proposals");
+        if (!pending.length) {
+          propEl.replaceChildren(emptyBox("No pending aspect proposals."));
+        } else {
+          const cards = pending.map((proposal) => {
+            const card = element("article", "", "card");
+            const title = element("strong", String(proposal.aspect || ""));
+            const bar = element("div", "", "toolbar");
+            const confirmBtn = element("button", "Confirm", "proposal-decision");
+            confirmBtn.type = "button";
+            confirmBtn.addEventListener("click", async () => {
+              try {
+                await governance(`/local/snapshot/aspect-proposals/${encodeURIComponent(proposal.proposal_id)}`, {
+                  proposal_id: proposal.proposal_id,
+                  decision: "confirm"
+                });
+              } catch (error) {
+                showMessage(error.message, true);
+              }
+            });
+            const rejectBtn = element("button", "Reject", "proposal-decision secondary");
+            rejectBtn.type = "button";
+            rejectBtn.addEventListener("click", async () => {
+              try {
+                await governance(`/local/snapshot/aspect-proposals/${encodeURIComponent(proposal.proposal_id)}`, {
+                  proposal_id: proposal.proposal_id,
+                  decision: "reject"
+                });
+              } catch (error) {
+                showMessage(error.message, true);
+              }
+            });
+            bar.replaceChildren(confirmBtn, rejectBtn);
+            card.replaceChildren(title, bar);
+            return card;
+          });
+          propEl.replaceChildren(...cards);
+        }
+      };
+
+      document.getElementById("load-snapshot").addEventListener("click", () => loadSnapshot().catch((error) => showMessage(error.message, true)));
+      document.getElementById("load-digests").addEventListener("click", async () => {
+        try {
+          const digests = await request(`/local/snapshot/digests?after_version=${encodeURIComponent(document.getElementById("digest-after").value)}`);
+          const list = digests.digests || [];
+          const el = document.getElementById("digests");
+          if (!list.length) {
+            el.replaceChildren(emptyBox("No digest changes since that version."));
+            return;
+          }
+          el.replaceChildren(...list.map((digest) => {
+            const card = element("article", "", "card");
+            card.replaceChildren(
+              element("strong", `Version ${digest.from_version} → ${digest.to_version}`),
+              element("pre", JSON.stringify(digest.changes, null, 2))
+            );
+            return card;
+          }));
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("rollback-snapshot").addEventListener("click", async () => {
+        try {
+          await governance("/local/snapshot/rollback", { target_version: Number(document.getElementById("rollback-target").value) });
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("load-trace").addEventListener("click", async () => {
+        try {
+          const id = encodeURIComponent(document.getElementById("trace-turn").value);
+          const query = new URLSearchParams({ passage: document.getElementById("trace-passage").value });
+          const trace = await request(`/local/turns/${id}/trace?${query}`);
+          const el = document.getElementById("trace-result");
+          const nodes = [element("h3", "Supplied context")];
+          for (const item of (trace.supplied_context || [])) {
+            const card = element("article", "", "card");
+            const head = element("div", "", "card-header");
+            const title = element("strong", `${item.kind || ""} — ${item.display || ""}`);
+            const headNodes = [title];
+            if (item.display === "[forgotten]" || item.display === "[superseded]") {
+              headNodes.push(element("span", String(item.display), "badge badge-warn"));
+            }
+            head.replaceChildren(...headNodes);
+            const parts = [head];
+            if (item.material) parts.push(element("pre", JSON.stringify(item.material, null, 2)));
+            card.replaceChildren(...parts);
+            nodes.push(card);
+          }
+          nodes.push(element("h3", "Best effort attribution (optional)"));
+          nodes.push(element("pre", JSON.stringify(trace.best_effort_attribution || [], null, 2)));
+          el.replaceChildren(...nodes);
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("sync-now").addEventListener("click", async () => {
+        try {
+          await request("/local/sync/now", { method: "POST" });
+          showMessage("Sync complete.");
+          await refresh();
+        } catch (error) {
+          showMessage(error.message, true);
+          await refresh().catch(() => {});
+        }
+      });
+
+      document.getElementById("remember-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const values = new FormData(form);
+        try {
+          await request("/local/memories", {
+            method: "POST",
+            body: JSON.stringify({
+              operation: "create",
+              scope: values.get("scope"),
+              subject: values.get("subject"),
+              record_type: values.get("record_type"),
+              content_body: values.get("content_body")
+            })
+          });
+          form.reset();
+          await refresh();
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
+      refresh().catch((error) => showMessage(error.message, true));
+    </script>
+  </body>
+</html>

@@ -1,0 +1,91 @@
+package companion
+
+import (
+	"errors"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/open-personal-ai/framework/internal/assistant"
+	"github.com/open-personal-ai/framework/pkg/config"
+)
+
+type Config struct {
+	ListenAddr       string `json:"listen_addr"`
+	AllowNonLoopback bool   `json:"allow_non_loopback,omitempty"`
+	ServerURL        string `json:"server_url"`
+	AuthTokenEnv     string `json:"auth_token_env,omitempty"`
+	OwnerID          string `json:"owner_id"`
+	DeviceID         string `json:"device_id"`
+	Actor            string `json:"actor,omitempty"`
+	StateDir         string `json:"state_dir"`
+	SyncIntervalMS   int    `json:"sync_interval_ms,omitempty"`
+	HTTPTimeoutMS    int    `json:"http_timeout_ms,omitempty"`
+	LogLevel         string `json:"log_level,omitempty"`
+}
+
+// LoadConfig applies defaults and validates strict JSON without resolving secrets.
+func LoadConfig(path string) (Config, error) {
+	cfg, err := config.LoadStrictJSON[Config](path)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func (c *Config) ApplyDefaults() {
+	if strings.TrimSpace(c.ListenAddr) == "" {
+		c.ListenAddr = "127.0.0.1:18090"
+	}
+	if strings.TrimSpace(c.AuthTokenEnv) == "" {
+		c.AuthTokenEnv = "COMPANION_AUTH_TOKEN"
+	}
+	if strings.TrimSpace(c.Actor) == "" {
+		c.Actor = "user"
+	}
+	if c.SyncIntervalMS <= 0 {
+		c.SyncIntervalMS = 5000
+	}
+	if c.HTTPTimeoutMS <= 0 {
+		c.HTTPTimeoutMS = 10000
+	}
+	if strings.TrimSpace(c.LogLevel) == "" {
+		c.LogLevel = "info"
+	}
+}
+
+func (c Config) Validate() error {
+	if err := config.ValidateBindAddr(c.ListenAddr, c.AllowNonLoopback); err != nil {
+		return err
+	}
+	required := map[string]string{
+		"server_url": c.ServerURL,
+		"owner_id":   c.OwnerID,
+		"device_id":  c.DeviceID,
+		"state_dir":  c.StateDir,
+	}
+	for key, value := range required {
+		if strings.TrimSpace(value) == "" {
+			return errors.New(key + " is required")
+		}
+	}
+	u, err := url.Parse(c.ServerURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return errors.New("server_url must be an absolute http or https URL with a hostname")
+	}
+	if c.SyncIntervalMS <= 0 || c.HTTPTimeoutMS <= 0 {
+		return errors.New("sync_interval_ms and http_timeout_ms must be positive")
+	}
+	if _, err := assistant.ParseLogLevel(c.LogLevel); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c Config) SyncInterval() time.Duration {
+	return time.Duration(c.SyncIntervalMS) * time.Millisecond
+}

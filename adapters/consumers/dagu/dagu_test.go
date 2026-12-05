@@ -1,0 +1,154 @@
+package dagu
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/open-personal-ai/framework/pkg/contracts"
+)
+
+func TestDaguConsumerForwardsWorkerSelectorAndConstraints(t *testing.T) {
+	deadline := time.Date(2030, time.January, 2, 3, 4, 5, 0, time.UTC)
+	action := daguTestAction(t, contracts.ConsumerConstraints{
+		WorkerSelector: map[string]string{"node": "worker-xps"},
+		DataPolicy:     "local_only",
+		DeadlineAt:     &deadline,
+	})
+	wantBody := map[string]any{
+		"dagRunId":       action.ActionID,
+		"params":         map[string]any{"target": "release"},
+		"workerSelector": map[string]any{"node": "worker-xps"},
+		"dataPolicy":     "local_only",
+		"deadlineAt":     deadline.Format(time.RFC3339),
+	}
+
+	for _, tc := range []struct {
+		name        string
+		enqueueCode int
+		pollStatus  string
+		pollWorker  string
+		wantStatus  string
+		wantWorker  string
+	}{
+		{"accepted", http.StatusOK, "", "", "succeeded", "worker-xps"},
+		{"accepted_with_poll", http.StatusOK, "succeeded", "", "succeeded", "worker-xps"},
+		{"conflict", http.StatusConflict, "succeeded", "worker-windows", "succeeded", "worker-windows"},
+		{"unavailable", http.StatusServiceUnavailable, "", "", "deferred", ""},
+		{"poll_deferred", http.StatusOK, "deferred", "", "deferred", "worker-xps"},
+		{"poll_busy", http.StatusOK, "busy", "", "deferred", "worker-xps"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dags/build/enqueue":
+					assertEnqueueBody(t, r, wantBody)
+					w.WriteHeader(tc.enqueueCode)
+					fmt.Fprint(w, `{"status":"queued","workerId":"worker-xps"}`)
+				case tc.pollStatus != "" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/dag-runs/build/"+action.ActionID:
+					fmt.Fprintf(w, `{"status":%q,"workerId":%q}`, tc.pollStatus, tc.pollWorker)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			consumer := NewConsumer(Config{
+				BaseURL:     server.URL,
+				PollStatus:  tc.pollStatus != "" || tc.enqueueCode == http.StatusServiceUnavailable,
+				PollTimeout: 250 * time.Millisecond,
+			})
+			result, err := consumer.Dispatch(context.Background(), action)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Status != tc.wantStatus || result.WorkerID != tc.wantWorker || result.ExternalRunID != action.ActionID {
+				t.Fatalf("dispatch result = %+v, want status %q, worker %q, run ID %q", result, tc.wantStatus, tc.wantWorker, action.ActionID)
+			}
+		})
+	}
+}
+
+func TestDaguConsumerOmitsEmptyConstraints(t *testing.T) {
+	action := daguTestAction(t, contracts.ConsumerConstraints{WorkerSelector: map[string]string{}})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assertEnqueueBody(t, r, map[string]any{
+			"dagRunId": action.ActionID,
+			"params":   map[string]any{"target": "release"},
+		})
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	if _, err := NewConsumer(Config{BaseURL: server.URL}).Dispatch(context.Background(), action); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func daguTestAction(t *testing.T, constraints contracts.ConsumerConstraints) contracts.OutboxAction {
+	t.Helper()
+	intent := contracts.WorkIntent{
+		SchemaVersion: "1",
+		ActionID:      "act-dagu",
+		TaskID:        "task-dagu",
+		Consumer:      ConsumerName,
+		Operation:     "enqueue",
+		Constraints:   constraints,
+		Input:         json.RawMessage(`{"dag":"build","params":{"target":"release"}}`),
+	}
+	payload, err := json.Marshal(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return contracts.OutboxAction{
+		ActionID:  intent.ActionID,
+		TaskID:    intent.TaskID,
+		Consumer:  intent.Consumer,
+		Operation: intent.Operation,
+		Payload:   payload,
+	}
+}
+
+func assertEnqueueBody(t *testing.T, r *http.Request, want map[string]any) {
+	t.Helper()
+	var got map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+		t.Errorf("decode enqueue body: %v", err)
+		return
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("enqueue body = %#v, want %#v", got, want)
+	}
+}
+
+func TestConsumerPollStatusHandlesDaguV226Envelope(t *testing.T) {
+	action := daguTestAction(t, contracts.ConsumerConstraints{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			_, _ = w.Write([]byte(`{"dagRunId":"act-dagu"}`))
+		case r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"dagRunDetails":{"name":"build","dagRunId":"act-dagu","status":4,"statusLabel":"succeeded","workerId":"xps-9520"}}`))
+		}
+	}))
+	defer server.Close()
+
+	res, err := NewConsumer(Config{
+		BaseURL:      server.URL,
+		PollStatus:   true,
+		PollInterval: 5 * time.Millisecond,
+		PollTimeout:  time.Second,
+	}).Dispatch(context.Background(), action)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "succeeded" || res.WorkerID != "xps-9520" {
+		t.Fatalf("result = %+v, want succeeded/xps-9520", res)
+	}
+}

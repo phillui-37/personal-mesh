@@ -1,0 +1,631 @@
+package assistant
+
+import (
+	"context"
+	"database/sql"
+)
+
+func EnsureSQLiteSchema(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, sqliteSchema); err != nil {
+		return err
+	}
+	// Older databases retain their original CHECK constraint after CREATE IF NOT EXISTS.
+	var legacy bool
+	if err := tx.QueryRowContext(ctx, `SELECT instr(sql, '''uncertain''') = 0 FROM sqlite_schema WHERE type='table' AND name='outbox_actions'`).Scan(&legacy); err != nil {
+		return err
+	}
+	if legacy {
+		const columns = "action_id,task_id,consumer,operation,payload,status,attempts,last_error,created_at,delivered_at"
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE outbox_actions RENAME TO outbox_actions_legacy;
+ DROP INDEX idx_outbox_actions_pending;
+ DROP INDEX idx_outbox_actions_task;`+sqliteOutboxSchema+
+			"INSERT INTO outbox_actions ("+columns+") SELECT "+columns+" FROM outbox_actions_legacy; DROP TABLE outbox_actions_legacy;"); err != nil {
+			return err
+		}
+	}
+	// Backfill 005 priority queue and aggregator columns for existing SQLite databases.
+	var hasPriority bool
+	if err := tx.QueryRowContext(ctx, `SELECT instr(sql, 'dead_lettered_at') > 0 FROM sqlite_schema WHERE type='table' AND name='signals'`).Scan(&hasPriority); err != nil {
+		return err
+	}
+	if !hasPriority {
+		for _, stmt := range sqliteMigration005AlterStatements {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+var sqliteMigration005AlterStatements = []string{
+	`ALTER TABLE signals ADD COLUMN priority INT NOT NULL DEFAULT 1`,
+	`ALTER TABLE signals ADD COLUMN lane TEXT NOT NULL DEFAULT 'interactive'`,
+	`ALTER TABLE signals ADD COLUMN provider TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE signals ADD COLUMN account_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE signals ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE signals ADD COLUMN thread_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE signals ADD COLUMN reply_to_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE signals ADD COLUMN event_kind TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE signals ADD COLUMN available_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP`,
+	`ALTER TABLE signals ADD COLUMN lease_owner TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE signals ADD COLUMN lease_expires_at TIMESTAMP`,
+	`ALTER TABLE signals ADD COLUMN attempts INT NOT NULL DEFAULT 0`,
+	`ALTER TABLE signals ADD COLUMN max_attempts INT NOT NULL DEFAULT 5`,
+	`ALTER TABLE signals ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE signals ADD COLUMN dead_lettered_at TIMESTAMP`,
+	`CREATE INDEX IF NOT EXISTS idx_signals_priority_ready ON signals (lane, priority ASC, id ASC) WHERE processed_at IS NULL AND dead_lettered_at IS NULL`,
+	`CREATE INDEX IF NOT EXISTS idx_signals_dead_letter ON signals (dead_lettered_at DESC) WHERE dead_lettered_at IS NOT NULL`,
+	`ALTER TABLE tasks ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE tasks ADD COLUMN turn_id INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE tasks ADD COLUMN revision INT NOT NULL DEFAULT 1`,
+	`ALTER TABLE tasks ADD COLUMN superseded_by TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE tasks ADD COLUMN cancel_requested_at TIMESTAMP`,
+	`ALTER TABLE tasks ADD COLUMN pool TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE tasks ADD COLUMN approval_binding TEXT`,
+	`CREATE INDEX IF NOT EXISTS idx_tasks_conversation ON tasks (conversation_id, updated_at DESC) WHERE conversation_id <> ''`,
+}
+
+const sqliteOutboxSchema = `CREATE TABLE IF NOT EXISTS outbox_actions (
+    action_id    TEXT PRIMARY KEY,
+    task_id      TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    consumer     TEXT NOT NULL,
+    operation    TEXT NOT NULL,
+    payload      TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'uncertain', 'delivered', 'failed')),
+    attempts     INT NOT NULL DEFAULT 0,
+    last_error   TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    delivered_at TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_actions_pending
+    ON outbox_actions (status, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_actions_task
+    ON outbox_actions (task_id, created_at ASC);
+
+`
+
+const sqliteSchema = `
+CREATE TABLE IF NOT EXISTS signals (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    schema_version   TEXT NOT NULL DEFAULT '1',
+    source           TEXT NOT NULL,
+    event_id         TEXT NOT NULL,
+    emitted_at       TIMESTAMP NOT NULL,
+    actor            TEXT NOT NULL DEFAULT '',
+    reply_target     TEXT,
+    kind             TEXT NOT NULL,
+    payload          TEXT NOT NULL DEFAULT '{}',
+    received_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    processed_at     TIMESTAMP,
+    decision_task_id TEXT NOT NULL DEFAULT '',
+    priority         INT NOT NULL DEFAULT 1 CHECK (priority BETWEEN 0 AND 3),
+    lane             TEXT NOT NULL DEFAULT 'interactive' CHECK (lane IN ('interactive', 'backend')),
+    provider         TEXT NOT NULL DEFAULT '',
+    account_id       TEXT NOT NULL DEFAULT '',
+    conversation_id  TEXT NOT NULL DEFAULT '',
+    thread_id        TEXT NOT NULL DEFAULT '',
+    reply_to_id      TEXT NOT NULL DEFAULT '',
+    event_kind       TEXT NOT NULL DEFAULT '',
+    available_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    lease_owner      TEXT NOT NULL DEFAULT '',
+    lease_expires_at TIMESTAMP,
+    attempts         INT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    max_attempts     INT NOT NULL DEFAULT 5 CHECK (max_attempts > 0),
+    last_error       TEXT NOT NULL DEFAULT '',
+    dead_lettered_at TIMESTAMP,
+    CONSTRAINT uq_signals_source_event UNIQUE (source, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_signals_unprocessed
+    ON signals (id ASC)
+    WHERE processed_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_signals_priority_ready
+    ON signals (lane, priority ASC, id ASC)
+    WHERE processed_at IS NULL AND dead_lettered_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_signals_dead_letter
+    ON signals (dead_lettered_at DESC)
+    WHERE dead_lettered_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id                  TEXT PRIMARY KEY,
+    title               TEXT NOT NULL,
+    status              TEXT NOT NULL CHECK (status IN (
+                            'new',
+                            'active',
+                            'waiting_user',
+                            'waiting_consumer',
+                            'waiting_worker',
+                            'waiting_approval',
+                            'completed',
+                            'failed',
+                            'cancelled'
+                        )),
+    origin_channel      TEXT,
+    summary             TEXT NOT NULL DEFAULT '',
+    conversation_id     TEXT NOT NULL DEFAULT '',
+    turn_id             INTEGER NOT NULL DEFAULT 0,
+    revision            INT NOT NULL DEFAULT 1 CHECK (revision > 0),
+    superseded_by       TEXT NOT NULL DEFAULT '',
+    cancel_requested_at TIMESTAMP,
+    pool                TEXT NOT NULL DEFAULT '',
+    approval_binding    TEXT,
+    created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_conversation
+    ON tasks (conversation_id, updated_at DESC)
+    WHERE conversation_id <> '';
+
+CREATE INDEX IF NOT EXISTS idx_tasks_status_updated
+    ON tasks (status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS task_events (
+    id              TEXT PRIMARY KEY,
+    task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    signal_source   TEXT NOT NULL,
+    signal_event_id TEXT NOT NULL,
+    from_status     TEXT NOT NULL DEFAULT '',
+    to_status       TEXT NOT NULL,
+    rationale       TEXT NOT NULL,
+    created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_events_task_created
+    ON task_events (task_id, created_at ASC);
+
+` + sqliteOutboxSchema + `
+CREATE TABLE IF NOT EXISTS memories (
+    id            TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL CHECK (kind IN ('preference', 'fact', 'project', 'lesson')),
+    scope         TEXT NOT NULL,
+    statement     TEXT NOT NULL,
+    evidence_refs TEXT NOT NULL DEFAULT '[]',
+    source        TEXT NOT NULL CHECK (source IN ('assistant_inferred', 'dream_consolidated', 'human_edit')),
+    status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'retracted')),
+    superseded_by TEXT NOT NULL DEFAULT '',
+    dream_run_id  TEXT NOT NULL DEFAULT '',
+    created_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    valid_until   TIMESTAMP,
+    revision      INT NOT NULL DEFAULT 1,
+    fts           TEXT GENERATED ALWAYS AS (
+                      (coalesce(scope, '') || ' ' || coalesce(statement, ''))
+                  ) STORED
+);
+
+CREATE INDEX IF NOT EXISTS idx_memories_fts
+    ON memories (fts);
+
+CREATE INDEX IF NOT EXISTS idx_memories_scope_status
+    ON memories (scope, status);
+
+CREATE TABLE IF NOT EXISTS dream_runs (
+    id              TEXT PRIMARY KEY,
+    started_at      TIMESTAMP NOT NULL,
+    finished_at     TIMESTAMP,
+    watermark_from  TIMESTAMP NOT NULL,
+    watermark_to    TIMESTAMP NOT NULL,
+    signals_scanned INT NOT NULL DEFAULT 0,
+    entries_updated INT NOT NULL DEFAULT 0,
+    entries_pruned  INT NOT NULL DEFAULT 0,
+    proposals_count INT NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL CHECK (status IN ('completed', 'skipped', 'failed', 'rolled_back')),
+    error           TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS improvement_proposals (
+    id            TEXT PRIMARY KEY,
+    dream_run_id  TEXT NOT NULL REFERENCES dream_runs(id) ON DELETE CASCADE,
+    tier          TEXT NOT NULL CHECK (tier IN ('tier_a', 'tier_b', 'tier_c')),
+    target        TEXT NOT NULL,
+    description   TEXT NOT NULL,
+    diff          TEXT NOT NULL,
+    evidence_refs TEXT NOT NULL DEFAULT '[]',
+    applied       BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_improvement_proposals_tier_applied
+    ON improvement_proposals (tier, applied);
+
+
+
+CREATE TABLE IF NOT EXISTS memory_claims (
+    memory_id          TEXT PRIMARY KEY,
+    owner_id           TEXT NOT NULL,
+    schema_version     TEXT NOT NULL DEFAULT '1',
+    record_type        TEXT NOT NULL CHECK (record_type IN (
+                           'preference',
+                           'fact',
+                           'project',
+                           'lesson',
+                           'promise',
+                           'event',
+                           'import'
+                       )),
+    scope              TEXT NOT NULL,
+    subject            TEXT NOT NULL DEFAULT '',
+    current_revision   BIGINT NOT NULL,
+    claim_status       TEXT NOT NULL CHECK (claim_status IN (
+                           'supported',
+                           'contradicted',
+                           'superseded',
+                           'inferred',
+                           'insufficient_evidence',
+                           'forgotten'
+                       )),
+    verification_state TEXT NOT NULL CHECK (verification_state IN (
+                           'user_verified',
+                           'observed',
+                           'inferred',
+                           'imported',
+                           'unverified'
+                       )),
+    data_class         TEXT NOT NULL CHECK (data_class IN (
+                           'public',
+                           'personal',
+                           'sensitive',
+                           'restricted'
+                       )),
+    allowed_purposes   TEXT NOT NULL DEFAULT '[]',
+    permitted_routes   TEXT NOT NULL DEFAULT '[]',
+    pinned             BOOLEAN NOT NULL DEFAULT FALSE,
+    content_type       TEXT NOT NULL DEFAULT 'text/plain',
+    content_body       TEXT,
+    content_json       TEXT,
+    artifact_refs      TEXT NOT NULL DEFAULT '[]',
+    actor              TEXT NOT NULL,
+    source_device_id   TEXT NOT NULL,
+    source_type        TEXT NOT NULL,
+    source_id          TEXT NOT NULL DEFAULT '',
+    imported           BOOLEAN NOT NULL DEFAULT FALSE,
+    source_sent_at     TIMESTAMP,
+    source_timezone    TEXT NOT NULL DEFAULT '',
+    event_at           TIMESTAMP,
+    valid_from         TIMESTAMP,
+    valid_to           TIMESTAMP,
+    due_at             TIMESTAMP,
+    completed_at       TIMESTAMP,
+    recorded_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    supersedes_id      TEXT NOT NULL DEFAULT '',
+    correction_reason  TEXT NOT NULL DEFAULT '',
+    forgotten_at       TIMESTAMP,
+    fts                TEXT GENERATED ALWAYS AS (
+                           CASE
+                               WHEN forgotten_at IS NOT NULL THEN ''
+                               ELSE (coalesce(scope, '') || ' ' || coalesce(subject, '') || ' ' || coalesce(content_body, ''))
+                           END
+                       ) STORED
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_claims_fts
+    ON memory_claims (fts);
+
+CREATE INDEX IF NOT EXISTS idx_memory_claims_owner_scope_status
+    ON memory_claims (owner_id, scope, claim_status);
+
+CREATE INDEX IF NOT EXISTS idx_memory_claims_current_revision
+    ON memory_claims (current_revision ASC);
+
+CREATE INDEX IF NOT EXISTS idx_memory_claims_pinned
+    ON memory_claims (owner_id, pinned)
+    WHERE pinned = TRUE AND forgotten_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS memory_revisions (
+    server_revision    INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id          TEXT NOT NULL REFERENCES memory_claims(memory_id) ON DELETE CASCADE,
+    owner_id           TEXT NOT NULL,
+    schema_version     TEXT NOT NULL DEFAULT '1',
+    operation          TEXT NOT NULL CHECK (operation IN (
+                           'create',
+                           'supersede',
+                           'correct',
+                           'conflict_resolve',
+                           'forget'
+                       )),
+    base_revision      BIGINT NOT NULL DEFAULT 0,
+    prior_revision     BIGINT,
+    device_id          TEXT NOT NULL,
+    client_mutation_id TEXT NOT NULL,
+    payload_sha256     TEXT NOT NULL,
+    record_type        TEXT NOT NULL CHECK (record_type IN (
+                           'preference',
+                           'fact',
+                           'project',
+                           'lesson',
+                           'promise',
+                           'event',
+                           'import'
+                       )),
+    scope              TEXT NOT NULL,
+    subject            TEXT NOT NULL DEFAULT '',
+    claim_status       TEXT NOT NULL CHECK (claim_status IN (
+                           'supported',
+                           'contradicted',
+                           'superseded',
+                           'inferred',
+                           'insufficient_evidence',
+                           'forgotten'
+                       )),
+    verification_state TEXT NOT NULL CHECK (verification_state IN (
+                           'user_verified',
+                           'observed',
+                           'inferred',
+                           'imported',
+                           'unverified'
+                       )),
+    data_class         TEXT NOT NULL CHECK (data_class IN (
+                           'public',
+                           'personal',
+                           'sensitive',
+                           'restricted'
+                       )),
+    allowed_purposes   TEXT NOT NULL DEFAULT '[]',
+    permitted_routes   TEXT NOT NULL DEFAULT '[]',
+    pinned             BOOLEAN NOT NULL DEFAULT FALSE,
+    content_type       TEXT NOT NULL DEFAULT 'text/plain',
+    content_body       TEXT,
+    content_json       TEXT,
+    artifact_refs      TEXT NOT NULL DEFAULT '[]',
+    actor              TEXT NOT NULL,
+    source_device_id   TEXT NOT NULL,
+    source_type        TEXT NOT NULL,
+    source_id          TEXT NOT NULL DEFAULT '',
+    imported           BOOLEAN NOT NULL DEFAULT FALSE,
+    source_sent_at     TIMESTAMP,
+    source_timezone    TEXT NOT NULL DEFAULT '',
+    event_at           TIMESTAMP,
+    valid_from         TIMESTAMP,
+    valid_to           TIMESTAMP,
+    due_at             TIMESTAMP,
+    completed_at       TIMESTAMP,
+    recorded_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    supersedes_id      TEXT NOT NULL DEFAULT '',
+    correction_reason  TEXT NOT NULL DEFAULT '',
+    CONSTRAINT uq_memory_revisions_device_mutation UNIQUE (device_id, client_mutation_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_revisions_memory_rev
+    ON memory_revisions (memory_id, server_revision ASC);
+
+CREATE INDEX IF NOT EXISTS idx_memory_revisions_owner_rev
+    ON memory_revisions (owner_id, server_revision ASC);
+
+CREATE TABLE IF NOT EXISTS memory_tombstones (
+    memory_id          TEXT PRIMARY KEY,
+    owner_id           TEXT NOT NULL,
+    forget_revision    BIGINT NOT NULL,
+    device_id          TEXT NOT NULL,
+    client_mutation_id TEXT NOT NULL,
+    deleted_at         TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_tombstones_owner_rev
+    ON memory_tombstones (owner_id, forget_revision ASC);
+
+CREATE TABLE IF NOT EXISTS memory_conflicts (
+    conflict_id        TEXT PRIMARY KEY,
+    memory_id          TEXT NOT NULL REFERENCES memory_claims(memory_id) ON DELETE CASCADE,
+    owner_id           TEXT NOT NULL,
+    base_revision      BIGINT NOT NULL,
+    current_revision   BIGINT NOT NULL,
+    device_id          TEXT NOT NULL,
+    client_mutation_id TEXT NOT NULL,
+    payload_sha256     TEXT NOT NULL,
+    proposed_payload   TEXT NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved', 'dismissed')),
+    resolved_revision  BIGINT,
+    resolution_note    TEXT NOT NULL DEFAULT '',
+    created_at         TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    resolved_at        TIMESTAMP,
+    CONSTRAINT uq_memory_conflicts_device_mutation UNIQUE (device_id, client_mutation_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_conflicts_owner_status
+    ON memory_conflicts (owner_id, status, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS memory_mutation_receipts (
+    device_id          TEXT NOT NULL,
+    client_mutation_id TEXT NOT NULL,
+    payload_sha256     TEXT NOT NULL,
+    outcome            TEXT NOT NULL CHECK (outcome IN ('committed', 'conflict', 'forgotten')),
+    memory_id          TEXT NOT NULL,
+    server_revision    BIGINT NOT NULL DEFAULT 0,
+    conflict_id        TEXT NOT NULL DEFAULT '',
+    recorded_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (device_id, client_mutation_id)
+);
+
+CREATE TABLE IF NOT EXISTS device_sync_cursors (
+    device_id     TEXT NOT NULL,
+    owner_id      TEXT NOT NULL,
+    last_revision BIGINT NOT NULL DEFAULT 0,
+    updated_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (device_id, owner_id)
+);
+
+CREATE TABLE IF NOT EXISTS memory_retrieval_audit (
+    audit_id           TEXT PRIMARY KEY,
+    request_id         TEXT NOT NULL,
+    owner_id           TEXT NOT NULL,
+    actor              TEXT NOT NULL DEFAULT '',
+    device_id          TEXT NOT NULL DEFAULT '',
+    purpose            TEXT NOT NULL,
+    model_route        TEXT NOT NULL,
+    query_params       TEXT NOT NULL DEFAULT '{}',
+    supplied_revisions TEXT NOT NULL DEFAULT '[]',
+    excluded_count     INT NOT NULL DEFAULT 0,
+    recorded_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_retrieval_audit_owner_time
+    ON memory_retrieval_audit (owner_id, recorded_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_memory_retrieval_audit_request
+    ON memory_retrieval_audit (request_id);
+
+CREATE TABLE IF NOT EXISTS device_outbox_events (
+    event_seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id         TEXT NOT NULL UNIQUE,
+    owner_id         TEXT NOT NULL,
+    target_device_id TEXT NOT NULL DEFAULT '',
+    origin_kind      TEXT NOT NULL CHECK (origin_kind IN (
+                         'memory_sync',
+                         'handoff_result',
+                         'routine_result',
+                         'conflict_alert','snapshot_diff'
+                     )),
+    source_label     TEXT NOT NULL,
+    related_memory_id TEXT NOT NULL DEFAULT '',
+    related_revision BIGINT NOT NULL DEFAULT 0,
+    related_task_id  TEXT NOT NULL DEFAULT '',
+    payload          TEXT NOT NULL DEFAULT '{}',
+    created_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_outbox_events_owner_seq
+    ON device_outbox_events (owner_id, event_seq ASC);
+
+CREATE TABLE IF NOT EXISTS device_outbox_acks (
+    device_id TEXT NOT NULL,
+    event_seq BIGINT NOT NULL REFERENCES device_outbox_events(event_seq) ON DELETE CASCADE,
+    acked_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (device_id, event_seq)
+);
+CREATE TABLE IF NOT EXISTS memory_ledger_meta (
+    singleton_id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (singleton_id = 1),
+    ledger_epoch TEXT NOT NULL,
+    next_revision INTEGER NOT NULL DEFAULT 0,
+    created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+INSERT INTO memory_ledger_meta (singleton_id, ledger_epoch)
+VALUES (1, 'epoch-' || lower(hex(randomblob(16))))
+ON CONFLICT (singleton_id) DO NOTHING;
+
+
+
+
+CREATE VIEW IF NOT EXISTS memory_revisions_server_revision_seq AS
+SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='memory_revisions'),0) AS last_value, 1 AS is_called;
+
+CREATE TRIGGER IF NOT EXISTS track_memory_revision AFTER INSERT ON memory_revisions
+BEGIN
+ UPDATE memory_ledger_meta SET next_revision=max(next_revision, NEW.server_revision) WHERE singleton_id=1;
+END;
+
+CREATE TABLE IF NOT EXISTS user_snapshots (
+ owner_id TEXT NOT NULL, ledger_epoch TEXT NOT NULL, snapshot_version BIGINT NOT NULL CHECK(snapshot_version>=0),
+ parent_version BIGINT NOT NULL CHECK(parent_version>=0), base_revision BIGINT NOT NULL CHECK(base_revision>=0),
+ compiled_by_model TEXT NOT NULL, created_at TIMESTAMP NOT NULL, command_id TEXT NOT NULL, command_sha256 TEXT NOT NULL,
+ PRIMARY KEY(owner_id,ledger_epoch,snapshot_version), UNIQUE(owner_id,ledger_epoch,command_id),
+ CHECK(snapshot_version=0 OR snapshot_version=parent_version+1)
+);
+CREATE TABLE IF NOT EXISTS user_snapshot_aspects (
+ owner_id TEXT NOT NULL, ledger_epoch TEXT NOT NULL, aspect TEXT NOT NULL CHECK (length(aspect) BETWEEN 1 AND 32 AND aspect GLOB '[a-z]*' AND aspect NOT GLOB '*[^a-z0-9_]*'),
+ introduced_version BIGINT NOT NULL, PRIMARY KEY(owner_id,ledger_epoch,aspect),
+ FOREIGN KEY(owner_id,ledger_epoch,introduced_version) REFERENCES user_snapshots(owner_id,ledger_epoch,snapshot_version)
+);
+CREATE TABLE IF NOT EXISTS user_snapshot_slots (
+ owner_id TEXT NOT NULL, ledger_epoch TEXT NOT NULL, snapshot_version BIGINT NOT NULL, slot_id TEXT NOT NULL,
+ key TEXT NOT NULL, value_code TEXT NOT NULL, scope TEXT NOT NULL, aspect TEXT NOT NULL CHECK (length(aspect) BETWEEN 1 AND 32 AND aspect GLOB '[a-z]*' AND aspect NOT GLOB '*[^a-z0-9_]*'), kind TEXT NOT NULL,
+ tag TEXT NOT NULL, tier TEXT NOT NULL, state TEXT NOT NULL, sensitivity_class TEXT NOT NULL,
+ evidence_count INTEGER NOT NULL CHECK(evidence_count>=0), last_reinforced_at TIMESTAMP NOT NULL, expires_at TIMESTAMP,
+ PRIMARY KEY(owner_id,ledger_epoch,snapshot_version,slot_id),
+ FOREIGN KEY(owner_id,ledger_epoch,snapshot_version) REFERENCES user_snapshots(owner_id,ledger_epoch,snapshot_version),
+ FOREIGN KEY(owner_id,ledger_epoch,aspect) REFERENCES user_snapshot_aspects(owner_id,ledger_epoch,aspect)
+);
+CREATE TABLE IF NOT EXISTS user_snapshot_slot_sources (
+ owner_id TEXT NOT NULL, ledger_epoch TEXT NOT NULL, snapshot_version BIGINT NOT NULL, slot_id TEXT NOT NULL,
+ memory_id TEXT NOT NULL, server_revision BIGINT NOT NULL,
+ PRIMARY KEY(owner_id,ledger_epoch,snapshot_version,slot_id,memory_id,server_revision),
+ FOREIGN KEY(owner_id,ledger_epoch,snapshot_version,slot_id) REFERENCES user_snapshot_slots(owner_id,ledger_epoch,snapshot_version,slot_id)
+);
+CREATE INDEX IF NOT EXISTS user_snapshot_slot_sources_reverse ON user_snapshot_slot_sources(owner_id,ledger_epoch,memory_id,server_revision);
+CREATE TABLE IF NOT EXISTS user_snapshot_aspect_proposals (
+ owner_id TEXT NOT NULL, ledger_epoch TEXT NOT NULL, proposal_id TEXT NOT NULL, aspect TEXT NOT NULL CHECK (length(aspect) BETWEEN 1 AND 32 AND aspect GLOB '[a-z]*' AND aspect NOT GLOB '*[^a-z0-9_]*' AND aspect <> 'core'),
+ sources TEXT NOT NULL CHECK(json_type(sources)='array'), status TEXT NOT NULL CHECK(status IN ('pending','confirmed','rejected')),
+ proposed_version BIGINT NOT NULL, PRIMARY KEY(owner_id,ledger_epoch,proposal_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS user_snapshot_pending_aspect ON user_snapshot_aspect_proposals(owner_id,ledger_epoch,aspect) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS user_snapshot_observations (
+ owner_id TEXT NOT NULL, ledger_epoch TEXT NOT NULL, snapshot_version BIGINT NOT NULL, slot_id TEXT NOT NULL,
+ session_id TEXT NOT NULL, memory_id TEXT NOT NULL, server_revision BIGINT NOT NULL,
+ PRIMARY KEY(owner_id,ledger_epoch,snapshot_version,slot_id,session_id),
+ FOREIGN KEY(owner_id,ledger_epoch,snapshot_version,slot_id) REFERENCES user_snapshot_slots(owner_id,ledger_epoch,snapshot_version,slot_id)
+);
+CREATE TABLE IF NOT EXISTS user_snapshot_digests (
+ owner_id TEXT NOT NULL, ledger_epoch TEXT NOT NULL, digest_id TEXT NOT NULL, from_version BIGINT NOT NULL,
+ to_version BIGINT NOT NULL, changes TEXT NOT NULL CHECK(json_type(changes)='array'), created_at TIMESTAMP NOT NULL,
+ PRIMARY KEY(owner_id,ledger_epoch,digest_id), UNIQUE(owner_id,ledger_epoch,from_version,to_version)
+);
+CREATE TABLE IF NOT EXISTS turn_context_manifests (
+ owner_id TEXT NOT NULL, ledger_epoch TEXT NOT NULL, turn_id TEXT NOT NULL, request_id TEXT NOT NULL,
+ device_id TEXT NOT NULL, model_route TEXT NOT NULL, purpose TEXT NOT NULL, snapshot_version BIGINT NOT NULL,
+ loaded_aspects TEXT NOT NULL CHECK(json_type(loaded_aspects)='array'), recorded_at TIMESTAMP NOT NULL,
+ PRIMARY KEY(owner_id,ledger_epoch,turn_id), UNIQUE(owner_id,ledger_epoch,request_id),
+ FOREIGN KEY(owner_id,ledger_epoch,snapshot_version) REFERENCES user_snapshots(owner_id,ledger_epoch,snapshot_version)
+);
+CREATE TABLE IF NOT EXISTS turn_manifest_materials (
+ owner_id TEXT NOT NULL, ledger_epoch TEXT NOT NULL, turn_id TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+ material_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('slot','revision','attachment','external','tool')),
+ ref_id TEXT NOT NULL, sha256 TEXT NOT NULL CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'), scope TEXT NOT NULL, aspect TEXT NOT NULL CHECK (length(aspect) BETWEEN 1 AND 32 AND aspect GLOB '[a-z]*' AND aspect NOT GLOB '*[^a-z0-9_]*'),
+ sources TEXT NOT NULL CHECK(json_type(sources)='array'),
+ PRIMARY KEY(owner_id,ledger_epoch,turn_id,ordinal), UNIQUE(owner_id,ledger_epoch,turn_id,material_id),
+ FOREIGN KEY(owner_id,ledger_epoch,turn_id) REFERENCES turn_context_manifests(owner_id,ledger_epoch,turn_id)
+);
+
+CREATE TABLE IF NOT EXISTS handoffs (
+  handoff_id text PRIMARY KEY CHECK (length(handoff_id)=34 AND substr(handoff_id,1,2)='h_' AND substr(handoff_id,3) NOT GLOB '*[^0-9a-f]*'),
+  owner_id text NOT NULL, device_id text NOT NULL, client_request_id text NOT NULL,
+  request_hash text NOT NULL CHECK (length(request_hash)=64 AND request_hash NOT GLOB '*[^0-9a-f]*'),
+  offer TEXT NOT NULL CHECK (json_type(offer)='object'),
+  deadline TIMESTAMP NOT NULL, dagu_dag text NOT NULL, dagu_run_id text NOT NULL,
+  worker_route text NOT NULL, selected_worker_id text NOT NULL DEFAULT '', state text NOT NULL CHECK (state IN
+    ('accepted','dispatched','uncertain','worker_claimed','verified','verification_failed','expired','cancelled')),
+  generation bigint NOT NULL DEFAULT 0 CHECK (generation>=0),
+  claim TEXT, claim_device_id text, verification TEXT, verifier_device_id text,
+  UNIQUE(owner_id,device_id,client_request_id), UNIQUE(owner_id,handoff_id), UNIQUE(dagu_dag,dagu_run_id),
+  CHECK (dagu_run_id=handoff_id),
+  CHECK ((claim IS NULL)=(claim_device_id IS NULL)),
+  CHECK ((verification IS NULL)=(verifier_device_id IS NULL)),
+  CHECK ((state IN ('verified','verification_failed'))=(verification IS NOT NULL)),
+  CHECK (state NOT IN ('worker_claimed','verified','verification_failed') OR claim IS NOT NULL)
+);
+CREATE TABLE IF NOT EXISTS routine_versions (
+  owner_id text NOT NULL, routine_id text NOT NULL, version bigint NOT NULL CHECK(version>0),
+  effective_at TIMESTAMP NOT NULL, definition TEXT NOT NULL CHECK(json_type(definition)='object'),
+  PRIMARY KEY(owner_id,routine_id,version),
+  FOREIGN KEY(owner_id,routine_id) REFERENCES routine_heads(owner_id,routine_id) DEFERRABLE INITIALLY DEFERRED
+);
+CREATE TABLE IF NOT EXISTS routine_heads (
+  routine_id text PRIMARY KEY CHECK(length(routine_id)=34 AND substr(routine_id,1,2)='r_' AND substr(routine_id,3) NOT GLOB '*[^0-9a-f]*'),
+  owner_id text NOT NULL, active_version bigint NOT NULL, cursor_at TIMESTAMP NOT NULL,
+  UNIQUE(owner_id,routine_id),
+  FOREIGN KEY(owner_id,routine_id,active_version) REFERENCES routine_versions(owner_id,routine_id,version)
+    DEFERRABLE INITIALLY DEFERRED
+);
+
+CREATE TABLE IF NOT EXISTS routine_occurrences (
+  owner_id text NOT NULL, routine_id text NOT NULL, scheduled_for TIMESTAMP NOT NULL,
+  version bigint NOT NULL, deadline TIMESTAMP NOT NULL CHECK(deadline>scheduled_for),
+  state text NOT NULL CHECK(state IN ('scheduled','dispatched','deferred','uncertain','succeeded','failed','skipped','expired')),
+  reason text NOT NULL DEFAULT '', handoff_id text UNIQUE,
+  PRIMARY KEY(owner_id,routine_id,scheduled_for),
+  FOREIGN KEY(owner_id,routine_id,version) REFERENCES routine_versions(owner_id,routine_id,version),
+  FOREIGN KEY(owner_id,handoff_id) REFERENCES handoffs(owner_id,handoff_id),
+  CHECK(strftime('%f',scheduled_for) LIKE '%.000'),
+  CHECK(state NOT IN ('dispatched','uncertain','succeeded') OR handoff_id IS NOT NULL)
+);
+`

@@ -1,0 +1,103 @@
+package telegram_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/open-personal-ai/framework/adapters/emitters/telegram"
+	"github.com/open-personal-ai/framework/pkg/contracts"
+)
+
+func TestPollerEnforcesAllowlistAndCommitBeforeOffsetAdvance(t *testing.T) {
+	if _, err := telegram.NewPoller(telegram.PollerConfig{Token: "tok"}, func(context.Context, contracts.ChannelMessage) error { return nil }); err == nil {
+		t.Fatal("expected NewPoller to fail closed without allowed_user_ids")
+	}
+
+	var failSecond atomic.Bool
+	failSecond.Store(true)
+	var seenOffsets []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenOffsets = append(seenOffsets, r.URL.Query().Get("offset"))
+		if r.URL.Query().Get("offset") == "102" {
+			fmt.Fprint(w, `{"ok":true,"result":[{"update_id":102,"message":{"message_id":3,"date":1796490002,"from":{"id":646056329,"username":"owner"},"chat":{"id":646056329,"type":"private"},"text":"second msg"}}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true,"result":[
+			{"update_id":100,"message":{"message_id":1,"date":1796490000,"from":{"id":999999,"username":"stranger"},"chat":{"id":999999,"type":"private"},"text":"untrusted"}},
+			{"update_id":101,"message":{"message_id":2,"date":1796490001,"from":{"id":646056329,"username":"owner"},"chat":{"id":646056329,"type":"private"},"text":"first msg"}},
+			{"update_id":102,"message":{"message_id":3,"date":1796490002,"from":{"id":646056329,"username":"owner"},"chat":{"id":646056329,"type":"private"},"text":"second msg"}}
+		]}`)
+	}))
+	defer srv.Close()
+
+	offsetFile := filepath.Join(t.TempDir(), "tg_offset.txt")
+	var received []contracts.ChannelMessage
+	poller, err := telegram.NewPoller(telegram.PollerConfig{
+		APIBase:        srv.URL,
+		Token:          "secret-bot-token",
+		AccountID:      "phil-bot",
+		AllowedUserIDs: []int64{646056329},
+		PollTimeout:    time.Second,
+		OffsetFile:     offsetFile,
+	}, func(ctx context.Context, msg contracts.ChannelMessage) error {
+		if msg.SourceEventID == "tg-102" && failSecond.Swap(false) {
+			return errors.New("simulated db outage")
+		}
+		received = append(received, msg)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First poll: 100 skipped (unauthorized), 101 committed (offset -> 102), 102 fails commit -> offset MUST stay at 102!
+	n, err := poller.PollOnce(context.Background())
+	if err == nil || n != 1 {
+		t.Fatalf("first poll = (%d, %v), want (1, error)", n, err)
+	}
+	if poller.Offset() != 102 {
+		t.Fatalf("offset after failed commit = %d, want 102 (zero-loss)", poller.Offset())
+	}
+
+	// Reload poller from offsetFile (simulating process restart) -> resumes at offset 102 and commits tg-102!
+	restarted, err := telegram.NewPoller(telegram.PollerConfig{
+		APIBase:        srv.URL,
+		Token:          "secret-bot-token",
+		AccountID:      "phil-bot",
+		AllowedUserIDs: []int64{646056329},
+		PollTimeout:    time.Second,
+		OffsetFile:     offsetFile,
+	}, func(ctx context.Context, msg contracts.ChannelMessage) error {
+		received = append(received, msg)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.Offset() != 102 {
+		t.Fatalf("restarted offset = %d, want 102", restarted.Offset())
+	}
+	n2, err := restarted.PollOnce(context.Background())
+	if err != nil || n2 != 1 || restarted.Offset() != 103 {
+		t.Fatalf("second poll = (%d, %v) offset=%d, want (1, nil) offset=103", n2, err, restarted.Offset())
+	}
+	if len(received) != 2 || received[0].Text != "first msg" || received[1].Text != "second msg" {
+		t.Fatalf("received = %+v", received)
+	}
+}
+
+func TestOffsetFilePathIsolatesBots(t *testing.T) {
+	p1 := telegram.OffsetFilePath("/var/lib/assistant", "bot-a", "111:AAA")
+	p2 := telegram.OffsetFilePath("/var/lib/assistant", "bot-a", "222:BBB")
+	if p1 == "" || p2 == "" || p1 == p2 {
+		t.Fatalf("expected distinct bot-scoped offset paths, got %q and %q", p1, p2)
+	}
+}

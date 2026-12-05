@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Routine Definition",
+  "type": "object",
+  "$ref": "#/$defs/RoutineDefinition",
+  "$defs": {
+    "Identifier": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "IdentifierList": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"$ref": "#/$defs/Identifier"}},
+    "HandoffTemplate": {"$ref": "handoff.schema.json#/$defs/HandoffTemplate"},
+    "RoutineDefinition": {
+      "type": "object",
+      "required": ["schedule", "timezone", "overlap_policy", "missed_run_policy", "deadline_seconds", "worker_unavailable_policy", "handoff_template"],
+      "properties": {
+        "schedule": {"type": "string", "pattern": "^daily ([01][0-9]|2[0-3]):([0-5][0-9])$"},
+        "timezone": {"type": "string", "minLength": 1},
+        "overlap_policy": {"enum": ["skip", "queue", "cancel_previous"]},
+        "missed_run_policy": {"enum": ["skip", "run_once", "catch_up"]},
+        "deadline_seconds": {"type": "integer", "minimum": 1, "maximum": 604800},
+        "worker_unavailable_policy": {"enum": ["defer", "fail", "fallback"]},
+        "permitted_fallback": {"$ref": "#/$defs/Identifier"},
+        "handoff_template": {"$ref": "#/$defs/HandoffTemplate"}
+      },
+      "allOf": [
+        {"if": {"properties": {"worker_unavailable_policy": {"const": "fallback"}}, "required": ["worker_unavailable_policy"]}, "then": {"required": ["permitted_fallback"]}},
+        {"if": {"properties": {"worker_unavailable_policy": {"enum": ["defer", "fail"]}}, "required": ["worker_unavailable_policy"]}, "then": {"not": {"required": ["permitted_fallback"]}}}
+      ],
+      "additionalProperties": false
+    },
+    "Routine": {
+      "allOf": [
+        {"$ref": "#/$defs/RoutineDefinition"},
+        {"type": "object", "required": ["owner_id", "routine_id", "version", "effective_at"], "properties": {
+          "owner_id": {"type": "string", "minLength": 1},
+          "routine_id": {"type": "string", "pattern": "^r_[0-9a-f]{32}$"},
+          "version": {"type": "integer", "minimum": 1},
+          "effective_at": {"type": "string", "format": "date-time"}
+        }, "additionalProperties": false}
+      ]
+    },
+    "Occurrence": {
+      "type": "object",
+      "required": ["owner_id", "routine_id", "version", "scheduled_for", "deadline", "state", "reason"],
+      "properties": {
+        "owner_id": {"type": "string", "minLength": 1},
+        "routine_id": {"type": "string", "pattern": "^r_[0-9a-f]{32}$"},
+        "version": {"type": "integer", "minimum": 1},
+        "scheduled_for": {"type": "string", "format": "date-time"},
+        "deadline": {"type": "string", "format": "date-time"},
+        "state": {"enum": ["scheduled", "dispatched", "deferred", "uncertain", "succeeded", "failed", "skipped", "expired"]},
+        "reason": {"type": "string"},
+        "handoff_id": {"type": "string", "pattern": "^h_[0-9a-f]{32}$"}
+      },
+      "additionalProperties": false
+    }
+  }
+}

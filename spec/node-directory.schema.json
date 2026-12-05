@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://open-personal-ai.example.invalid/schemas/v1/node-directory.schema.json",
+  "title": "Node Directory Record",
+  "description": "Canonical node heartbeat and discovery record published by model-edge nodes to model-hub (matches contracts.NodeRecord).",
+  "type": "object",
+  "required": [
+    "node_id",
+    "guard_state",
+    "max_inflight",
+    "active_inflight",
+    "models",
+    "last_seen_at",
+    "ttl_seconds"
+  ],
+  "properties": {
+    "node_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique identifier for the inference or worker node."
+    },
+    "lan_group": {
+      "type": "string",
+      "description": "Optional logical LAN group identifier; nodes sharing a non-empty lan_group connect directly over LAN first."
+    },
+    "lan_endpoint": {
+      "type": "string",
+      "format": "uri",
+      "description": "Authenticated LAN ingress endpoint exposed by model-edge on the same LAN."
+    },
+    "relay_endpoint": {
+      "type": "string",
+      "format": "uri",
+      "description": "Loopback reverse-tunnel endpoint reachable by model-hub for fallback relay."
+    },
+    "guard_state": {
+      "$ref": "#/$defs/guard_state"
+    },
+    "guard_reason": {
+      "type": ["string", "null"],
+      "description": "Optional machine-readable reason when guard_state is not ready (for example, gaming_guard_active)."
+    },
+    "max_inflight": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 1,
+      "description": "Maximum concurrent inference requests permitted on this node."
+    },
+    "active_inflight": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "description": "Current number of active inflight inference requests on this node."
+    },
+    "models": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/model_info"
+      },
+      "description": "Models advertised as available on this node."
+    },
+    "last_seen_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 timestamp when the node heartbeat was last observed."
+    },
+    "ttl_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 30,
+      "description": "Heartbeat freshness window in seconds before the node is treated as stale."
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "guard_state": {
+      "type": "string",
+      "enum": ["ready", "busy", "draining", "offline"],
+      "description": "Admission readiness state reported by a node guard."
+    },
+    "guard_status": {
+      "type": "object",
+      "description": "Payload returned by GET /guard/status (matches contracts.GuardStatus).",
+      "required": ["state", "checked_at"],
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/guard_state"
+        },
+        "reason": {
+          "type": ["string", "null"]
+        },
+        "checked_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false
+    },
+    "model_info": {
+      "type": "object",
+      "description": "Model advertisement entry (matches contracts.ModelInfo).",
+      "required": ["id", "hot_loaded"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "hot_loaded": {
+          "type": "boolean"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

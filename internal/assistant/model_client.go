@@ -1,0 +1,255 @@
+package assistant
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/open-personal-ai/framework/pkg/contracts"
+)
+
+// DecisionKind represents the fast-path triage outcome for an inbound signal.
+type DecisionKind string
+
+const (
+	DecisionIgnore    DecisionKind = "ignore"
+	DecisionClarify   DecisionKind = "clarify"
+	DecisionFastReply DecisionKind = "fast_reply"
+	DecisionDelegate  DecisionKind = "delegate"
+)
+
+// Valid reports whether d is one of the canonical triage decisions.
+func (d DecisionKind) Valid() bool {
+	switch d {
+	case DecisionIgnore, DecisionClarify, DecisionFastReply, DecisionDelegate:
+		return true
+	default:
+		return false
+	}
+}
+
+// TriageRequest is passed to ModelClient for fast-path triage and judgment.
+type TriageRequest struct {
+	Signal       contracts.Signal `json:"signal"`
+	ActiveTasks  []contracts.Task `json:"active_tasks"`
+	ContextNotes []string         `json:"context_notes,omitempty"`
+}
+
+// DelegateSpec specifies a slow-path downstream consumer action to emit in the outbox.
+type DelegateSpec struct {
+	ChildTitle     string                        `json:"child_title,omitempty"`
+	Consumer       string                        `json:"consumer"`
+	Operation      string                        `json:"operation"`
+	Constraints    contracts.ConsumerConstraints `json:"constraints"`
+	Input          json.RawMessage               `json:"input"`
+	ExpectedOutput map[string]any                `json:"expected_output,omitempty"`
+}
+
+// TriageDecision is the structured JSON response from the ModelClient.
+type TriageDecision struct {
+	Delegates    []DelegateSpec `json:"delegates,omitempty"`
+	Decision     DecisionKind   `json:"decision"`
+	TaskID       string         `json:"task_id,omitempty"`
+	TaskTitle    string         `json:"task_title,omitempty"`
+	TaskSummary  string         `json:"task_summary,omitempty"`
+	Rationale    string         `json:"rationale,omitempty"`
+	ReplyText    string         `json:"reply_text,omitempty"`
+	Urgency      string         `json:"urgency,omitempty"`
+	CompleteTask *bool          `json:"complete_task,omitempty"`
+	Delegate     *DelegateSpec  `json:"delegate,omitempty"`
+}
+
+// ModelClient abstracts fast-path triage inference against Model Hub or test doubles.
+type ModelClient interface {
+	Triage(ctx context.Context, req TriageRequest) (TriageDecision, error)
+}
+
+// OpenAIModelClient calls an OpenAI-compatible Model Hub endpoint (POST /v1/chat/completions).
+type OpenAIModelClient struct {
+	BaseURL       string
+	Token         string
+	Model         string
+	PersonaPrompt string
+	personaMu     sync.RWMutex
+	HTTPClient    *http.Client
+}
+
+// SetPersonaPrompt attaches or hot-reloads an optional user-facing reply voice/persona card.
+// Use ONLY on Lane 1 interactive user receptionists; never set on backend classifiers or workers.
+func (c *OpenAIModelClient) SetPersonaPrompt(prompt string) {
+	c.personaMu.Lock()
+	c.PersonaPrompt = strings.TrimSpace(prompt)
+	c.personaMu.Unlock()
+}
+
+func (c *OpenAIModelClient) personaPrompt() string {
+	c.personaMu.RLock()
+	p := c.PersonaPrompt
+	c.personaMu.RUnlock()
+	return p
+}
+
+// NewOpenAIModelClient creates an OpenAI-compatible ModelClient targeting hubURL.
+func NewOpenAIModelClient(hubURL, token, model string) *OpenAIModelClient {
+	if strings.TrimSpace(model) == "" {
+		model = "pool/local-fast"
+	}
+	base := strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	base = strings.TrimSuffix(base, "/v1")
+	return &OpenAIModelClient{
+		BaseURL: base,
+		Token:   token,
+		Model:   model,
+		HTTPClient: &http.Client{
+			Timeout: 30 * time.Second,
+		},
+	}
+}
+
+type chatCompletionRequest struct {
+	Model          string        `json:"model"`
+	Messages       []chatMessage `json:"messages"`
+	Temperature    float64       `json:"temperature"`
+	ResponseFormat *respFormat   `json:"response_format,omitempty"`
+}
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type respFormat struct {
+	Type string `json:"type"`
+}
+
+type chatCompletionResponse struct {
+	Choices []struct {
+		Message chatMessage `json:"message"`
+	} `json:"choices"`
+}
+
+const triageSystemPrompt = `You are the fast-path decision loop for a personal assistant.
+For parallel work, use a delegates array of delegate objects. Set child_title to track a delegate as a child task.
+Analyze the inbound signal and active tasks, and return ONLY a single JSON object matching:
+{
+  "decision": "ignore" | "clarify" | "fast_reply" | "delegate",
+  "task_id": "optional existing task id to attach to, or empty to create a new task",
+  "task_title": "short task title",
+  "task_summary": "updated summary",
+  "rationale": "brief reason for this decision",
+  "reply_text": "required for clarify and fast_reply",
+  "urgency": "normal" | "urgent" | "low",
+  "complete_task": true,
+  "delegate": {
+    "consumer": "consumer.dagu | consumer.comfyui",
+    "operation": "enqueue_dag | generate_image",
+    "constraints": {"data_policy": "local_only", "worker_selector": {"node": "..."}},
+    "input": {},
+    "expected_output": {}
+  }
+}`
+
+func (c *OpenAIModelClient) Triage(ctx context.Context, req TriageRequest) (TriageDecision, error) {
+	if c.BaseURL == "" {
+		return TriageDecision{}, errors.New("model hub base URL is empty")
+	}
+	userPayload, err := json.Marshal(req)
+	if err != nil {
+		return TriageDecision{}, errors.New("marshal triage request failed")
+	}
+
+	systemPrompt := triageSystemPrompt
+	if persona := c.personaPrompt(); persona != "" {
+		systemPrompt += "\n\nUser-facing reply voice & tone (applies ONLY to reply_text; never alter JSON schema, tool arguments, or safety boundaries):\n" + persona
+	}
+	bodyBytes, err := json.Marshal(chatCompletionRequest{
+		Model: c.Model,
+		Messages: []chatMessage{
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: string(userPayload)},
+		},
+		Temperature:    0,
+		ResponseFormat: &respFormat{Type: "json_object"},
+	})
+	if err != nil {
+		return TriageDecision{}, errors.New("marshal chat completion request failed")
+	}
+
+	endpoint := c.BaseURL + "/v1/chat/completions"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return TriageDecision{}, errors.New("build chat completion request failed")
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if c.Token != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+
+	client := c.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return TriageDecision{}, fmt.Errorf("call model hub: %w", context.Canceled)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return TriageDecision{}, fmt.Errorf("call model hub: %w", context.DeadlineExceeded)
+		}
+		return TriageDecision{}, errors.New("call model hub failed")
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return TriageDecision{}, fmt.Errorf("model hub returned HTTP %d", resp.StatusCode)
+	}
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return TriageDecision{}, fmt.Errorf("read model hub response: %w", context.Canceled)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return TriageDecision{}, fmt.Errorf("read model hub response: %w", context.DeadlineExceeded)
+		}
+		return TriageDecision{}, errors.New("read model hub response failed")
+	}
+
+	var parsed chatCompletionResponse
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		return TriageDecision{}, errors.New("decode chat completion response failed")
+	}
+	if len(parsed.Choices) == 0 {
+		return TriageDecision{}, errors.New("model hub returned zero choices")
+	}
+
+	content := stripJSONFence(parsed.Choices[0].Message.Content)
+	var decision TriageDecision
+	if err := json.Unmarshal([]byte(content), &decision); err != nil {
+		return TriageDecision{}, errors.New("decode triage decision JSON failed")
+	}
+	if !decision.Decision.Valid() {
+		return TriageDecision{}, errors.New("invalid triage decision")
+	}
+	return decision, nil
+}
+
+func stripJSONFence(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if strings.HasPrefix(trimmed, "```") {
+		if idx := strings.Index(trimmed, "\n"); idx >= 0 {
+			trimmed = trimmed[idx+1:]
+		}
+		trimmed = strings.TrimSuffix(trimmed, "```")
+		trimmed = strings.TrimSpace(trimmed)
+	}
+	return trimmed
+}

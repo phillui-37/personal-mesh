@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Handoff Offer",
+  "type": "object",
+  "$ref": "#/$defs/HandoffOffer",
+  "$defs": {
+    "ArtifactHashRef": {
+      "type": "object",
+      "required": ["uri", "sha256"],
+      "properties": {
+        "uri": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "media_type": {"type": "string", "minLength": 1},
+        "size_bytes": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false
+    },
+    "SnapshotSource": {
+      "type": "object",
+      "required": ["memory_id", "server_revision"],
+      "properties": {
+        "memory_id": {"type": "string", "minLength": 1},
+        "server_revision": {"type": "integer", "minimum": 1}
+      },
+      "additionalProperties": false
+    },
+    "HandoffTemplate": {
+      "type": "object",
+      "required": ["contract_version", "dagu_dag", "allowed_tools", "allowed_destinations", "acceptance_checks"],
+      "properties": {
+        "contract_version": {"const": "1"},
+        "dagu_dag": {"$ref": "#/$defs/Identifier"},
+        "allowed_tools": {"$ref": "#/$defs/IdentifierList"},
+        "allowed_destinations": {"$ref": "#/$defs/IdentifierList"},
+        "acceptance_checks": {"$ref": "#/$defs/CheckList"}
+      },
+      "additionalProperties": false
+    },
+    "Identifier": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "IdentifierList": {
+      "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/Identifier"}
+    },
+    "CheckList": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/Identifier"}
+    },
+    "HandoffOffer": {
+      "type": "object",
+      "required": ["contract_version", "dagu_dag", "allowed_tools", "allowed_destinations", "acceptance_checks", "client_request_id", "input_refs", "deadline", "supplied_memory_revisions"],
+      "anyOf": [{"required": ["task_id"]}, {"required": ["promise_id"]}],
+      "properties": {
+        "contract_version": {"const": "1"},
+        "dagu_dag": {"$ref": "#/$defs/Identifier"},
+        "allowed_tools": {"$ref": "#/$defs/IdentifierList"},
+        "allowed_destinations": {"$ref": "#/$defs/IdentifierList"},
+        "acceptance_checks": {"$ref": "#/$defs/CheckList"},
+        "client_request_id": {"$ref": "#/$defs/Identifier"},
+        "task_id": {"$ref": "#/$defs/Identifier"},
+        "promise_id": {"$ref": "#/$defs/Identifier"},
+        "input_refs": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/ArtifactHashRef"}},
+        "deadline": {"type": "string", "format": "date-time"},
+        "supplied_memory_revisions": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/SnapshotSource"}}
+      },
+      "additionalProperties": false
+    },
+    "WorkerClaim": {
+      "type": "object",
+      "required": ["dagu_dag", "dagu_run_id", "worker_id", "output_refs"],
+      "properties": {
+        "dagu_dag": {"$ref": "#/$defs/Identifier"},
+        "dagu_run_id": {"type": "string", "pattern": "^h_[0-9a-f]{32}$"},
+        "worker_id": {"$ref": "#/$defs/Identifier"},
+        "output_refs": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/ArtifactHashRef"}}
+      },
+      "additionalProperties": false
+    },
+    "CheckEvidence": {
+      "type": "object",
+      "required": ["check", "passed", "evidence"],
+      "properties": {
+        "check": {"$ref": "#/$defs/Identifier"},
+        "passed": {"type": "boolean"},
+        "evidence": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/ArtifactHashRef"}}
+      },
+      "additionalProperties": false
+    },
+    "Verification": {
+      "type": "object",
+      "required": ["verdict", "checks"],
+      "properties": {
+        "verdict": {"enum": ["verified", "verification_failed"]},
+        "checks": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/CheckEvidence"}}
+      },
+      "additionalProperties": false
+    },
+    "Handoff": {
+      "allOf": [
+        {"$ref": "#/$defs/HandoffOffer"},
+        {"type": "object", "required": ["handoff_id", "owner_id", "device_id", "dagu_run_id", "state"], "properties": {
+          "handoff_id": {"type": "string", "pattern": "^h_[0-9a-f]{32}$"},
+          "owner_id": {"type": "string", "minLength": 1},
+          "device_id": {"type": "string", "minLength": 1},
+          "dagu_run_id": {"type": "string", "pattern": "^h_[0-9a-f]{32}$"},
+          "state": {"enum": ["accepted", "dispatched", "uncertain", "worker_claimed", "verified", "verification_failed", "expired", "cancelled"]},
+          "claim": {"$ref": "#/$defs/WorkerClaim"},
+          "verification": {"$ref": "#/$defs/Verification"},
+          "verifier_device_id": {"type": "string", "minLength": 1}
+        }, "additionalProperties": false}
+      ]
+    }
+  }
+}

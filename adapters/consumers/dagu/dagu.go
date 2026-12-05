@@ -1,0 +1,293 @@
+package dagu
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/open-personal-ai/framework/adapters/consumers"
+	"github.com/open-personal-ai/framework/pkg/contracts"
+)
+
+const ConsumerName = "consumer.dagu"
+
+// Config configures the Dagu v1 REST API consumer adapter.
+type Config struct {
+	BaseURL      string
+	BearerToken  string
+	PollStatus   bool
+	PollInterval time.Duration
+	PollTimeout  time.Duration
+	HTTPClient   *http.Client
+}
+
+// Consumer dispatches WorkIntents to Dagu v1 REST API using dagRunId = action.ActionID for idempotency.
+type Consumer struct {
+	baseURL      string
+	token        string
+	pollStatus   bool
+	pollInterval time.Duration
+	pollTimeout  time.Duration
+	httpClient   *http.Client
+}
+
+// NewConsumer creates a Dagu consumer adapter.
+func NewConsumer(cfg Config) *Consumer {
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	pollInterval := cfg.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = 250 * time.Millisecond
+	}
+	pollTimeout := cfg.PollTimeout
+	if pollTimeout <= 0 {
+		pollTimeout = 30 * time.Second
+	}
+	return &Consumer{
+		baseURL:      strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
+		token:        cfg.BearerToken,
+		pollStatus:   cfg.PollStatus,
+		pollInterval: pollInterval,
+		pollTimeout:  pollTimeout,
+		httpClient:   client,
+	}
+}
+
+func (c *Consumer) Name() string {
+	return ConsumerName
+}
+
+type daguInput struct {
+	DAG    string `json:"dag"`
+	Params any    `json:"params,omitempty"`
+}
+
+type enqueueRequest struct {
+	DAGRunID       string            `json:"dagRunId"`
+	Params         any               `json:"params,omitempty"`
+	WorkerSelector map[string]string `json:"workerSelector,omitempty"`
+	DataPolicy     string            `json:"dataPolicy,omitempty"`
+	DeadlineAt     *time.Time        `json:"deadlineAt,omitempty"`
+}
+
+type enqueueResponse struct {
+	DAGRunID string `json:"dagRunId,omitempty"`
+	WorkerID string `json:"workerId,omitempty"`
+	Status   string `json:"status,omitempty"`
+	Summary  string `json:"summary,omitempty"`
+}
+
+type dagRunStatusResponse struct {
+	DAGRunID    string                  `json:"dagRunId,omitempty"`
+	Status      json.RawMessage         `json:"status"`
+	StatusLabel string                  `json:"statusLabel,omitempty"`
+	WorkerID    string                  `json:"workerId,omitempty"`
+	Summary     string                  `json:"summary,omitempty"`
+	Error       string                  `json:"error,omitempty"`
+	Artifacts   []contracts.ArtifactRef `json:"artifacts,omitempty"`
+}
+
+func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) (*contracts.ConsumerResult, error) {
+	if c.baseURL == "" {
+		return nil, errors.New("dagu base URL is empty")
+	}
+	intent, err := consumers.ParseWorkIntent(action)
+	if err != nil {
+		return nil, err
+	}
+
+	var in daguInput
+	if err := json.Unmarshal(intent.Input, &in); err != nil {
+		return nil, fmt.Errorf("decode dagu input: %w", err)
+	}
+	if strings.TrimSpace(in.DAG) == "" {
+		return nil, errors.New("dagu input requires non-empty dag name")
+	}
+
+	var deadlineAt *time.Time
+	if intent.Constraints.DeadlineAt != nil && !intent.Constraints.DeadlineAt.IsZero() {
+		dl := *intent.Constraints.DeadlineAt
+		deadlineAt = &dl
+	}
+	enqReq := enqueueRequest{
+		DAGRunID:       action.ActionID,
+		Params:         in.Params,
+		WorkerSelector: maps.Clone(intent.Constraints.WorkerSelector),
+		DataPolicy:     intent.Constraints.DataPolicy,
+		DeadlineAt:     deadlineAt,
+	}
+	bodyBytes, err := json.Marshal(enqReq)
+	if err != nil {
+		return nil, fmt.Errorf("marshal dagu enqueue request: %w", err)
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/dags/%s/enqueue", c.baseURL, url.PathEscape(in.DAG))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("build dagu enqueue request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("enqueue dagu dag %q: %w", in.DAG, err)
+	}
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read dagu enqueue response: %w", readErr)
+	}
+
+	// 409 Conflict indicates dagRunId was already enqueued (idempotent retry after crash).
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return &contracts.ConsumerResult{
+			ActionID:      action.ActionID,
+			TaskID:        action.TaskID,
+			Status:        "deferred",
+			ExternalRunID: action.ActionID,
+			Summary:       "dagu worker busy/unavailable",
+		}, nil
+	}
+	if resp.StatusCode != http.StatusConflict && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		return nil, fmt.Errorf("dagu enqueue returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+
+	var enqResp enqueueResponse
+	_ = json.Unmarshal(respBody, &enqResp)
+
+	if c.pollStatus {
+		result, err := c.pollUntilTerminal(ctx, in.DAG, action)
+		if result != nil && result.WorkerID == "" {
+			result.WorkerID = enqResp.WorkerID
+		}
+		return result, err
+	}
+
+	status := normalizeDaguStatus(enqResp.Status)
+	if status == "" || status == "running" || status == "queued" {
+		status = "succeeded"
+	}
+	summary := enqResp.Summary
+	if summary == "" {
+		summary = fmt.Sprintf("Dagu DAG %s enqueued (dagRunId=%s)", in.DAG, action.ActionID)
+	}
+	return &contracts.ConsumerResult{
+		ActionID:      action.ActionID,
+		TaskID:        action.TaskID,
+		Status:        status,
+		ExternalRunID: action.ActionID,
+		WorkerID:      enqResp.WorkerID,
+		Summary:       summary,
+	}, nil
+}
+
+func (c *Consumer) pollUntilTerminal(ctx context.Context, dag string, action contracts.OutboxAction) (*contracts.ConsumerResult, error) {
+	pollCtx, cancel := context.WithTimeout(ctx, c.pollTimeout)
+	defer cancel()
+
+	endpoint := fmt.Sprintf(
+		"%s/api/v1/dag-runs/%s/%s",
+		c.baseURL,
+		url.PathEscape(dag),
+		url.PathEscape(action.ActionID),
+	)
+
+	ticker := time.NewTicker(c.pollInterval)
+	defer ticker.Stop()
+
+	for {
+		statusResp, err := c.fetchRunStatus(pollCtx, endpoint)
+		if err != nil {
+			return nil, err
+		}
+
+		norm := normalizeDaguStatus(decodeDaguStatusValue(statusResp.StatusLabel, statusResp.Status))
+		switch norm {
+		case "succeeded", "failed", "cancelled", "deferred":
+			summary := statusResp.Summary
+			if summary == "" {
+				summary = fmt.Sprintf("Dagu DAG %s %s", dag, norm)
+			}
+			return &contracts.ConsumerResult{
+				ActionID:      action.ActionID,
+				TaskID:        action.TaskID,
+				Status:        norm,
+				ExternalRunID: action.ActionID,
+				WorkerID:      statusResp.WorkerID,
+				Summary:       summary,
+				Artifacts:     statusResp.Artifacts,
+				Error:         statusResp.Error,
+			}, nil
+		}
+
+		select {
+		case <-pollCtx.Done():
+			return nil, fmt.Errorf("poll dagu run %s/%s: %w", dag, action.ActionID, pollCtx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func (c *Consumer) fetchRunStatus(ctx context.Context, endpoint string) (dagRunStatusResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return dagRunStatusResponse{}, err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return dagRunStatusResponse{}, fmt.Errorf("poll dagu status: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return dagRunStatusResponse{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return dagRunStatusResponse{}, fmt.Errorf("dagu status returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var envelope struct {
+		DAGRunDetails *dagRunStatusResponse `json:"dagRunDetails"`
+	}
+	if err := json.Unmarshal(body, &envelope); err == nil && envelope.DAGRunDetails != nil {
+		return *envelope.DAGRunDetails, nil
+	}
+	var out dagRunStatusResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return dagRunStatusResponse{}, fmt.Errorf("decode dagu status: %w", err)
+	}
+	return out, nil
+}
+
+func normalizeDaguStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "succeeded", "success", "done", "completed":
+		return "succeeded"
+	case "failed", "error":
+		return "failed"
+	case "cancelled", "canceled", "aborted":
+		return "cancelled"
+	case "deferred", "busy", "waiting", "waiting_worker":
+		return "deferred"
+	case "queued", "running", "not_started":
+		return "running"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}

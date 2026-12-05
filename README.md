@@ -1,0 +1,413 @@
+# Open-Source Model Hub & Signal-Driven Personal Assistant Framework
+
+A self-hosted, vendor-independent, pure-Go (`go 1.24`) framework implementing two cleanly decoupled layers:
+
+1. **Layer 1 — Distributed Model Hub (`model-hub` + `model-edge` + admission guards)**: OpenAI-compatible inference discovery, same-LAN direct routing, VPS fallback relay, and admission-guarded local GPU sharing.
+2. **Layer 2 — Signal-Driven Personal Assistant Core (`assistant-core` + `assistantctl`)**: channel-agnostic signal ingest, fast-path vs slow-path decision loop, transactional outbox with pluggable consumers, and hybrid long-term memory with 4-phase **Dreaming** consolidation.
+
+---
+
+## Architecture Overview
+
+### Layer 1: Distributed Model Hub (Same-LAN Direct + VPS Discovery/Relay)
+
+Nodes on the same LAN connect **directly** without hairpinning inference traffic through a remote VPS. The VPS runs `model-hub` strictly as the discovery directory and fallback relay:
+
+```text
+                      +--------------------------------------+
+                      |   model-hub (Discovery + Relay)      |
+                      |   - Node/model/guard directory       |
+                      |   - Fallback relay over -R tunnels   |
+                      |   - Optional explicit cloud pools    |
+                      +-------^---------------^----------^---+
+       Heartbeat + Directory  |               |          | Fallback relay only
+       (cached locally)       |               |          | when LAN unreachable
+              +---------------+               |          +---------------+
+              v                               v                          v
+   +---------------------+         +---------------------+    +---------------------+
+   | Node A (Workstation)|<------->| Node B (Laptop)     |<-->| Node C (Server)     |
+   | - model-edge :14000 |   LAN   | - model-edge :14000 |LAN | - model-edge :14000 |
+   | - guard shim :14200 | Direct  | - guard shim :14200 |    | - guard shim :14200 |
+   | - local LLM (127.0) |         | - local LLM (127.0) |    | - local LLM (127.0) |
+   +---------------------+         +---------------------+    +---------------------+
+```
+
+Key invariants:
+- **Ingress model allowlist**: set `ingress_allowed_models` on `model-edge` to restrict chat completions and embeddings to exact, case-sensitive model IDs. Omit it for unrestricted ingress model selection or use `[]` to deny all models. Config validation rejects `null`, duplicate IDs, blank IDs, IDs padded with whitespace, and non-string entries. For authenticated POST requests, a busy guard returns `503 node_guard_busy` before body parsing. When the guard is ready and a list is configured, malformed JSON returns `400 invalid_request` and missing, empty, or disallowed model IDs return `403 model_not_allowed` before acquiring a concurrency slot. Rejection audits capture request metadata and exclude prompts and credentials. The same allowlist filters discovered models (or configured fallback models) in ingress `GET /v1/models` and hub heartbeats.
+- **Loopback-only raw backends**: local inference engines (Ollama, LM Studio, llama.cpp) bind only to `127.0.0.1`. `model-edge` fronts them with an authenticated ingress guard shim and a local OpenAI router (`127.0.0.1:14000/v1`).
+- **Cached cluster directory**: each `model-edge` caches the directory locally so same-LAN routing continues working even during brief `model-hub` restarts.
+- **Explicit routing namespaces**:
+  - `<node_id>/<model>`: pin directly to one node.
+  - `pool/local-*`: local nodes only — **hard invariant: never silently falls back to cloud providers**.
+  - `pool/cloud-*`: explicitly configured external OpenAI-compatible upstreams.
+  - `pool/hybrid-*`: opt-in local-first with explicit cloud fallback.
+- **Admission guard (`GET /guard/status`)**: nodes running foreground/GPU-intensive workloads (such as games) report `guard_state: "busy"` and return HTTP `503` (`node_guard_busy`) immediately so callers fail over to another local node without queuing.
+- **Per-node concurrency & timeouts**: default `max_inflight: 1`, separate short connect timeout (1–2s) vs cold-load TTFT timeout, and structured redacting JSON `AuditRecord` logs.
+
+#### Layer 1 TLS and rotating Bearer tokens
+
+`model-hub` accepts `tls` for its HTTPS listener and `client_tls` for outbound
+relay connections. `model-edge` accepts `ingress_tls` for its ingress listener
+and `client_tls` for hub and peer connections. Server TLS uses `ca_file`,
+`cert_file`, `key_file`, and optional `require_client_cert: true` for mTLS.
+Client TLS pins `ca_file` and can present its own certificate/key. TLS defaults
+to version 1.3; set `min_version: "1.2"` when required. Config validation is
+offline and checks structure only; the service loads and verifies key and CA
+files at startup.
+
+Non-loopback `http://` `lan_endpoint` values and non-loopback plaintext ingress
+are rejected by default. `allow_insecure_lan_http: true` is the explicit
+development opt-in, which also permits a non-loopback cleartext `hub_url`;
+otherwise `hub_url` requires HTTPS or loopback HTTP. Without the opt-in, a peer
+advertising non-loopback cleartext LAN is skipped in favor of hub relay rather
+than receiving the cluster credential. The hub likewise rejects heartbeat
+registration and inference through non-loopback cleartext `relay_endpoint`
+values unless `allow_insecure_relay_http: true` is explicitly configured.
+Cloud providers use a separate TLS client: cluster CA pinning and client
+certificates apply only to relay connections.
+
+`cluster_previous_token_env` optionally supplies the preceding cluster token
+during rotation. Runtime `RotateClusterToken` and `ReloadClusterTokenFile`
+support a primary/previous overlap window; `DropPreviousClusterToken` ends it.
+New tokens are registered with log redaction before activation. Cluster tokens
+must be at least 4 bytes, without surrounding whitespace or control characters.
+Startup cluster-token environment variables and file-based secret reloads use
+the same validation. Files are bounded to 64 KiB and accept at most one trailing
+CRLF or LF; a lone CR or repeated newlines are rejected.
+
+### Layer 2: Signal-Driven Personal Assistant Core
+
+Every external or internal input is normalized into a uniform `Signal` envelope (`POST /v1/signals`) — avoiding chat-app or slash-command lock-in:
+
+- **Signal vocabulary and emitters (`adapters/emitters/`)**: stateless HTTP adapters normalize Telegram and webhook input (Email/GitHub with optional HMAC-SHA256). Cron emitters produce scheduled signals such as `cron.daily_digest` and `cron.dream_cycle`. The vocabulary also includes consumer results and `node.ready`. The daemon handles consumer results and uses `node.ready` to wake waiting tasks. Daemon dispatch of `cron.dream_cycle` to Dreaming requires the dreaming-hook follow-up.
+- **Single Logical Decision Loop**: enforces idempotency on `(source, event_id)`, validates every task state-machine transition, triages via Model Hub into `ignore`, `clarify`, `fast_reply`, or `delegate`, and commits signal completion + task transition + immutable `task_events` + `outbox_actions` in one atomic transaction.
+- **Transactional Outbox & Uniform Consumers (`adapters/consumers/`)**: delivers `WorkIntent` records using stable `action_id` across retries to uniform consumers (`consumer.dagu`, `consumer.comfyui`, `reply.telegram`, `reply.webhook`), preventing duplicate executions across crash/restart boundaries.
+- **Shared Long-Term Memory Ledger & Private Device API (M0/M1)**: `migrations/002_shared_memory_ledger.sql` and `internal/assistant` implement a versioned claim/revision ledger (`SharedMemoryStore`, `MemoryLedger`, `SQLLedger`) with `(device_id, client_mutation_id)` idempotency, conflict preservation, explicit `forget` content scrubbing + non-content tombstones, sensitivity/route-gated retrieval with `memory_retrieval_audit`, and per-device outbox sync over authenticated HTTP routes (`/v1/memory/mutations`, `/v1/memory/claims/{id}`, `/v1/memory/sync`, `/v1/memory/conflicts`, `/v1/memory/retrieve`, `/v1/memory/audits`, `/v1/devices/{device_id}/outbox`).
+- **M4 Recovery and Epoch Fencing**: ledger writes can carry `expected_ledger_epoch`; stale writes fail with `409 ledger_epoch_mismatch`. `ExportLedger` and `VerifyRestore` support verification of an isolated restored ledger, including retained history, tombstones, receipts, and attachment hashes. Companion outbox items preserve their original epoch and require explicit discard or reissue after epoch rotation.
+- **M5 Snapshot and Provenance**: `migrations/003_snapshot_and_provenance.sql` adds owner snapshots, governed aspect and slot decisions, digests, and turn-context manifests/traces. B exposes `/v1/snapshot`, `/v1/snapshot/compile`, `/v1/snapshot/aspect-proposals`, `/v1/snapshot/slots/{id}/decision`, `/v1/snapshot/rollback`, `/v1/snapshot/digests`, and `/v1/turns/{id}/manifest|trace`. `companiond` mirrors read, proposal, decision, rollback, digest, and trace calls under `/local/snapshot/*` and `/local/turns/*`, binding every request to its configured device identity. Governance is confirmed online by B; offline trace is unavailable.
+  - **M2 Handoffs and M3 Routines**: `migrations/004_handoff_and_routines.sql` adds durable, idempotent handoff receipts, dispatch fencing and uncertain-run reconciliation, worker claims kept separate from caller-owned verification, versioned timezone-aware routines, occurrence policies, and labelled result outbox events. B exposes `/v1/handoffs*` and `/v1/routines*`; companion clients use `/local/handoffs*` and `/local/routines`. These slices are offline-verified prototypes. They have not been deployed to the VPS; M0 capacity and live PostgreSQL checks remain gated on separate authorization.
+  - **Local Companion (`companiond`)**: `cmd/companiond` runs a loopback daemon with an embedded Web UI, durable local mutation outbox, disposable synchronized cache, candidate confirmation, conflict resolution, and local `/local/*` endpoints. Each companion config uses its own `owner_id`, `device_id`, `state_dir`, and device token; configure matching `device_tokens` entries on assistant-core so a token is bound to exactly one owner/device identity.
+
+### Local Companion and Two-Device M1 Proof
+
+Create one companion config per device from `deploy/config/companion.example.json`. Set a distinct `device_id`, `state_dir`, and `auth_token_env` for each instance. On assistant-core, configure `device_tokens` entries that bind the corresponding token environment variables to `owner_id` and `device_id`. Keep both companion listeners on loopback.
+
+The embedded UI and local API are served by `companiond`:
+
+- `GET /local/status`, `GET /local/memories`, and `POST /local/memories` show and queue explicit memory changes. `POST /local/memories/{id}/forget` queues an explicit deletion.
+- `GET /local/candidates`, `POST /local/candidates/{id}/confirm`, and `POST /local/candidates/{id}/dismiss` keep inferred candidates local until explicit confirmation.
+- `GET /local/conflicts` and `POST /local/conflicts/{id}/resolve` expose both sides of an edit conflict and submit a deliberate resolution.
+- `GET /local/outbox` and `POST /local/outbox/{seq}/ack` pull and independently acknowledge routine or handoff events.
+- `POST /local/sync/now` runs a sync immediately. Candidate confirmation and memory creation also accept `?sync=true`.
+
+Run the local two-device protocol proof from the `framework` directory:
+
+```bash
+go test ./tests -run '^TestM1' -count=1
+```
+
+The proof starts an in-memory assistant server with separate `device-pc` and `device-mac` tokens and gives each companion its own temporary state directory. It covers offline queue persistence and reconnect, retry after a lost post-commit response, concurrent edit resolution, forget-tombstone anti-resurrection, explicit candidate promotion and independent outbox acknowledgements, and ledger-epoch cache rebuild.
+
+### Handoff and Routine Operator Commands
+
+With `companiond` running, run these commands from `framework/` in
+PowerShell. Use a DAG configured on assistant-core in place of `example`.
+`--companion-url` defaults to `http://127.0.0.1:18090` and accepts a loopback
+HTTP(S) origin for another Companion instance.
+
+```powershell
+$template = @{
+    contract_version = '1'
+    dagu_dag = 'example'
+    allowed_tools = @()
+    allowed_destinations = @()
+    acceptance_checks = @('result')
+}
+$requestId = [guid]::NewGuid().ToString()
+$offer = $template + @{
+    client_request_id = $requestId
+    task_id = 'example-task'
+    input_refs = @()
+    deadline = [DateTime]::UtcNow.AddHours(1).ToString("yyyy-MM-ddTHH:mm:ssZ")
+    supplied_memory_revisions = @()
+}
+$offer | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM handoff.json
+go run ./cmd/assistantctl handoff submit --file handoff.json
+go run ./cmd/assistantctl handoff list
+go run ./cmd/assistantctl handoff get $requestId
+
+@{
+    schedule = 'daily 08:00'
+    timezone = 'UTC'
+    overlap_policy = 'skip'
+    missed_run_policy = 'skip'
+    deadline_seconds = 3600
+    worker_unavailable_policy = 'defer'
+    handoff_template = $template
+} | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM routine.json
+go run ./cmd/assistantctl routine create --file routine.json
+go run ./cmd/assistantctl routine list --companion-url http://127.0.0.1:18090
+```
+
+The embedded Companion Web UI also submits M2 handoffs and creates M3
+routines. The handoff form keeps its editable client request ID for retries.
+Each handoff's **Details / Refresh** action shows the local receipt, freshness
+(`stale`), and separate unverified worker claim and caller-owned verifier
+verdict. Routine creation requires online B. During an outage the UI can
+still show the cached routine list marked stale.
+
+`assistantctl` sends these requests to the local Companion API. Companion
+owns the queue, cache, and authenticated connection to assistant-core (B).
+Successful commands print JSON on stdout. A handoff receipt with
+`"status":"pending"` is queued locally. For safe idempotent retries, set a
+stable `client_request_id` in the payload file before the first submit and reuse
+that file. If the ID is omitted, Companion generates a fresh ID on each call.
+Once confirmed by B, the receipt has a canonical `handoff_id` that also works
+with `handoff get`. A submit receipt without a valid ID leaves the handoff
+queued under its original `client_request_id`. A permanent rejection returns
+B's HTTP status on the initial submit and on identical replays.
+`handoff get` and `routine list` include a boolean `stale` in successful
+responses. They serve cached data with `"stale":true` during a B outage or
+when B returns an invalid refresh payload. A routine list with no cached data
+is empty during fallback. If B responds with HTTP 404, `handoff get` fails.
+Routine creation requires B to be online.
+
+### Read-only operator inspection
+
+Run from `framework/` with the target services listening on loopback. Replace
+`turn-1` with the ID of a recorded turn.
+
+```powershell
+go run ./cmd/assistantctl snapshot get
+go run ./cmd/assistantctl snapshot get --role work --task-tags 'planning,review'
+go run ./cmd/assistantctl snapshot digests
+go run ./cmd/assistantctl trace get turn-1
+
+$env:HUB_CLIENT_TOKEN_FILE = '/run/secrets/hub-client'
+go run ./cmd/assistantctl hub status
+
+$env:HUB_CLUSTER_TOKEN_FILE = '/run/secrets/hub-cluster'
+go run ./cmd/assistantctl guard status
+```
+
+Replace the example secret paths with readable local files. Hub accepts a client
+or cluster Bearer token. Edge ingress uses a cluster Bearer token. Use
+`--token-env NAME` to select a different variable name matching
+`[A-Za-z_][A-Za-z0-9_]*`. The CLI reads
+`<NAME>_FILE` first, falls back to `<NAME>` when the file variable is unset, and
+fails before contacting the service if the configured file cannot be read.
+Supply credentials through these variables only.
+
+Companion defaults to `http://127.0.0.1:18090`, hub to
+`http://127.0.0.1:14100`, and edge ingress to `http://127.0.0.1:14200`.
+The corresponding overrides are `--companion-url`, `--hub-url`, and
+`--edge-url`. All require a loopback HTTP(S) origin. Snapshot `--role` selects
+B's `aspect` filter. Companion forwards `--task-tags` as `task_tags`. With
+the snapshot-routing follow-up, B's `/v1/snapshot` resolves `aspect` >
+`role` > `task_tags` and returns only `core` for ambiguous or unmatched
+tags. Snapshot and trace reads require B online. Hub status combines the node directory and model catalog as
+`{"nodes":[...],"models":[...]}`. Guard status reports admission state and,
+when supplied, its reason. Each command emits JSON on stdout after validation.
+Failures report diagnostics on stderr and exit nonzero.
+HTTP errors include the operation and status code only.
+
+### M4/M5 governance
+
+Use the current snapshot version as `--parent-version`. Slot decisions accept
+`adopt`, `reject`, or `pin`; aspect proposals accept `confirm` or `reject`.
+Retain both `--command-id` and `--expected-ledger-epoch` across retry attempts:
+Companion fills an omitted epoch from its current cache, and B scopes command
+receipts by epoch. Rollback creates a
+new snapshot version from `--target-version`; it does not rewrite history.
+
+```powershell
+go run ./cmd/assistantctl snapshot decide --slot slot-1 --decision adopt --parent-version 3 --command-id adopt-slot-1 --expected-ledger-epoch epoch-1
+go run ./cmd/assistantctl snapshot decide --proposal proposal-1 --decision confirm --parent-version 4
+go run ./cmd/assistantctl snapshot rollback --target-version 3 --parent-version 5 --command-id rollback-to-3
+```
+
+After an epoch change, review the local mutation ID shown by Companion. Discard
+an obsolete mutation, or reissue it under the current epoch. Corrections and
+other updates require the current `--base-revision`; creates use the default 0.
+
+```powershell
+go run ./cmd/assistantctl epoch discard local-mutation-id
+go run ./cmd/assistantctl epoch reissue --base-revision 7 local-mutation-id
+go run ./cmd/assistantctl epoch review --decision reissue --base-revision 7 local-mutation-id
+```
+
+### Hybrid Long-Term Memory & 4-Phase Dreaming Consolidation
+
+Operational state and curated memory are cleanly separated:
+- **Structured store + Materialized Markdown workspace**: curated `MemoryEntry` records are persisted transactionally and materialized into a human-readable Markdown workspace (`INDEX.md` strictly capped at e.g. 200 lines + `scopes/<scope>.md` with stable entry markers).
+- **Authoritative human overrides**: direct human edits to materialized Markdown files are imported via `assistantctl memory sync` as `source: human_edit` and are never silently overwritten by automated consolidation.
+- **4-Phase Dreaming (`cron.dream_cycle` or `assistantctl dream run`)**:
+  1. **Orient**: read compact `INDEX.md` and `dream_watermark`.
+  2. **Gather Signal**: collect deltas since watermark; skip cheaply unless elapsed interval or signal threshold is met (or `--force`).
+  3. **Consolidate**: resolve conflicts by marking older entries `superseded` (preserving provenance), normalize relative dates to ISO-8601, deduplicate repeated lessons while merging `evidence_refs`, and classify procedural improvement proposals into:
+     - **Tier A (`tier_a`)**: low-risk factual/preference cleanup (auto-applied with `dream_run_id`).
+     - **Tier B (`tier_b`)**: heuristics/prompts written as shadow-evaluated candidates.
+     - **Tier C (`tier_c`)**: permissions, `local_only` boundaries, or external writes — **hard invariant: never auto-applied**, always emitted as pending human approval.
+  4. **Prune & Atomic Swap**: snapshot prior state, stage new Markdown under line cap, validate invariants, commit and swap atomically. Every run is reversible via `assistantctl dream rollback --run-id <id>`.
+
+---
+
+## Repository Layout
+
+```text
+framework/
+├── go.mod                      # Pure-Go 1.24 module, static CGO_ENABLED=0 builds
+├── Makefile                    # Local test, build, publish gate, and Compose targets
+├── spec/                       # Canonical JSON Schemas (Draft 2020-12)
+│   ├── audit-record.schema.json
+│   ├── consumer-result.schema.json
+│   ├── handoff.schema.json
+│   ├── memory-entry.schema.json
+│   ├── memory-retrieve.schema.json
+│   ├── node-directory.schema.json
+│   ├── routine.schema.json
+│   ├── shared-memory-mutation.schema.json
+│   ├── signal.schema.json
+│   ├── turn-manifest.schema.json
+│   ├── user-snapshot.schema.json
+│   └── work-intent.schema.json
+├── pkg/                        # Shared contracts, strict config loader, redacting logger
+├── cmd/                        # Binaries: model-hub, model-edge, assistant-core, companiond, assistantctl
+├── internal/                   # Core engines: hub, edge, assistant, memory, dreaming
+├── adapters/                   # Pluggable guards, emitters, and consumers
+├── migrations/
+│   ├── 001_init.sql
+│   ├── 002_shared_memory_ledger.sql
+│   ├── 003_snapshot_and_provenance.sql
+│   └── 004_handoff_and_routines.sql
+├── deploy/                     # Multi-stage Dockerfiles, compose.yaml, example configs, SSH templates
+└── scripts/                    # Reproducible test runners and open-source publish gate
+```
+
+The durable backend follow-up targets PostgreSQL (`pgx/v5`) and pure-Go
+SQLite WAL (`modernc.org/sqlite`) with the same static build setting.
+`MemoryStore` and `MemoryLedger` support pure in-memory tests.
+
+---
+
+## Environment Isolation, Secret Injection, and Hardening
+
+Every service follows strict fail-fast isolation rules:
+- **Zero baked config or secrets**: container images (`deploy/Dockerfile.*`) use multi-stage static `CGO_ENABLED=0` builds into `gcr.io/distroless/static-debian12:nonroot` (`USER 65532:65532`) containing only the binary and static schemas.
+- **Strict JSON config**: loaded via `pkg/config.LoadStrictJSON` (`DisallowUnknownFields`) with loopback-only bind validation (`pkg/config.ValidateBindAddr`) unless explicitly opted in.
+- **File-first secret injection (`*_FILE`)**: every sensitive credential is resolved via `<KEY>_FILE=/run/secrets/<name>` first (Compose `secrets:` or `0400` bind mounts), falling back to `<KEY>` env vars only for local development. Secrets are never accepted via CLI flags and are scrubbed by `pkg/logging.NewJSONLogger`.
+- **Container hardening in `deploy/compose.yaml`**: `read_only: true`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, bounded `tmpfs: [/tmp]`, and `127.0.0.1` loopback host port bindings.
+
+---
+
+Validate a config from the `framework/` directory before starting a service.
+`assistantctl config validate` accepts `--kind assistant|hub|edge|companion`
+and uses the service's strict loader without resolving runtime secrets.
+
+```bash
+go run ./cmd/assistantctl config validate --kind companion --file deploy/config/companion.example.json
+```
+
+The file guard in `deploy/config/edge.example.json` opts into
+`fail_closed_on_missing`, a 60-second maximum age (`max_age_ms`), and 5 seconds
+of future clock skew (`max_future_skew_ms`). A missing file reports
+`offline` with `guard_file_missing`. A fresh `ready` record admits requests,
+while a stale record reports `offline` with `guard_file_stale` and denies
+admission. For timestamp-based freshness, the guard writer must publish JSON
+with a current RFC 3339 `updated_at` and refresh it within the configured
+window. Legacy plain-text writers use file modification time, so a writer that
+only writes on state changes can leave the node offline even when it is ready.
+
+## Quick Start with Docker Compose or Podman Compose
+
+1. Prepare a private, gitignored deployment overlay (never commit real secrets or hostnames):
+   ```bash
+   cp deploy/env.example deploy/.env
+   mkdir -p deploy/secrets
+   chmod 700 deploy/secrets
+   for s in hub_cluster_token hub_client_token edge_ingress_token cloud_api_key \
+            postgres_password assistant_api_token telegram_bot_token webhook_hmac_secret; do
+     printf 'replace-with-random-secret\n' > "deploy/secrets/${s}.txt"
+     chmod 600 "deploy/secrets/${s}.txt"
+   done
+   ```
+2. Copy and customize `deploy/config/*.example.json` into a private config directory, then update `HUB_CONFIG_FILE`, `EDGE_CONFIG_FILE`, and `ASSISTANT_CONFIG_FILE` in `deploy/.env`.
+   - Note: inside bridged containers, set `listen_addr` to `0.0.0.0:<port>` with `"allow_non_loopback": true` in your private overlay while keeping `compose.yaml` host bindings restricted to `127.0.0.1`.
+3. Launch the desired profile (works identically with `podman compose` or `docker compose`):
+   ```bash
+   make compose-up-hub        # VPS discovery hub + fallback relay
+   make compose-up-edge       # Inference node router + guard shim
+   make compose-up-assistant  # Postgres 17 + assistant-core (mounts framework/migrations/ for initial DB setup)
+   make compose-dev-test      # model-hub, model-edge, postgres, assistant-core, assistantctl
+   ```
+4. For cross-network nodes behind NAT/firewalls, use the bidirectional `-L` + `-R` SSH tunnel templates in `deploy/templates/ssh-tunnel.example.service` (Linux systemd) or `deploy/templates/ssh-tunnel.example.ps1` (Windows PowerShell 7).
+
+The `--profile dev-test` stack runs the five services listed above. Hermetic
+mock-upstream and restart proofs run in the Go `tests/` integration suite.
+
+---
+
+## Testing & Verification (Intentionally Zero CI Lock-In)
+
+This repository intentionally omits CI/CD workflow files (no `.github/workflows/`, `.gitlab-ci.yml`, or vendor pipeline lock-in). All verification runs reproducibly on any workstation via native Go or automatic `podman` / `docker` fallback (`golang:1.24-alpine`):
+
+```bash
+# Linux / macOS / WSL
+./scripts/test-all.sh
+# or via Makefile:
+make test
+```
+
+```powershell
+# Windows (PowerShell 7)
+pwsh -NoLogo -NoProfile -File .\scripts\test-all.ps1
+```
+
+The hermetic `tests/deploy_compose_test.go` suite also runs offline structural
+checks over Compose profiles, services, healthchecks, hardening flags, loopback
+port publications, secret bindings, `env.example` sync, `framework/migrations/`
+(`001`–`004` non-empty UTF-8 SQL files), and multi-stage non-root Dockerfiles
+using only the Go standard library.
+
+---
+
+## Open-Source Publish Gate & Subtree Export
+
+Before exporting updates from a private mono-repo into a public repository:
+
+1. Run the automated leakage and schema gate:
+   ```bash
+   ./scripts/check-publish.sh
+   ```
+   ```powershell
+   pwsh -NoLogo -NoProfile -File .\scripts\check-publish.ps1
+   ```
+   Both scripts require all 12 shipped schemas and all four example configs
+   (assistant, companion, edge, and hub). They check JSON syntax for all 16 files
+   and Draft 2020-12 metadata for each schema. The gate also rejects CI workflow
+   files, private keys and tokens, committed `.env` or secret files,
+   private/internal domains, hardcoded user home paths, and disallowed IPv4 addresses.
+   The offline Go suite checks both script inventories against the shipped files,
+   validates each example through its production loader and `assistantctl config validate`,
+   and exercises the edge example's file guard.
+2. Export ONLY the `framework/` subtree onto a clean `publish` branch (dry-run by default):
+   ```bash
+   ./scripts/publish-sync.sh                    # Dry-run preview of the committed snapshot
+   ./scripts/publish-sync.sh --apply            # Writes clean subtree commit to local 'publish' branch
+   ```
+   `publish-sync.sh` validates `--branch` as a Git branch name and runs
+   the caller's trusted `check-publish.sh` on the exact `HEAD:framework` snapshot before
+   previewing or applying an export. Dry-run reports local framework changes,
+   and `--apply` requires a clean framework subtree. The hermetic
+   `tests/publish_sync_test.go` harness exercises the export in a temporary Git
+   repository when Bash, Git, tar, and a JSON parser are available.
+   Applying updates the local repository. Existing publish branches require
+   complete history and must be free of worktree checkouts. Git URL rewrite
+   rules that match the local push destination cause the update to fail. With
+   `--apply --patch-dir <dir>`, retrying an unchanged export delivers a missing
+   patch for the current publish commit. A retry accepts an existing patch
+   only if it is a regular, non-symlink file with identical bytes. Conflicting
+   entries are preserved and cause the retry to fail.
+   Filesystems without hardlink support require Python 3 and support for an
+   atomic no-clobber rename to deliver patches.
+   Inspect `git show --stat publish` before pushing to an external public remote.

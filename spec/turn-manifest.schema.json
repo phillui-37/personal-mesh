@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Turn context manifest",
+  "type": "object",
+  "required": ["owner_id", "device_id", "ledger_epoch", "turn_id", "request_id", "model_route", "purpose", "snapshot_version", "loaded_aspects", "materials"],
+  "properties": {
+    "owner_id": {"type": "string", "minLength": 1},
+    "device_id": {"type": "string", "minLength": 1},
+    "ledger_epoch": {"type": "string", "minLength": 1},
+    "turn_id": {"type": "string", "minLength": 1},
+    "request_id": {"type": "string", "minLength": 1},
+    "model_route": {"type": "string", "minLength": 1},
+    "purpose": {"type": "string", "minLength": 1},
+    "snapshot_version": {"type": "integer", "minimum": 0},
+    "loaded_aspects": {"type": "array", "items": {"enum": ["core", "work", "personal_dev", "daily"]}},
+    "materials": {"type": "array", "items": {"type": "object"}},
+    "recorded_at": {"type": "string", "format": "date-time"}
+  },
+  "additionalProperties": false
+}

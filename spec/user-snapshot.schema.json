@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "User snapshot",
+  "type": "object",
+  "required": ["owner_id", "ledger_epoch", "snapshot_version", "slots"],
+  "properties": {
+    "owner_id": {"type": "string", "minLength": 1},
+    "ledger_epoch": {"type": "string", "minLength": 1},
+    "snapshot_version": {"type": "integer", "minimum": 0},
+    "parent_version": {"type": "integer", "minimum": 0},
+    "base_revision": {"type": "integer", "minimum": 0},
+    "compiled_by_model": {"type": "string"},
+    "created_at": {"type": "string", "format": "date-time"},
+    "slots": {"type": "array", "items": {"type": "object"}}
+  },
+  "additionalProperties": false
+}

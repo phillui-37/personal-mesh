@@ -1,0 +1,300 @@
+package github
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/open-personal-ai/framework/pkg/contracts"
+)
+
+// ConsumerName is the outbox consumer name for transactional approved GitHub actions.
+const ConsumerName = "consumer.github"
+
+var validRepoSlugRe = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
+
+// PublisherConfig configures the fail-closed, approval-bound GitHub REST action publisher.
+type PublisherConfig struct {
+	APIBase      string
+	Token        string
+	AllowedRepos []string
+	HTTPClient   *http.Client
+}
+
+// ApprovedActionRequest carries an owner-approved action and its cryptographic ApprovalBinding.
+type ApprovedActionRequest struct {
+	Repo    string
+	Action  string
+	Payload json.RawMessage
+	Binding contracts.ApprovalBinding
+}
+
+// PublishResult summarizes a completed deterministic GitHub API write action.
+type PublishResult struct {
+	Repo       string `json:"repo"`
+	Action     string `json:"action"`
+	HTTPStatus int    `json:"http_status"`
+	Summary    string `json:"summary"`
+}
+
+// Publisher executes strictly owner-approved, cryptographically bound GitHub write actions.
+type Publisher struct {
+	apiBase      string
+	token        string
+	allowedRepos map[string]bool
+	client       *http.Client
+}
+
+// NewPublisher validates cfg fail-closed (requiring Token and non-empty AllowedRepos).
+func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
+	tok := strings.TrimSpace(cfg.Token)
+	if tok == "" {
+		return nil, errors.New("github publisher token is required (fail-closed)")
+	}
+	allowed := make(map[string]bool, len(cfg.AllowedRepos))
+	for _, r := range cfg.AllowedRepos {
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" {
+			continue
+		}
+		if !validRepoSlugRe.MatchString(trimmed) {
+			return nil, fmt.Errorf("invalid allowed_repo slug %q", trimmed)
+		}
+		allowed[strings.ToLower(trimmed)] = true
+	}
+	if len(allowed) == 0 {
+		return nil, errors.New("github publisher requires at least one allowed_repo (fail-closed)")
+	}
+	base := strings.TrimRight(strings.TrimSpace(cfg.APIBase), "/")
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+	return &Publisher{
+		apiBase:      base,
+		token:        tok,
+		allowedRepos: allowed,
+		client:       client,
+	}, nil
+}
+
+// ExecuteApproved revalidates repository allowlist, binding equality, and SHA-256 payload digest
+// before executing a deterministic GitHub REST mutation.
+func (p *Publisher) ExecuteApproved(ctx context.Context, req ApprovedActionRequest) (PublishResult, error) {
+	repo := strings.TrimSpace(req.Repo)
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if !validRepoSlugRe.MatchString(repo) || !p.allowedRepos[strings.ToLower(repo)] {
+		return PublishResult{}, fmt.Errorf("repository %q is not allowlisted for GitHub publisher", repo)
+	}
+	if !strings.EqualFold(strings.TrimSpace(req.Binding.Repo), repo) {
+		return PublishResult{}, errors.New("approval_binding.repo does not match request repo")
+	}
+	if !strings.EqualFold(strings.TrimSpace(req.Binding.Action), action) {
+		return PublishResult{}, errors.New("approval_binding.action does not match request action")
+	}
+	rawPayload := []byte(req.Payload)
+	if len(rawPayload) == 0 && strings.TrimSpace(req.Binding.PayloadBase64) != "" {
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.Binding.PayloadBase64))
+		if err != nil {
+			return PublishResult{}, fmt.Errorf("decode approval_binding.payload_base64: %w", err)
+		}
+		rawPayload = decoded
+	}
+	if len(rawPayload) == 0 {
+		return PublishResult{}, errors.New("approved action payload is required")
+	}
+	sum := sha256.Sum256(rawPayload)
+	actualHex := hex.EncodeToString(sum[:])
+	expectedHex := strings.ToLower(strings.TrimSpace(req.Binding.PayloadSHA256))
+	if len(expectedHex) != len(actualHex) || subtle.ConstantTimeCompare([]byte(actualHex), []byte(expectedHex)) != 1 {
+		return PublishResult{}, errors.New("approval_binding.payload_sha256 mismatch")
+	}
+
+	switch action {
+	case "merge_pr":
+		var in struct {
+			PullNumber  int    `json:"pull_number"`
+			MergeMethod string `json:"merge_method,omitempty"`
+		}
+		if err := json.Unmarshal(rawPayload, &in); err != nil || in.PullNumber <= 0 {
+			return PublishResult{}, errors.New("merge_pr requires positive pull_number")
+		}
+		headSHA := strings.TrimSpace(req.Binding.HeadSHA)
+		if headSHA == "" {
+			return PublishResult{}, errors.New("merge_pr requires non-empty approval_binding.head_sha")
+		}
+		method := strings.ToLower(strings.TrimSpace(in.MergeMethod))
+		if method == "" {
+			method = "squash"
+		}
+		if method != "merge" && method != "squash" && method != "rebase" {
+			return PublishResult{}, fmt.Errorf("unsupported merge_method %q", method)
+		}
+		code, err := p.doJSON(ctx, http.MethodPut, fmt.Sprintf("/repos/%s/pulls/%d/merge", repo, in.PullNumber), map[string]any{
+			"sha":          headSHA,
+			"merge_method": method,
+		})
+		if err != nil {
+			return PublishResult{}, err
+		}
+		return PublishResult{Repo: repo, Action: action, HTTPStatus: code, Summary: fmt.Sprintf("Merged %s#%d at %s (%s)", repo, in.PullNumber, headSHA, method)}, nil
+
+	case "close_issue":
+		var in struct {
+			IssueNumber int `json:"issue_number"`
+		}
+		if err := json.Unmarshal(rawPayload, &in); err != nil || in.IssueNumber <= 0 {
+			return PublishResult{}, errors.New("close_issue requires positive issue_number")
+		}
+		code, err := p.doJSON(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/issues/%d", repo, in.IssueNumber), map[string]any{
+			"state": "closed",
+		})
+		if err != nil {
+			return PublishResult{}, err
+		}
+		return PublishResult{Repo: repo, Action: action, HTTPStatus: code, Summary: fmt.Sprintf("Closed %s#%d", repo, in.IssueNumber)}, nil
+
+	case "apply_label":
+		var in struct {
+			IssueNumber int      `json:"issue_number"`
+			Labels      []string `json:"labels"`
+		}
+		if err := json.Unmarshal(rawPayload, &in); err != nil || in.IssueNumber <= 0 || len(in.Labels) == 0 {
+			return PublishResult{}, errors.New("apply_label requires positive issue_number and non-empty labels")
+		}
+		code, err := p.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/labels", repo, in.IssueNumber), map[string]any{
+			"labels": in.Labels,
+		})
+		if err != nil {
+			return PublishResult{}, err
+		}
+		return PublishResult{Repo: repo, Action: action, HTTPStatus: code, Summary: fmt.Sprintf("Applied labels %v to %s#%d", in.Labels, repo, in.IssueNumber)}, nil
+
+	case "post_comment":
+		var in struct {
+			IssueNumber int    `json:"issue_number"`
+			Body        string `json:"body"`
+		}
+		if err := json.Unmarshal(rawPayload, &in); err != nil || in.IssueNumber <= 0 || strings.TrimSpace(in.Body) == "" {
+			return PublishResult{}, errors.New("post_comment requires positive issue_number and non-empty body")
+		}
+		// Deduplicate post_comment on ambiguous retry by checking for an existing comment
+		// carrying this approval binding's immutable payload digest marker before posting.
+		marker := fmt.Sprintf("<!-- ai-infra-approval:%s -->", actualHex[:16])
+		commentBody := strings.TrimSpace(in.Body) + "\n\n" + marker
+		if exists, err := p.commentMarkerExists(ctx, repo, in.IssueNumber, marker); err != nil {
+			return PublishResult{}, err
+		} else if exists {
+			return PublishResult{Repo: repo, Action: action, HTTPStatus: http.StatusOK, Summary: fmt.Sprintf("Comment already posted on %s#%d (deduplicated)", repo, in.IssueNumber)}, nil
+		}
+		code, err := p.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, in.IssueNumber), map[string]any{
+			"body": commentBody,
+		})
+		if err != nil {
+			return PublishResult{}, err
+		}
+		return PublishResult{Repo: repo, Action: action, HTTPStatus: code, Summary: fmt.Sprintf("Posted comment on %s#%d", repo, in.IssueNumber)}, nil
+
+	default:
+		return PublishResult{}, fmt.Errorf("unsupported approved GitHub action %q", action)
+	}
+}
+
+// Name implements assistant.Consumer for transactional outbox dispatch.
+func (p *Publisher) Name() string { return ConsumerName }
+
+// Dispatch executes an outbox WorkIntent carrying an ApprovedActionRequest binding.
+func (p *Publisher) Dispatch(ctx context.Context, action contracts.OutboxAction) (*contracts.ConsumerResult, error) {
+	var intent contracts.WorkIntent
+	if err := json.Unmarshal(action.Payload, &intent); err != nil {
+		return nil, fmt.Errorf("decode github work intent: %w", err)
+	}
+	var binding contracts.ApprovalBinding
+	if err := json.Unmarshal(intent.Input, &binding); err != nil {
+		return nil, fmt.Errorf("decode github approval binding: %w", err)
+	}
+	res, err := p.ExecuteApproved(ctx, ApprovedActionRequest{
+		Repo:    binding.Repo,
+		Action:  binding.Action,
+		Binding: binding,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &contracts.ConsumerResult{
+		ActionID: action.ActionID,
+		TaskID:   action.TaskID,
+		Status:   "succeeded",
+		Summary:  res.Summary,
+	}, nil
+}
+
+func (p *Publisher) commentMarkerExists(ctx context.Context, repo string, issueNumber int, marker string) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/issues/%d/comments?per_page=50", p.apiBase, repo, issueNumber), nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Authorization", "Bearer "+p.token)
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("check existing comments on %s#%d: %w", repo, issueNumber, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, fmt.Errorf("check existing comments returned HTTP %d", resp.StatusCode)
+	}
+	var comments []struct {
+		Body string `json:"body"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&comments); err != nil {
+		return false, err
+	}
+	for _, c := range comments {
+		if strings.Contains(c.Body, marker) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (p *Publisher) doJSON(ctx context.Context, method, path string, body any) (int, error) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, p.apiBase+path, bytes.NewReader(raw))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Authorization", "Bearer "+p.token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("github API %s %s: %w", method, path, err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, fmt.Errorf("github API %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	return resp.StatusCode, nil
+}

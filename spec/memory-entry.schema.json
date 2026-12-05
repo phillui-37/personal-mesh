@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://open-personal-ai.example.invalid/schemas/v1/memory-entry.schema.json",
+  "title": "Curated Memory Entry",
+  "description": "Canonical long-term memory entry persisted in structured storage and materialized to Markdown (matches contracts.MemoryEntry).",
+  "type": "object",
+  "required": [
+    "id",
+    "kind",
+    "scope",
+    "statement",
+    "evidence_refs",
+    "source",
+    "status",
+    "created_at",
+    "updated_at",
+    "revision"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable unique identifier for the memory entry."
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["preference", "fact", "project", "lesson"],
+      "description": "Semantic category of the curated memory."
+    },
+    "scope": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Logical namespace or project scope (for example: global, project-alpha, notifications)."
+    },
+    "statement": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Concise normalized memory statement."
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Provenance pointers to originating signals, tasks, or human edits."
+    },
+    "source": {
+      "type": "string",
+      "enum": ["assistant_inferred", "dream_consolidated", "human_edit"],
+      "description": "Provenance source; human_edit entries take authoritative precedence over automated updates."
+    },
+    "status": {
+      "type": "string",
+      "enum": ["active", "superseded", "retracted"],
+      "description": "Lifecycle state of the entry; conflicts are superseded rather than silently deleted."
+    },
+    "superseded_by": {
+      "type": "string",
+      "description": "Optional ID of the newer entry that superseded this entry."
+    },
+    "dream_run_id": {
+      "type": "string",
+      "description": "Optional ID of the dreaming consolidation run that created or last mutated this entry."
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 creation timestamp."
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 last-modification timestamp."
+    },
+    "valid_until": {
+      "type": ["string", "null"],
+      "format": "date-time",
+      "description": "Optional RFC 3339 expiration timestamp after which dreaming may prune or retire the entry."
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Monotonically increasing revision number for this entry."
+    }
+  },
+  "additionalProperties": false
+}

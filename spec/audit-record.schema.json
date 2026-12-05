@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://open-personal-ai.example.invalid/schemas/v1/audit-record.schema.json",
+  "title": "Inference Audit Record",
+  "description": "Structured per-request inference audit log record emitted by model-hub and model-edge without secrets or raw prompt text (matches contracts.AuditRecord).",
+  "type": "object",
+  "required": [
+    "request_id",
+    "caller_id",
+    "requested_model",
+    "status",
+    "failovers",
+    "ttft_ms",
+    "total_ms",
+    "timestamp"
+  ],
+  "properties": {
+    "request_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique identifier for the inference request."
+    },
+    "caller_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Authenticated caller identity (never raw bearer token)."
+    },
+    "requested_model": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Model or pool namespace requested by the caller (for example: pool/local-fast or node-a/qwen2.5:7b)."
+    },
+    "resolved_pool": {
+      "type": "string",
+      "description": "Optional resolved routing pool name."
+    },
+    "served_node": {
+      "type": "string",
+      "description": "Optional node_id or provider name that served the request."
+    },
+    "transport": {
+      "type": "string",
+      "enum": ["lan", "relay", "cloud"],
+      "description": "Transport path used to reach the serving backend."
+    },
+    "served_model": {
+      "type": "string",
+      "description": "Concrete model identifier served by the upstream backend."
+    },
+    "status": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 599,
+      "description": "Final HTTP status code returned to the caller."
+    },
+    "failovers": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Number of failover attempts performed before receiving the first response byte or failing."
+    },
+    "ttft_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Time to first response byte/token in milliseconds."
+    },
+    "total_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total end-to-end request duration in milliseconds."
+    },
+    "prompt_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional prompt token count reported by the backend."
+    },
+    "completion_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional completion token count reported by the backend."
+    },
+    "error_code": {
+      "type": "string",
+      "description": "Optional machine-readable error code on non-2xx responses (for example: node_guard_busy)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp when the audit record was emitted."
+    }
+  },
+  "additionalProperties": false
+}

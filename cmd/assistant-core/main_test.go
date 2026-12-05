@@ -1,0 +1,542 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/open-personal-ai/framework/adapters/consumers/dagu"
+	"github.com/open-personal-ai/framework/adapters/emitters"
+	"github.com/open-personal-ai/framework/adapters/emitters/cron"
+	"github.com/open-personal-ai/framework/internal/assistant"
+	"github.com/open-personal-ai/framework/pkg/config"
+	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/open-personal-ai/framework/pkg/logging"
+)
+
+func TestDaguCredentialIsolation(t *testing.T) {
+	const (
+		consumerTokenEnv   = "TEST_ASSISTANT_CONSUMER_DAGU_TOKEN"
+		reconcilerTokenEnv = "TEST_ASSISTANT_RECONCILER_DAGU_TOKEN"
+		consumerSentinel   = "consumer-dagu-sentinel"
+		reconcilerSentinel = "reconciler-dagu-sentinel"
+	)
+	for _, tc := range []struct {
+		name               string
+		consumerToken      string
+		reconcilerToken    string
+		consumerFromFile   bool
+		reconcilerFromFile bool
+	}{
+		{name: "both configured via file and env", consumerToken: consumerSentinel, reconcilerToken: reconcilerSentinel, consumerFromFile: true},
+		{name: "consumer only", consumerToken: consumerSentinel},
+		{name: "reconciler only", reconcilerToken: reconcilerSentinel, reconcilerFromFile: true},
+		{name: "neither configured"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(consumerTokenEnv, "")
+			t.Setenv(consumerTokenEnv+"_FILE", "")
+			t.Setenv(reconcilerTokenEnv, "")
+			t.Setenv(reconcilerTokenEnv+"_FILE", "")
+			setToken := func(env, token string, fromFile bool) {
+				if token == "" {
+					return
+				}
+				if !fromFile {
+					t.Setenv(env, token)
+					return
+				}
+				path := filepath.Join(t.TempDir(), "dagu-token")
+				if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv(env+"_FILE", path)
+			}
+			setToken(consumerTokenEnv, tc.consumerToken, tc.consumerFromFile)
+			setToken(reconcilerTokenEnv, tc.reconcilerToken, tc.reconcilerFromFile)
+
+			type recordedHeaders struct {
+				mu      sync.Mutex
+				headers []string
+			}
+			consumerHeaders := &recordedHeaders{}
+			reconcilerHeaders := &recordedHeaders{}
+			newServer := func(rec *recordedHeaders) *httptest.Server {
+				return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					rec.mu.Lock()
+					rec.headers = append(rec.headers, r.Header.Get("Authorization"))
+					rec.mu.Unlock()
+					_ = json.NewEncoder(w).Encode(map[string]string{
+						"dag": "build", "dagRunId": "handoff-run", "workerId": "worker-a", "status": "queued",
+					})
+				}))
+			}
+			consumerServer := newServer(consumerHeaders)
+			defer consumerServer.Close()
+			reconcilerServer := newServer(reconcilerHeaders)
+			defer reconcilerServer.Close()
+
+			cfg := assistant.Config{
+				Consumers:    assistant.ConsumerEndpoints{DaguBaseURL: consumerServer.URL, DaguTokenEnv: consumerTokenEnv},
+				DaguBaseURL:  reconcilerServer.URL,
+				DaguTokenEnv: reconcilerTokenEnv,
+			}
+			if tc.consumerToken == "" {
+				cfg.Consumers.DaguTokenEnv = ""
+			}
+			if tc.reconcilerToken == "" {
+				cfg.DaguTokenEnv = ""
+			}
+			creds, secrets, err := resolveDaguCredentials(cfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var logOutput bytes.Buffer
+			logger := logging.NewJSONLogger(&logOutput, 0, secrets...)
+			store := assistant.NewMemoryStore()
+			ledger := assistant.NewMemoryLedger()
+			dispatcher := assistant.NewDispatcher(store, 1, logger)
+			apiServer := assistant.NewServerWithOptions(store, ledger, "", nil, logger)
+			_, adapter := wireDagu(dispatcher, apiServer, ledger, cfg, nil, "", "", "", creds, "")
+
+			ctx := context.Background()
+			if _, err := store.IngestSignal(ctx, contracts.Signal{Source: "test", EventID: "dagu-credentials"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{
+				SignalSource: "test", SignalEventID: "dagu-credentials",
+				OutboxActions: []contracts.OutboxAction{{
+					ActionID: "consumer-action", TaskID: "task", Consumer: dagu.ConsumerName,
+					Operation: "enqueue_dag", Payload: json.RawMessage(`{"input":{"dag":"build"}}`), Status: contracts.OutboxPending,
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if delivered, err := dispatcher.DispatchBatch(ctx, 1); err != nil || delivered != 1 {
+				t.Fatalf("consumer dispatch delivered=%d err=%v", delivered, err)
+			}
+			observation, err := adapter.Enqueue(ctx, assistant.RunKey{DAG: "build", RunID: "handoff-run"}, "route", contracts.HandoffOffer{})
+			if err != nil || !observation.Found {
+				t.Fatalf("reconciler dispatch observation=%+v err=%v", observation, err)
+			}
+
+			consumerHeaders.mu.Lock()
+			gotConsumerHeaders := append([]string(nil), consumerHeaders.headers...)
+			consumerHeaders.mu.Unlock()
+			reconcilerHeaders.mu.Lock()
+			gotReconcilerHeaders := append([]string(nil), reconcilerHeaders.headers...)
+			reconcilerHeaders.mu.Unlock()
+
+			if len(gotConsumerHeaders) != 1 {
+				t.Fatalf("consumer request count=%d (%v), want 1", len(gotConsumerHeaders), gotConsumerHeaders)
+			}
+			if len(gotReconcilerHeaders) != 1 {
+				t.Fatalf("reconciler request count=%d (%v), want 1", len(gotReconcilerHeaders), gotReconcilerHeaders)
+			}
+			consumerAuthorizationValue := gotConsumerHeaders[0]
+			reconcilerAuthorizationValue := gotReconcilerHeaders[0]
+			wantConsumerAuthorization := ""
+			if tc.consumerToken != "" {
+				wantConsumerAuthorization = "Bearer " + tc.consumerToken
+			}
+			if consumerAuthorizationValue != wantConsumerAuthorization {
+				t.Fatalf("consumer Authorization=%q, want %q", consumerAuthorizationValue, wantConsumerAuthorization)
+			}
+			if tc.reconcilerToken != "" && strings.Contains(consumerAuthorizationValue, tc.reconcilerToken) {
+				t.Fatalf("consumer received reconciler credential: %q", consumerAuthorizationValue)
+			}
+			wantReconcilerAuthorization := ""
+			if tc.reconcilerToken != "" {
+				wantReconcilerAuthorization = "Bearer " + tc.reconcilerToken
+			}
+			if reconcilerAuthorizationValue != wantReconcilerAuthorization {
+				t.Fatalf("reconciler Authorization=%q, want %q", reconcilerAuthorizationValue, wantReconcilerAuthorization)
+			}
+			if tc.consumerToken != "" && strings.Contains(reconcilerAuthorizationValue, tc.consumerToken) {
+				t.Fatalf("reconciler received consumer credential: %q", reconcilerAuthorizationValue)
+			}
+
+			logger.Info("resolved Dagu credentials", "consumer_value", tc.consumerToken, "reconciler_value", tc.reconcilerToken)
+			for _, token := range []string{tc.consumerToken, tc.reconcilerToken} {
+				if token != "" && strings.Contains(logOutput.String(), token) {
+					t.Fatalf("logger leaked %q: %s", token, logOutput.String())
+				}
+			}
+			redactions := 0
+			for _, token := range []string{tc.consumerToken, tc.reconcilerToken} {
+				if token != "" {
+					redactions++
+				}
+			}
+			if got := strings.Count(logOutput.String(), logging.RedactedValue); got != redactions {
+				t.Fatalf("redaction count=%d, want %d: %s", got, redactions, logOutput.String())
+			}
+		})
+	}
+}
+
+func TestStartupRejectsMissingDatabaseURLFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TEST_DATABASE_URL_FILE", filepath.Join(dir, "missing-database-url"))
+	t.Setenv("TEST_STARTUP_AUTH_TOKEN_FILE", "")
+	t.Setenv("TEST_STARTUP_AUTH_TOKEN", "startup-test-token")
+	t.Setenv("TEST_STARTUP_HUB_TOKEN_FILE", "")
+
+	// The out-of-range port prevents serving if startup ignores the secret error.
+	cfgPath := filepath.Join(dir, "assistant.json")
+	cfgJSON := `{
+		"listen_addr": "127.0.0.1:65536",
+		"auth_token_env": "TEST_STARTUP_AUTH_TOKEN",
+		"model_hub_url": "http://127.0.0.1:14000",
+		"model_hub_token_env": "TEST_STARTUP_HUB_TOKEN",
+		"database_url_env": "TEST_DATABASE_URL"
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := run([]string{"-config", cfgPath})
+	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "TEST_DATABASE_URL_FILE") {
+		t.Fatalf("startup error = %v, want missing TEST_DATABASE_URL_FILE", err)
+	}
+}
+
+func TestDaemonStartupAndGracefulShutdown(t *testing.T) {
+	dir := t.TempDir()
+	secretPath := filepath.Join(dir, "auth_token")
+	if err := os.WriteFile(secretPath, []byte("daemon-file-secret-123\n"), 0o600); err != nil {
+		t.Fatalf("write secret file: %v", err)
+	}
+	t.Setenv("TEST_ASSISTANT_TOKEN_FILE", secretPath)
+
+	cfgPath := filepath.Join(dir, "assistant.json")
+	cfgJSON := `{
+		"listen_addr": "127.0.0.1:0",
+		"auth_token_env": "TEST_ASSISTANT_TOKEN",
+		"model_hub_url": "http://127.0.0.1:14000",
+		"default_model": "pool/local-fast",
+		"poll_interval_ms": 50,
+		"dispatch_interval_ms": 50
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatalf("write config file: %v", err)
+	}
+
+	cfg, err := config.LoadStrictJSON[assistant.Config](cfgPath)
+	if err != nil {
+		t.Fatalf("LoadStrictJSON failed: %v", err)
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+
+	token, err := config.ResolveSecret(cfg.AuthTokenEnv, true)
+	if err != nil || token != "daemon-file-secret-123" {
+		t.Fatalf("ResolveSecret failed: token=%q err=%v", token, err)
+	}
+
+	logger := logging.NewJSONLogger(os.Stdout, 0, token)
+	store := assistant.NewMemoryStore()
+	engine := assistant.NewEngine(store, assistant.NewOpenAIModelClient(cfg.ModelHubURL, "", cfg.DefaultModel), logger)
+	dispatcher := assistant.NewDispatcher(store, cfg.MaxOutboxAttempts, logger)
+	cronEmitter := cron.NewEmitter(emitters.FuncSink(store.IngestSignal), nil, logger)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	httpSrv := &http.Server{Handler: assistant.NewServer(store, token, logger)}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- serveDaemon(ctx, httpSrv, ln, engine, dispatcher, cronEmitter, cfg, logger)
+	}()
+
+	resp, err := http.Get("http://" + ln.Addr().String() + "/healthz")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		cancel()
+		t.Fatalf("healthz check failed: resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("graceful shutdown returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not shut down within timeout")
+	}
+}
+
+func TestDaemonStartupRunsRoutineSchedulerWithoutManualTick(t *testing.T) {
+	now := time.Now().UTC()
+	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer probe.Close()
+	var enqueues atomic.Int32
+	daguServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/dags/build/enqueue" {
+			http.NotFound(w, r)
+			return
+		}
+		enqueues.Add(1)
+		var request struct {
+			DAGRunID string `json:"dagRunId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"dag": "build", "dagRunId": request.DAGRunID, "workerId": "worker-a", "status": "queued",
+		})
+	}))
+	defer daguServer.Close()
+
+	dir := t.TempDir()
+	ledger, err := assistant.NewPersistentMemoryLedger(filepath.Join(dir, "ledger"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger.SetRouteResolver(assistant.RouteEnvelopeResolver{Routes: map[string]assistant.RoutePolicy{
+		"build": {DAG: "build", PrimaryWorker: "worker-a", PrimaryRoute: "route"},
+	}})
+	definition := contracts.RoutineDefinition{
+		Schedule: "daily " + now.Format("15:04"), Timezone: "UTC",
+		OverlapPolicy: "queue", MissedRunPolicy: "catch_up", DeadlineSeconds: 3600,
+		WorkerUnavailablePolicy: "defer",
+		HandoffTemplate: contracts.HandoffTemplate{
+			ContractVersion: "1", DaguDAG: "build",
+			AllowedTools: []string{}, AllowedDestinations: []string{}, AcceptanceChecks: []string{"check-a"},
+		},
+	}
+	if _, err := ledger.CreateRoutine(context.Background(), assistant.DeviceIdentity{OwnerID: "owner", DeviceID: "user", Role: "user"}, definition, now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	probeTokens := map[string]assistant.DeviceIdentity{"user-token": {OwnerID: "owner", DeviceID: "user", Role: "user"}}
+	owners := routineOwners(probeTokens)
+	adapter := assistant.NewDaguReconcilerAdapter(dagu.NewHandoffReconciler(dagu.HandoffReconcilerConfig{
+		BaseURL: daguServer.URL, ProbeURLs: map[string]string{"route": probe.URL},
+	}))
+	scheduler := assistant.NewRoutineScheduler(ledger, adapter, func() time.Time { return now })
+	store := assistant.NewMemoryStore()
+	logger := logging.NewJSONLogger(os.Stdout, 0)
+	cfg := assistant.Config{PollIntervalMS: 100, DispatchIntervalMS: 100, MaxOutboxAttempts: 1, RoutineTickIntervalMs: 25}
+	engine := assistant.NewEngine(store, assistant.NewOpenAIModelClient("http://127.0.0.1:1", "", "model"), logger)
+	dispatcher := assistant.NewDispatcher(store, 1, logger)
+	cronEmitter := cron.NewEmitter(emitters.FuncSink(store.IngestSignal), nil, logger)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := &http.Server{Handler: http.NewServeMux()}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- serveDaemonWithScheduler(ctx, httpSrv, ln, engine, dispatcher, cronEmitter, cfg, logger, scheduler, owners)
+	}()
+
+	deadline := time.NewTimer(3 * time.Second)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer deadline.Stop()
+	defer ticker.Stop()
+	for enqueues.Load() == 0 {
+		select {
+		case <-deadline.C:
+			cancel()
+			t.Fatal("scheduler did not enqueue a due occurrence")
+		case <-ticker.C:
+		}
+	}
+	if enqueues.Load() != 1 {
+		cancel()
+		t.Fatalf("enqueue count=%d want=1", enqueues.Load())
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("daemon shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not stop scheduler after cancellation")
+	}
+}
+
+func TestAssistantCoreStateDirDurableRestart(t *testing.T) {
+	if path := os.Getenv("ASSISTANT_RESTART_TEST_CONFIG"); path != "" {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() { _, _ = io.Copy(io.Discard, os.Stdin); cancel() }()
+		if err := runContext(ctx, []string{"-config", path}); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	replies := make(chan map[string]string, 4)
+	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reply map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&reply); err != nil {
+			t.Error(err)
+			return
+		}
+		replies <- reply
+	}))
+	defer webhook.Close()
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Messages []struct{ Content string } }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Messages) < 2 {
+			t.Errorf("model request: %v", err)
+			return
+		}
+		var triage assistant.TriageRequest
+		if err := json.Unmarshal([]byte(body.Messages[1].Content), &triage); err != nil {
+			t.Error(err)
+			return
+		}
+		decision := assistant.TriageDecision{Decision: assistant.DecisionClarify, TaskTitle: "Restart test", ReplyText: "Which day?"}
+		if triage.Signal.EventID == "follow-up" {
+			if len(triage.ActiveTasks) != 1 || triage.ActiveTasks[0].Status != contracts.TaskWaitingUser {
+				t.Errorf("waiting task after restart: %+v", triage.ActiveTasks)
+				return
+			}
+			complete := true
+			decision = assistant.TriageDecision{Decision: assistant.DecisionFastReply, TaskID: triage.ActiveTasks[0].ID, ReplyText: "Tuesday confirmed", CompleteTask: &complete}
+		}
+		payload, _ := json.Marshal(decision)
+		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": string(payload)}}}})
+	}))
+	defer hub.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	dir := t.TempDir()
+	cfg := assistant.Config{StateDir: dir, ListenAddr: addr, AuthTokenEnv: "RESTART_TOKEN", ModelHubURL: hub.URL, PollIntervalMS: 10, DispatchIntervalMS: 10, Consumers: assistant.ConsumerEndpoints{ReplyEmailWebhookURL: webhook.URL}}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.json")
+	if err = os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RESTART_TOKEN", "test-token")
+	start := func() func() {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestAssistantCoreStateDirDurableRestart$")
+		cmd.Env = append(os.Environ(), "ASSISTANT_RESTART_TEST_CONFIG="+path)
+		var log bytes.Buffer
+		cmd.Stdout = &log
+		cmd.Stderr = &log
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		stop := sync.OnceFunc(func() {
+			stdin.Close()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("daemon: %v\n%s", err, log.String())
+				}
+			case <-time.After(5 * time.Second):
+				cmd.Process.Kill()
+				<-done
+				t.Errorf("shutdown timed out\n%s", log.String())
+			}
+		})
+		t.Cleanup(stop)
+		for until := time.Now().Add(5 * time.Second); time.Now().Before(until); {
+			resp, err := http.Get("http://" + addr + "/healthz")
+			if err == nil {
+				resp.Body.Close()
+				if resp.StatusCode == 200 {
+					return stop
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("daemon startup timed out")
+		return nil
+	}
+	request := func(method, path string, body []byte) *http.Response {
+		req, err := http.NewRequest(method, "http://"+addr+path, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer test-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode/100 != 2 {
+			resp.Body.Close()
+			t.Fatalf("%s %s: %s", method, path, resp.Status)
+		}
+		return resp
+	}
+	post := func(id string) map[string]string {
+		sig := contracts.Signal{Source: "email", EventID: id, Kind: "message", ReplyTarget: &contracts.ReplyTarget{Channel: "email", Address: "thread:42"}, Payload: json.RawMessage(`{"text":"Tuesday"}`)}
+		raw, _ := json.Marshal(sig)
+		request("POST", "/v1/signals", raw).Body.Close()
+		select {
+		case reply := <-replies:
+			return reply
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing reply for %s", id)
+			return nil
+		}
+	}
+	stop := start()
+	first := post("initial")
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		resp := request("GET", "/v1/tasks/"+first["task_id"], nil)
+		var detail assistant.TaskDetail
+		err := json.NewDecoder(resp.Body).Decode(&detail)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if detail.Task.Status == contracts.TaskWaitingUser && len(detail.Outbox) == 1 && detail.Outbox[0].Status == "delivered" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first delivery not acknowledged", detail)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	stop()
+	start()
+	final := post("follow-up")
+	if first["task_id"] == "" || first["text"] != "Which day?" || first["task_id"] != final["task_id"] || final["channel"] != "email" || final["address"] != "thread:42" || final["text"] != "Tuesday confirmed" {
+		t.Fatal(first, final)
+	}
+	resp := request("GET", "/v1/tasks/"+final["task_id"], nil)
+	defer resp.Body.Close()
+	var detail struct{ Task contracts.Task }
+	if err := json.NewDecoder(resp.Body).Decode(&detail); err != nil || detail.Task.Status != contracts.TaskCompleted {
+		t.Fatal(detail, err)
+	}
+}

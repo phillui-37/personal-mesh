@@ -1,0 +1,11 @@
+{
+  "listen_addr": "127.0.0.1:18090",
+  "server_url": "http://127.0.0.1:18080",
+  "auth_token_env": "COMPANION_AUTH_TOKEN",
+  "owner_id": "owner-example",
+  "device_id": "device-example",
+  "state_dir": "./data/companion",
+  "sync_interval_ms": 5000,
+  "http_timeout_ms": 10000,
+  "log_level": "info"
+}

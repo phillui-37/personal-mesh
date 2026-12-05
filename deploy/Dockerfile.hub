@@ -1,0 +1,27 @@
+# Multi-stage hardened image for model-hub (discovery hub and fallback relay).
+# Build context must be the framework/ directory:
+#   podman build -f deploy/Dockerfile.hub -t open-personal-ai/model-hub:local .
+
+FROM docker.io/library/golang:1.24-alpine AS builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH
+
+WORKDIR /src
+COPY go.mod ./
+COPY . .
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/model-hub ./cmd/model-hub
+
+FROM gcr.io/distroless/static-debian12:nonroot
+
+USER 65532:65532
+WORKDIR /
+
+COPY --from=builder /out/model-hub /usr/local/bin/model-hub
+COPY --from=builder /src/spec /usr/share/framework/spec
+
+EXPOSE 14100
+
+ENTRYPOINT ["/usr/local/bin/model-hub"]

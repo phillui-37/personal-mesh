@@ -1,0 +1,44 @@
+{
+  "node_id": "node-workstation",
+  "lan_group": "example-lan",
+  "lan_endpoint": "https://192.0.2.10:14200",
+  "relay_endpoint": "http://127.0.0.1:11401",
+  "hub_url": "http://127.0.0.1:14100",
+  "router_listen_addr": "127.0.0.1:14000",
+  "allow_non_loopback_router": false,
+  "ingress_listen_addr": "127.0.0.1:14200",
+  "allow_non_loopback_ingress": false,
+  "ingress_allowed_models": ["qwen2.5-coder:32b"],
+  "local_backend_url": "http://127.0.0.1:11434",
+  "cluster_token_env": "HUB_CLUSTER_TOKEN",
+  "max_inflight": 1,
+  "ttl_seconds": 30,
+  "heartbeat_interval_ms": 10000,
+  "cache_grace_seconds": 300,
+  "cache_file": "/var/lib/framework/directory-cache.json",
+  "connect_timeout_ms": 1500,
+  "ttft_timeout_ms": 60000,
+  "idle_stream_timeout_ms": 120000,
+  "log_level": "info",
+  "guard": {
+    "type": "file",
+    "file_path": "/var/lib/framework/guard-state.json",
+    "fail_closed_on_missing": true,
+    "max_age_ms": 60000,
+    "max_future_skew_ms": 5000
+  },
+  "models": [
+    {
+      "id": "qwen2.5-coder:32b",
+      "hot_loaded": true,
+      "capabilities": ["chat", "tools"]
+    }
+  ],
+  "pools": {
+    "pool/local-fast": {
+      "nodes": [
+        { "node_id": "node-workstation", "model": "qwen2.5-coder:32b" }
+      ]
+    }
+  }
+}

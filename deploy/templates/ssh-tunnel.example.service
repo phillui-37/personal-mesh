@@ -1,0 +1,44 @@
+# Generic systemd service template for a bidirectional SSH tunnel between a
+# model-edge node and a remote VPS running model-hub.
+#
+# Replace ALL angle-bracket placeholders before installing in a private overlay:
+#   <SERVICE_USER>           : unprivileged local service account
+#   <SSH_KEY_PATH>           : chmod 0600 dedicated tunnel identity file
+#   <LOCAL_HUB_FORWARD_PORT> : local loopback port exposing remote model-hub (e.g. 14100)
+#   <REMOTE_HUB_PORT>        : model-hub loopback port on the VPS (e.g. 14100)
+#   <REMOTE_RELAY_PORT>      : unique VPS loopback port mapped to this node's guard shim (e.g. 11401)
+#   <LOCAL_GUARD_PORT>       : local model-edge guard shim loopback port (e.g. 14200)
+#   <VPS_SSH_PORT>           : SSH port on the VPS (e.g. 22)
+#   <VPS_USER>               : restricted tunnel-only account on the VPS
+#   <VPS_HOST>               : VPS DNS name or IP (never commit personal values)
+
+[Unit]
+Description=Bidirectional Model Hub SSH Tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<SERVICE_USER>
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ExecStart=/usr/bin/ssh \
+  -N \
+  -o BatchMode=yes \
+  -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 \
+  -o ServerAliveCountMax=3 \
+  -o IdentitiesOnly=yes \
+  -o StrictHostKeyChecking=yes \
+  -i <SSH_KEY_PATH> \
+  -p <VPS_SSH_PORT> \
+  -L 127.0.0.1:<LOCAL_HUB_FORWARD_PORT>:127.0.0.1:<REMOTE_HUB_PORT> \
+  -R 127.0.0.1:<REMOTE_RELAY_PORT>:127.0.0.1:<LOCAL_GUARD_PORT> \
+  <VPS_USER>@<VPS_HOST>
+
+[Install]
+WantedBy=multi-user.target

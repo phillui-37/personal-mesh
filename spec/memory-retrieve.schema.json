@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://open-personal-ai.example.invalid/schemas/v1/memory-retrieve.schema.json",
+  "title": "Shared Memory Retrieve Request",
+  "description": "Bounded, purpose- and route-scoped shared-memory retrieval request (matches contracts.MemoryRetrieveRequest).",
+  "type": "object",
+  "required": [
+    "request_id",
+    "owner_id",
+    "purpose",
+    "model_route"
+  ],
+  "properties": {
+    "request_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "owner_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "actor": {
+      "type": "string"
+    },
+    "device_id": {
+      "type": "string"
+    },
+    "purpose": {
+      "type": "string",
+      "minLength": 1
+    },
+    "model_route": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "type": "string"
+    },
+    "record_types": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["preference", "fact", "project", "lesson", "promise", "event", "import"]
+      }
+    },
+    "keyword": {
+      "type": "string"
+    },
+    "pinned_only": {
+      "type": "boolean"
+    },
+    "include_unverified": {
+      "type": ["boolean", "null"]
+    },
+    "at_time": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "max_items": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "max_chars": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "additionalProperties": false
+}

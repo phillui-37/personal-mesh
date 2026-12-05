@@ -1,0 +1,631 @@
+package assistant
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/open-personal-ai/framework/pkg/contracts"
+)
+
+// SQLStore implements Store against PostgreSQL using standard database/sql.
+// Callers inject any stdlib-compatible Postgres *sql.DB (such as pgx/v5/stdlib).
+type SQLStore struct {
+	db *sql.DB
+}
+
+// NewSQLStore wraps an initialized PostgreSQL *sql.DB connection pool.
+func NewSQLStore(db *sql.DB) (*SQLStore, error) {
+	if db == nil {
+		return nil, errors.New("sql db is required")
+	}
+	return &SQLStore{db: db}, nil
+}
+
+const insertSignalSQL = `
+INSERT INTO signals (schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT (source, event_id) DO NOTHING`
+
+func signalInsertArgs(sig contracts.Signal) ([]any, error) {
+	var replyJSON any
+	if sig.ReplyTarget != nil {
+		b, err := json.Marshal(sig.ReplyTarget)
+		if err != nil {
+			return nil, fmt.Errorf("marshal reply_target: %w", err)
+		}
+		replyJSON = string(b)
+	}
+
+	return []any{
+		sig.SchemaVersion,
+		sig.Source,
+		sig.EventID,
+		sig.EmittedAt.UTC(),
+		sig.Actor,
+		replyJSON,
+		sig.Kind,
+		string(sig.Payload),
+	}, nil
+}
+
+func (s *SQLStore) IngestSignal(ctx context.Context, sig contracts.Signal) (bool, error) {
+	if err := normalizeSignal(&sig); err != nil {
+		return false, err
+	}
+	args, err := signalInsertArgs(sig)
+	if err != nil {
+		return false, err
+	}
+	var seq int64
+	err = s.db.QueryRowContext(ctx, insertSignalSQL+"\nRETURNING id", args...).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("ingest signal (%s, %s): %w", sig.Source, sig.EventID, err)
+	}
+	return true, nil
+}
+
+func (s *SQLStore) ListUnprocessedSignals(ctx context.Context, limit int) ([]StoredSignal, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	const q = `
+SELECT id, schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload, received_at, processed_at, decision_task_id
+FROM signals
+WHERE processed_at IS NULL
+ORDER BY id ASC
+LIMIT $1`
+
+	rows, err := s.db.QueryContext(ctx, q, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list unprocessed signals: %w", err)
+	}
+	return readSignalRows(rows)
+}
+
+func readSignalRows(rows *sql.Rows) ([]StoredSignal, error) {
+	defer rows.Close()
+
+	out := make([]StoredSignal, 0)
+	for rows.Next() {
+		var (
+			st          StoredSignal
+			replyRaw    sql.NullString
+			payloadRaw  string
+			processedAt sql.NullTime
+		)
+		if err := rows.Scan(
+			&st.Seq,
+			&st.Signal.SchemaVersion,
+			&st.Signal.Source,
+			&st.Signal.EventID,
+			&st.Signal.EmittedAt,
+			&st.Signal.Actor,
+			&replyRaw,
+			&st.Signal.Kind,
+			&payloadRaw,
+			&st.ReceivedAt,
+			&processedAt,
+			&st.DecisionTaskID,
+		); err != nil {
+			return nil, fmt.Errorf("scan signal: %w", err)
+		}
+		if replyRaw.Valid && replyRaw.String != "" {
+			var rt contracts.ReplyTarget
+			if err := json.Unmarshal([]byte(replyRaw.String), &rt); err != nil {
+				return nil, fmt.Errorf("unmarshal signal reply_target: %w", err)
+			}
+			st.Signal.ReplyTarget = &rt
+		}
+		st.Signal.Payload = json.RawMessage(payloadRaw)
+		if processedAt.Valid {
+			ts := processedAt.Time
+			st.ProcessedAt = &ts
+		}
+		out = append(out, st)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate signals: %w", err)
+	}
+	return out, nil
+}
+
+func (s *SQLStore) CommitDecision(ctx context.Context, commit DecisionCommit) (bool, error) {
+	if commit.SignalSource == "" || commit.SignalEventID == "" {
+		return false, errors.New("commit requires signal_source and signal_event_id")
+	}
+	now := commit.CommittedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("begin decision tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var processedAt sql.NullTime
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT processed_at FROM signals WHERE source = $1 AND event_id = $2 FOR UPDATE`,
+		commit.SignalSource, commit.SignalEventID,
+	).Scan(&processedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("%w: signal (%s, %s)", ErrNotFound, commit.SignalSource, commit.SignalEventID)
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock signal: %w", err)
+	}
+	if processedAt.Valid {
+		return false, nil
+	}
+
+	decisionTaskID := ""
+	if commit.Task != nil {
+		decisionTaskID = commit.Task.ID
+	}
+	updates, err := commit.updates()
+	if err != nil {
+		return false, err
+	}
+	for _, u := range updates {
+		if u.IsNewTask {
+			if err := validateTransitionChain(contracts.TaskNew, true, commit.eventsFor(u.Task.ID), u.Task.Status); err != nil {
+				return false, err
+			}
+			continue
+		}
+		var currentStatus string
+		err := tx.QueryRowContext(
+			ctx,
+			`SELECT status FROM tasks WHERE id = $1 FOR UPDATE`,
+			u.Task.ID,
+		).Scan(&currentStatus)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("%w: task %q", ErrNotFound, u.Task.ID)
+		}
+		if err != nil {
+			return false, fmt.Errorf("lock task %q: %w", u.Task.ID, err)
+		}
+		if err := validateTransitionChain(contracts.TaskStatus(currentStatus), false, commit.eventsFor(u.Task.ID), u.Task.Status); err != nil {
+			return false, err
+		}
+	}
+	for _, u := range updates {
+		var originJSON any
+		if u.Task.OriginChannel != nil {
+			b, err := json.Marshal(u.Task.OriginChannel)
+			if err != nil {
+				return false, fmt.Errorf("marshal origin_channel: %w", err)
+			}
+			originJSON = string(b)
+		}
+
+		if u.IsNewTask {
+
+			createdAt := u.Task.CreatedAt
+			if createdAt.IsZero() {
+				createdAt = now
+			}
+			_, err := tx.ExecContext(
+				ctx,
+				`INSERT INTO tasks (id, title, status, origin_channel, summary, created_at, updated_at)
+				 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+				u.Task.ID, u.Task.Title, string(u.Task.Status), originJSON, u.Task.Summary, createdAt.UTC(), now.UTC(),
+			)
+			if err != nil {
+				return false, fmt.Errorf("insert task %q: %w", u.Task.ID, err)
+			}
+		} else {
+			_, err = tx.ExecContext(
+				ctx,
+				`UPDATE tasks SET title = $1, status = $2, origin_channel = $3, summary = $4, updated_at = $5 WHERE id = $6`,
+				u.Task.Title, string(u.Task.Status), originJSON, u.Task.Summary, now.UTC(), u.Task.ID,
+			)
+			if err != nil {
+				return false, fmt.Errorf("update task %q: %w", u.Task.ID, err)
+			}
+		}
+	}
+
+	for _, ev := range commit.Events {
+		evTime := ev.CreatedAt
+		if evTime.IsZero() {
+			evTime = now
+		}
+		_, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO task_events (id, task_id, signal_source, signal_event_id, from_status, to_status, rationale, created_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			ev.ID, ev.TaskID, ev.SignalSource, ev.SignalEventID, string(ev.FromStatus), string(ev.ToStatus), ev.Rationale, evTime.UTC(),
+		)
+		if err != nil {
+			return false, fmt.Errorf("insert task_event %q: %w", ev.ID, err)
+		}
+	}
+
+	for _, act := range commit.OutboxActions {
+		if act.ActionID == "" || act.TaskID == "" || act.Consumer == "" {
+			return false, errors.New("outbox action requires action_id, task_id, and consumer")
+		}
+		status := act.Status
+		if status == "" {
+			status = contracts.OutboxPending
+		}
+		actTime := act.CreatedAt
+		if actTime.IsZero() {
+			actTime = now
+		}
+		payload := act.Payload
+		if len(payload) == 0 {
+			payload = json.RawMessage(`{}`)
+		}
+		_, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO outbox_actions (action_id, task_id, consumer, operation, payload, status, attempts, last_error, created_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			 ON CONFLICT (action_id) DO NOTHING`,
+			act.ActionID, act.TaskID, act.Consumer, act.Operation, string(payload), string(status), act.Attempts, act.LastError, actTime.UTC(),
+		)
+		if err != nil {
+			return false, fmt.Errorf("insert outbox_action %q: %w", act.ActionID, err)
+		}
+	}
+
+	_, err = tx.ExecContext(
+		ctx,
+		`UPDATE signals SET processed_at = $1, decision_task_id = $2 WHERE source = $3 AND event_id = $4`,
+		now.UTC(), decisionTaskID, commit.SignalSource, commit.SignalEventID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("mark signal processed: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit decision tx: %w", err)
+	}
+	return true, nil
+}
+
+func (s *SQLStore) GetTask(ctx context.Context, taskID string) (*contracts.Task, error) {
+	const q = `SELECT id, title, status, origin_channel, summary, created_at, updated_at FROM tasks WHERE id = $1`
+	var (
+		t         contracts.Task
+		status    string
+		originRaw sql.NullString
+	)
+	err := s.db.QueryRowContext(ctx, q, taskID).Scan(
+		&t.ID, &t.Title, &status, &originRaw, &t.Summary, &t.CreatedAt, &t.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get task %q: %w", taskID, err)
+	}
+	t.Status = contracts.TaskStatus(status)
+	// Engine-generated child IDs retain ancestry with the original tasks schema.
+	if i := strings.LastIndex(t.ID, childIDSeparator+"task-"); i >= 0 {
+		t.ParentTaskID = t.ID[:i]
+	}
+	if originRaw.Valid && originRaw.String != "" {
+		var rt contracts.ReplyTarget
+		if err := json.Unmarshal([]byte(originRaw.String), &rt); err != nil {
+			return nil, fmt.Errorf("unmarshal origin_channel: %w", err)
+		}
+		t.OriginChannel = &rt
+	}
+	return &t, nil
+}
+
+func (s *SQLStore) ListTasks(ctx context.Context, filter TaskFilter) ([]contracts.Task, error) {
+	q := "SELECT id, title, status, origin_channel, summary, created_at, updated_at FROM tasks"
+	var predicates []string
+	var args []any
+	if filter.Status != "" {
+		predicates = append(predicates, "status = $1")
+		args = append(args, string(filter.Status))
+	}
+	if filter.ExcludeTerminal {
+		predicates = append(predicates, "status NOT IN ('completed', 'failed', 'cancelled')")
+	}
+	if filter.ParentTaskID != "" {
+		// Strip exactly one generated child suffix so nested children stay distinct.
+		args = append(args, filter.ParentTaskID+childIDSeparator+"task-")
+		predicates = append(predicates, fmt.Sprintf("left(id, -16) = $%d", len(args)))
+	}
+	if len(predicates) > 0 {
+		q += " WHERE " + strings.Join(predicates, " AND ")
+	}
+	q += " ORDER BY updated_at DESC, id"
+	if filter.Limit > 0 {
+		args = append(args, filter.Limit)
+		q += fmt.Sprintf(" LIMIT $%d", len(args))
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list tasks: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]contracts.Task, 0)
+	for rows.Next() {
+		var (
+			t         contracts.Task
+			status    string
+			originRaw sql.NullString
+		)
+		if err := rows.Scan(&t.ID, &t.Title, &status, &originRaw, &t.Summary, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan task: %w", err)
+		}
+		t.Status = contracts.TaskStatus(status)
+		// Engine-generated child IDs retain ancestry with the original tasks schema.
+		if i := strings.LastIndex(t.ID, childIDSeparator+"task-"); i >= 0 {
+			t.ParentTaskID = t.ID[:i]
+		}
+		if originRaw.Valid && originRaw.String != "" {
+			var rt contracts.ReplyTarget
+			if err := json.Unmarshal([]byte(originRaw.String), &rt); err != nil {
+				return nil, fmt.Errorf("unmarshal origin_channel: %w", err)
+			}
+			t.OriginChannel = &rt
+		}
+		out = append(out, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate tasks: %w", err)
+	}
+	return out, nil
+}
+
+func (s *SQLStore) ListTaskEvents(ctx context.Context, taskID string) ([]contracts.TaskEvent, error) {
+	const q = `
+SELECT id, task_id, signal_source, signal_event_id, from_status, to_status, rationale, created_at
+FROM task_events
+WHERE task_id = $1
+ORDER BY created_at ASC`
+
+	rows, err := s.db.QueryContext(ctx, q, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("list task events: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]contracts.TaskEvent, 0)
+	for rows.Next() {
+		var (
+			ev         contracts.TaskEvent
+			fromStatus string
+			toStatus   string
+		)
+		if err := rows.Scan(
+			&ev.ID, &ev.TaskID, &ev.SignalSource, &ev.SignalEventID,
+			&fromStatus, &toStatus, &ev.Rationale, &ev.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan task_event: %w", err)
+		}
+		ev.FromStatus = contracts.TaskStatus(fromStatus)
+		ev.ToStatus = contracts.TaskStatus(toStatus)
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate task_events: %w", err)
+	}
+	return out, nil
+}
+
+func (s *SQLStore) ListOutboxByTask(ctx context.Context, taskID string) ([]contracts.OutboxAction, error) {
+	const q = `
+SELECT action_id, task_id, consumer, operation, payload, status, attempts, last_error, created_at, delivered_at
+FROM outbox_actions
+WHERE task_id = $1
+ORDER BY created_at ASC`
+
+	rows, err := s.db.QueryContext(ctx, q, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("list outbox by task: %w", err)
+	}
+	defer rows.Close()
+	return scanOutboxRows(rows)
+}
+
+func (s *SQLStore) GetOutboxAction(ctx context.Context, actionID string) (*contracts.OutboxAction, error) {
+	const q = `
+SELECT action_id, task_id, consumer, operation, payload, status, attempts, last_error, created_at, delivered_at
+FROM outbox_actions
+WHERE action_id = $1`
+
+	var (
+		a           contracts.OutboxAction
+		payloadRaw  string
+		status      string
+		deliveredAt sql.NullTime
+	)
+	err := s.db.QueryRowContext(ctx, q, actionID).Scan(
+		&a.ActionID, &a.TaskID, &a.Consumer, &a.Operation, &payloadRaw,
+		&status, &a.Attempts, &a.LastError, &a.CreatedAt, &deliveredAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get outbox action %q: %w", actionID, err)
+	}
+	a.Payload = json.RawMessage(payloadRaw)
+	a.Status = contracts.OutboxStatus(status)
+	if deliveredAt.Valid {
+		ts := deliveredAt.Time
+		a.DeliveredAt = &ts
+	}
+	return &a, nil
+}
+
+func (s *SQLStore) ClaimPendingOutbox(ctx context.Context, limit int) ([]contracts.OutboxAction, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	const q = `
+SELECT action_id, task_id, consumer, operation, payload, status, attempts, last_error, created_at, delivered_at
+FROM outbox_actions
+WHERE status = 'pending'
+ORDER BY created_at ASC
+LIMIT $1`
+
+	rows, err := s.db.QueryContext(ctx, q, limit)
+	if err != nil {
+		return nil, fmt.Errorf("claim pending outbox: %w", err)
+	}
+	defer rows.Close()
+	return scanOutboxRows(rows)
+}
+
+func (s *SQLStore) MarkOutboxUncertain(ctx context.Context, actionID string, _ time.Time) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `UPDATE outbox_actions SET status='uncertain', attempts=attempts+1 WHERE action_id=$1 AND status='pending'`, actionID)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count == 1, err
+}
+
+func (s *SQLStore) RevertOutboxPending(ctx context.Context, actionID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE outbox_actions SET status='pending', attempts=CASE WHEN attempts > 0 THEN attempts-1 ELSE 0 END WHERE action_id=$1 AND status='uncertain'`, actionID)
+	return err
+}
+
+func (s *SQLStore) AckOutbox(ctx context.Context, actionID string, deliveredAt time.Time) error {
+	_, err := s.AckOutboxWithResult(ctx, actionID, deliveredAt, nil)
+	return err
+}
+
+func (s *SQLStore) AckOutboxWithResult(ctx context.Context, actionID string, deliveredAt time.Time, resultSignal *contracts.Signal) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin outbox acknowledgement: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if deliveredAt.IsZero() {
+		deliveredAt = time.Now().UTC()
+	}
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE outbox_actions SET status = 'delivered', attempts = attempts + CASE WHEN status = 'pending' THEN 1 ELSE 0 END, last_error = '', delivered_at = $1 WHERE action_id = $2 AND status IN ('pending','uncertain')`,
+		deliveredAt.UTC(), actionID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("ack outbox %q: %w", actionID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("count acknowledged outbox rows: %w", err)
+	}
+	if n == 0 {
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM outbox_actions WHERE action_id = $1`, actionID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		if err != nil {
+			return false, fmt.Errorf("check outbox action %q: %w", actionID, err)
+		}
+		return false, nil
+	}
+	if resultSignal != nil {
+		sig := *resultSignal
+		if err := normalizeResultSignal(&sig); err != nil {
+			return false, err
+		}
+		args, err := signalInsertArgs(sig)
+		if err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, insertSignalSQL, args...); err != nil {
+			return false, fmt.Errorf("ingest consumer_result signal for %q: %w", actionID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *SQLStore) FailOutbox(ctx context.Context, actionID string, errMsg string, maxAttempts int) error {
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin outbox failure: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE outbox_actions
+		 SET attempts = attempts + CASE WHEN status = 'pending' THEN 1 ELSE 0 END,
+		     last_error = $1,
+		     status = CASE WHEN attempts + CASE WHEN status = 'pending' THEN 1 ELSE 0 END >= $2 THEN 'failed' ELSE 'pending' END
+		 WHERE action_id = $3 AND status IN ('pending','uncertain')`,
+		errMsg, maxAttempts, actionID,
+	)
+	if err != nil {
+		return fmt.Errorf("fail outbox %q: %w", actionID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count failed outbox rows: %w", err)
+	}
+	if n == 0 {
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM outbox_actions WHERE action_id = $1`, actionID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("check outbox action %q: %w", actionID, err)
+		}
+		return nil
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func scanOutboxRows(rows *sql.Rows) ([]contracts.OutboxAction, error) {
+	out := make([]contracts.OutboxAction, 0)
+	for rows.Next() {
+		var (
+			a           contracts.OutboxAction
+			payloadRaw  string
+			status      string
+			deliveredAt sql.NullTime
+		)
+		if err := rows.Scan(
+			&a.ActionID, &a.TaskID, &a.Consumer, &a.Operation, &payloadRaw,
+			&status, &a.Attempts, &a.LastError, &a.CreatedAt, &deliveredAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan outbox_action: %w", err)
+		}
+		a.Payload = json.RawMessage(payloadRaw)
+		a.Status = contracts.OutboxStatus(status)
+		if deliveredAt.Valid {
+			ts := deliveredAt.Time
+			a.DeliveredAt = &ts
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate outbox_actions: %w", err)
+	}
+	return out, nil
+}

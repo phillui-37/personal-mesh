@@ -1,0 +1,192 @@
+# Portable Docker Compose and Podman Compose deployment stack.
+# Profiles:
+#   --profile hub       : model-hub discovery & fallback relay
+#   --profile edge      : model-edge local OpenAI router & LAN guard shim
+#   --profile assistant : postgres + assistant-core
+#   --profile dev-test  : full hermetic stack including assistantctl
+#
+# All host ports bind strictly to 127.0.0.1 by default.
+# All secrets are injected via Compose secrets (*_FILE paths under /run/secrets).
+
+services:
+  model-hub:
+    profiles: ["hub", "dev-test"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.hub
+    image: open-personal-ai/model-hub:local
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    command:
+      - "--config"
+      - "/etc/framework/config.json"
+    ports:
+      - "127.0.0.1:${HUB_PORT:-14100}:14100"
+    environment:
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+      HUB_CLUSTER_TOKEN_FILE: "/run/secrets/hub_cluster_token"
+      HUB_CLIENT_TOKEN_FILE: "/run/secrets/hub_client_token"
+      CLOUD_API_KEY_FILE: "/run/secrets/cloud_api_key"
+    volumes:
+      - "${HUB_CONFIG_FILE:-./config/hub.example.json}:/etc/framework/config.json:ro"
+    secrets:
+      - hub_cluster_token
+      - hub_client_token
+      - cloud_api_key
+
+  model-edge:
+    profiles: ["edge", "dev-test"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.edge
+    image: open-personal-ai/model-edge:local
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    command:
+      - "--config"
+      - "/etc/framework/config.json"
+    ports:
+      - "127.0.0.1:${EDGE_ROUTER_PORT:-14000}:14000"
+      - "127.0.0.1:${EDGE_INGRESS_PORT:-14200}:14200"
+    environment:
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+      HUB_CLUSTER_TOKEN_FILE: "/run/secrets/hub_cluster_token"
+      EDGE_INGRESS_TOKEN_FILE: "/run/secrets/edge_ingress_token"
+    volumes:
+      - "${EDGE_CONFIG_FILE:-./config/edge.example.json}:/etc/framework/config.json:ro"
+      - "edge_cache:/var/lib/framework"
+    secrets:
+      - hub_cluster_token
+      - edge_ingress_token
+
+  postgres:
+    profiles: ["assistant", "dev-test"]
+    image: docker.io/library/postgres:17-alpine
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /run/postgresql:rw,noexec,nosuid,size=32m
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-assistant}"
+      POSTGRES_USER: "${POSTGRES_USER:-assistant}"
+      POSTGRES_PASSWORD_FILE: "/run/secrets/postgres_password"
+    volumes:
+      - "postgres_data:/var/lib/postgresql/data"
+      - "../migrations:/docker-entrypoint-initdb.d:ro"
+    secrets:
+      - postgres_password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-assistant} -d $${POSTGRES_DB:-assistant}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  assistant-core:
+    profiles: ["assistant", "dev-test"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.assistant
+    image: open-personal-ai/assistant-core:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    command:
+      - "--config"
+      - "/etc/framework/config.json"
+    ports:
+      - "127.0.0.1:${ASSISTANT_PORT:-14300}:14300"
+    environment:
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+      ASSISTANT_API_TOKEN_FILE: "/run/secrets/assistant_api_token"
+      HUB_CLIENT_TOKEN_FILE: "/run/secrets/hub_client_token"
+      DB_PASSWORD_FILE: "/run/secrets/postgres_password"
+      TELEGRAM_BOT_TOKEN_FILE: "/run/secrets/telegram_bot_token"
+      WEBHOOK_HMAC_SECRET_FILE: "/run/secrets/webhook_hmac_secret"
+    volumes:
+      - "${ASSISTANT_CONFIG_FILE:-./config/assistant.example.json}:/etc/framework/config.json:ro"
+      - "assistant_state:/var/lib/framework"
+    secrets:
+      - assistant_api_token
+      - hub_client_token
+      - postgres_password
+      - telegram_bot_token
+      - webhook_hmac_secret
+
+  assistantctl:
+    profiles: ["dev-test"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.ctl
+    image: open-personal-ai/assistantctl:local
+    restart: "no"
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    environment:
+      ASSISTANT_MEMORY_DIR: "/var/lib/framework"
+    volumes:
+      - "assistant_state:/var/lib/framework"
+
+secrets:
+  hub_cluster_token:
+    file: "${SECRETS_DIR:-./secrets}/hub_cluster_token.txt"
+  hub_client_token:
+    file: "${SECRETS_DIR:-./secrets}/hub_client_token.txt"
+  edge_ingress_token:
+    file: "${SECRETS_DIR:-./secrets}/edge_ingress_token.txt"
+  cloud_api_key:
+    file: "${SECRETS_DIR:-./secrets}/cloud_api_key.txt"
+  postgres_password:
+    file: "${SECRETS_DIR:-./secrets}/postgres_password.txt"
+  assistant_api_token:
+    file: "${SECRETS_DIR:-./secrets}/assistant_api_token.txt"
+  telegram_bot_token:
+    file: "${SECRETS_DIR:-./secrets}/telegram_bot_token.txt"
+  webhook_hmac_secret:
+    file: "${SECRETS_DIR:-./secrets}/webhook_hmac_secret.txt"
+
+volumes:
+  edge_cache:
+  postgres_data:
+  assistant_state:

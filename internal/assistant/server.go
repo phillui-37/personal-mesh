@@ -1,0 +1,1194 @@
+package assistant
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/open-personal-ai/framework/pkg/contracts"
+)
+
+type DeviceIdentity struct {
+	OwnerID  string `json:"owner_id"`
+	DeviceID string `json:"device_id"`
+	Role     string `json:"role,omitempty"`
+}
+
+type authIdentityKey struct{}
+
+// Server exposes the authenticated HTTP ingress, task query, and shared-memory ledger API for assistant-core.
+type Server struct {
+	store           Store
+	ledger          SharedMemoryStore
+	authToken       string
+	deviceTokens    map[string]DeviceIdentity
+	logger          *slog.Logger
+	mux             *http.ServeMux
+	reconciler      DaguReconciler
+	clock           func() time.Time
+	personaMu       sync.Mutex
+	personaPath     string
+	personaOwnerID  string
+	personaOnUpdate func(string)
+	webReplies      *WebReplyFeed
+	githubWebhook   http.Handler
+	cockpitCfg      CockpitConfig
+	cockpitOwnerID  string
+	cockpitSecrets  []string
+}
+
+// NewServer constructs an HTTP API handler backed by an embedded MemoryLedger for shared memory.
+func NewServer(store Store, authToken string, logger *slog.Logger) *Server {
+	return NewServerWithOptions(store, NewMemoryLedger(), authToken, nil, logger)
+}
+
+// NewServerWithLedger constructs an HTTP API handler with Bearer authentication and an explicit SharedMemoryStore.
+func NewServerWithLedger(store Store, ledger SharedMemoryStore, authToken string, logger *slog.Logger) *Server {
+	return NewServerWithOptions(store, ledger, authToken, nil, logger)
+}
+
+func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken string, deviceTokens map[string]DeviceIdentity, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if ledger == nil {
+		ledger = NewMemoryLedger()
+	}
+	s := &Server{
+		store:        store,
+		ledger:       ledger,
+		authToken:    authToken,
+		deviceTokens: deviceTokens,
+		logger:       logger,
+		mux:          http.NewServeMux(),
+		clock:        time.Now,
+	}
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("POST /v1/signals", s.requireAuth(s.handlePostSignal))
+	s.mux.HandleFunc("POST /v1/ingress/channel", s.requireAuth(s.requireUserRole(s.handlePostChannelIngress)))
+	s.mux.HandleFunc("POST /v1/ingress/webhook/github", s.handleGitHubWebhook)
+	s.mux.HandleFunc("GET /v1/web/replies", s.requireAuth(s.requireUserRole(s.handleListWebReplies)))
+	s.mux.HandleFunc("GET /v1/persona/base", s.requireAuth(s.requireUserRole(s.handleGetPersonaBase)))
+	s.mux.HandleFunc("PUT /v1/persona/base", s.requireAuth(s.requireUserRole(s.handlePutPersonaBase)))
+	s.mux.HandleFunc("GET /v1/cockpit/overview", s.requireAuth(s.requireUserRole(s.handleCockpitOverview)))
+	s.mux.HandleFunc("GET /v1/cockpit/logs", s.requireAuth(s.requireUserRole(s.handleCockpitLogs)))
+	s.mux.HandleFunc("GET /v1/dlq", s.requireAuth(s.requireOperator(s.handleListDLQ)))
+	s.mux.HandleFunc("POST /v1/dlq/{seq}/replay", s.requireAuth(s.requireOperator(s.handleReplayDLQ)))
+	s.mux.HandleFunc("GET /v1/tasks", s.requireAuth(s.handleListTasks))
+	s.mux.HandleFunc("GET /v1/tasks/{id}", s.requireAuth(s.handleGetTask))
+
+	// Thin private API for B-owned shared long-term memory and A-device outbox events (D16/M1).
+	s.mux.HandleFunc("POST /v1/memory/mutations", s.requireAuth(s.requireUserRole(s.handlePostMemoryMutation)))
+	s.mux.HandleFunc("GET /v1/memory/claims/{id}", s.requireAuth(s.requireUserRole(s.handleGetMemoryClaim)))
+	s.mux.HandleFunc("GET /v1/memory/claims/{id}/revisions", s.requireAuth(s.requireUserRole(s.handleListMemoryRevisions)))
+	s.mux.HandleFunc("GET /v1/memory/sync", s.requireAuth(s.requireUserRole(s.handleSyncMemory)))
+	s.mux.HandleFunc("GET /v1/memory/conflicts", s.requireAuth(s.requireUserRole(s.handleListMemoryConflicts)))
+	s.mux.HandleFunc("POST /v1/memory/retrieve", s.requireAuth(s.requireUserRole(s.handleRetrieveMemory)))
+	s.mux.HandleFunc("GET /v1/memory/audits", s.requireAuth(s.requireUserRole(s.handleListMemoryAudits)))
+	s.mux.HandleFunc("GET /v1/devices/{device_id}/outbox", s.requireAuth(s.handlePullDeviceOutbox))
+	s.mux.HandleFunc("POST /v1/devices/{device_id}/outbox/{seq}/ack", s.requireAuth(s.handleAckDeviceOutbox))
+	s.mux.HandleFunc("GET /v1/snapshot", s.requireAuth(s.handleSnapshotRead))
+	s.mux.HandleFunc("GET /v1/memory/snapshot", s.requireAuth(s.handleSnapshotRead))
+	s.mux.HandleFunc("POST /v1/snapshot/compile", s.requireAuth(s.handleSnapshotCompile))
+	s.mux.HandleFunc("GET /v1/snapshot/aspect-proposals", s.requireAuth(s.handleSnapshotProposals))
+	s.mux.HandleFunc("POST /v1/snapshot/aspect-proposals/{id}", s.requireAuth(s.handleSnapshotAspectDecision))
+	s.mux.HandleFunc("POST /v1/snapshot/slots/{id}/decision", s.requireAuth(s.handleSnapshotSlotDecision))
+	s.mux.HandleFunc("POST /v1/snapshot/rollback", s.requireAuth(s.handleSnapshotRollback))
+	s.mux.HandleFunc("GET /v1/snapshot/digests", s.requireAuth(s.handleSnapshotDigests))
+	s.mux.HandleFunc("POST /v1/snapshot/digests/publish", s.requireAuth(s.handleSnapshotPublishDigest))
+	s.mux.HandleFunc("POST /v1/turns/{id}/manifest", s.requireAuth(s.handleSnapshotManifest))
+	s.mux.HandleFunc("GET /v1/turns/{id}/trace", s.requireAuth(s.handleSnapshotTrace))
+	s.registerHandoffRoutes()
+	return s
+}
+
+func (s *Server) SetHandoffReconciler(r DaguReconciler) { s.reconciler = r }
+
+// SetPersonaStore binds the server's private base persona file path, its owning OwnerID,
+// and an optional live reload callback (used exclusively by the Lane 1 interactive model client).
+func (s *Server) SetPersonaStore(path, ownerID string, onUpdate func(string)) {
+	s.personaMu.Lock()
+	s.personaPath = strings.TrimSpace(path)
+	s.personaOwnerID = strings.TrimSpace(ownerID)
+	s.personaOnUpdate = onUpdate
+	s.personaMu.Unlock()
+}
+
+// SetWebReplyFeed attaches the durable feed for reply.web outbox deliveries.
+func (s *Server) SetWebReplyFeed(feed *WebReplyFeed) {
+	s.personaMu.Lock()
+	s.webReplies = feed
+	s.personaMu.Unlock()
+}
+
+// SetGitHubWebhook mounts the HMAC-SHA256-verified GitHub webhook handler at
+// POST /v1/ingress/webhook/github. When unset, the route fails closed with 503.
+func (s *Server) SetGitHubWebhook(h http.Handler) {
+	s.personaMu.Lock()
+	s.githubWebhook = h
+	s.personaMu.Unlock()
+}
+
+func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
+	s.personaMu.Lock()
+	h := s.githubWebhook
+	s.personaMu.Unlock()
+	if h == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "webhook_disabled", "error": "github webhook ingress is not configured"})
+		return
+	}
+	h.ServeHTTP(w, r)
+}
+
+// SetCockpit binds the owner-only Infra Cockpit probe and allowlisted log tail configuration.
+func (s *Server) SetCockpit(cfg CockpitConfig, ownerID string, redactionSecrets []string) {
+	s.personaMu.Lock()
+	s.cockpitCfg = cfg
+	s.cockpitOwnerID = strings.TrimSpace(ownerID)
+	s.cockpitSecrets = append([]string(nil), redactionSecrets...)
+	s.personaMu.Unlock()
+}
+
+func (s *Server) handleCockpitOverview(w http.ResponseWriter, r *http.Request) {
+	s.personaMu.Lock()
+	cfg := s.cockpitCfg
+	ownerID := s.cockpitOwnerID
+	s.personaMu.Unlock()
+	if !s.authorizePersonaOwner(w, r, ownerID) {
+		return
+	}
+	if !cfg.Enabled {
+		writeJSON(w, http.StatusOK, CockpitOverview{Enabled: false, Services: []CockpitServiceStatus{}, AllowedLogs: []string{}, AllowedDAGs: []string{}, CheckedAt: s.clock().UTC()})
+		return
+	}
+	ov := ProbeCockpitOverview(r.Context(), cfg, nil)
+	writeJSON(w, http.StatusOK, ov)
+}
+
+func (s *Server) handleCockpitLogs(w http.ResponseWriter, r *http.Request) {
+	s.personaMu.Lock()
+	cfg := s.cockpitCfg
+	ownerID := s.cockpitOwnerID
+	secrets := append([]string(nil), s.cockpitSecrets...)
+	s.personaMu.Unlock()
+	if !s.authorizePersonaOwner(w, r, ownerID) {
+		return
+	}
+	if !cfg.Enabled {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "cockpit_disabled", "error": "cockpit log viewer is not enabled"})
+		return
+	}
+	svc := strings.TrimSpace(r.URL.Query().Get("service"))
+	lines := int(parseQueryInt64(r.URL.Query().Get("lines"), defaultCockpitLogLines))
+	tail, err := ReadCockpitLogTail(cfg.LogDir, cfg.LogFiles, svc, lines, secrets)
+	if err != nil {
+		if errors.Is(err, ErrInvalidMutation) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": err.Error()})
+			return
+		}
+		s.logger.Error("read cockpit log failed", "service", svc, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to read service log"})
+		return
+	}
+	writeJSON(w, http.StatusOK, tail)
+}
+
+func (s *Server) handleListWebReplies(w http.ResponseWriter, r *http.Request) {
+	s.personaMu.Lock()
+	feed := s.webReplies
+	s.personaMu.Unlock()
+	if feed == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"replies": []WebReply{}})
+		return
+	}
+	deviceID := ""
+	if id, bound := r.Context().Value(authIdentityKey{}).(DeviceIdentity); bound {
+		deviceID = id.DeviceID
+	}
+	limit := int(parseQueryInt64(r.URL.Query().Get("limit"), 50))
+	writeJSON(w, http.StatusOK, map[string]any{"replies": feed.List(deviceID, limit)})
+}
+
+func (s *Server) authorizePersonaOwner(w http.ResponseWriter, r *http.Request, ownerID string) bool {
+	if id, bound := r.Context().Value(authIdentityKey{}).(DeviceIdentity); bound {
+		if ownerID == "" || id.OwnerID != ownerID {
+			writeJSON(w, http.StatusForbidden, map[string]string{"code": "forbidden", "error": "persona access restricted to owning principal"})
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleGetPersonaBase(w http.ResponseWriter, r *http.Request) {
+	s.personaMu.Lock()
+	path := s.personaPath
+	ownerID := s.personaOwnerID
+	s.personaMu.Unlock()
+	if !s.authorizePersonaOwner(w, r, ownerID) {
+		return
+	}
+	if path == "" {
+		writeJSON(w, http.StatusOK, PersonaDocument{Editable: false})
+		return
+	}
+	doc, err := ReadPrivatePersonaDoc(path)
+	if err != nil {
+		s.logger.Error("read private persona failed", "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read persona base file"})
+		return
+	}
+	writeJSON(w, http.StatusOK, doc)
+}
+
+func (s *Server) handlePutPersonaBase(w http.ResponseWriter, r *http.Request) {
+	s.personaMu.Lock()
+	defer s.personaMu.Unlock()
+	if !s.authorizePersonaOwner(w, r, s.personaOwnerID) {
+		return
+	}
+	if s.personaPath == "" {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"code": "persona_not_configured", "error": ErrPersonaNotConfigured.Error()})
+		return
+	}
+	var req struct {
+		Content        *string `json:"content"`
+		ExpectedSHA256 string  `json:"expected_sha256"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid persona JSON payload"})
+		return
+	}
+	if req.Content == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "content field is required"})
+		return
+	}
+	doc, err := SavePrivatePersona(s.personaPath, *req.Content, req.ExpectedSHA256)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrPersonaConflict):
+			writeJSON(w, http.StatusConflict, map[string]string{"code": "persona_conflict", "error": err.Error()})
+		case errors.Is(err, ErrPersonaInvalid):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": err.Error()})
+		default:
+			s.logger.Error("save private persona failed", "error", err.Error())
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to save persona base file"})
+		}
+		return
+	}
+	if s.personaOnUpdate != nil {
+		s.personaOnUpdate(doc.Content)
+	}
+	s.logger.Info("private base persona updated", "bytes", doc.Bytes, "sha256", doc.SHA256[:12])
+	writeJSON(w, http.StatusOK, doc)
+}
+
+func (s *Server) handlePostChannelIngress(w http.ResponseWriter, r *http.Request) {
+	pq, ok := s.store.(PriorityQueueStore)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "priority queue ingress is not supported by this store"})
+		return
+	}
+	var msg contracts.ChannelMessage
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&msg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid channel message JSON"})
+		return
+	}
+	// When authenticated with a user device token (e.g. companiond), bind provider, account,
+	// principal, and reply destination to the authenticated credential so a device cannot spoof
+	// another principal or redirect replies to another channel.
+	if id, bound := r.Context().Value(authIdentityKey{}).(DeviceIdentity); bound {
+		if msg.EventKind != "" && msg.EventKind != contracts.EventMessage && msg.EventKind != contracts.EventApproval {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "device token may only submit message or approval events"})
+			return
+		}
+		msg.Provider = "web"
+		msg.AccountID = id.DeviceID
+		msg.PrincipalID = id.OwnerID
+		msg.IsDirect = true
+		msg.ReplyTarget = &contracts.ReplyTarget{Channel: "web", Address: id.DeviceID}
+		prefix := "web:" + id.DeviceID + ":"
+		if !strings.HasPrefix(strings.TrimSpace(msg.ConversationID), prefix) {
+			msg.ConversationID = prefix + id.OwnerID
+		}
+	}
+	agg, err := NewMessageAggregator(pq)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	agg.SetClock(s.clock)
+	res, err := agg.Ingest(r.Context(), msg)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	status := http.StatusOK
+	if res.Inserted {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handleListDLQ(w http.ResponseWriter, r *http.Request) {
+	pq, ok := s.store.(PriorityQueueStore)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "dead-letter queue is not supported by this store"})
+		return
+	}
+	limit := int(parseQueryInt64(r.URL.Query().Get("limit"), 50))
+	items, err := pq.ListDeadLetterSignals(r.Context(), limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"signals": items})
+}
+
+func (s *Server) handleReplayDLQ(w http.ResponseWriter, r *http.Request) {
+	pq, ok := s.store.(PriorityQueueStore)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "dead-letter queue is not supported by this store"})
+		return
+	}
+	seq, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("seq")), 10, 64)
+	if err != nil || seq <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid signal seq"})
+		return
+	}
+	if err := pq.ReplayDeadLetterSignal(r.Context(), seq, s.clock()); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "dead-letter signal not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"replayed": true, "seq": seq})
+}
+
+func (s *Server) SetClock(fn func() time.Time) {
+	if fn == nil {
+		s.clock = time.Now
+		return
+	}
+	s.clock = fn
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.authToken == "" && len(s.deviceTokens) == 0 {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server auth token not configured"})
+			return
+		}
+		header := r.Header.Get("Authorization")
+		if !strings.HasPrefix(header, "Bearer ") {
+			s.logger.Warn("rejected unauthorized request", "path", r.URL.Path)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing bearer token"})
+			return
+		}
+		provided := strings.TrimPrefix(header, "Bearer ")
+		matched := false
+		var identity DeviceIdentity
+		for token, candidate := range s.deviceTokens {
+			if subtle.ConstantTimeCompare([]byte(provided), []byte(token)) == 1 {
+				matched = true
+				identity = candidate
+			}
+		}
+		legacyMatched := false
+		if s.authToken != "" {
+			legacyMatched = subtle.ConstantTimeCompare([]byte(provided), []byte(s.authToken)) == 1
+		}
+		if !matched && !legacyMatched {
+			s.logger.Warn("rejected invalid bearer token", "path", r.URL.Path)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid bearer token"})
+			return
+		}
+		if matched {
+			if identity.Role == "" {
+				identity.Role = "user"
+			}
+			r = r.WithContext(context.WithValue(r.Context(), authIdentityKey{}, identity))
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) requireUserRole(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !legacyUserRole(w, r) {
+			return
+		}
+		next(w, r)
+	}
+}
+
+// requireOperator restricts sensitive operational endpoints (e.g. DLQ inspection and replay)
+// strictly to the primary operator authToken, rejecting all device tokens (user/worker/verifier).
+func (s *Server) requireOperator(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, bound := r.Context().Value(authIdentityKey{}).(DeviceIdentity); bound {
+			writeJSON(w, http.StatusForbidden, map[string]string{"code": "forbidden", "error": "operator privilege required"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) snapshotStore(w http.ResponseWriter) (SnapshotStore, bool) {
+	ss, ok := s.ledger.(SnapshotStore)
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "snapshot_unavailable", "error": "snapshot store unavailable"})
+	}
+	return ss, ok
+}
+
+func requestRole(r *http.Request) string {
+	id, bound := r.Context().Value(authIdentityKey{}).(DeviceIdentity)
+	if !bound {
+		return ""
+	}
+	if id.Role == "" {
+		return "user"
+	}
+	return id.Role
+}
+
+func requireRole(w http.ResponseWriter, r *http.Request, allowed ...string) bool {
+	role := requestRole(r)
+	if role == "" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "forbidden", "error": "explicit device role binding required"})
+		return false
+	}
+	for _, candidate := range allowed {
+		if role == candidate {
+			return true
+		}
+	}
+	writeJSON(w, http.StatusForbidden, map[string]string{"code": "forbidden", "error": "device role is not authorized"})
+	return false
+}
+
+func (s *Server) snapshotError(w http.ResponseWriter, err error) {
+	var epochErr *LedgerEpochMismatchError
+	switch {
+	case errors.Is(err, ErrSnapshotInvalid), errors.Is(err, ErrInvalidMutation):
+		writeJSON(w, 400, map[string]string{"code": "invalid_request", "error": err.Error()})
+	case errors.As(err, &epochErr), errors.Is(err, ErrLedgerEpochMismatch):
+		current := ""
+		if epochErr != nil {
+			current = epochErr.Current
+		}
+		writeJSON(w, 409, map[string]string{"code": "ledger_epoch_mismatch", "error": "ledger epoch changed", "ledger_epoch": current})
+	case errors.Is(err, ErrSnapshotVersionMismatch):
+		writeJSON(w, 409, map[string]string{"code": "snapshot_version_mismatch", "error": err.Error()})
+	case errors.Is(err, ErrManifestConflict):
+		writeJSON(w, 409, map[string]string{"code": "manifest_conflict", "error": err.Error()})
+	case errors.Is(err, ErrIdempotencyMismatch):
+		writeJSON(w, 422, map[string]string{"code": "idempotency_payload_mismatch", "error": err.Error()})
+	case errors.Is(err, ErrSnapshotUnavailable):
+		writeJSON(w, 503, map[string]string{"code": "snapshot_unavailable", "error": "snapshot store unavailable"})
+	case errors.Is(err, ErrSnapshotNotFound), errors.Is(err, ErrNotFound):
+		writeJSON(w, 404, map[string]string{"code": "not_found", "error": "resource not found"})
+	default:
+		s.logger.Error("snapshot request failed", "error", err.Error())
+		writeJSON(w, 500, map[string]string{"code": "internal_error", "error": "internal error"})
+	}
+}
+
+func decodeSnapshotBody(w http.ResponseWriter, r *http.Request, out any) bool {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(out); err != nil {
+		writeJSON(w, 400, map[string]string{"code": "invalid_request", "error": "invalid JSON"})
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleSnapshotRead(w http.ResponseWriter, r *http.Request) {
+	ss, ok := s.snapshotStore(w)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	id := contracts.Identity{OwnerID: q.Get("owner_id"), DeviceID: q.Get("device_id")}
+	if !enforceDeviceIdentity(w, r, &id.OwnerID, &id.DeviceID) {
+		return
+	}
+	aspect := contracts.AspectID(strings.TrimSpace(q.Get("aspect")))
+	if aspect == "" {
+		aspect = contracts.AspectID(strings.TrimSpace(q.Get("role")))
+	}
+	taskTags := NormalizeTaskTags(q["task_tags"])
+	out, err := ss.ReadSnapshot(r.Context(), contracts.SnapshotQuery{Identity: id, Aspect: aspect, TaskTags: taskTags, Purpose: q.Get("purpose"), ModelRoute: q.Get("model_route")})
+	if err != nil {
+		s.snapshotError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (s *Server) handleSnapshotCompile(w http.ResponseWriter, r *http.Request) {
+	if !requireRole(w, r, "worker") {
+		return
+	}
+	ss, ok := s.snapshotStore(w)
+	if !ok {
+		return
+	}
+	var req contracts.CompileRequest
+	if !decodeSnapshotBody(w, r, &req) {
+		return
+	}
+	if !enforceDeviceIdentity(w, r, &req.OwnerID, &req.DeviceID) {
+		return
+	}
+	out, err := ss.Compile(r.Context(), req)
+	if err != nil {
+		s.snapshotError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (s *Server) handleSnapshotProposals(w http.ResponseWriter, r *http.Request) {
+	ss, ok := s.snapshotStore(w)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	id := contracts.Identity{OwnerID: q.Get("owner_id"), DeviceID: q.Get("device_id")}
+	if !enforceDeviceIdentity(w, r, &id.OwnerID, &id.DeviceID) {
+		return
+	}
+	out, err := ss.ListProposals(r.Context(), id)
+	if err != nil {
+		s.snapshotError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (s *Server) handleSnapshotAspectDecision(w http.ResponseWriter, r *http.Request) {
+	if !requireRole(w, r, "user") {
+		return
+	}
+	ss, ok := s.snapshotStore(w)
+	if !ok {
+		return
+	}
+	var req contracts.AspectDecision
+	if !decodeSnapshotBody(w, r, &req) {
+		return
+	}
+	req.ProposalID = r.PathValue("id")
+	if !enforceDeviceIdentity(w, r, &req.Write.Identity.OwnerID, &req.Write.Identity.DeviceID) {
+		return
+	}
+	out, err := ss.DecideAspect(r.Context(), req)
+	if err != nil {
+		s.snapshotError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (s *Server) handleSnapshotSlotDecision(w http.ResponseWriter, r *http.Request) {
+	if !requireRole(w, r, "user") {
+		return
+	}
+	ss, ok := s.snapshotStore(w)
+	if !ok {
+		return
+	}
+	var req contracts.SlotDecision
+	if !decodeSnapshotBody(w, r, &req) {
+		return
+	}
+	req.SlotID = r.PathValue("id")
+	if !enforceDeviceIdentity(w, r, &req.Write.Identity.OwnerID, &req.Write.Identity.DeviceID) {
+		return
+	}
+	out, err := ss.DecideSlot(r.Context(), req)
+	if err != nil {
+		s.snapshotError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (s *Server) handleSnapshotRollback(w http.ResponseWriter, r *http.Request) {
+	if !requireRole(w, r, "user") {
+		return
+	}
+	ss, ok := s.snapshotStore(w)
+	if !ok {
+		return
+	}
+	var req contracts.RollbackRequest
+	if !decodeSnapshotBody(w, r, &req) {
+		return
+	}
+	if !enforceDeviceIdentity(w, r, &req.Write.Identity.OwnerID, &req.Write.Identity.DeviceID) {
+		return
+	}
+	out, err := ss.Rollback(r.Context(), req)
+	if err != nil {
+		s.snapshotError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (s *Server) handleSnapshotDigests(w http.ResponseWriter, r *http.Request) {
+	ss, ok := s.snapshotStore(w)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	id := contracts.Identity{OwnerID: q.Get("owner_id"), DeviceID: q.Get("device_id")}
+	if !enforceDeviceIdentity(w, r, &id.OwnerID, &id.DeviceID) {
+		return
+	}
+	out, err := ss.ListDigests(r.Context(), contracts.DigestQuery{Identity: id, AfterVersion: parseQueryInt64(q.Get("after_version"), 0)})
+	if err != nil {
+		s.snapshotError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (s *Server) handleSnapshotPublishDigest(w http.ResponseWriter, r *http.Request) {
+	if !requireRole(w, r, "worker", "dispatcher", "scheduler") {
+		return
+	}
+	ss, ok := s.snapshotStore(w)
+	if !ok {
+		return
+	}
+	pub, ok := ss.(interface {
+		PublishSnapshotDigest(context.Context, string) (*contracts.SnapshotDigest, error)
+	})
+	if !ok {
+		writeJSON(w, 501, map[string]string{"code": "not_implemented", "error": "snapshot digest publishing is not supported"})
+		return
+	}
+	q := r.URL.Query()
+	id := contracts.Identity{OwnerID: q.Get("owner_id"), DeviceID: q.Get("device_id")}
+	if !enforceDeviceIdentity(w, r, &id.OwnerID, &id.DeviceID) {
+		return
+	}
+	digest, err := pub.PublishSnapshotDigest(r.Context(), id.OwnerID)
+	if err != nil {
+		s.snapshotError(w, err)
+		return
+	}
+	if digest == nil {
+		writeJSON(w, 200, map[string]any{"published": false})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"published": true, "digest": digest})
+}
+func (s *Server) handleSnapshotManifest(w http.ResponseWriter, r *http.Request) {
+	if !requireRole(w, r, "worker", "dispatcher") {
+		return
+	}
+	ss, ok := s.snapshotStore(w)
+	if !ok {
+		return
+	}
+	var req contracts.TurnContextManifest
+	if !decodeSnapshotBody(w, r, &req) {
+		return
+	}
+	if req.TurnID != "" && req.TurnID != r.PathValue("id") {
+		writeJSON(w, 400, map[string]string{"code": "invalid_request", "error": "turn_id does not match path"})
+		return
+	}
+	req.TurnID = r.PathValue("id")
+	if !enforceDeviceIdentity(w, r, &req.OwnerID, &req.DeviceID) {
+		return
+	}
+	out, err := ss.RecordManifest(r.Context(), req)
+	if err != nil {
+		s.snapshotError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+func (s *Server) handleSnapshotTrace(w http.ResponseWriter, r *http.Request) {
+	ss, ok := s.snapshotStore(w)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	id := contracts.Identity{OwnerID: q.Get("owner_id"), DeviceID: q.Get("device_id")}
+	if !enforceDeviceIdentity(w, r, &id.OwnerID, &id.DeviceID) {
+		return
+	}
+	out, err := ss.Trace(r.Context(), contracts.TurnTraceQuery{Identity: id, TurnID: r.PathValue("id"), LedgerEpoch: q.Get("ledger_epoch"), Passage: q.Get("passage")})
+	if err != nil {
+		s.snapshotError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func enforceDeviceIdentity(w http.ResponseWriter, r *http.Request, ownerID, deviceID *string) bool {
+	identity, bound := r.Context().Value(authIdentityKey{}).(DeviceIdentity)
+	if !bound {
+		return true
+	}
+	if ownerID != nil {
+		*ownerID = strings.TrimSpace(*ownerID)
+		if *ownerID != "" && *ownerID != identity.OwnerID {
+			writeJSON(w, http.StatusForbidden, map[string]string{"code": "device_identity_mismatch", "error": "owner_id does not match authenticated device"})
+			return false
+		}
+		if *ownerID == "" {
+			*ownerID = identity.OwnerID
+		}
+	}
+	if deviceID != nil {
+		*deviceID = strings.TrimSpace(*deviceID)
+		if *deviceID != "" && *deviceID != identity.DeviceID {
+			writeJSON(w, http.StatusForbidden, map[string]string{"code": "device_identity_mismatch", "error": "device_id does not match authenticated device"})
+			return false
+		}
+		if *deviceID == "" {
+			*deviceID = identity.DeviceID
+		}
+	}
+	return true
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handlePostSignal(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
+		return
+	}
+
+	var sig contracts.Signal
+	if err := json.Unmarshal(body, &sig); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid signal JSON"})
+		return
+	}
+	if strings.TrimSpace(sig.Source) == "" || strings.TrimSpace(sig.EventID) == "" || strings.TrimSpace(sig.Kind) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "source, event_id, and kind are required"})
+		return
+	}
+	switch sig.Kind {
+	case "consumer_result":
+		_, err = decodeConsumerResult(sig.Payload)
+	case "node.ready":
+		_, err = decodeNodeReady(sig.Payload)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if sig.SchemaVersion == "" {
+		sig.SchemaVersion = "1"
+	}
+	if sig.EmittedAt.IsZero() {
+		sig.EmittedAt = time.Now().UTC()
+	}
+
+	inserted, err := s.store.IngestSignal(r.Context(), sig)
+	if err != nil {
+		s.logger.Error("signal ingest failed", "source", sig.Source, "event_id", sig.EventID, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to store signal"})
+		return
+	}
+
+	s.logger.Info("signal received",
+		"source", sig.Source,
+		"event_id", sig.EventID,
+		"kind", sig.Kind,
+		"inserted", inserted,
+	)
+
+	if !inserted {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":   "duplicate",
+			"inserted": false,
+			"source":   sig.Source,
+			"event_id": sig.EventID,
+		})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":   "accepted",
+		"inserted": true,
+		"source":   sig.Source,
+		"event_id": sig.EventID,
+	})
+}
+
+func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	filter := TaskFilter{
+		Status: contracts.TaskStatus(strings.TrimSpace(r.URL.Query().Get("status"))),
+		Limit:  100,
+	}
+	tasks, err := s.store.ListTasks(r.Context(), filter)
+	if err != nil {
+		s.logger.Error("list tasks failed", "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list tasks"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+}
+
+func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
+	taskID := r.PathValue("id")
+	if strings.TrimSpace(taskID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "task id is required"})
+		return
+	}
+	task, err := s.store.GetTask(r.Context(), taskID)
+	if errors.Is(err, ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "task not found"})
+		return
+	}
+	if err != nil {
+		s.logger.Error("get task failed", "task_id", taskID, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load task"})
+		return
+	}
+	events, err := s.store.ListTaskEvents(r.Context(), taskID)
+	if err != nil {
+		s.logger.Error("list task events failed", "task_id", taskID, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load task events"})
+		return
+	}
+	outbox, err := s.store.ListOutboxByTask(r.Context(), taskID)
+	if err != nil {
+		s.logger.Error("list task outbox failed", "task_id", taskID, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load task outbox"})
+		return
+	}
+	writeJSON(w, http.StatusOK, TaskDetail{
+		Task:   *task,
+		Events: events,
+		Outbox: outbox,
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (s *Server) handlePostMemoryMutation(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
+		return
+	}
+	var req contracts.MemoryMutationRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid mutation JSON"})
+		return
+	}
+	if !enforceDeviceIdentity(w, r, &req.OwnerID, &req.DeviceID) {
+		return
+	}
+
+	receipt, err := s.ledger.ApplyMutation(r.Context(), req)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrLedgerEpochMismatch):
+			var epochErr *LedgerEpochMismatchError
+			errors.As(err, &epochErr)
+			writeJSON(w, http.StatusConflict, map[string]string{"code": "ledger_epoch_mismatch", "error": "ledger epoch changed", "ledger_epoch": epochErr.Current})
+		case errors.Is(err, ErrEditConflict):
+			s.logger.Warn("memory edit conflict", "owner_id", req.OwnerID, "memory_id", req.MemoryID, "device_id", req.DeviceID, "conflict_id", receipt.ConflictID)
+			writeJSON(w, http.StatusConflict, receipt)
+		case errors.Is(err, ErrIdempotencyMismatch):
+			s.logger.Warn("memory idempotency payload mismatch", "device_id", req.DeviceID, "client_mutation_id", req.ClientMutationID)
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"code": "idempotency_payload_mismatch", "error": err.Error()})
+		case errors.Is(err, ErrMemoryForgotten):
+			writeJSON(w, http.StatusGone, map[string]string{"code": "memory_forgotten", "error": err.Error()})
+		case errors.Is(err, ErrInvalidMutation), errors.Is(err, ErrSecretProhibited):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		case errors.Is(err, ErrNotFound), errors.Is(err, ErrConflictNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		default:
+			s.logger.Error("memory mutation failed", "owner_id", req.OwnerID, "device_id", req.DeviceID, "error", err.Error())
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to apply memory mutation"})
+		}
+		return
+	}
+
+	s.logger.Info("memory mutation applied",
+		"owner_id", req.OwnerID,
+		"device_id", receipt.DeviceID,
+		"memory_id", receipt.MemoryID,
+		"server_revision", receipt.ServerRevision,
+		"status", receipt.Status,
+		"replayed", receipt.Replayed,
+	)
+
+	status := http.StatusCreated
+	if receipt.Replayed {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, receipt)
+}
+
+func (s *Server) handleGetMemoryClaim(w http.ResponseWriter, r *http.Request) {
+	memoryID := strings.TrimSpace(r.PathValue("id"))
+	ownerID := strings.TrimSpace(r.URL.Query().Get("owner_id"))
+	if !enforceDeviceIdentity(w, r, &ownerID, nil) {
+		return
+	}
+	if memoryID == "" || ownerID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "memory id and owner_id are required"})
+		return
+	}
+	claim, err := s.ledger.GetClaim(r.Context(), ownerID, memoryID)
+	if errors.Is(err, ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "memory claim not found"})
+		return
+	}
+	if err != nil {
+		s.logger.Error("get memory claim failed", "memory_id", memoryID, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load memory claim"})
+		return
+	}
+	writeJSON(w, http.StatusOK, claim)
+}
+
+func (s *Server) handleListMemoryRevisions(w http.ResponseWriter, r *http.Request) {
+	memoryID := strings.TrimSpace(r.PathValue("id"))
+	ownerID := strings.TrimSpace(r.URL.Query().Get("owner_id"))
+	if !enforceDeviceIdentity(w, r, &ownerID, nil) {
+		return
+	}
+	if memoryID == "" || ownerID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "memory id and owner_id are required"})
+		return
+	}
+	revs, err := s.ledger.ListRevisions(r.Context(), ownerID, memoryID)
+	if errors.Is(err, ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "memory revisions not found"})
+		return
+	}
+	if err != nil {
+		s.logger.Error("list memory revisions failed", "memory_id", memoryID, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load memory revisions"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"memory_id": memoryID, "revisions": revs})
+}
+
+func (s *Server) handleSyncMemory(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	ownerID := strings.TrimSpace(q.Get("owner_id"))
+	deviceID := strings.TrimSpace(q.Get("device_id"))
+	if !enforceDeviceIdentity(w, r, &ownerID, &deviceID) {
+		return
+	}
+	if ownerID == "" || deviceID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "owner_id and device_id are required"})
+		return
+	}
+	sinceRev := parseQueryInt64(q.Get("since_revision"), 0)
+	limit := clampQueryLimit(q.Get("limit"), 100)
+	advanceCursor := q.Get("advance_cursor") != "false"
+
+	resp, err := s.ledger.SyncSince(r.Context(), ownerID, deviceID, sinceRev, limit, advanceCursor)
+	if err != nil {
+		if errors.Is(err, ErrInvalidMutation) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.logger.Error("memory sync failed", "owner_id", ownerID, "device_id", deviceID, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to sync memory"})
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleListMemoryConflicts(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	ownerID := strings.TrimSpace(q.Get("owner_id"))
+	if !enforceDeviceIdentity(w, r, &ownerID, nil) {
+		return
+	}
+	if ownerID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "owner_id is required"})
+		return
+	}
+	status := strings.TrimSpace(q.Get("status"))
+	conflicts, err := s.ledger.ListConflicts(r.Context(), ownerID, status)
+	if err != nil {
+		s.logger.Error("list conflicts failed", "owner_id", ownerID, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list conflicts"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"conflicts": conflicts})
+}
+
+func (s *Server) handleRetrieveMemory(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
+		return
+	}
+	var req contracts.MemoryRetrieveRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid retrieve JSON"})
+		return
+	}
+	if !enforceDeviceIdentity(w, r, &req.OwnerID, &req.DeviceID) {
+		return
+	}
+	req.MaxItems = min(req.MaxItems, maxLedgerLimit)
+	resp, err := s.ledger.Retrieve(r.Context(), req)
+	if err != nil {
+		if errors.Is(err, ErrInvalidMutation) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.logger.Error("retrieve memory failed", "owner_id", req.OwnerID, "request_id", req.RequestID, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to retrieve memory"})
+		return
+	}
+	s.logger.Info("memory retrieved",
+		"owner_id", req.OwnerID,
+		"request_id", req.RequestID,
+		"model_route", req.ModelRoute,
+		"audit_id", resp.AuditID,
+		"supplied_count", len(resp.SuppliedRevisions),
+		"excluded_count", resp.ExcludedCount,
+	)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleListMemoryAudits(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	ownerID := strings.TrimSpace(q.Get("owner_id"))
+	if !enforceDeviceIdentity(w, r, &ownerID, nil) {
+		return
+	}
+	limit := clampQueryLimit(q.Get("limit"), 50)
+	audits, err := s.ledger.ListRetrievalAudits(r.Context(), ownerID, limit)
+	if err != nil {
+		s.logger.Error("list memory audits failed", "owner_id", ownerID, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list audits"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"audits": audits})
+}
+
+func (s *Server) handlePullDeviceOutbox(w http.ResponseWriter, r *http.Request) {
+	if !legacyUserRole(w, r) {
+		return
+	}
+	deviceID := strings.TrimSpace(r.PathValue("device_id"))
+	q := r.URL.Query()
+	ownerID := strings.TrimSpace(q.Get("owner_id"))
+	if !enforceDeviceIdentity(w, r, &ownerID, &deviceID) {
+		return
+	}
+	if ownerID == "" || deviceID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "owner_id and device_id are required"})
+		return
+	}
+	sinceSeq := parseQueryInt64(q.Get("since_seq"), 0)
+	limit := clampQueryLimit(q.Get("limit"), 50)
+	includeAcked := q.Get("include_acked") == "true"
+
+	events, err := s.ledger.PullDeviceOutbox(r.Context(), ownerID, deviceID, sinceSeq, limit, includeAcked)
+	if err != nil {
+		if errors.Is(err, ErrInvalidMutation) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.logger.Error("pull device outbox failed", "owner_id", ownerID, "device_id", deviceID, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to pull device outbox"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"device_id": deviceID, "events": events})
+}
+
+func (s *Server) handleAckDeviceOutbox(w http.ResponseWriter, r *http.Request) {
+	if !legacyUserRole(w, r) {
+		return
+	}
+	deviceID := strings.TrimSpace(r.PathValue("device_id"))
+	seqStr := strings.TrimSpace(r.PathValue("seq"))
+	seq, err := strconv.ParseInt(seqStr, 10, 64)
+	if err != nil || seq <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid event seq is required"})
+		return
+	}
+	ownerID := strings.TrimSpace(r.URL.Query().Get("owner_id"))
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+	bodyOwnerID := ""
+	if len(body) > 0 {
+		var payload struct {
+			OwnerID string `json:"owner_id"`
+		}
+		if err := json.Unmarshal(body, &payload); err == nil {
+			bodyOwnerID = strings.TrimSpace(payload.OwnerID)
+		}
+	}
+	if !enforceDeviceIdentity(w, r, &ownerID, &deviceID) {
+		return
+	}
+	if !enforceDeviceIdentity(w, r, &bodyOwnerID, nil) {
+		return
+	}
+	if ownerID == "" {
+		ownerID = bodyOwnerID
+	}
+	if ownerID == "" || deviceID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "owner_id and device_id are required"})
+		return
+	}
+	if err := s.ledger.AckDeviceOutbox(r.Context(), ownerID, deviceID, seq); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "outbox event not found"})
+			return
+		}
+		s.logger.Error("ack device outbox failed", "owner_id", ownerID, "device_id", deviceID, "seq", seq, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to ack device outbox"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "acked", "device_id": deviceID, "event_seq": seq})
+}
+
+func parseQueryInt64(raw string, fallback int64) int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return fallback
+	}
+	return v
+}
+
+func clampQueryLimit(raw string, fallback int64) int {
+	v := parseQueryInt64(raw, fallback)
+	if v <= 0 {
+		v = fallback
+	}
+	if v > maxLedgerLimit {
+		v = maxLedgerLimit
+	}
+	return int(v)
+}

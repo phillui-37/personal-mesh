@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://open-personal-ai.example.invalid/schemas/v1/signal.schema.json",
+  "title": "Signal Envelope",
+  "description": "Universal normalized input envelope submitted to assistant-core via POST /v1/signals (matches contracts.Signal).",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "source",
+    "event_id",
+    "emitted_at",
+    "kind",
+    "payload"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1",
+      "description": "Schema major version identifier."
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Emitter namespace (for example: telegram, email, github, cron, consumer.dagu, node.hub)."
+    },
+    "event_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Emitter-scoped unique event identifier; (source, event_id) enforces idempotent ingest."
+    },
+    "emitted_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 timestamp when the originating event occurred."
+    },
+    "actor": {
+      "type": "string",
+      "description": "Optional identifier of the user, system, or sender that originated the signal."
+    },
+    "reply_target": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/reply_target"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional destination channel and address for user-facing replies."
+    },
+    "kind": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Semantic event kind (for example: message, webhook, cron.daily_digest, cron.dream_cycle, consumer_result, node.ready)."
+    },
+    "payload": {
+      "type": "object",
+      "description": "Event-kind specific structured JSON payload."
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "reply_target": {
+      "type": "object",
+      "description": "Reply routing target (matches contracts.ReplyTarget).",
+      "required": ["channel", "address"],
+      "properties": {
+        "channel": {
+          "type": "string",
+          "minLength": 1
+        },
+        "address": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

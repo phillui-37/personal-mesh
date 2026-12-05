@@ -1,0 +1,106 @@
+package github_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	gh "github.com/open-personal-ai/framework/adapters/emitters/github"
+	"github.com/open-personal-ai/framework/internal/assistant"
+	"github.com/open-personal-ai/framework/pkg/contracts"
+)
+
+func signBody(secret string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestGitHubWebhookHMACAndLane2Routing(t *testing.T) {
+	store := assistant.NewMemoryStore()
+	agg, err := assistant.NewMessageAggregator(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := gh.NewWebhookHandler(gh.WebhookConfig{
+		Secret:       "whsec-test-123",
+		AllowedRepos: []string{"phillui-37/personal_ai_infra"},
+	}, func(ctx context.Context, msg contracts.ChannelMessage) error {
+		_, err := agg.Ingest(ctx, msg)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prBody := []byte(`{"action":"opened","repository":{"full_name":"phillui-37/personal_ai_infra"},"sender":{"login":"phillui-37"},"pull_request":{"number":74,"title":"PR D test","html_url":"https://github.com/phillui-37/personal_ai_infra/pull/74","base":{"sha":"aaa111"},"head":{"sha":"bbb222","ref":"feat/pr-d"}}}`)
+
+	// 1. Invalid signature -> 401.
+	badReq := httptest.NewRequest(http.MethodPost, "/v1/ingress/webhook/github", bytes.NewReader(prBody))
+	badReq.Header.Set("X-GitHub-Event", "pull_request")
+	badReq.Header.Set("X-GitHub-Delivery", "deliv-1")
+	badReq.Header.Set("X-Hub-Signature-256", "sha256=deadbeef")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid sig status = %d, want 401", badRec.Code)
+	}
+
+	// 2. Disallowed repo with valid signature -> 403.
+	otherBody := []byte(`{"action":"opened","repository":{"full_name":"evil/other-repo"}}`)
+	otherReq := httptest.NewRequest(http.MethodPost, "/v1/ingress/webhook/github", bytes.NewReader(otherBody))
+	otherReq.Header.Set("X-GitHub-Event", "pull_request")
+	otherReq.Header.Set("X-GitHub-Delivery", "deliv-2")
+	otherReq.Header.Set("X-Hub-Signature-256", signBody("whsec-test-123", otherBody))
+	otherRec := httptest.NewRecorder()
+	h.ServeHTTP(otherRec, otherReq)
+	if otherRec.Code != http.StatusForbidden {
+		t.Fatalf("disallowed repo status = %d, want 403", otherRec.Code)
+	}
+
+	// 3. Valid allowlisted PR event -> 202 and lands strictly in Lane 2 (backend, P2).
+	okReq := httptest.NewRequest(http.MethodPost, "/v1/ingress/webhook/github", bytes.NewReader(prBody))
+	okReq.Header.Set("X-GitHub-Event", "pull_request")
+	okReq.Header.Set("X-GitHub-Delivery", "deliv-3")
+	okReq.Header.Set("X-Hub-Signature-256", signBody("whsec-test-123", prBody))
+	okRec := httptest.NewRecorder()
+	h.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusAccepted {
+		t.Fatalf("valid PR webhook status = %d, want 202 (%s)", okRec.Code, okRec.Body.String())
+	}
+
+	// Interactive Lane 1 must remain completely empty (non-user webhook bypassed Lane 1).
+	now := time.Now().UTC()
+	if got, err := store.ClaimNextSignal(context.Background(), contracts.LaneInteractive, "w1", time.Minute, now); err != nil || got != nil {
+		t.Fatalf("Lane 1 must not receive GitHub webhooks: got=%+v err=%v", got, err)
+	}
+	// Backend Lane 2 must receive the PR signal at P2.
+	sig, err := store.ClaimNextSignal(context.Background(), contracts.LaneBackend, "w2", time.Minute, now)
+	if err != nil || sig == nil {
+		t.Fatalf("Lane 2 did not receive GitHub webhook: sig=%+v err=%v", sig, err)
+	}
+	if sig.Priority != contracts.PriorityEvent || sig.Signal.Provider != "github" {
+		t.Fatalf("unexpected backend signal: priority=%d provider=%s", sig.Priority, sig.Signal.Provider)
+	}
+
+	// 4. Replaying the exact same authenticated body with a forged X-GitHub-Delivery header
+	// must deduplicate on the authenticated body SHA-256 and NOT enqueue duplicate work.
+	replayReq := httptest.NewRequest(http.MethodPost, "/v1/ingress/webhook/github", bytes.NewReader(prBody))
+	replayReq.Header.Set("X-GitHub-Event", "pull_request")
+	replayReq.Header.Set("X-GitHub-Delivery", "deliv-forged-replay-999")
+	replayReq.Header.Set("X-Hub-Signature-256", signBody("whsec-test-123", prBody))
+	replayRec := httptest.NewRecorder()
+	h.ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != http.StatusAccepted {
+		t.Fatalf("replay status = %d, want 202", replayRec.Code)
+	}
+	if dup, err := store.ClaimNextSignal(context.Background(), contracts.LaneBackend, "w3", time.Minute, now); err != nil || dup != nil {
+		t.Fatalf("replayed body under new delivery ID must deduplicate: dup=%+v err=%v", dup, err)
+	}
+}

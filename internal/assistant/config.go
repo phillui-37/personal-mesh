@@ -1,0 +1,288 @@
+package assistant
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/open-personal-ai/framework/pkg/config"
+)
+
+// CronJobConfig configures a scheduled signal emitted by assistant-core.
+type CronJobConfig struct {
+	Name            string          `json:"name"`
+	IntervalSeconds int             `json:"interval_seconds"`
+	Payload         json.RawMessage `json:"payload,omitempty"`
+}
+
+// ConsumerEndpoints configures optional downstream consumer adapters wired into assistant-core.
+type ConsumerEndpoints struct {
+	DaguBaseURL       string `json:"dagu_base_url,omitempty"`
+	DaguTokenEnv      string `json:"dagu_token_env,omitempty"`
+	DaguPollSeconds   int    `json:"dagu_poll_seconds,omitempty"`
+	ComfyUIBaseURL    string `json:"comfyui_base_url,omitempty"`
+	ComfyUIGuardURL   string `json:"comfyui_guard_url,omitempty"`
+	ComfyUIWorkerID   string `json:"comfyui_worker_id,omitempty"`
+	ComfyUITokenEnv   string `json:"comfyui_token_env,omitempty"`
+	TelegramAPIBase   string `json:"telegram_api_base,omitempty"`
+	TelegramTokenEnv  string `json:"telegram_token_env,omitempty"`
+	ReplyEmailWebhookURL string `json:"reply_email_webhook_url,omitempty"`
+	ReplyEmailWebhookEnv string `json:"reply_email_webhook_token_env,omitempty"`
+	ReplyWebhookURL   string `json:"reply_webhook_url,omitempty"`
+	ReplyWebhookEnv   string `json:"reply_webhook_token_env,omitempty"`
+	QuietHoursStart   string `json:"quiet_hours_start,omitempty"`
+	QuietHoursEnd     string `json:"quiet_hours_end,omitempty"`
+}
+
+type DeviceTokenConfig struct {
+	DeviceID string `json:"device_id"`
+	OwnerID  string `json:"owner_id"`
+	TokenEnv string `json:"token_env"`
+	Role     string `json:"role,omitempty"`
+}
+
+// TelegramPollerConfig configures outbound-only Telegram Bot API long-polling.
+type TelegramPollerConfig struct {
+	Enabled            bool    `json:"enabled,omitempty"`
+	APIBase            string  `json:"api_base,omitempty"`
+	TokenEnv           string  `json:"token_env,omitempty"`
+	AccountID          string  `json:"account_id,omitempty"`
+	AllowedUserIDs     []int64 `json:"allowed_user_ids,omitempty"`
+	PollTimeoutSeconds int     `json:"poll_timeout_seconds,omitempty"`
+}
+
+// GitHubWebhookConfig configures fail-closed HMAC-SHA256 GitHub webhook ingress into Lane 2.
+type GitHubWebhookConfig struct {
+	Enabled       bool     `json:"enabled,omitempty"`
+	SecretEnv     string   `json:"secret_env,omitempty"`
+	AllowedRepos  []string `json:"allowed_repos,omitempty"`
+	AllowedEvents []string `json:"allowed_events,omitempty"`
+}
+
+// GitHubPublisherConfig configures the approval-bound deterministic GitHub REST action publisher.
+type GitHubPublisherConfig struct {
+	Enabled      bool     `json:"enabled,omitempty"`
+	APIBase      string   `json:"api_base,omitempty"`
+	TokenEnv     string   `json:"token_env,omitempty"`
+	AllowedRepos []string `json:"allowed_repos,omitempty"`
+}
+
+// Config defines strict fail-fast configuration for assistant-core.
+type Config struct {
+	ListenAddr         string               `json:"listen_addr"`
+	AllowNonLoopback   bool                 `json:"allow_non_loopback,omitempty"`
+	AuthTokenEnv       string               `json:"auth_token_env,omitempty"`
+	ModelHubURL        string               `json:"model_hub_url"`
+	ModelHubTokenEnv   string               `json:"model_hub_token_env,omitempty"`
+	DreamModel         string               `json:"dream_model,omitempty"`
+	DreamMinIntervalSeconds int             `json:"dream_min_interval_seconds,omitempty"`
+	DreamMinSignals    int                  `json:"dream_min_signals,omitempty"`
+	DefaultModel       string               `json:"default_model,omitempty"`
+	TriageModel        string               `json:"triage_model,omitempty"`
+	DeepModel          string               `json:"deep_model,omitempty"`
+	PersonaFile        string               `json:"persona_file,omitempty"`
+	TwoLaneEnabled     bool                     `json:"two_lane_enabled,omitempty"`
+	TelegramPoller     TelegramPollerConfig     `json:"telegram_poller,omitempty"`
+	GitHubWebhook      GitHubWebhookConfig      `json:"github_webhook,omitempty"`
+	GitHubPublisher    GitHubPublisherConfig    `json:"github_publisher,omitempty"`
+	PersonaDigest      PersonaDreamDigestConfig `json:"persona_digest,omitempty"`
+	Cockpit            CockpitConfig            `json:"cockpit,omitempty"`
+	DatabaseURLEnv     string               `json:"database_url_env,omitempty"`
+	PollIntervalMS     int               `json:"poll_interval_ms,omitempty"`
+	DispatchIntervalMS int               `json:"dispatch_interval_ms,omitempty"`
+	MaxOutboxAttempts  int               `json:"max_outbox_attempts,omitempty"`
+	LogLevel           string            `json:"log_level,omitempty"`
+	DebugLogBodies     bool              `json:"debug_log_bodies,omitempty"`
+	Consumers          ConsumerEndpoints `json:"consumers,omitempty"`
+	CronJobs           []CronJobConfig   `json:"cron_jobs,omitempty"`
+	DeviceTokens       []DeviceTokenConfig  `json:"device_tokens,omitempty"`
+	StateDir           string               `json:"state_dir,omitempty"`
+	HandoffRoutes      []RoutePolicy        `json:"handoff_routes,omitempty"`
+	DaguBaseURL        string               `json:"dagu_base_url,omitempty"`
+	DaguTokenEnv       string               `json:"dagu_token_env,omitempty"`
+	RouteProbeURLs     map[string]string    `json:"route_probe_urls,omitempty"`
+	RouteProbeTokenEnvs map[string]string   `json:"route_probe_token_envs,omitempty"`
+	RoutineTickIntervalMs int                `json:"routine_tick_interval_ms,omitempty"`
+}
+
+// LoadConfig applies defaults and validates strict JSON without resolving secrets.
+func LoadConfig(path string) (Config, error) {
+	cfg, err := config.LoadStrictJSON[Config](path)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return Config{}, fmt.Errorf("invalid config: %w", err)
+	}
+	return cfg, nil
+}
+
+// ApplyDefaults fills optional fields with safe defaults.
+func (c *Config) ApplyDefaults() {
+	if strings.TrimSpace(c.ListenAddr) == "" {
+		c.ListenAddr = "127.0.0.1:18080"
+	}
+	if strings.TrimSpace(c.AuthTokenEnv) == "" && len(c.DeviceTokens) == 0 {
+		c.AuthTokenEnv = "ASSISTANT_AUTH_TOKEN"
+	}
+	if strings.TrimSpace(c.ModelHubTokenEnv) == "" {
+		c.ModelHubTokenEnv = "HUB_TOKEN"
+	}
+	if strings.TrimSpace(c.DreamModel)=="" { c.DreamModel="pool/local-strong" }
+	if strings.TrimSpace(c.DefaultModel) == "" {
+		c.DefaultModel = "pool/local-fast"
+	}
+	if strings.TrimSpace(c.TriageModel) == "" {
+		c.TriageModel = c.DefaultModel
+	}
+	if strings.TrimSpace(c.DeepModel) == "" {
+		c.DeepModel = c.DefaultModel
+	}
+	if c.PollIntervalMS <= 0 {
+		c.PollIntervalMS = 500
+	}
+	if c.DispatchIntervalMS <= 0 {
+		c.DispatchIntervalMS = 500
+	}
+	if c.MaxOutboxAttempts <= 0 {
+		c.MaxOutboxAttempts = 5
+	}
+	if strings.TrimSpace(c.LogLevel) == "" {
+		c.LogLevel = "info"
+	}
+}
+
+// Validate verifies required configuration and enforces loopback-by-default binding.
+func (c Config) Validate() error {
+	if err := config.ValidateBindAddr(c.ListenAddr, c.AllowNonLoopback); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.ModelHubURL) == "" {
+		return errors.New("model_hub_url is required")
+	}
+	if _, err := ParseLogLevel(c.LogLevel); err != nil {
+		return err
+	}
+	if c.PollIntervalMS <= 0 {
+		return errors.New("poll_interval_ms must be positive")
+	}
+	if c.DispatchIntervalMS <= 0 {
+		return errors.New("dispatch_interval_ms must be positive")
+	}
+	if c.MaxOutboxAttempts <= 0 {
+		return errors.New("max_outbox_attempts must be positive")
+	}
+	for i, job := range c.CronJobs {
+		if strings.TrimSpace(job.Name) == "" {
+			return fmt.Errorf("cron_jobs[%d].name is required", i)
+		}
+		if job.IntervalSeconds <= 0 {
+			return fmt.Errorf("cron_jobs[%d].interval_seconds must be positive", i)
+		}
+	}
+	for route, probeURL := range c.RouteProbeURLs {
+		parsed, err := url.Parse(strings.TrimSpace(probeURL))
+		if strings.TrimSpace(route) == "" || err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return fmt.Errorf("route_probe_urls entry for %q requires a route and http:// or https:// URL", route)
+		}
+	}
+	for route, env := range c.RouteProbeTokenEnvs {
+		if strings.TrimSpace(route) == "" || strings.TrimSpace(env) == "" {
+			return errors.New("route_probe_token_envs requires non-empty route keys and env names")
+		}
+	}
+	deviceIDs := make(map[string]struct{}, len(c.DeviceTokens))
+	tokenEnvs := make(map[string]struct{}, len(c.DeviceTokens))
+	for i, deviceToken := range c.DeviceTokens {
+		deviceID := strings.TrimSpace(deviceToken.DeviceID)
+		ownerID := strings.TrimSpace(deviceToken.OwnerID)
+		tokenEnv := strings.TrimSpace(deviceToken.TokenEnv)
+		role := strings.TrimSpace(deviceToken.Role)
+		if role != "" && role != "user" && role != "worker" && role != "dispatcher" && role != "verifier" && role != "scheduler" {
+			return fmt.Errorf("device_tokens[%d].role is unsupported", i)
+		}
+		if deviceID == "" || ownerID == "" || tokenEnv == "" {
+			return fmt.Errorf("device_tokens[%d] requires device_id, owner_id, and token_env", i)
+		}
+		if deviceID == "@routine" {
+			return fmt.Errorf("device_tokens[%d].device_id is reserved", i)
+		}
+		if _, exists := deviceIDs[deviceID]; exists {
+			return fmt.Errorf("device_tokens[%d].device_id duplicates another device_id", i)
+		}
+		if _, exists := tokenEnvs[tokenEnv]; exists {
+			return fmt.Errorf("device_tokens[%d].token_env duplicates another token_env", i)
+		}
+		deviceIDs[deviceID] = struct{}{}
+		tokenEnvs[tokenEnv] = struct{}{}
+	}
+	if c.TelegramPoller.Enabled {
+		if strings.TrimSpace(c.TelegramPoller.TokenEnv) == "" && strings.TrimSpace(c.Consumers.TelegramTokenEnv) == "" {
+			return errors.New("telegram_poller requires token_env or consumers.telegram_token_env")
+		}
+		if len(c.TelegramPoller.AllowedUserIDs) == 0 {
+			return errors.New("telegram_poller requires at least one allowed_user_id")
+		}
+		for _, uid := range c.TelegramPoller.AllowedUserIDs {
+			if uid <= 0 {
+				return errors.New("telegram_poller.allowed_user_ids must be positive")
+			}
+		}
+	}
+	if c.GitHubWebhook.Enabled {
+		if strings.TrimSpace(c.GitHubWebhook.SecretEnv) == "" {
+			return errors.New("github_webhook requires secret_env")
+		}
+		if len(c.GitHubWebhook.AllowedRepos) == 0 {
+			return errors.New("github_webhook requires at least one allowed_repo")
+		}
+	}
+	if c.GitHubPublisher.Enabled {
+		if strings.TrimSpace(c.GitHubPublisher.TokenEnv) == "" {
+			return errors.New("github_publisher requires token_env")
+		}
+		if len(c.GitHubPublisher.AllowedRepos) == 0 {
+			return errors.New("github_publisher requires at least one allowed_repo")
+		}
+	}
+	if c.PersonaDigest.Enabled {
+		if strings.TrimSpace(c.PersonaDigest.OwnerID) == "" || strings.TrimSpace(c.PersonaDigest.TelegramChatID) == "" {
+			return errors.New("persona_digest requires owner_id and telegram_chat_id")
+		}
+	}
+	if err := ValidateCockpitConfig(c.Cockpit); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ParseLogLevel converts a configured level string into slog.Level.
+func ParseLogLevel(level string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "", "info":
+		return slog.LevelInfo, nil
+	case "debug":
+		return slog.LevelDebug, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return slog.LevelInfo, fmt.Errorf("unsupported log_level %q", level)
+	}
+}
+
+// PollInterval returns the signal polling interval duration.
+func (c Config) PollInterval() time.Duration {
+	return time.Duration(c.PollIntervalMS) * time.Millisecond
+}
+
+// DispatchInterval returns the outbox dispatch polling interval duration.
+func (c Config) DispatchInterval() time.Duration {
+	return time.Duration(c.DispatchIntervalMS) * time.Millisecond
+}

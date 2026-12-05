@@ -1,0 +1,43 @@
+{
+  "listen_addr": "127.0.0.1:14100",
+  "allow_non_loopback": false,
+  "node_ttl_seconds": 30,
+  "connect_timeout_ms": 1500,
+  "ttft_timeout_ms": 60000,
+  "idle_stream_timeout_ms": 120000,
+  "cluster_token_env": "HUB_CLUSTER_TOKEN",
+  "client_token_env": "HUB_CLIENT_TOKEN",
+  "log_level": "info",
+  "pools": {
+    "pool/local-fast": {
+      "nodes": [
+        { "node_id": "node-workstation", "model": "qwen2.5-coder:7b" },
+        { "node_id": "node-laptop", "model": "qwen2.5-coder:7b" }
+      ]
+    },
+    "pool/local-strong": {
+      "nodes": [
+        { "node_id": "node-workstation", "model": "qwen2.5-coder:32b" }
+      ]
+    },
+    "pool/cloud-default": {
+      "cloud_targets": [
+        { "provider": "openai-compatible-example", "model": "example-cloud-model" }
+      ]
+    },
+    "pool/hybrid-default": {
+      "nodes": [
+        { "node_id": "node-workstation", "model": "qwen2.5-coder:32b" }
+      ],
+      "cloud_targets": [
+        { "provider": "openai-compatible-example", "model": "example-cloud-model" }
+      ]
+    }
+  },
+  "cloud_providers": {
+    "openai-compatible-example": {
+      "base_url": "https://api.example.invalid/v1",
+      "api_key_env": "CLOUD_API_KEY"
+    }
+  }
+}

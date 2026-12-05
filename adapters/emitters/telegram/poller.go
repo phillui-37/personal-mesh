@@ -1,0 +1,356 @@
+package telegram
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/open-personal-ai/framework/pkg/contracts"
+)
+
+// OffsetFilePath returns a bot-namespaced checkpoint path inside stateDir so switching
+// Telegram bots or accounts never reuses a higher update_id cursor from another bot.
+func OffsetFilePath(stateDir, accountID, token string) string {
+	dir := strings.TrimSpace(stateDir)
+	if dir == "" {
+		return ""
+	}
+	acct := strings.TrimSpace(accountID)
+	if acct == "" {
+		acct = "bot"
+	}
+	var safeAcct strings.Builder
+	for _, r := range acct {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			safeAcct.WriteRune(r)
+		}
+	}
+	if safeAcct.Len() == 0 {
+		safeAcct.WriteString("bot")
+	}
+	sum := sha256.Sum256([]byte(acct + ":" + strings.TrimSpace(token)))
+	return filepath.Join(dir, fmt.Sprintf("telegram_offset_%s_%s.txt", safeAcct.String(), hex.EncodeToString(sum[:6])))
+}
+
+// ChannelIngestor accepts normalized canonical channel messages and returns nil ONLY
+// after durable database commit. Poller advances its offset strictly after ingest succeeds.
+type ChannelIngestor func(ctx context.Context, msg contracts.ChannelMessage) error
+
+// PollerConfig configures outbound-only Telegram Bot API long-polling (zero inbound ports).
+type PollerConfig struct {
+	APIBase        string
+	Token          string
+	AccountID      string
+	AllowedUserIDs []int64
+	PollTimeout    time.Duration
+	OffsetFile     string
+	HTTPClient     *http.Client
+	Logger         *slog.Logger
+}
+
+// Poller fetches Telegram updates via getUpdates long-polling, enforces AllowedUserIDs
+// fail-closed, commits each allowed message through ChannelIngestor, and persists the
+// durable update offset only after commit.
+type Poller struct {
+	apiBase    string
+	token      string
+	accountID  string
+	allowed    map[int64]bool
+	timeoutSec int
+	offsetFile string
+	client     *http.Client
+	logger     *slog.Logger
+	ingestor   ChannelIngestor
+	offset     int64
+}
+
+type getUpdatesResponse struct {
+	OK          bool         `json:"ok"`
+	Description string       `json:"description,omitempty"`
+	Result      []PollUpdate `json:"result"`
+}
+
+// PollUpdate extends Update with optional CallbackQuery for inline approval buttons.
+type PollUpdate struct {
+	UpdateID      int64          `json:"update_id"`
+	Message       *Message       `json:"message,omitempty"`
+	EditedMessage *Message       `json:"edited_message,omitempty"`
+	CallbackQuery *CallbackQuery `json:"callback_query,omitempty"`
+}
+
+// CallbackQuery represents an inline keyboard button press (e.g. approve/reject).
+type CallbackQuery struct {
+	ID      string   `json:"id"`
+	From    *User    `json:"from,omitempty"`
+	Message *Message `json:"message,omitempty"`
+	Data    string   `json:"data,omitempty"`
+}
+
+// NewPoller validates cfg (failing closed if token or AllowedUserIDs are missing).
+func NewPoller(cfg PollerConfig, ingestor ChannelIngestor) (*Poller, error) {
+	if strings.TrimSpace(cfg.Token) == "" {
+		return nil, errors.New("telegram poller token is required")
+	}
+	if len(cfg.AllowedUserIDs) == 0 {
+		return nil, errors.New("telegram poller requires at least one allowed_user_id (fail-closed)")
+	}
+	if ingestor == nil {
+		return nil, errors.New("telegram poller ingestor is required")
+	}
+	apiBase := strings.TrimRight(strings.TrimSpace(cfg.APIBase), "/")
+	if apiBase == "" {
+		apiBase = "https://api.telegram.org"
+	}
+	accountID := strings.TrimSpace(cfg.AccountID)
+	if accountID == "" {
+		accountID = "bot"
+	}
+	timeoutSec := int(cfg.PollTimeout.Seconds())
+	if timeoutSec <= 0 {
+		timeoutSec = 25
+	}
+	if timeoutSec > 50 {
+		timeoutSec = 50
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: time.Duration(timeoutSec+15) * time.Second}
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	allowed := make(map[int64]bool, len(cfg.AllowedUserIDs))
+	for _, id := range cfg.AllowedUserIDs {
+		if id > 0 {
+			allowed[id] = true
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, errors.New("telegram poller requires positive allowed_user_ids")
+	}
+	p := &Poller{
+		apiBase:    apiBase,
+		token:      strings.TrimSpace(cfg.Token),
+		accountID:  accountID,
+		allowed:    allowed,
+		timeoutSec: timeoutSec,
+		offsetFile: strings.TrimSpace(cfg.OffsetFile),
+		client:     client,
+		logger:     logger,
+		ingestor:   ingestor,
+	}
+	if p.offsetFile != "" {
+		if raw, err := os.ReadFile(p.offsetFile); err == nil {
+			if parsed, perr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); perr == nil && parsed > 0 {
+				p.offset = parsed
+			}
+		}
+	}
+	return p, nil
+}
+
+// Offset returns the next Telegram update_id offset that will be requested.
+func (p *Poller) Offset() int64 {
+	return p.offset
+}
+
+// Run polls Telegram until ctx is cancelled, backing off cleanly on transient network errors.
+func (p *Poller) Run(ctx context.Context) error {
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, err := p.PollOnce(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			p.logger.Warn("telegram poll failed", "error", p.redact(err.Error()), "retry_in", backoff.String())
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(backoff):
+			}
+			if backoff < 30*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+		backoff = time.Second
+	}
+}
+
+// PollOnce performs one getUpdates round-trip, ingests each allowed update durably,
+// and advances the persisted offset only through updates that committed cleanly.
+func (p *Poller) PollOnce(ctx context.Context) (int, error) {
+	url := fmt.Sprintf("%s/bot%s/getUpdates?timeout=%d", p.apiBase, p.token, p.timeoutSec)
+	if p.offset > 0 {
+		url += fmt.Sprintf("&offset=%d", p.offset)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("telegram getUpdates request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return 0, fmt.Errorf("read telegram getUpdates response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("telegram getUpdates HTTP %d", resp.StatusCode)
+	}
+	var parsed getUpdatesResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return 0, fmt.Errorf("decode telegram getUpdates: %w", err)
+	}
+	if !parsed.OK {
+		return 0, fmt.Errorf("telegram getUpdates not ok: %s", parsed.Description)
+	}
+
+	ingested := 0
+	for _, upd := range parsed.Result {
+		if upd.UpdateID <= 0 {
+			continue
+		}
+		msg, ok := p.toChannelMessage(upd)
+		if ok {
+			if err := p.ingestor(ctx, msg); err != nil {
+				// Stop immediately without advancing offset past the uncommitted update (zero loss).
+				return ingested, fmt.Errorf("ingest telegram update %d: %w", upd.UpdateID, err)
+			}
+			ingested++
+		}
+		nextOffset := upd.UpdateID + 1
+		if nextOffset > p.offset {
+			if err := p.saveOffset(nextOffset); err != nil {
+				// Do not publish the new in-memory offset if durable persistence failed.
+				return ingested, fmt.Errorf("persist telegram offset %d: %w", nextOffset, err)
+			}
+			p.offset = nextOffset
+		}
+	}
+	return ingested, nil
+}
+
+func (p *Poller) toChannelMessage(upd PollUpdate) (contracts.ChannelMessage, bool) {
+	if upd.CallbackQuery != nil {
+		cq := upd.CallbackQuery
+		if cq.From == nil || !p.allowed[cq.From.ID] {
+			p.logger.Warn("ignored unauthorized telegram callback", "update_id", upd.UpdateID)
+			return contracts.ChannelMessage{}, false
+		}
+		chatID := cq.From.ID
+		if cq.Message != nil && cq.Message.Chat.ID != 0 {
+			chatID = cq.Message.Chat.ID
+		}
+		return contracts.ChannelMessage{
+			Provider:       "telegram",
+			AccountID:      p.accountID,
+			SourceEventID:  fmt.Sprintf("tg-%d", upd.UpdateID),
+			PrincipalID:    strconv.FormatInt(cq.From.ID, 10),
+			EventKind:      contracts.EventApproval,
+			ConversationID: fmt.Sprintf("telegram:%s:%d", p.accountID, chatID),
+			ReplyTarget:    &contracts.ReplyTarget{Channel: "telegram", Address: strconv.FormatInt(chatID, 10)},
+			Text:           strings.TrimSpace(cq.Data),
+			IsDirect:       true,
+			Metadata:       map[string]any{"callback_query_id": cq.ID, "chat_id": chatID, "user_id": cq.From.ID},
+			EmittedAt:      time.Now().UTC(),
+		}, true
+	}
+
+	msg := upd.Message
+	evKind := contracts.EventMessage
+	if msg == nil && upd.EditedMessage != nil {
+		msg = upd.EditedMessage
+		evKind = contracts.EventEdit
+	}
+	if msg == nil {
+		return contracts.ChannelMessage{}, false
+	}
+	if msg.From == nil || !p.allowed[msg.From.ID] {
+		p.logger.Warn("ignored unauthorized telegram message", "update_id", upd.UpdateID)
+		return contracts.ChannelMessage{}, false
+	}
+
+	text := strings.TrimSpace(msg.Text)
+	if text == "" {
+		text = strings.TrimSpace(msg.Caption)
+	}
+	if text == "" && msg.Document == nil {
+		return contracts.ChannelMessage{}, false
+	}
+
+	emittedAt := time.Now().UTC()
+	if msg.Date > 0 {
+		emittedAt = time.Unix(msg.Date, 0).UTC()
+	}
+
+	var attachments []contracts.AttachmentRef
+	if msg.Document != nil {
+		attachments = []contracts.AttachmentRef{{
+			ID:       msg.Document.FileID,
+			Filename: msg.Document.FileName,
+			MimeType: msg.Document.MimeType,
+		}}
+	}
+	chatAddr := strconv.FormatInt(msg.Chat.ID, 10)
+	isDirect := msg.Chat.Type == "" || msg.Chat.Type == "private"
+	return contracts.ChannelMessage{
+		Provider:       "telegram",
+		AccountID:      p.accountID,
+		SourceEventID:  fmt.Sprintf("tg-%d", upd.UpdateID),
+		PrincipalID:    strconv.FormatInt(msg.From.ID, 10),
+		EventKind:      evKind,
+		ConversationID: fmt.Sprintf("telegram:%s:%s", p.accountID, chatAddr),
+		ReplyTarget:    &contracts.ReplyTarget{Channel: "telegram", Address: chatAddr},
+		Text:           text,
+		IsDirect:       isDirect,
+		Attachments:    attachments,
+		Metadata: map[string]any{
+			"message_id": msg.MessageID,
+			"chat_id":    msg.Chat.ID,
+			"chat_type":  msg.Chat.Type,
+			"user_id":    msg.From.ID,
+			"username":   msg.From.Username,
+		},
+		EmittedAt: emittedAt,
+	}, true
+}
+
+func (p *Poller) saveOffset(offset int64) error {
+	if p.offsetFile == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(p.offsetFile), 0700); err != nil {
+		return err
+	}
+	tmp := p.offsetFile + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(offset, 10)+"\n"), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p.offsetFile)
+}
+
+func (p *Poller) redact(s string) string {
+	if p.token == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, p.token, "[redacted]")
+}

@@ -1,0 +1,999 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/open-personal-ai/framework/adapters/consumers/comfyui"
+	"github.com/open-personal-ai/framework/adapters/consumers/dagu"
+	ghpub "github.com/open-personal-ai/framework/adapters/consumers/github"
+	"github.com/open-personal-ai/framework/adapters/consumers/reply"
+	"github.com/open-personal-ai/framework/adapters/emitters"
+	"github.com/open-personal-ai/framework/adapters/emitters/cron"
+	ghwebhook "github.com/open-personal-ai/framework/adapters/emitters/github"
+	"github.com/open-personal-ai/framework/adapters/emitters/telegram"
+	"github.com/open-personal-ai/framework/internal/assistant"
+	"github.com/open-personal-ai/framework/internal/dreaming"
+	"github.com/open-personal-ai/framework/internal/memory"
+	"github.com/open-personal-ai/framework/pkg/config"
+	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/open-personal-ai/framework/pkg/logging"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "assistant-core error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runContext(ctx, args)
+}
+func runContext(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("assistant-core", flag.ContinueOnError)
+	configPath := fs.String("config", strings.TrimSpace(os.Getenv("ASSISTANT_CONFIG")), "path to strict JSON config file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*configPath) == "" {
+		return errors.New("-config (or ASSISTANT_CONFIG) is required")
+	}
+
+	cfg, err := assistant.LoadConfig(*configPath)
+	if err != nil {
+		return err
+	}
+
+	authToken := ""
+	if strings.TrimSpace(cfg.AuthTokenEnv) != "" {
+		authToken, err = config.ResolveSecret(cfg.AuthTokenEnv, true)
+		if err != nil {
+			return err
+		}
+	}
+	hubToken, err := config.ResolveSecret(cfg.ModelHubTokenEnv, false)
+	if err != nil {
+		return err
+	}
+
+	secrets := []string{authToken, hubToken}
+	deviceTokens := make(map[string]assistant.DeviceIdentity, len(cfg.DeviceTokens))
+	for _, deviceToken := range cfg.DeviceTokens {
+		token, err := config.ResolveSecret(deviceToken.TokenEnv, true)
+		if err != nil {
+			return err
+		}
+		if _, exists := deviceTokens[token]; exists {
+			return fmt.Errorf("device_tokens contain duplicate resolved token values")
+		}
+		deviceTokens[token] = assistant.DeviceIdentity{
+			OwnerID:  strings.TrimSpace(deviceToken.OwnerID),
+			DeviceID: strings.TrimSpace(deviceToken.DeviceID),
+			Role:     strings.TrimSpace(deviceToken.Role),
+		}
+		secrets = append(secrets, token)
+	}
+
+	var emailToken, comfyToken, tgToken, replyWebhookToken string
+	probeTokens := make(map[string]string, len(cfg.RouteProbeTokenEnvs))
+	for route, env := range cfg.RouteProbeTokenEnvs {
+		token, resolveErr := config.ResolveSecret(env, false)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		if token != "" {
+			probeTokens[route] = token
+			secrets = append(secrets, token)
+		}
+	}
+	daguCreds, secrets, err := resolveDaguCredentials(cfg, secrets)
+	if err != nil {
+		return err
+	}
+	if cfg.Consumers.ComfyUITokenEnv != "" {
+		comfyToken, err = config.ResolveSecret(cfg.Consumers.ComfyUITokenEnv, false)
+		if err != nil {
+			return err
+		}
+		secrets = append(secrets, comfyToken)
+	}
+	if cfg.Consumers.TelegramTokenEnv != "" {
+		tgToken, err = config.ResolveSecret(cfg.Consumers.TelegramTokenEnv, false)
+		if err != nil {
+			return err
+		}
+		secrets = append(secrets, tgToken)
+	}
+	pollerToken := tgToken
+	if cfg.TelegramPoller.Enabled && cfg.TelegramPoller.TokenEnv != "" && cfg.TelegramPoller.TokenEnv != cfg.Consumers.TelegramTokenEnv {
+		pollerTok, perr := config.ResolveSecret(cfg.TelegramPoller.TokenEnv, true)
+		if perr != nil {
+			return perr
+		}
+		pollerToken = pollerTok
+		if tgToken == "" {
+			tgToken = pollerTok
+		}
+		secrets = append(secrets, pollerTok)
+	}
+	if cfg.TelegramPoller.Enabled && pollerToken == "" {
+		return errors.New("telegram_poller enabled but telegram token resolved empty")
+	}
+	if cfg.Consumers.ReplyWebhookEnv != "" {
+		replyWebhookToken, err = config.ResolveSecret(cfg.Consumers.ReplyWebhookEnv, false)
+		if err != nil {
+			return err
+		}
+		secrets = append(secrets, replyWebhookToken)
+	}
+
+	if cfg.Consumers.ReplyEmailWebhookEnv != "" {
+		emailToken, err = config.ResolveSecret(cfg.Consumers.ReplyEmailWebhookEnv, false)
+		if err != nil {
+			return err
+		}
+		secrets = append(secrets, emailToken)
+	}
+	var ghWebhookSecret, ghPublisherToken string
+	if cfg.GitHubWebhook.Enabled {
+		ghWebhookSecret, err = config.ResolveSecret(cfg.GitHubWebhook.SecretEnv, true)
+		if err != nil {
+			return err
+		}
+		secrets = append(secrets, ghWebhookSecret)
+	}
+	if cfg.GitHubPublisher.Enabled {
+		ghPublisherToken, err = config.ResolveSecret(cfg.GitHubPublisher.TokenEnv, true)
+		if err != nil {
+			return err
+		}
+		secrets = append(secrets, ghPublisherToken)
+	}
+	var dsn string
+	if cfg.DatabaseURLEnv != "" {
+		dsn, err = config.ResolveSecret(cfg.DatabaseURLEnv, false)
+		if err != nil {
+			return err
+		}
+		if dsn != "" {
+			secrets = append(secrets, dsn)
+			if parsed, perr := url.Parse(dsn); perr == nil && parsed.User != nil {
+				if pw, ok := parsed.User.Password(); ok && pw != "" {
+					secrets = append(secrets, pw)
+				}
+			}
+		}
+	}
+	level, err := assistant.ParseLogLevel(cfg.LogLevel)
+	if err != nil {
+		return err
+	}
+	logger := logging.NewJSONLogger(os.Stdout, level, secrets...)
+
+	var store interface {
+		assistant.PriorityQueueStore
+		assistant.SignalHistoryStore
+	}
+	var ledger interface {
+		assistant.SharedMemoryStore
+		assistant.HandoffRoutineStore
+		SetRouteResolver(assistant.RouteEnvelopeResolver)
+	}
+	if dsn == "" && cfg.StateDir != "" {
+		dsn = filepath.Join(cfg.StateDir, "assistant.db")
+	}
+	if dsn != "" {
+		db, _, err := assistant.OpenDatabase(ctx, dsn)
+		if err != nil {
+			return fmt.Errorf("open assistant database: %s", strings.ReplaceAll(err.Error(), dsn, "[redacted]"))
+		}
+		defer db.Close()
+		store, err = assistant.NewSQLStore(db)
+		if err != nil {
+			return err
+		}
+		ledger, err = assistant.NewSQLLedger(db)
+		if err != nil {
+			return err
+		}
+	} else {
+		store = assistant.NewMemoryStore()
+		ledger = assistant.NewMemoryLedger()
+	}
+	if len(cfg.HandoffRoutes) > 0 {
+		routes := make(map[string]assistant.RoutePolicy, len(cfg.HandoffRoutes))
+		for _, route := range cfg.HandoffRoutes {
+			routes[route.DAG] = route
+		}
+		ledger.SetRouteResolver(assistant.RouteEnvelopeResolver{Routes: routes})
+	}
+	var contextNotesFn assistant.ContextNotesProvider
+	modelClient := assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.DefaultModel)
+	engine := assistant.NewEngine(store, modelClient, logger)
+	if cfg.StateDir != "" {
+		curated, err := memory.NewHybridStore(filepath.Join(cfg.StateDir, "memory"))
+		if err != nil {
+			return err
+		}
+		contextNotesFn = func(ctx context.Context, sig contracts.Signal) ([]string, error) {
+			if _, err := curated.SyncFromMarkdown(ctx); err != nil {
+				return nil, err
+			}
+			entries, err := curated.ListActive(ctx, time.Now())
+			if err != nil {
+				return nil, err
+			}
+			var notes []string
+			for _, e := range entries {
+				notes = append(notes, fmt.Sprintf("[%s/%s] %s (id=%s source=%s rev=%d)", e.Scope, e.Kind, e.Statement, e.ID, e.Source, e.Revision))
+				if len(notes) >= 50 {
+					break
+				}
+			}
+			return notes, nil
+		}
+		engine.SetContextNotesProvider(contextNotesFn)
+		var consolidator dreaming.Consolidator = dreaming.NewRuleConsolidator()
+		if cfg.DreamModel != "rules" {
+			consolidator, err = dreaming.NewHTTPConsolidator(dreaming.HTTPConsolidatorConfig{BaseURL: cfg.ModelHubURL, Model: cfg.DreamModel, APIKey: hubToken})
+			if err != nil {
+				return err
+			}
+		}
+		dream, err := dreaming.NewEngine(curated, assistant.NewStoreEpisodicSource(store), consolidator, dreaming.EngineConfig{MinInterval: time.Duration(cfg.DreamMinIntervalSeconds) * time.Second, MinSignals: cfg.DreamMinSignals, Logger: logger})
+		if err != nil {
+			return err
+		}
+		engine.SetDreamHandler(func(ctx context.Context, sig contracts.Signal) (*assistant.DreamOutcome, error) {
+			result, err := dream.Run(ctx, dreaming.RunOptions{})
+			if err != nil {
+				return nil, err
+			}
+			out := &assistant.DreamOutcome{RunID: result.Run.ID, Status: string(result.Run.Status)}
+			for _, p := range result.Proposals {
+				if p.Tier == contracts.TierHumanApproval {
+					out.TierCProposals = append(out.TierCProposals, p)
+				}
+			}
+			return out, nil
+		})
+	}
+	dispatcher := assistant.NewDispatcher(store, cfg.MaxOutboxAttempts, logger)
+
+	cronJobs := make([]cron.Job, 0, len(cfg.CronJobs))
+	for _, j := range cfg.CronJobs {
+		cronJobs = append(cronJobs, cron.Job{
+			Name:     j.Name,
+			Interval: time.Duration(j.IntervalSeconds) * time.Second,
+			Payload:  j.Payload,
+		})
+	}
+	cronEmitter := cron.NewEmitter(emitters.FuncSink(store.IngestSignal), cronJobs, logger)
+
+	apiServer := assistant.NewServerWithOptions(store, ledger, authToken, deviceTokens, logger)
+	webReplyFeed := assistant.NewWebReplyFeed(cfg.StateDir)
+	apiServer.SetWebReplyFeed(webReplyFeed)
+	if cfg.Cockpit.Enabled {
+		apiServer.SetCockpit(cfg.Cockpit, singleOwnerID(deviceTokens), secrets)
+	}
+	scheduler, _ := wireDagu(dispatcher, apiServer, ledger, cfg, probeTokens, comfyToken, tgToken, replyWebhookToken, daguCreds, emailToken)
+	dispatcher.Register(webReplyConsumer{feed: webReplyFeed})
+	httpSrv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           apiServer,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	var ghPublisher *ghpub.Publisher
+	if cfg.GitHubPublisher.Enabled {
+		ghPublisher, err = ghpub.NewPublisher(ghpub.PublisherConfig{
+			APIBase:      cfg.GitHubPublisher.APIBase,
+			Token:        ghPublisherToken,
+			AllowedRepos: cfg.GitHubPublisher.AllowedRepos,
+		})
+		if err != nil {
+			return fmt.Errorf("init github publisher: %w", err)
+		}
+		dispatcher.Register(ghPublisher)
+	}
+	if cfg.GitHubWebhook.Enabled {
+		agg, aerr := assistant.NewMessageAggregator(store)
+		if aerr != nil {
+			return fmt.Errorf("init github webhook aggregator: %w", aerr)
+		}
+		wh, werr := ghwebhook.NewWebhookHandler(ghwebhook.WebhookConfig{
+			Secret:        ghWebhookSecret,
+			AllowedRepos:  cfg.GitHubWebhook.AllowedRepos,
+			AllowedEvents: cfg.GitHubWebhook.AllowedEvents,
+		}, func(ictx context.Context, msg contracts.ChannelMessage) error {
+			_, ierr := agg.Ingest(ictx, msg)
+			return ierr
+		})
+		if werr != nil {
+			return fmt.Errorf("init github webhook handler: %w", werr)
+		}
+		apiServer.SetGitHubWebhook(wh)
+	}
+
+	var snapshotStore assistant.SnapshotStore
+	if ss, ok := ledger.(assistant.SnapshotStore); ok {
+		snapshotStore = ss
+	}
+	personaDigestCfg := cfg.PersonaDigest
+	personaDigestCfg.StateDir = cfg.StateDir
+
+	var twoLane *assistant.TwoLaneOrchestrator
+	if cfg.TwoLaneEnabled {
+		personaText, perr := assistant.LoadPrivatePersona(cfg.PersonaFile)
+		if perr != nil {
+			return fmt.Errorf("load persona_file: %w", perr)
+		}
+		triageClient := assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.TriageModel)
+		triageClient.HTTPClient = &http.Client{Timeout: 15 * time.Second}
+		// Persona applies ONLY to Lane 1 interactive user replies; never to Lane 2 workers or Git/code.
+		if personaText != "" {
+			triageClient.SetPersonaPrompt(personaText)
+		}
+		if cfg.PersonaFile != "" {
+			apiServer.SetPersonaStore(cfg.PersonaFile, singleOwnerID(deviceTokens), triageClient.SetPersonaPrompt)
+		}
+		deepClient := assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.DeepModel)
+		deepClient.HTTPClient = &http.Client{Timeout: 2 * time.Minute}
+		mechClient := assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.TriageModel)
+		mechClient.HTTPClient = &http.Client{Timeout: 45 * time.Second}
+
+		pools := map[string]assistant.PoolHandler{
+			contracts.PoolDeterministic:  buildBackendPoolHandler(store, nil, ghPublisher, snapshotStore, personaDigestCfg, logger),
+			contracts.PoolMechanical:     buildBackendPoolHandler(store, mechClient, ghPublisher, snapshotStore, personaDigestCfg, logger),
+			contracts.PoolCodingStandard: buildBackendPoolHandler(store, deepClient, ghPublisher, snapshotStore, personaDigestCfg, logger),
+			contracts.PoolDeepPlanner:    buildBackendPoolHandler(store, deepClient, ghPublisher, snapshotStore, personaDigestCfg, logger),
+		}
+		twoLane, err = assistant.NewTwoLaneOrchestrator(
+			store,
+			assistant.TwoLaneConfig{
+				InteractiveWorkers: 2,
+				BackendWorkers:     2,
+				InteractiveTimeout: 20 * time.Second,
+				BackendTimeout:     3 * time.Minute,
+				PollInterval:       cfg.PollInterval(),
+				PoolLimits: map[string]int{
+					contracts.PoolDeepPlanner:    1,
+					contracts.PoolCodingStandard: 2,
+				},
+			},
+			assistant.DefaultReceptionist(store, triageClient, contextNotesFn, nil),
+			assistant.RuleFirstClassifier{},
+			pools,
+			logger,
+		)
+		if err != nil {
+			return fmt.Errorf("init two-lane orchestrator: %w", err)
+		}
+	}
+
+	var tgPoller *telegram.Poller
+	if cfg.TelegramPoller.Enabled {
+		if dsn == "" {
+			return errors.New("telegram_poller requires durable storage (database_url_env or state_dir)")
+		}
+		agg, aerr := assistant.NewMessageAggregator(store)
+		if aerr != nil {
+			return fmt.Errorf("init message aggregator: %w", aerr)
+		}
+		offsetFile := telegram.OffsetFilePath(cfg.StateDir, cfg.TelegramPoller.AccountID, pollerToken)
+		tgPoller, err = telegram.NewPoller(telegram.PollerConfig{
+			APIBase:        cfg.TelegramPoller.APIBase,
+			Token:          pollerToken,
+			AccountID:      cfg.TelegramPoller.AccountID,
+			AllowedUserIDs: cfg.TelegramPoller.AllowedUserIDs,
+			PollTimeout:    time.Duration(cfg.TelegramPoller.PollTimeoutSeconds) * time.Second,
+			OffsetFile:     offsetFile,
+			Logger:         logger,
+		}, func(ictx context.Context, msg contracts.ChannelMessage) error {
+			_, ierr := agg.Ingest(ictx, msg)
+			return ierr
+		})
+		if err != nil {
+			return fmt.Errorf("init telegram poller: %w", err)
+		}
+	}
+
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
+	}
+
+	return serveDaemonFull(ctx, httpSrv, ln, engine, twoLane, tgPoller, dispatcher, cronEmitter, cfg, logger, scheduler, routineOwners(deviceTokens))
+}
+
+type daguCredentials struct {
+	consumerToken   string
+	reconcilerToken string
+}
+
+func resolveDaguCredentials(cfg assistant.Config, secrets []string) (creds daguCredentials, redactionSecrets []string, err error) {
+	redactionSecrets = secrets
+	if cfg.Consumers.DaguTokenEnv != "" {
+		creds.consumerToken, err = config.ResolveSecret(cfg.Consumers.DaguTokenEnv, false)
+		if err != nil {
+			return daguCredentials{}, nil, err
+		}
+		if creds.consumerToken != "" {
+			redactionSecrets = append(redactionSecrets, creds.consumerToken)
+		}
+	}
+	if cfg.DaguTokenEnv != "" {
+		creds.reconcilerToken, err = config.ResolveSecret(cfg.DaguTokenEnv, false)
+		if err != nil {
+			return daguCredentials{}, nil, err
+		}
+		if creds.reconcilerToken != "" {
+			redactionSecrets = append(redactionSecrets, creds.reconcilerToken)
+		}
+	}
+	return creds, redactionSecrets, nil
+}
+
+func wireDagu(
+	dispatcher *assistant.Dispatcher,
+	apiServer *assistant.Server,
+	ledger assistant.HandoffRoutineStore,
+	cfg assistant.Config,
+	probeTokens map[string]string,
+	comfyToken, tgToken, replyWebhookToken string,
+	creds daguCredentials, emailToken string,
+) (*assistant.RoutineScheduler, assistant.DaguReconciler) {
+	registerConfiguredConsumers(dispatcher, cfg.Consumers, creds.consumerToken, comfyToken, tgToken, replyWebhookToken, emailToken)
+	if cfg.DaguBaseURL == "" {
+		return nil, nil
+	}
+	reconciler := dagu.NewHandoffReconciler(dagu.HandoffReconcilerConfig{
+		BaseURL: cfg.DaguBaseURL, Token: creds.reconcilerToken,
+		ProbeURLs: cfg.RouteProbeURLs, ProbeTokens: probeTokens,
+	})
+	adapter := assistant.NewDaguReconcilerAdapter(reconciler)
+	apiServer.SetHandoffReconciler(adapter)
+	return assistant.NewRoutineScheduler(ledger, adapter, nil), adapter
+}
+
+func routineOwners(deviceTokens map[string]assistant.DeviceIdentity) func() []assistant.DeviceIdentity {
+	return func() []assistant.DeviceIdentity {
+		owners := make(map[string]struct{}, len(deviceTokens))
+		for _, identity := range deviceTokens {
+			if ownerID := strings.TrimSpace(identity.OwnerID); ownerID != "" {
+				owners[ownerID] = struct{}{}
+			}
+		}
+		ownerIDs := make([]string, 0, len(owners))
+		for ownerID := range owners {
+			ownerIDs = append(ownerIDs, ownerID)
+		}
+		sort.Strings(ownerIDs)
+		result := make([]assistant.DeviceIdentity, 0, len(ownerIDs))
+		for _, ownerID := range ownerIDs {
+			result = append(result, assistant.DeviceIdentity{OwnerID: ownerID, DeviceID: "@scheduler", Role: "scheduler"})
+		}
+		return result
+	}
+}
+
+func registerConfiguredConsumers(
+	dispatcher *assistant.Dispatcher,
+	ep assistant.ConsumerEndpoints,
+	daguToken, comfyToken, tgToken, replyWebhookToken, emailToken string,
+) {
+	if strings.TrimSpace(ep.DaguBaseURL) != "" {
+		dispatcher.Register(dagu.NewConsumer(dagu.Config{
+			BaseURL:     ep.DaguBaseURL,
+			BearerToken: daguToken,
+			PollStatus:  ep.DaguPollSeconds > 0,
+			PollTimeout: time.Duration(ep.DaguPollSeconds) * time.Second,
+		}))
+	}
+	if strings.TrimSpace(ep.ComfyUIBaseURL) != "" {
+		dispatcher.Register(comfyui.NewConsumer(comfyui.Config{
+			ComfyBaseURL: ep.ComfyUIBaseURL,
+			GuardBaseURL: ep.ComfyUIGuardURL,
+			BearerToken:  comfyToken,
+			WorkerID:     ep.ComfyUIWorkerID,
+		}))
+	}
+	quiet := reply.QuietHours{
+		Start: ep.QuietHoursStart,
+		End:   ep.QuietHoursEnd,
+	}
+	if tgToken != "" || strings.TrimSpace(ep.TelegramAPIBase) != "" {
+		dispatcher.Register(reply.NewConsumer(reply.Config{
+			ConsumerName:    reply.TelegramConsumerName,
+			TelegramAPIBase: ep.TelegramAPIBase,
+			TelegramToken:   tgToken,
+			QuietHours:      quiet,
+		}))
+	}
+	if ep.ReplyEmailWebhookURL != "" {
+		dispatcher.Register(reply.NewConsumer(reply.Config{ConsumerName: reply.EmailConsumerName, WebhookURL: ep.ReplyEmailWebhookURL, WebhookToken: emailToken, QuietHours: quiet}))
+	}
+	if strings.TrimSpace(ep.ReplyWebhookURL) != "" {
+		dispatcher.Register(reply.NewConsumer(reply.Config{
+			ConsumerName: reply.WebhookConsumerName,
+			WebhookURL:   ep.ReplyWebhookURL,
+			WebhookToken: replyWebhookToken,
+			QuietHours:   quiet,
+		}))
+	}
+}
+
+func singleOwnerID(deviceTokens map[string]assistant.DeviceIdentity) string {
+	owner := ""
+	for _, id := range deviceTokens {
+		if id.Role != "" && id.Role != "user" {
+			continue
+		}
+		cand := strings.TrimSpace(id.OwnerID)
+		if cand == "" {
+			continue
+		}
+		if owner == "" {
+			owner = cand
+		} else if owner != cand {
+			// Fail closed if multiple distinct user owners share one persona file.
+			return ""
+		}
+	}
+	return owner
+}
+
+// webReplyConsumer durably appends reply.web messages to WebReplyFeed before acknowledging
+// outbox delivery so the Companion Web Portal renders the actual ReplyText.
+type webReplyConsumer struct {
+	feed *assistant.WebReplyFeed
+}
+
+func (webReplyConsumer) Name() string { return "reply.web" }
+
+func (w webReplyConsumer) Dispatch(_ context.Context, action contracts.OutboxAction) (*contracts.ConsumerResult, error) {
+	var intent contracts.WorkIntent
+	if err := json.Unmarshal(action.Payload, &intent); err != nil {
+		return nil, fmt.Errorf("decode web reply work intent: %w", err)
+	}
+	var rp assistant.ReplyPayload
+	if err := json.Unmarshal(intent.Input, &rp); err != nil {
+		return nil, fmt.Errorf("decode web reply payload: %w", err)
+	}
+	if strings.TrimSpace(rp.Text) == "" {
+		return nil, errors.New("web reply text is required")
+	}
+	if w.feed != nil {
+		if err := w.feed.Append(assistant.WebReply{
+			ActionID:    action.ActionID,
+			TaskID:      action.TaskID,
+			DeviceID:    strings.TrimSpace(rp.Address),
+			Text:        rp.Text,
+			Urgency:     rp.Urgency,
+			DeliveredAt: time.Now().UTC(),
+		}); err != nil {
+			return nil, fmt.Errorf("persist web reply: %w", err)
+		}
+	}
+	return &contracts.ConsumerResult{
+		ActionID: action.ActionID,
+		TaskID:   action.TaskID,
+		Status:   "succeeded",
+		Summary:  "persisted to companion web reply feed",
+	}, nil
+}
+
+func serveDaemon(
+	ctx context.Context,
+	httpSrv *http.Server,
+	ln net.Listener,
+	engine *assistant.Engine,
+	dispatcher *assistant.Dispatcher,
+	cronEmitter *cron.Emitter,
+	cfg assistant.Config,
+	logger interface {
+		Info(msg string, args ...any)
+		Error(msg string, args ...any)
+	},
+) error {
+	return serveDaemonWithScheduler(ctx, httpSrv, ln, engine, dispatcher, cronEmitter, cfg, logger, nil, nil)
+}
+
+func serveDaemonWithScheduler(
+	ctx context.Context,
+	httpSrv *http.Server,
+	ln net.Listener,
+	engine *assistant.Engine,
+	dispatcher *assistant.Dispatcher,
+	cronEmitter *cron.Emitter,
+	cfg assistant.Config,
+	logger interface {
+		Info(msg string, args ...any)
+		Error(msg string, args ...any)
+	},
+	scheduler *assistant.RoutineScheduler,
+	owners func() []assistant.DeviceIdentity,
+) error {
+	return serveDaemonFull(ctx, httpSrv, ln, engine, nil, nil, dispatcher, cronEmitter, cfg, logger, scheduler, owners)
+}
+
+func serveDaemonFull(
+	ctx context.Context,
+	httpSrv *http.Server,
+	ln net.Listener,
+	engine *assistant.Engine,
+	twoLane *assistant.TwoLaneOrchestrator,
+	tgPoller *telegram.Poller,
+	dispatcher *assistant.Dispatcher,
+	cronEmitter *cron.Emitter,
+	cfg assistant.Config,
+	logger interface {
+		Info(msg string, args ...any)
+		Error(msg string, args ...any)
+	},
+	scheduler *assistant.RoutineScheduler,
+	owners func() []assistant.DeviceIdentity,
+) error {
+	var wg sync.WaitGroup
+	errCh := make(chan error, 1)
+
+	if twoLane != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = twoLane.Run(ctx)
+		}()
+	} else {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = engine.Run(ctx, cfg.PollInterval())
+		}()
+	}
+
+	if tgPoller != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = tgPoller.Run(ctx)
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = dispatcher.Run(ctx, cfg.DispatchInterval())
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = cronEmitter.Run(ctx, 0)
+	}()
+	if scheduler != nil {
+		interval := time.Duration(cfg.RoutineTickIntervalMs) * time.Millisecond
+		if interval <= 0 {
+			interval = 30 * time.Second
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			scheduler.Run(ctx, interval, owners)
+		}()
+	}
+
+	go func() {
+		logger.Info("assistant-core listening", "addr", ln.Addr().String(), "model", cfg.DefaultModel, "two_lane", twoLane != nil, "telegram_poller", tgPoller != nil)
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		logger.Info("assistant-core shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			logger.Error("http shutdown error", "error", err.Error())
+		}
+		wg.Wait()
+		return nil
+	}
+}
+
+func buildBackendPoolHandler(
+	store assistant.PriorityQueueStore,
+	model assistant.ModelClient,
+	publisher *ghpub.Publisher,
+	snapshotStore assistant.SnapshotStore,
+	digestCfg assistant.PersonaDreamDigestConfig,
+	logger *slog.Logger,
+) assistant.PoolHandler {
+	return func(ctx context.Context, stored assistant.StoredSignal, cls assistant.ClassificationResult) (assistant.BackendOutcome, error) {
+		sig := stored.Signal
+		now := time.Now().UTC()
+
+		// Nightly cron.dream_cycle -> M5 persona evolution diff digest (never edits base.md).
+		if strings.EqualFold(strings.TrimSpace(sig.Kind), "cron.dream_cycle") {
+			res, emitted, err := assistant.RunPersonaDreamDigest(ctx, store, snapshotStore, digestCfg, now)
+			if err != nil {
+				return assistant.BackendOutcome{}, err
+			}
+			if !emitted || res == nil || res.Outbox == nil || res.Task == nil {
+				return assistant.BackendOutcome{}, nil
+			}
+			res.Task.Pool = cls.Pool
+			return assistant.BackendOutcome{
+				Task:      res.Task,
+				IsNewTask: true,
+				Outbox:    []contracts.OutboxAction{*res.Outbox},
+			}, nil
+		}
+
+		var trustedPayload struct {
+			TaskID           string                     `json:"task_id"`
+			Action           string                     `json:"action"`
+			Approved         bool                       `json:"approved"`
+			ExpectedRevision int                        `json:"expected_revision"`
+			ApprovalBinding  *contracts.ApprovalBinding `json:"approval_binding"`
+		}
+		isTrustedInternal := sig.Source == "assistant:offload" || sig.Source == "assistant:approval"
+		if isTrustedInternal {
+			_ = json.Unmarshal(sig.Payload, &trustedPayload)
+		}
+
+		var parent *contracts.Task
+		if isTrustedInternal && strings.TrimSpace(trustedPayload.TaskID) != "" {
+			loaded, err := store.GetTask(ctx, strings.TrimSpace(trustedPayload.TaskID))
+			if err != nil {
+				return assistant.BackendOutcome{}, fmt.Errorf("load parent task %s: %w", trustedPayload.TaskID, err)
+			}
+			if loaded.Status == contracts.TaskCancelled || loaded.CancelRequestedAt != nil {
+				logger.Info("skipping cancelled parent task in lane2", "task_id", loaded.ID, "source", sig.Source)
+				return assistant.BackendOutcome{}, nil
+			}
+			if trustedPayload.ExpectedRevision > 0 && loaded.Revision != trustedPayload.ExpectedRevision {
+				return assistant.BackendOutcome{}, fmt.Errorf("parent task %s revision mismatch: got %d want %d", loaded.ID, loaded.Revision, trustedPayload.ExpectedRevision)
+			}
+			parent = loaded
+		}
+
+		if model == nil {
+			// Fail closed for approved privileged actions: revalidate cryptographic binding and
+			// execute via the allowlisted GitHub REST publisher.
+			if sig.Source == "assistant:approval" || sig.EventKind == contracts.EventApproval || trustedPayload.Approved {
+				if parent == nil {
+					return assistant.BackendOutcome{}, errors.New("approved action missing parent task")
+				}
+				if parent.Status != contracts.TaskActive {
+					return assistant.BackendOutcome{}, fmt.Errorf("approved task %s is %s, expected active", parent.ID, parent.Status)
+				}
+				if err := assistant.VerifyApprovalBindingMatch(parent.ApprovalBinding, trustedPayload.ApprovalBinding, parent.Revision); err != nil {
+					return assistant.BackendOutcome{}, fmt.Errorf("verify approval binding for task %s: %w", parent.ID, err)
+				}
+				if publisher == nil {
+					return assistant.BackendOutcome{}, fmt.Errorf("no deterministic publisher configured for approved action %q (task %s)", trustedPayload.Action, parent.ID)
+				}
+				// Atomically consume the approved task revision (active -> waiting_consumer) and
+				// enqueue a single deterministic consumer.github OutboxAction inside CompleteLeasedSignal.
+				// Dispatcher executes the GitHub REST call only after the revision is durably consumed,
+				// preventing duplicate publishes if this worker crashes mid-flight.
+				binding := *parent.ApprovalBinding
+				inputBytes, err := json.Marshal(binding)
+				if err != nil {
+					return assistant.BackendOutcome{}, fmt.Errorf("marshal approved binding: %w", err)
+				}
+				actionID := fmt.Sprintf("act-gh-%s-r%d", parent.ID, parent.Revision)
+				rawIntent, err := json.Marshal(contracts.WorkIntent{
+					SchemaVersion: "1",
+					ActionID:      actionID,
+					TaskID:        parent.ID,
+					Consumer:      ghpub.ConsumerName,
+					Operation:     binding.Action,
+					Input:         inputBytes,
+				})
+				if err != nil {
+					return assistant.BackendOutcome{}, fmt.Errorf("marshal github work intent: %w", err)
+				}
+				cp := *parent
+				cp.Status = contracts.TaskWaitingConsumer
+				cp.Summary = fmt.Sprintf("Queued approved %s on %s", binding.Action, binding.Repo)
+				cp.Revision = parent.Revision + 1
+				cp.UpdatedAt = now
+				events := []contracts.TaskEvent{{
+					ID:            fmt.Sprintf("ev-pub-%s-r%d-queued", cp.ID, cp.Revision),
+					TaskID:        cp.ID,
+					SignalSource:  sig.Source,
+					SignalEventID: sig.EventID,
+					FromStatus:    parent.Status,
+					ToStatus:      contracts.TaskWaitingConsumer,
+					Rationale:     cp.Summary,
+					CreatedAt:     now,
+				}}
+				outbox := []contracts.OutboxAction{{
+					ActionID:  actionID,
+					TaskID:    cp.ID,
+					Consumer:  ghpub.ConsumerName,
+					Operation: binding.Action,
+					Payload:   rawIntent,
+					Status:    contracts.OutboxPending,
+					CreatedAt: now,
+				}}
+				return assistant.BackendOutcome{
+					Task:      &cp,
+					IsNewTask: false,
+					Events:    events,
+					Outbox:    outbox,
+				}, nil
+			}
+			// Routine operational status events (consumer_result, node.ready, dagu.health): zero-cost noop.
+			logger.Info("deterministic backend signal handled", "source", sig.Source, "event_id", sig.EventID, "reason", cls.Reason)
+			return assistant.BackendOutcome{}, nil
+		}
+
+		active, err := store.ListTasks(ctx, assistant.TaskFilter{ExcludeTerminal: true, Limit: 25})
+		if err != nil {
+			return assistant.BackendOutcome{}, err
+		}
+		decision, err := model.Triage(ctx, assistant.TriageRequest{Signal: sig, ActiveTasks: active})
+		if err != nil {
+			return assistant.BackendOutcome{}, err
+		}
+		if decision.Decision == assistant.DecisionIgnore && parent == nil {
+			return assistant.BackendOutcome{}, nil
+		}
+
+		var outbox []contracts.OutboxAction
+		var taskID string
+		isNew := false
+		if parent != nil {
+			taskID = parent.ID
+		} else {
+			taskID = strings.TrimSpace(decision.TaskID)
+			if taskID == "" {
+				isNew = true
+				taskID = fmt.Sprintf("task-bg-%d", stored.Seq)
+			} else if loaded, gerr := store.GetTask(ctx, taskID); gerr == nil {
+				parent = loaded
+			} else {
+				isNew = true
+			}
+		}
+
+		if sig.ReplyTarget != nil && strings.TrimSpace(decision.ReplyText) != "" {
+			urgency := strings.TrimSpace(decision.Urgency)
+			if urgency == "" {
+				urgency = "normal"
+			}
+			inputBytes, _ := json.Marshal(assistant.ReplyPayload{
+				Channel: sig.ReplyTarget.Channel,
+				Address: sig.ReplyTarget.Address,
+				Text:    decision.ReplyText,
+				Urgency: urgency,
+			})
+			replyActionID := fmt.Sprintf("act-bg-%d-reply", stored.Seq)
+			replyConsumer := "reply." + sig.ReplyTarget.Channel
+			rawIntent, _ := json.Marshal(contracts.WorkIntent{
+				SchemaVersion: "1",
+				ActionID:      replyActionID,
+				TaskID:        taskID,
+				Consumer:      replyConsumer,
+				Operation:     "send",
+				Input:         inputBytes,
+			})
+			outbox = append(outbox, contracts.OutboxAction{
+				ActionID:  replyActionID,
+				TaskID:    taskID,
+				Consumer:  replyConsumer,
+				Operation: "send",
+				Payload:   rawIntent,
+				Status:    contracts.OutboxPending,
+				CreatedAt: now,
+			})
+		}
+		if decision.Delegate != nil && decision.Delegate.Consumer != "" {
+			rawIntent, _ := json.Marshal(contracts.WorkIntent{
+				SchemaVersion: "1",
+				ActionID:      fmt.Sprintf("act-bg-%d-delegate", stored.Seq),
+				TaskID:        taskID,
+				Consumer:      decision.Delegate.Consumer,
+				Operation:     decision.Delegate.Operation,
+				Constraints:   decision.Delegate.Constraints,
+				Input:         decision.Delegate.Input,
+			})
+			outbox = append(outbox, contracts.OutboxAction{
+				ActionID:  fmt.Sprintf("act-bg-%d-delegate", stored.Seq),
+				TaskID:    taskID,
+				Consumer:  decision.Delegate.Consumer,
+				Operation: decision.Delegate.Operation,
+				Payload:   rawIntent,
+				Status:    contracts.OutboxPending,
+				CreatedAt: now,
+			})
+		}
+
+		targetStatus := contracts.TaskCompleted
+		if decision.Delegate != nil && decision.Delegate.Consumer != "" {
+			targetStatus = contracts.TaskWaitingConsumer
+		}
+
+		if parent != nil {
+			cp := *parent
+			cp.UpdatedAt = now
+			cp.Revision = parent.Revision + 1
+			if cp.Pool == "" {
+				cp.Pool = cls.Pool
+			}
+			if strings.TrimSpace(decision.TaskSummary) != "" {
+				cp.Summary = strings.TrimSpace(decision.TaskSummary)
+			} else if strings.TrimSpace(decision.ReplyText) != "" {
+				cp.Summary = strings.TrimSpace(decision.ReplyText)
+			}
+			var events []contracts.TaskEvent
+			if cp.Status != targetStatus && contracts.ValidTaskTransition(cp.Status, targetStatus) {
+				events = append(events, contracts.TaskEvent{
+					ID:            fmt.Sprintf("ev-bg-%d-%s", stored.Seq, targetStatus),
+					TaskID:        cp.ID,
+					SignalSource:  sig.Source,
+					SignalEventID: sig.EventID,
+					FromStatus:    cp.Status,
+					ToStatus:      targetStatus,
+					Rationale:     "lane2 specialist pool completed",
+					CreatedAt:     now,
+				})
+				cp.Status = targetStatus
+			}
+			return assistant.BackendOutcome{
+				Task:      &cp,
+				IsNewTask: false,
+				Events:    events,
+				Outbox:    outbox,
+			}, nil
+		}
+
+		if !isNew {
+			return assistant.BackendOutcome{Outbox: outbox}, nil
+		}
+		task := &contracts.Task{
+			ID:             taskID,
+			Title:          strings.TrimSpace(decision.TaskTitle),
+			Status:         targetStatus,
+			OriginChannel:  sig.ReplyTarget,
+			Summary:        strings.TrimSpace(decision.TaskSummary),
+			ConversationID: sig.ConversationID,
+			Pool:           cls.Pool,
+			Revision:       1,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+		if task.Title == "" {
+			task.Title = "Backend job (" + cls.Pool + ")"
+		}
+		return assistant.BackendOutcome{
+			Task:      task,
+			IsNewTask: true,
+			Outbox:    outbox,
+		}, nil
+	}
+}

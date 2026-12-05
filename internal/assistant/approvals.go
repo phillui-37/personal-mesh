@@ -1,0 +1,510 @@
+package assistant
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/open-personal-ai/framework/pkg/contracts"
+)
+
+// OwnerCommand represents a deterministic control command issued by the owner in Lane 1.
+type OwnerCommand struct {
+	Kind   string // approve | reject | cancel | status | start
+	TaskID string
+	Note   string
+}
+
+// ParseOwnerCommand parses explicit slash or plain-text control commands so they execute
+// deterministically at $0 cost even if an upstream LLM is slow or unavailable.
+func ParseOwnerCommand(text string) (OwnerCommand, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return OwnerCommand{}, false
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return OwnerCommand{}, false
+	}
+	head := strings.ToLower(strings.TrimPrefix(fields[0], "/"))
+	// Strip optional @bot_username suffix on Telegram slash commands (e.g. /status@assistant_bot).
+	if idx := strings.IndexByte(head, '@'); idx > 0 {
+		head = head[:idx]
+	}
+	switch head {
+	case "start":
+		return OwnerCommand{Kind: "start"}, true
+	case "status":
+		return OwnerCommand{Kind: "status"}, true
+	case "approve":
+		if len(fields) < 2 {
+			return OwnerCommand{Kind: "approve"}, true
+		}
+		return OwnerCommand{Kind: "approve", TaskID: fields[1], Note: strings.Join(fields[2:], " ")}, true
+	case "reject":
+		if len(fields) < 2 {
+			return OwnerCommand{Kind: "reject"}, true
+		}
+		return OwnerCommand{Kind: "reject", TaskID: fields[1], Note: strings.Join(fields[2:], " ")}, true
+	case "cancel", "stop":
+		if len(fields) < 2 {
+			return OwnerCommand{Kind: "cancel"}, true
+		}
+		return OwnerCommand{Kind: "cancel", TaskID: fields[1], Note: strings.Join(fields[2:], " ")}, true
+	default:
+		return OwnerCommand{}, false
+	}
+}
+
+// DefaultReceptionist returns a Lane 1 ReceptionistFunc that:
+// 1. Handles deterministic owner commands (/start, /status, approve/reject/cancel) at $0 cost.
+// 2. Calls the fast Lane 1 ModelClient for natural-language triage.
+// 3. Writes immediate replies/ACKs directly to outbox_actions and offloads delegate work to Lane 2.
+func DefaultReceptionist(
+	store PriorityQueueStore,
+	triageModel ModelClient,
+	contextNotes ContextNotesProvider,
+	nowFn func() time.Time,
+) ReceptionistFunc {
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	return func(ctx context.Context, stored StoredSignal) (TriageOutcome, error) {
+		sig := stored.Signal
+		now := nowFn()
+		var body struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(sig.Payload, &body)
+
+		if isInteractiveOwnerSignal(sig) {
+			if cmd, ok := ParseOwnerCommand(body.Text); ok {
+				return handleOwnerCommand(ctx, store, sig, cmd, now)
+			}
+		}
+
+		if triageModel == nil {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Received. No triage model is configured yet; use /status to inspect tasks."},
+			}, nil
+		}
+
+		activeTasks, err := store.ListTasks(ctx, TaskFilter{ExcludeTerminal: true, Limit: 25})
+		if err != nil {
+			return TriageOutcome{}, fmt.Errorf("list active tasks for lane1: %w", err)
+		}
+		var notes []string
+		if contextNotes != nil {
+			if n, nerr := contextNotes(ctx, sig); nerr == nil {
+				notes = n
+			}
+		}
+
+		decision, err := triageModel.Triage(ctx, TriageRequest{
+			Signal:       sig,
+			ActiveTasks:  activeTasks,
+			ContextNotes: notes,
+		})
+		if err != nil {
+			return TriageOutcome{}, fmt.Errorf("lane1 triage model: %w", err)
+		}
+		if !decision.Decision.Valid() {
+			return TriageOutcome{}, fmt.Errorf("invalid lane1 triage decision %q", decision.Decision)
+		}
+
+		switch decision.Decision {
+		case DecisionIgnore:
+			return TriageOutcome{}, nil
+
+		case DecisionFastReply, DecisionClarify:
+			replyText := strings.TrimSpace(decision.ReplyText)
+			if replyText == "" {
+				replyText = "Noted."
+			}
+			targetStatus := contracts.TaskCompleted
+			if decision.Decision == DecisionClarify || (decision.CompleteTask != nil && !*decision.CompleteTask) {
+				targetStatus = contracts.TaskWaitingUser
+			}
+			taskID := strings.TrimSpace(decision.TaskID)
+			isNew := taskID == ""
+			if isNew {
+				taskID = deterministicID("task", sig.Source, sig.EventID)
+			}
+			title := strings.TrimSpace(decision.TaskTitle)
+			if title == "" {
+				title = "Interactive conversation"
+			}
+			var events []contracts.TaskEvent
+			var task *contracts.Task
+			if isNew {
+				task = &contracts.Task{
+					ID:             taskID,
+					Title:          title,
+					Status:         targetStatus,
+					OriginChannel:  cloneReplyTarget(sig.ReplyTarget),
+					Summary:        nonEmptyOr(decision.TaskSummary, replyText),
+					ConversationID: sig.ConversationID,
+					Revision:       1,
+					CreatedAt:      now,
+					UpdatedAt:      now,
+				}
+				events = []contracts.TaskEvent{
+					{
+						ID:            deterministicID("ev", taskID, sig.Source, sig.EventID, "active"),
+						TaskID:        taskID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    contracts.TaskNew,
+						ToStatus:      contracts.TaskActive,
+						Rationale:     "lane1 interactive triage",
+						CreatedAt:     now,
+					},
+					{
+						ID:            deterministicID("ev", taskID, sig.Source, sig.EventID, string(targetStatus)),
+						TaskID:        taskID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    contracts.TaskActive,
+						ToStatus:      targetStatus,
+						Rationale:     nonEmptyOr(decision.Rationale, "lane1 reply"),
+						CreatedAt:     now,
+					},
+				}
+			} else {
+				existing, err := store.GetTask(ctx, taskID)
+				if err != nil {
+					return TriageOutcome{}, err
+				}
+				cp := *existing
+				cp.Summary = nonEmptyOr(decision.TaskSummary, replyText)
+				cp.UpdatedAt = now
+				if cp.Status != targetStatus && contracts.ValidTaskTransition(cp.Status, targetStatus) {
+					events = append(events, contracts.TaskEvent{
+						ID:            deterministicID("ev", taskID, sig.Source, sig.EventID, string(targetStatus)),
+						TaskID:        taskID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    cp.Status,
+						ToStatus:      targetStatus,
+						Rationale:     nonEmptyOr(decision.Rationale, "lane1 update"),
+						CreatedAt:     now,
+					})
+					cp.Status = targetStatus
+				}
+				task = &cp
+			}
+			return TriageOutcome{
+				Task:      task,
+				IsNewTask: isNew,
+				Events:    events,
+				Reply: &ReplyPayload{
+					Text:    replyText,
+					Urgency: decision.Urgency,
+				},
+			}, nil
+
+		case DecisionDelegate:
+			// Immediately ACK the owner in outbox_actions and offload heavy work to Lane 2.
+			// Persona isolation: NEVER forward prose generated by the persona-bearing Lane 1 model
+			// (title, rationale, reply_text, or delegate arguments) into the Lane 2 offload signal.
+			// Lane 2 receives ONLY trusted raw user input + task/conversation identity and performs
+			// its own clean persona-free planning.
+			taskID := strings.TrimSpace(decision.TaskID)
+			isNew := taskID == ""
+			if isNew {
+				taskID = deterministicID("task", sig.Source, sig.EventID)
+			}
+			title := nonEmptyOr(decision.TaskTitle, "Background task")
+			ackText := strings.TrimSpace(decision.ReplyText)
+			if ackText == "" {
+				ackText = fmt.Sprintf("收到，已交後台跟進 #%s（%s）。完成後會通知你。", taskID, title)
+			}
+			offloadPayload, _ := json.Marshal(map[string]any{
+				"task_id":         taskID,
+				"text":            body.Text,
+				"conversation_id": sig.ConversationID,
+			})
+			p2 := contracts.PriorityEvent
+			offload := &contracts.Signal{
+				SchemaVersion:  "1",
+				Source:         "assistant:offload",
+				EventID:        deterministicID("offload", sig.Source, sig.EventID),
+				EmittedAt:      now,
+				Actor:          sig.Actor,
+				ReplyTarget:    cloneReplyTarget(sig.ReplyTarget),
+				Kind:           "backend.job",
+				Payload:        offloadPayload,
+				Priority:       &p2,
+				Lane:           contracts.LaneBackend,
+				Provider:       "assistant",
+				AccountID:      "lane1",
+				ConversationID: sig.ConversationID,
+				EventKind:      contracts.EventAgentResult,
+			}
+			var task *contracts.Task
+			var events []contracts.TaskEvent
+			if isNew {
+				task = &contracts.Task{
+					ID:             taskID,
+					Title:          title,
+					Status:         contracts.TaskWaitingWorker,
+					OriginChannel:  cloneReplyTarget(sig.ReplyTarget),
+					Summary:        nonEmptyOr(decision.TaskSummary, ackText),
+					ConversationID: sig.ConversationID,
+					Revision:       1,
+					CreatedAt:      now,
+					UpdatedAt:      now,
+				}
+				events = []contracts.TaskEvent{
+					{
+						ID:            deterministicID("ev", taskID, sig.Source, sig.EventID, "active"),
+						TaskID:        taskID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    contracts.TaskNew,
+						ToStatus:      contracts.TaskActive,
+						Rationale:     "lane1 accepted task for backend offload",
+						CreatedAt:     now,
+					},
+					{
+						ID:            deterministicID("ev", taskID, sig.Source, sig.EventID, "waiting_worker"),
+						TaskID:        taskID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    contracts.TaskActive,
+						ToStatus:      contracts.TaskWaitingWorker,
+						Rationale:     "offloaded to lane2 specialist pool",
+						CreatedAt:     now,
+					},
+				}
+			} else {
+				existing, err := store.GetTask(ctx, taskID)
+				if err != nil {
+					return TriageOutcome{}, err
+				}
+				cp := *existing
+				cp.Summary = nonEmptyOr(decision.TaskSummary, ackText)
+				cp.Revision = existing.Revision + 1
+				cp.UpdatedAt = now
+				if cp.Status != contracts.TaskWaitingWorker && contracts.ValidTaskTransition(cp.Status, contracts.TaskWaitingWorker) {
+					events = append(events, contracts.TaskEvent{
+						ID:            deterministicID("ev", taskID, sig.Source, sig.EventID, "waiting_worker"),
+						TaskID:        taskID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    cp.Status,
+						ToStatus:      contracts.TaskWaitingWorker,
+						Rationale:     "offloaded follow-up to lane2 specialist pool",
+						CreatedAt:     now,
+					})
+					cp.Status = contracts.TaskWaitingWorker
+				}
+				task = &cp
+			}
+			return TriageOutcome{
+				Task:      task,
+				IsNewTask: isNew,
+				Events:    events,
+				Reply:     &ReplyPayload{Text: ackText, Urgency: decision.Urgency},
+				Offload:   offload,
+			}, nil
+		}
+		return TriageOutcome{}, nil
+	}
+}
+
+func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contracts.Signal, cmd OwnerCommand, now time.Time) (TriageOutcome, error) {
+	switch cmd.Kind {
+	case "start":
+		return TriageOutcome{
+			Reply: &ReplyPayload{Text: "已連線至 Personal Assistant Core。直接傳送訊息即可對話，或輸入 /status 檢視任務同待批項目。"},
+		}, nil
+
+	case "status":
+		active, err := store.ListTasks(ctx, TaskFilter{ExcludeTerminal: true, Limit: 20})
+		if err != nil {
+			return TriageOutcome{}, err
+		}
+		dlq, _ := store.ListDeadLetterSignals(ctx, 10)
+		var b strings.Builder
+		fmt.Fprintf(&b, "Active tasks: %d | Dead-letter signals: %d", len(active), len(dlq))
+		for _, t := range active {
+			if b.Len() > 1200 {
+				break
+			}
+			fmt.Fprintf(&b, "\n- [%s] %s (%s)", t.Status, t.ID, t.Title)
+		}
+		return TriageOutcome{Reply: &ReplyPayload{Text: b.String()}}, nil
+
+	case "approve", "reject":
+		if cmd.TaskID == "" {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: fmt.Sprintf("請指定 task ID：/%s <task_id>", cmd.Kind)},
+			}, nil
+		}
+		existing, err := store.GetTask(ctx, cmd.TaskID)
+		if errors.Is(err, ErrNotFound) {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("搵唔到任務 %s。", cmd.TaskID)}}, nil
+		}
+		if err != nil {
+			return TriageOutcome{}, err
+		}
+		if existing.Status != contracts.TaskWaitingApproval {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: fmt.Sprintf("任務 %s 目前狀態係 %s（唔係 waiting_approval）。", existing.ID, existing.Status)},
+			}, nil
+		}
+		cp := *existing
+		cp.UpdatedAt = now
+		toStatus := contracts.TaskActive
+		replyMsg := fmt.Sprintf("已批准任務 %s，轉交後台執行。", existing.ID)
+		var offload *contracts.Signal
+		if cmd.Kind == "reject" {
+			toStatus = contracts.TaskCancelled
+			cp.Revision = existing.Revision + 1
+			replyMsg = fmt.Sprintf("已拒絕並取消任務 %s。", existing.ID)
+		} else {
+			// Fail closed: every approval MUST carry a complete cryptographic binding
+			// matching the current task revision before any approved execution signal is emitted.
+			if err := ValidateApprovalBinding(existing.ApprovalBinding, existing.Revision); err != nil {
+				return TriageOutcome{
+					Reply: &ReplyPayload{Text: fmt.Sprintf("無法批准任務 %s：%s", existing.ID, err.Error())},
+				}, nil
+			}
+			cp.Revision = existing.Revision + 1
+			consumedBinding := *existing.ApprovalBinding
+			consumedBinding.TaskRevision = cp.Revision
+			cp.ApprovalBinding = &consumedBinding
+			payload, _ := json.Marshal(map[string]any{
+				"task_id":           existing.ID,
+				"action":            consumedBinding.Action,
+				"approved":          true,
+				"approval_binding":  consumedBinding,
+				"expected_revision": cp.Revision,
+				"note":              cmd.Note,
+			})
+			p0 := contracts.PriorityUrgent
+			offload = &contracts.Signal{
+				SchemaVersion:  "1",
+				Source:         "assistant:approval",
+				EventID:        deterministicID("approved", existing.ID, sig.Source, sig.EventID),
+				EmittedAt:      now,
+				Actor:          sig.Actor,
+				ReplyTarget:    cloneReplyTarget(sig.ReplyTarget),
+				Kind:           "backend.job",
+				Payload:        payload,
+				Priority:       &p0,
+				Lane:           contracts.LaneBackend,
+				Provider:       "assistant",
+				AccountID:      "approval",
+				ConversationID: existing.ConversationID,
+				EventKind:      contracts.EventApproval,
+			}
+		}
+		cp.Status = toStatus
+		ev := contracts.TaskEvent{
+			ID:            deterministicID("ev", existing.ID, sig.Source, sig.EventID, string(toStatus)),
+			TaskID:        existing.ID,
+			SignalSource:  sig.Source,
+			SignalEventID: sig.EventID,
+			FromStatus:    contracts.TaskWaitingApproval,
+			ToStatus:      toStatus,
+			Rationale:     fmt.Sprintf("owner %s via %s", cmd.Kind, sig.Source),
+			CreatedAt:     now,
+		}
+		return TriageOutcome{
+			Task:      &cp,
+			IsNewTask: false,
+			Events:    []contracts.TaskEvent{ev},
+			Reply:     &ReplyPayload{Text: replyMsg},
+			Offload:   offload,
+		}, nil
+
+	case "cancel":
+		if cmd.TaskID == "" {
+			return TriageOutcome{Reply: &ReplyPayload{Text: "請指定要取消嘅 task ID：/cancel <task_id>"}}, nil
+		}
+		if _, err := store.GetTask(ctx, cmd.TaskID); errors.Is(err, ErrNotFound) {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("搵唔到任務 %s。", cmd.TaskID)}}, nil
+		} else if err != nil {
+			return TriageOutcome{}, err
+		}
+		return TriageOutcome{
+			CancelTaskID: cmd.TaskID,
+			FollowUpKind: contracts.FollowUpCancel,
+			Reply:        &ReplyPayload{Text: fmt.Sprintf("已標記取消任務 %s。", cmd.TaskID)},
+		}, nil
+	}
+	return TriageOutcome{}, nil
+}
+
+func isInteractiveOwnerSignal(sig contracts.Signal) bool {
+	if sig.Lane != "" && sig.Lane != contracts.LaneInteractive {
+		return false
+	}
+	if sig.EventKind != "" && sig.EventKind != contracts.EventMessage && sig.EventKind != contracts.EventApproval {
+		return false
+	}
+	return true
+}
+
+// ValidateApprovalBinding enforces fail-closed cryptographic binding requirements before
+// an approval can transition a task or trigger a privileged execution action.
+func ValidateApprovalBinding(b *contracts.ApprovalBinding, currentRevision int) error {
+	if b == nil {
+		return errors.New("missing approval_binding")
+	}
+	action := strings.TrimSpace(b.Action)
+	if action == "" {
+		return errors.New("approval_binding.action is required")
+	}
+	if strings.TrimSpace(b.PayloadSHA256) == "" {
+		return errors.New("approval_binding.payload_sha256 is required")
+	}
+	if b.TaskRevision > 0 && currentRevision > 0 && b.TaskRevision != currentRevision {
+		return fmt.Errorf("approval_binding.task_revision (%d) does not match task revision (%d)", b.TaskRevision, currentRevision)
+	}
+	switch strings.ToLower(action) {
+	case "merge_pr", "push_branch", "publish_pr":
+		if strings.TrimSpace(b.Repo) == "" || strings.TrimSpace(b.HeadSHA) == "" {
+			return fmt.Errorf("approval_binding for %s requires repo and head_sha", action)
+		}
+	}
+	return nil
+}
+
+// VerifyApprovalBindingMatch confirms that an execution-time binding matches the task's
+// stored binding across repo, base/head revisions, action, payload digest, and task revision.
+func VerifyApprovalBindingMatch(stored, provided *contracts.ApprovalBinding, currentRevision int) error {
+	if err := ValidateApprovalBinding(stored, currentRevision); err != nil {
+		return fmt.Errorf("stored binding invalid: %w", err)
+	}
+	if err := ValidateApprovalBinding(provided, currentRevision); err != nil {
+		return fmt.Errorf("provided binding invalid: %w", err)
+	}
+	if stored.Repo != provided.Repo ||
+		stored.BaseSHA != provided.BaseSHA ||
+		stored.HeadSHA != provided.HeadSHA ||
+		stored.Action != provided.Action ||
+		stored.PayloadSHA256 != provided.PayloadSHA256 {
+		return errors.New("approval_binding mismatch against stored task binding")
+	}
+	return nil
+}
+
+func approvedActionName(b *contracts.ApprovalBinding) string {
+	if b != nil && b.Action != "" {
+		return b.Action
+	}
+	return "execute_approved"
+}
+
+func nonEmptyOr(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return strings.TrimSpace(b)
+}
