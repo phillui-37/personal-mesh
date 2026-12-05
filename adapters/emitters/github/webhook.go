@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -112,8 +114,12 @@ type webhookEnvelope struct {
 	PullRequest *struct {
 		Number  int    `json:"number"`
 		Title   string `json:"title"`
+		Body    string `json:"body"`
 		HTMLURL string `json:"html_url"`
-		Base    struct {
+		User    struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Base struct {
 			SHA string `json:"sha"`
 		} `json:"base"`
 		Head struct {
@@ -121,10 +127,19 @@ type webhookEnvelope struct {
 			Ref string `json:"ref"`
 		} `json:"head"`
 	} `json:"pull_request"`
+	Review *struct {
+		State   string `json:"state"`
+		Body    string `json:"body"`
+		HTMLURL string `json:"html_url"`
+	} `json:"review"`
 	Issue *struct {
 		Number  int    `json:"number"`
 		Title   string `json:"title"`
+		Body    string `json:"body"`
 		HTMLURL string `json:"html_url"`
+		User    struct {
+			Login string `json:"login"`
+		} `json:"user"`
 	} `json:"issue"`
 	Comment *struct {
 		Body    string `json:"body"`
@@ -185,7 +200,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGHJSON(w, http.StatusAccepted, map[string]any{"accepted": false, "ignored": true, "event": eventName})
 		return
 	}
-	if !isActionableGitHubAction(eventName, env.Action) {
+	if !isActionableGitHubAction(eventName, env) {
 		writeGHJSON(w, http.StatusAccepted, map[string]any{
 			"accepted": false,
 			"ignored":  true,
@@ -209,13 +224,35 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func isActionableGitHubAction(eventName, action string) bool {
-	act := strings.ToLower(strings.TrimSpace(action))
+var linkedIssueRe = regexp.MustCompile(`(?i)\b(?:closes|close|closed|fixes|fix|fixed|resolves|resolve|resolved)\s+#(\d+)\b`)
+
+func extractLinkedIssues(texts ...string) []int {
+	seen := make(map[int]bool)
+	out := make([]int, 0)
+	for _, t := range texts {
+		for _, m := range linkedIssueRe.FindAllStringSubmatch(t, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			n, err := strconv.Atoi(m[1])
+			if err == nil && n > 0 && !seen[n] {
+				seen[n] = true
+				out = append(out, n)
+			}
+		}
+	}
+	return out
+}
+
+func isActionableGitHubAction(eventName string, env webhookEnvelope) bool {
+	act := strings.ToLower(strings.TrimSpace(env.Action))
 	switch strings.ToLower(strings.TrimSpace(eventName)) {
 	case "issues":
 		return act == "opened" || act == "reopened"
 	case "pull_request":
 		return act == "opened" || act == "synchronize" || act == "reopened"
+	case "pull_request_review":
+		return act == "submitted" && env.Review != nil && strings.EqualFold(strings.TrimSpace(env.Review.State), "changes_requested")
 	case "issue_comment":
 		return act == "created"
 	case "check_suite":
@@ -256,15 +293,44 @@ func normalizeWebhook(eventName, deliveryID string, rawBody []byte, env webhookE
 		convID = fmt.Sprintf("github:%s#%d", strings.ToLower(repo), pr.Number)
 		summary = fmt.Sprintf("[github %s/%s] %s#%d: %s", eventName, action, repo, pr.Number, strings.TrimSpace(pr.Title))
 		meta["number"] = pr.Number
+		meta["title"] = strings.TrimSpace(pr.Title)
+		if author := strings.TrimSpace(pr.User.Login); author != "" {
+			meta["author"] = author
+		}
 		meta["base_sha"] = pr.Base.SHA
 		meta["head_sha"] = pr.Head.SHA
 		meta["head_ref"] = pr.Head.Ref
 		meta["html_url"] = pr.HTMLURL
+		if linked := extractLinkedIssues(pr.Title, pr.Body); len(linked) > 0 {
+			meta["linked_issues"] = linked
+		}
+		if env.Review != nil {
+			meta["review_state"] = strings.ToLower(strings.TrimSpace(env.Review.State))
+			if rb := strings.TrimSpace(env.Review.Body); rb != "" {
+				if len(rb) > 400 {
+					rb = rb[:400] + "..."
+				}
+				summary += "\n" + rb
+			}
+		}
 	} else if env.Issue != nil {
 		iss := env.Issue
 		convID = fmt.Sprintf("github:%s#%d", strings.ToLower(repo), iss.Number)
 		summary = fmt.Sprintf("[github %s/%s] %s#%d: %s", eventName, action, repo, iss.Number, strings.TrimSpace(iss.Title))
 		meta["number"] = iss.Number
+		meta["title"] = strings.TrimSpace(iss.Title)
+		if author := strings.TrimSpace(iss.User.Login); author != "" {
+			meta["author"] = author
+		}
+		fullBody := strings.TrimSpace(iss.Body)
+		if fullBody != "" {
+			meta["body"] = fullBody
+		}
+		ch := sha256.New()
+		ch.Write([]byte(strings.TrimSpace(iss.Title)))
+		ch.Write([]byte{0})
+		ch.Write([]byte(fullBody))
+		meta["issue_content_sha256"] = hex.EncodeToString(ch.Sum(nil))
 		meta["html_url"] = iss.HTMLURL
 	} else if env.CheckSuite != nil {
 		meta["head_sha"] = env.CheckSuite.HeadSHA

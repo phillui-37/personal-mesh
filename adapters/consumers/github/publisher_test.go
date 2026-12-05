@@ -79,3 +79,64 @@ func TestGitHubPublisherBindingVerificationAndMerge(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 }
+
+func TestGitHubPublisherUpdateIssueStatus(t *testing.T) {
+	var seenMethod, seenPath, seenVersion, seenStatus string
+	returnCode := http.StatusOK
+	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenMethod = r.Method
+		seenPath = r.URL.Path
+		seenVersion = r.Header.Get("X-GitHub-Api-Version")
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenStatus, _ = body["status"].(string)
+		w.WriteHeader(returnCode)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ghAPI.Close()
+
+	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase:      ghAPI.URL,
+		Token:        "ghp-test-token",
+		AllowedRepos: []string{"example/personal-mesh"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Canonical status update uses X-GitHub-Api-Version: 2026-03-10.
+	res, err := pub.UpdateIssueStatus(context.Background(), "example/personal-mesh", 22, "in progress")
+	if err != nil {
+		t.Fatalf("UpdateIssueStatus failed: %v", err)
+	}
+	if seenMethod != http.MethodPatch || seenPath != "/repos/example/personal-mesh/issues/22" || seenVersion != "2026-03-10" || seenStatus != "In progress" {
+		t.Fatalf("unexpected request: method=%s path=%s ver=%s status=%s", seenMethod, seenPath, seenVersion, seenStatus)
+	}
+	if res.HTTPStatus != http.StatusOK {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	// 2. Unsupported status fails closed before hitting API.
+	seenPath = ""
+	if _, err := pub.UpdateIssueStatus(context.Background(), "example/personal-mesh", 22, "InvalidStatus"); err == nil {
+		t.Fatal("expected error for unsupported status")
+	}
+	if seenPath != "" {
+		t.Fatalf("invalid status must not call API, saw %s", seenPath)
+	}
+
+	// 3. Disallowed repo fails closed.
+	if _, err := pub.UpdateIssueStatus(context.Background(), "other/repo", 22, "Todo"); err == nil {
+		t.Fatal("expected error for disallowed repo")
+	}
+
+	// 4. HTTP 422 (planning status disabled on repo) degrades gracefully without error.
+	returnCode = http.StatusUnprocessableEntity
+	res, err = pub.UpdateIssueStatus(context.Background(), "example/personal-mesh", 22, "In review")
+	if err != nil {
+		t.Fatalf("expected graceful skip on 422, got err: %v", err)
+	}
+	if res.HTTPStatus != http.StatusUnprocessableEntity {
+		t.Fatalf("expected HTTPStatus=422, got %+v", res)
+	}
+}

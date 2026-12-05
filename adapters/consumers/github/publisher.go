@@ -92,6 +92,63 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 	}, nil
 }
 
+const (
+	defaultGitHubAPIVersion      = "2022-11-28"
+	issueStatusGitHubAPIVersion  = "2026-03-10"
+)
+
+var allowedIssueStatuses = map[string]string{
+	"backlog":     "Backlog",
+	"todo":        "Todo",
+	"in progress": "In progress",
+	"in review":   "In review",
+	"done":        "Done",
+	"not planned": "Not planned",
+	"duplicate":   "Duplicate",
+}
+
+// NormalizeIssueStatus validates and canonicalizes a GitHub native Issue Planning Status display name.
+func NormalizeIssueStatus(raw string) (string, bool) {
+	canon, ok := allowedIssueStatuses[strings.ToLower(strings.TrimSpace(raw))]
+	return canon, ok
+}
+
+// UpdateIssueStatus updates GitHub's native Issue Planning Status via PATCH /repos/{repo}/issues/{number}.
+// If the repository does not have planning statuses enabled (HTTP 422), it degrades gracefully without failing.
+func (p *Publisher) UpdateIssueStatus(ctx context.Context, repo string, issueNumber int, status string) (PublishResult, error) {
+	repo = strings.TrimSpace(repo)
+	if !validRepoSlugRe.MatchString(repo) || !p.allowedRepos[strings.ToLower(repo)] {
+		return PublishResult{}, fmt.Errorf("repository %q is not allowlisted for GitHub publisher", repo)
+	}
+	if issueNumber <= 0 {
+		return PublishResult{}, errors.New("update_issue_status requires positive issue_number")
+	}
+	canon, ok := NormalizeIssueStatus(status)
+	if !ok {
+		return PublishResult{}, fmt.Errorf("unsupported GitHub issue status %q", status)
+	}
+	code, err := p.doJSONWithVersion(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/issues/%d", repo, issueNumber), issueStatusGitHubAPIVersion, map[string]any{
+		"status": canon,
+	})
+	if err != nil {
+		if code == http.StatusUnprocessableEntity {
+			return PublishResult{
+				Repo:       repo,
+				Action:     "update_issue_status",
+				HTTPStatus: code,
+				Summary:    fmt.Sprintf("GitHub issue planning status unavailable on %s#%d (gracefully skipped)", repo, issueNumber),
+			}, nil
+		}
+		return PublishResult{}, err
+	}
+	return PublishResult{
+		Repo:       repo,
+		Action:     "update_issue_status",
+		HTTPStatus: code,
+		Summary:    fmt.Sprintf("Updated %s#%d status to %s", repo, issueNumber, canon),
+	}, nil
+}
+
 // ExecuteApproved revalidates repository allowlist, binding equality, and SHA-256 payload digest
 // before executing a deterministic GitHub REST mutation.
 func (p *Publisher) ExecuteApproved(ctx context.Context, req ApprovedActionRequest) (PublishResult, error) {
@@ -209,6 +266,16 @@ func (p *Publisher) ExecuteApproved(ctx context.Context, req ApprovedActionReque
 		}
 		return PublishResult{Repo: repo, Action: action, HTTPStatus: code, Summary: fmt.Sprintf("Posted comment on %s#%d", repo, in.IssueNumber)}, nil
 
+	case "update_issue_status":
+		var in struct {
+			IssueNumber int    `json:"issue_number"`
+			Status      string `json:"status"`
+		}
+		if err := json.Unmarshal(rawPayload, &in); err != nil || in.IssueNumber <= 0 || strings.TrimSpace(in.Status) == "" {
+			return PublishResult{}, errors.New("update_issue_status requires positive issue_number and non-empty status")
+		}
+		return p.UpdateIssueStatus(ctx, repo, in.IssueNumber, in.Status)
+
 	default:
 		return PublishResult{}, fmt.Errorf("unsupported approved GitHub action %q", action)
 	}
@@ -274,6 +341,10 @@ func (p *Publisher) commentMarkerExists(ctx context.Context, repo string, issueN
 }
 
 func (p *Publisher) doJSON(ctx context.Context, method, path string, body any) (int, error) {
+	return p.doJSONWithVersion(ctx, method, path, defaultGitHubAPIVersion, body)
+}
+
+func (p *Publisher) doJSONWithVersion(ctx context.Context, method, path, apiVersion string, body any) (int, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return 0, err
@@ -282,10 +353,13 @@ func (p *Publisher) doJSON(ctx context.Context, method, path string, body any) (
 	if err != nil {
 		return 0, err
 	}
+	if strings.TrimSpace(apiVersion) == "" {
+		apiVersion = defaultGitHubAPIVersion
+	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Authorization", "Bearer "+p.token)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("X-GitHub-Api-Version", apiVersion)
 
 	resp, err := p.client.Do(req)
 	if err != nil {

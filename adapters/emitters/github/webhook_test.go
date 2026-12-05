@@ -120,3 +120,64 @@ func TestGitHubWebhookHMACAndLane2Routing(t *testing.T) {
 		t.Fatalf("issues/labeled burst must be ignored, got signal=%+v err=%v", got, err)
 	}
 }
+
+func TestGitHubWebhookReviewReworkAndLinkedIssues(t *testing.T) {
+	var captured []contracts.ChannelMessage
+	h, err := gh.NewWebhookHandler(gh.WebhookConfig{
+		Secret:       "whsec-test-123",
+		AllowedRepos: []string{"example/personal-mesh"},
+	}, func(_ context.Context, msg contracts.ChannelMessage) error {
+		captured = append(captured, msg)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	send := func(ev, deliv string, body []byte) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/ingress/webhook/github", bytes.NewReader(body))
+		req.Header.Set("X-GitHub-Event", ev)
+		req.Header.Set("X-GitHub-Delivery", deliv)
+		req.Header.Set("X-Hub-Signature-256", signBody("whsec-test-123", body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// 1. pull_request_review with changes_requested is accepted and carries linked_issues + review_state.
+	reworkBody := []byte(`{"action":"submitted","repository":{"full_name":"example/personal-mesh"},"sender":{"login":"reviewer"},"review":{"state":"changes_requested","body":"Please add unit tests"},"pull_request":{"number":88,"title":"Fix pipeline","body":"Closes #22 and fixes #24","html_url":"https://github.com/example/personal-mesh/pull/88","base":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"head":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","ref":"feat/fix"}}}`)
+	if code := send("pull_request_review", "d-rev-1", reworkBody); code != http.StatusAccepted {
+		t.Fatalf("changes_requested status=%d", code)
+	}
+	if len(captured) != 1 {
+		t.Fatalf("expected 1 captured review rework, got %d", len(captured))
+	}
+	if captured[0].Metadata["review_state"] != "changes_requested" {
+		t.Fatalf("unexpected review_state: %+v", captured[0].Metadata)
+	}
+	linked, _ := captured[0].Metadata["linked_issues"].([]int)
+	if len(linked) != 2 || linked[0] != 22 || linked[1] != 24 {
+		t.Fatalf("unexpected linked_issues: %+v", captured[0].Metadata["linked_issues"])
+	}
+
+	// 2. pull_request_review with approved is ignored.
+	approvedBody := []byte(`{"action":"submitted","repository":{"full_name":"example/personal-mesh"},"sender":{"login":"reviewer"},"review":{"state":"approved","body":"LGTM"},"pull_request":{"number":88,"title":"Fix pipeline","head":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}`)
+	if code := send("pull_request_review", "d-rev-2", approvedBody); code != http.StatusAccepted {
+		t.Fatalf("approved review status=%d", code)
+	}
+	if len(captured) != 1 {
+		t.Fatalf("approved review must be ignored, captured=%d", len(captured))
+	}
+
+	// 3. issues/opened captures title and body metadata for screening.
+	issueBody := []byte(`{"action":"opened","repository":{"full_name":"example/personal-mesh"},"sender":{"login":"example"},"issue":{"number":99,"title":"Add feature X","body":"Detailed implementation notes","html_url":"https://github.com/example/personal-mesh/issues/99"}}`)
+	if code := send("issues", "d-iss-1", issueBody); code != http.StatusAccepted {
+		t.Fatalf("issue opened status=%d", code)
+	}
+	if len(captured) != 2 {
+		t.Fatalf("expected 2 captured messages, got %d", len(captured))
+	}
+	if captured[1].Metadata["title"] != "Add feature X" || captured[1].Metadata["body"] != "Detailed implementation notes" {
+		t.Fatalf("expected issue title/body metadata, got %+v", captured[1].Metadata)
+	}
+}
