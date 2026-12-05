@@ -30,6 +30,11 @@ func OwnerCommandCatalog() []OwnerCommandSpec {
 			Description: "Show active tasks and dead-letter signals",
 		},
 		{
+			Command:     "devices",
+			Usage:       "/devices",
+			Description: "Show devices status (idle/busy/offline) and task counts",
+		},
+		{
 			Command:     "help",
 			Usage:       "/help",
 			Description: "List available assistant commands and usage",
@@ -101,6 +106,8 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 		return OwnerCommand{Kind: "help"}, true
 	case "status":
 		return OwnerCommand{Kind: "status"}, true
+	case "devices":
+		return OwnerCommand{Kind: "devices"}, true
 	case "approve":
 		if len(fields) < 2 {
 			return OwnerCommand{Kind: "approve"}, true
@@ -121,8 +128,13 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 	}
 }
 
+// ReceptionistOptions configures optional deterministic providers for Lane 1 commands.
+type ReceptionistOptions struct {
+	DeviceStatus DeviceStatusProvider
+}
+
 // DefaultReceptionist returns a Lane 1 ReceptionistFunc that:
-// 1. Handles deterministic owner commands (/start, /status, approve/reject/cancel) at $0 cost.
+// 1. Handles deterministic owner commands (/start, /status, /devices, /help, approve/reject/cancel) at $0 cost.
 // 2. Calls the fast Lane 1 ModelClient for natural-language triage.
 // 3. Writes immediate replies/ACKs directly to outbox_actions and offloads delegate work to Lane 2.
 func DefaultReceptionist(
@@ -130,6 +142,17 @@ func DefaultReceptionist(
 	triageModel ModelClient,
 	contextNotes ContextNotesProvider,
 	nowFn func() time.Time,
+) ReceptionistFunc {
+	return DefaultReceptionistWithOptions(store, triageModel, contextNotes, nowFn, ReceptionistOptions{})
+}
+
+// DefaultReceptionistWithOptions is like DefaultReceptionist with optional live status providers.
+func DefaultReceptionistWithOptions(
+	store PriorityQueueStore,
+	triageModel ModelClient,
+	contextNotes ContextNotesProvider,
+	nowFn func() time.Time,
+	opts ReceptionistOptions,
 ) ReceptionistFunc {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
@@ -144,7 +167,7 @@ func DefaultReceptionist(
 
 		if isInteractiveOwnerSignal(sig) {
 			if cmd, ok := ParseOwnerCommand(body.Text); ok {
-				return handleOwnerCommand(ctx, store, sig, cmd, now)
+				return handleOwnerCommand(ctx, store, sig, cmd, now, opts)
 			}
 		}
 
@@ -378,17 +401,32 @@ func DefaultReceptionist(
 	}
 }
 
-func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contracts.Signal, cmd OwnerCommand, now time.Time) (TriageOutcome, error) {
+func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contracts.Signal, cmd OwnerCommand, now time.Time, opts ReceptionistOptions) (TriageOutcome, error) {
 	switch cmd.Kind {
 	case "start":
 		return TriageOutcome{
-			Reply: &ReplyPayload{Text: "已連線至 Personal Assistant Core。直接傳送訊息即可對話，輸入 /status 檢視任務，或 /help 睇指令列表。"},
+			Reply: &ReplyPayload{Text: "已連線至 Personal Assistant Core。直接傳送訊息即可對話，輸入 /status 檢視任務、/devices 檢視裝置狀態，或 /help 睇指令列表。"},
 		}, nil
 
 	case "help":
 		return TriageOutcome{
 			Reply: &ReplyPayload{Text: FormatOwnerCommandsHelp()},
 		}, nil
+
+	case "devices":
+		var snap DeviceFleetSnapshot
+		var err error
+		if opts.DeviceStatus != nil {
+			dctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			snap, err = opts.DeviceStatus(dctx)
+			cancel()
+		} else {
+			snap, err = BuildDeviceFleetSnapshot(ctx, store, DeviceFleetConfig{}, now)
+		}
+		if err != nil {
+			return TriageOutcome{}, err
+		}
+		return TriageOutcome{Reply: &ReplyPayload{Text: FormatDevicesSummary(snap)}}, nil
 
 	case "status":
 		active, err := store.ListTasks(ctx, TaskFilter{ExcludeTerminal: true, Limit: 20})

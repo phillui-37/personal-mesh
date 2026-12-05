@@ -368,6 +368,23 @@ func runContext(ctx context.Context, args []string) error {
 			contracts.PoolCodingStandard: buildBackendPoolHandler(store, deepClient, ghPublisher, snapshotStore, personaDigestCfg, logger),
 			contracts.PoolDeepPlanner:    buildBackendPoolHandler(store, deepClient, ghPublisher, snapshotStore, personaDigestCfg, logger),
 		}
+		daguURL := strings.TrimSpace(cfg.DaguBaseURL)
+		daguTok := strings.TrimSpace(daguCreds.reconcilerToken)
+		if daguURL == "" {
+			daguURL = strings.TrimSpace(cfg.Consumers.DaguBaseURL)
+		}
+		if daguTok == "" {
+			daguTok = strings.TrimSpace(daguCreds.consumerToken)
+		}
+		deviceProvider := func(dctx context.Context) (assistant.DeviceFleetSnapshot, error) {
+			return assistant.BuildDeviceFleetSnapshot(dctx, store, assistant.DeviceFleetConfig{
+				Tracker:        apiServer.DeviceTracker(),
+				RouteProbeURLs: cfg.RouteProbeURLs,
+				ProbeTokens:    probeTokens,
+				DaguBaseURL:    daguURL,
+				DaguToken:      daguTok,
+			}, time.Now().UTC())
+		}
 		twoLane, err = assistant.NewTwoLaneOrchestrator(
 			store,
 			assistant.TwoLaneConfig{
@@ -381,7 +398,9 @@ func runContext(ctx context.Context, args []string) error {
 					contracts.PoolCodingStandard: 2,
 				},
 			},
-			assistant.DefaultReceptionist(store, triageClient, contextNotesFn, nil),
+			assistant.DefaultReceptionistWithOptions(store, triageClient, contextNotesFn, nil, assistant.ReceptionistOptions{
+				DeviceStatus: deviceProvider,
+			}),
 			assistant.RuleFirstClassifier{},
 			pools,
 			logger,

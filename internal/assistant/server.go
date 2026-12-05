@@ -44,6 +44,7 @@ type Server struct {
 	cockpitCfg      CockpitConfig
 	cockpitOwnerID  string
 	cockpitSecrets  []string
+	deviceTracker   *DeviceActivityTracker
 }
 
 // NewServer constructs an HTTP API handler backed by an embedded MemoryLedger for shared memory.
@@ -64,13 +65,14 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 		ledger = NewMemoryLedger()
 	}
 	s := &Server{
-		store:        store,
-		ledger:       ledger,
-		authToken:    authToken,
-		deviceTokens: deviceTokens,
-		logger:       logger,
-		mux:          http.NewServeMux(),
-		clock:        time.Now,
+		store:         store,
+		ledger:        ledger,
+		authToken:     authToken,
+		deviceTokens:  deviceTokens,
+		logger:        logger,
+		mux:           http.NewServeMux(),
+		clock:         time.Now,
+		deviceTracker: NewDeviceActivityTracker(deviceTokens),
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("POST /v1/signals", s.requireAuth(s.handlePostSignal))
@@ -111,6 +113,11 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("GET /v1/turns/{id}/trace", s.requireAuth(s.handleSnapshotTrace))
 	s.registerHandoffRoutes()
 	return s
+}
+
+// DeviceTracker returns the server's live authenticated device activity tracker.
+func (s *Server) DeviceTracker() *DeviceActivityTracker {
+	return s.deviceTracker
 }
 
 func (s *Server) SetHandoffReconciler(r DaguReconciler) { s.reconciler = r }
@@ -457,6 +464,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			if identity.Role == "" {
 				identity.Role = "user"
 			}
+			s.deviceTracker.RecordSeen(identity.DeviceID, s.clock())
 			r = r.WithContext(context.WithValue(r.Context(), authIdentityKey{}, identity))
 		}
 		next(w, r)
