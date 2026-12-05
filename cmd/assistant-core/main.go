@@ -1249,16 +1249,28 @@ func buildBackendPoolHandlerWithOptions(
 				return assistant.BackendOutcome{
 					Task:      task,
 					IsNewTask: true,
-					Events: []contracts.TaskEvent{{
-						ID:            fmt.Sprintf("ev-dispatch-%d", stored.Seq),
-						TaskID:        taskID,
-						SignalSource:  sig.Source,
-						SignalEventID: sig.EventID,
-						FromStatus:    contracts.TaskNew,
-						ToStatus:      contracts.TaskWaitingConsumer,
-						Rationale:     task.Summary,
-						CreatedAt:     now,
-					}},
+					Events: []contracts.TaskEvent{
+						{
+							ID:            fmt.Sprintf("ev-dispatch-%d-active", stored.Seq),
+							TaskID:        taskID,
+							SignalSource:  sig.Source,
+							SignalEventID: sig.EventID,
+							FromStatus:    contracts.TaskNew,
+							ToStatus:      contracts.TaskActive,
+							Rationale:     "accepted owner /dispatch request",
+							CreatedAt:     now,
+						},
+						{
+							ID:            fmt.Sprintf("ev-dispatch-%d", stored.Seq),
+							TaskID:        taskID,
+							SignalSource:  sig.Source,
+							SignalEventID: sig.EventID,
+							FromStatus:    contracts.TaskActive,
+							ToStatus:      contracts.TaskWaitingConsumer,
+							Rationale:     task.Summary,
+							CreatedAt:     now,
+						},
+					},
 					Outbox: []contracts.OutboxAction{{
 						ActionID:  actionID,
 						TaskID:    taskID,
@@ -1306,16 +1318,28 @@ func buildBackendPoolHandlerWithOptions(
 				return assistant.BackendOutcome{
 					Task:      task,
 					IsNewTask: true,
-					Events: []contracts.TaskEvent{{
-						ID:            fmt.Sprintf("ev-pr-merged-%d", stored.Seq),
-						TaskID:        taskID,
-						SignalSource:  sig.Source,
-						SignalEventID: sig.EventID,
-						FromStatus:    contracts.TaskNew,
-						ToStatus:      contracts.TaskCompleted,
-						Rationale:     "pr merged lifecycle notification",
-						CreatedAt:     now,
-					}},
+					Events: []contracts.TaskEvent{
+						{
+							ID:            fmt.Sprintf("ev-pr-merged-%d-active", stored.Seq),
+							TaskID:        taskID,
+							SignalSource:  sig.Source,
+							SignalEventID: sig.EventID,
+							FromStatus:    contracts.TaskNew,
+							ToStatus:      contracts.TaskActive,
+							Rationale:     "accepted pr merged webhook",
+							CreatedAt:     now,
+						},
+						{
+							ID:            fmt.Sprintf("ev-pr-merged-%d", stored.Seq),
+							TaskID:        taskID,
+							SignalSource:  sig.Source,
+							SignalEventID: sig.EventID,
+							FromStatus:    contracts.TaskActive,
+							ToStatus:      contracts.TaskCompleted,
+							Rationale:     "pr merged lifecycle notification",
+							CreatedAt:     now,
+						},
+					},
 					Outbox: notifyOutbox,
 				}, nil
 			}
@@ -1409,16 +1433,28 @@ func buildBackendPoolHandlerWithOptions(
 					return assistant.BackendOutcome{
 						Task:      task,
 						IsNewTask: true,
-						Events: []contracts.TaskEvent{{
-							ID:            fmt.Sprintf("ev-screen-%d-review", stored.Seq),
-							TaskID:        taskID,
-							SignalSource:  sig.Source,
-							SignalEventID: sig.EventID,
-							FromStatus:    contracts.TaskNew,
-							ToStatus:      contracts.TaskWaitingApproval,
-							Rationale:     summary,
-							CreatedAt:     now,
-						}},
+						Events: []contracts.TaskEvent{
+							{
+								ID:            fmt.Sprintf("ev-screen-%d-active", stored.Seq),
+								TaskID:        taskID,
+								SignalSource:  sig.Source,
+								SignalEventID: sig.EventID,
+								FromStatus:    contracts.TaskNew,
+								ToStatus:      contracts.TaskActive,
+								Rationale:     "accepted github issue for screening",
+								CreatedAt:     now,
+							},
+							{
+								ID:            fmt.Sprintf("ev-screen-%d-review", stored.Seq),
+								TaskID:        taskID,
+								SignalSource:  sig.Source,
+								SignalEventID: sig.EventID,
+								FromStatus:    contracts.TaskActive,
+								ToStatus:      contracts.TaskWaitingApproval,
+								Rationale:     summary,
+								CreatedAt:     now,
+							},
+						},
 					}, nil
 				}
 			}
