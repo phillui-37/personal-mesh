@@ -421,12 +421,14 @@ func runContext(ctx context.Context, args []string) error {
 		if len(cfg.IssueGuardModels) > 0 {
 			guardReviewer = assistant.NewOpenAIIssueGuardReviewer(cfg.ModelHubURL, hubToken)
 		}
+		capabilityRegistry := buildRuntimeCapabilityRegistry(cfg)
 		poolOpts := backendPoolOptions{
 			Breaker:          workerBreaker,
 			Affinity:         affinityStore,
 			IssueGuardModels: cfg.IssueGuardModels,
 			GuardReviewer:    guardReviewer,
 			AllowedRepos:     allowedRepos,
+			Capabilities:     capabilityRegistry,
 		}
 		pools := map[string]assistant.PoolHandler{
 			contracts.PoolDeterministic:  buildBackendPoolHandlerWithOptions(store, nil, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
@@ -583,6 +585,7 @@ func runContext(ctx context.Context, args []string) error {
 				AuthorizedOwnerID:  fleetOwner,
 				RequireSingleOwner: len(deviceTokens) > 0,
 				DefaultGitHubRepo:  defaultGHRepo,
+				Capabilities:       capabilityRegistry,
 			}),
 			assistant.RuleFirstClassifier{},
 			pools,
@@ -950,6 +953,40 @@ type backendPoolOptions struct {
 	IssueGuardModels []string
 	GuardReviewer    assistant.IssueGuardReviewer
 	AllowedRepos     []string
+	Capabilities     *assistant.CapabilityRegistry
+}
+
+func buildRuntimeCapabilityRegistry(cfg assistant.Config) *assistant.CapabilityRegistry {
+	var specs []assistant.CapabilitySpec
+	if strings.TrimSpace(cfg.Consumers.DaguBaseURL) != "" || strings.TrimSpace(cfg.DaguBaseURL) != "" {
+		specs = append(specs, assistant.CapabilitySpec{
+			Name:        "dagu-workflows",
+			Kind:        "consumer",
+			Consumer:    dagu.ConsumerName,
+			Operations:  []string{"enqueue_dag"},
+			Workflows:   []string{"github-issue-fix", "github-pr-review"},
+			Description: "Run registered Dagu coding/review workflows on mesh workers",
+		})
+	}
+	if strings.TrimSpace(cfg.Consumers.ComfyUIBaseURL) != "" {
+		specs = append(specs, assistant.CapabilitySpec{
+			Name:        "comfyui-image",
+			Kind:        "consumer",
+			Consumer:    "consumer.comfyui",
+			Operations:  []string{"generate_image"},
+			Description: "Generate images via the local ComfyUI GPU worker",
+		})
+	}
+	if cfg.GitHubPublisher.Enabled {
+		specs = append(specs, assistant.CapabilitySpec{
+			Name:        "github-actions",
+			Kind:        "consumer",
+			Consumer:    "consumer.github",
+			Operations:  []string{"create_comment", "apply_label", "close_issue", "merge_pr", "update_issue_status"},
+			Description: "Execute approved GitHub repository actions on allowed repos",
+		})
+	}
+	return assistant.NewCapabilityRegistry(specs)
 }
 
 func buildBackendPoolHandler(
@@ -1332,7 +1369,13 @@ func buildBackendPoolHandlerWithOptions(
 			}
 		}
 
-		decision, err := model.Triage(ctx, assistant.TriageRequest{Signal: sig, ActiveTasks: active})
+		var backendNotes []string
+		if opts.Capabilities != nil {
+			if manifest := opts.Capabilities.FormatForPrompt(); manifest != "" {
+				backendNotes = append(backendNotes, manifest)
+			}
+		}
+		decision, err := model.Triage(ctx, assistant.TriageRequest{Signal: sig, ActiveTasks: active, ContextNotes: backendNotes})
 		if err != nil {
 			return assistant.BackendOutcome{}, err
 		}
@@ -1418,6 +1461,20 @@ func buildBackendPoolHandlerWithOptions(
 					canDelegate = false
 				} else {
 					delegateInput = resolved
+				}
+			}
+			// Enforce runtime capability manifest in Lane 2 as well so unregistered
+			// consumers/operations/workflows can never be enqueued by Lane 2.
+			if canDelegate && opts.Capabilities != nil {
+				checkSpec := &assistant.DelegateSpec{
+					Consumer:  decision.Delegate.Consumer,
+					Operation: decision.Delegate.Operation,
+					Input:     delegateInput,
+				}
+				if ok, reason := opts.Capabilities.ValidateDelegate(checkSpec); !ok {
+					logger.Warn("skipping unregistered capability delegation in lane2",
+						"source", sig.Source, "event_id", sig.EventID, "task_id", taskID, "reason", reason)
+					canDelegate = false
 				}
 			}
 			// Avoid re-enqueueing duplicate Dagu runs or bypassing an existing approval hold.
@@ -1518,6 +1575,9 @@ func buildBackendPoolHandlerWithOptions(
 		targetStatus := contracts.TaskCompleted
 		if delegated || (parent != nil && parent.Status == contracts.TaskWaitingConsumer) {
 			targetStatus = contracts.TaskWaitingConsumer
+		} else if parent != nil && parent.Status == contracts.TaskWaitingApproval {
+			// Never auto-complete a task held for explicit owner approval.
+			targetStatus = contracts.TaskWaitingApproval
 		}
 
 		if parent != nil {
@@ -1533,18 +1593,33 @@ func buildBackendPoolHandlerWithOptions(
 				cp.Summary = strings.TrimSpace(decision.ReplyText)
 			}
 			var events []contracts.TaskEvent
-			if cp.Status != targetStatus && contracts.ValidTaskTransition(cp.Status, targetStatus) {
-				events = append(events, contracts.TaskEvent{
-					ID:            fmt.Sprintf("ev-bg-%d-%s", stored.Seq, targetStatus),
-					TaskID:        cp.ID,
-					SignalSource:  sig.Source,
-					SignalEventID: sig.EventID,
-					FromStatus:    cp.Status,
-					ToStatus:      targetStatus,
-					Rationale:     "lane2 specialist pool completed",
-					CreatedAt:     now,
-				})
-				cp.Status = targetStatus
+			if cp.Status != targetStatus && cp.Status != contracts.TaskWaitingApproval {
+				if targetStatus == contracts.TaskCompleted && cp.Status == contracts.TaskWaitingWorker {
+					events = append(events, contracts.TaskEvent{
+						ID:            fmt.Sprintf("ev-bg-%d-active", stored.Seq),
+						TaskID:        cp.ID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    cp.Status,
+						ToStatus:      contracts.TaskActive,
+						Rationale:     "lane2 specialist pool resumed task",
+						CreatedAt:     now,
+					})
+					cp.Status = contracts.TaskActive
+				}
+				if contracts.ValidTaskTransition(cp.Status, targetStatus) {
+					events = append(events, contracts.TaskEvent{
+						ID:            fmt.Sprintf("ev-bg-%d-%s", stored.Seq, targetStatus),
+						TaskID:        cp.ID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    cp.Status,
+						ToStatus:      targetStatus,
+						Rationale:     "lane2 specialist pool completed",
+						CreatedAt:     now,
+					})
+					cp.Status = targetStatus
+				}
 			}
 			events = append(events, extraEvents...)
 			return assistant.BackendOutcome{

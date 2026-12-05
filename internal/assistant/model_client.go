@@ -137,6 +137,12 @@ type chatCompletionResponse struct {
 
 const triageSystemPrompt = `You are the fast-path decision loop for a personal assistant.
 For parallel work, use a delegates array of delegate objects. Set child_title to track a delegate as a child task.
+Rules:
+1. Check CAPABILITY MANIFEST in context_notes before choosing "delegate".
+2. Use "fast_reply" with "complete_task": true for normal conversation, greetings, pings, acknowledgements, Q&A, explanations, summaries, status questions answerable from active_tasks/context_notes, and declining unsupported requests.
+3. Use "clarify" ONLY when the user requested a concrete supported action that is missing required parameters. NEVER use "clarify" for greetings, pings, or "how can I help?".
+4. Use "delegate" ONLY when the user explicitly asks to execute a workflow/consumer listed in CAPABILITY MANIFEST, and populate delegate.consumer, delegate.operation, and delegate.input with exact supported values (e.g. a registered input.dag).
+5. If a requested tool, probe, DAG, or external action is NOT in CAPABILITY MANIFEST, do NOT invent a DAG and do NOT delegate; reply directly with "fast_reply" and "complete_task": true stating that it is not supported and listing available options.
 Analyze the inbound signal and active tasks, and return ONLY a single JSON object matching:
 {
   "decision": "ignore" | "clarify" | "fast_reply" | "delegate",
@@ -148,8 +154,8 @@ Analyze the inbound signal and active tasks, and return ONLY a single JSON objec
   "urgency": "normal" | "urgent" | "low",
   "complete_task": true,
   "delegate": {
-    "consumer": "consumer.dagu | consumer.comfyui",
-    "operation": "enqueue_dag | generate_image",
+    "consumer": "registered consumer from CAPABILITY MANIFEST",
+    "operation": "supported operation",
     "constraints": {"data_policy": "local_only", "worker_selector": {"node": "..."}},
     "input": {},
     "expected_output": {}

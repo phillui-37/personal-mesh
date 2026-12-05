@@ -1284,3 +1284,141 @@ func TestGitHubIssueScreeningGateAndOwnerApprovalDispatch(t *testing.T) {
 		t.Fatalf("expected GitHub issue status sync to In progress, got %+v", statusCalls)
 	}
 }
+
+func TestLane2OffloadCompletesWaitingWorkerTaskWithoutDelegation(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Now().UTC()
+
+	// Seed a task in waiting_worker (as created by Lane 1 offload).
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
+		SchemaVersion: "1", Source: "seed", EventID: "seed-ww", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
+	})
+	leased, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now.Add(time.Second))
+	if err != nil || leased == nil {
+		t.Fatalf("claim seed: %v %v", leased, err)
+	}
+	parentTask := &contracts.Task{
+		ID: "task-ww-1", Title: "Offloaded chat query", Status: contracts.TaskWaitingWorker,
+		OriginChannel: &contracts.ReplyTarget{Channel: "telegram", Address: "12345"},
+		Revision: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	if _, err := store.CompleteLeasedSignal(ctx, leased.Seq, "w1", assistant.DecisionCommit{
+		SignalSource: leased.Signal.Source, SignalEventID: leased.Signal.EventID,
+		Task: parentTask, IsNewTask: true, CommittedAt: now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Lane 2 replies directly without a valid Dagu delegation; task must transition
+	// waiting_worker -> active -> completed rather than stranding in waiting_worker.
+	handler := buildBackendPoolHandler(
+		store,
+		stubTriageModel{decision: assistant.TriageDecision{
+			Decision:  assistant.DecisionFastReply,
+			ReplyText: "Handled directly in Lane 2.",
+		}},
+		nil,
+		nil,
+		assistant.PersonaDreamDigestConfig{},
+		logging.NewJSONLogger(io.Discard, 0),
+	)
+	offloadPayload, _ := json.Marshal(map[string]any{"task_id": parentTask.ID, "text": "summarize this"})
+	out, err := handler(ctx, assistant.StoredSignal{
+		Seq: 701,
+		Signal: contracts.Signal{
+			SchemaVersion: "1",
+			Source:        "assistant:offload",
+			EventID:       "offload-ww-1",
+			Kind:          "backend.job",
+			Lane:          contracts.LaneBackend,
+			ReplyTarget:   parentTask.OriginChannel,
+			Payload:       offloadPayload,
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
+	if err != nil {
+		t.Fatalf("handler failed: %v", err)
+	}
+	if out.Task == nil || out.Task.Status != contracts.TaskCompleted {
+		t.Fatalf("expected task to transition to completed, got %+v", out.Task)
+	}
+	if len(out.Events) != 2 || out.Events[0].ToStatus != contracts.TaskActive || out.Events[1].ToStatus != contracts.TaskCompleted {
+		t.Fatalf("expected waiting_worker->active->completed events, got %+v", out.Events)
+	}
+
+	// Verify Lane 2 rejects unregistered workflow names and never auto-completes waiting_approval tasks.
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
+		SchemaVersion: "1", Source: "seed", EventID: "seed-wa", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
+	})
+	leasedWA, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now.Add(2*time.Second))
+	if err != nil || leasedWA == nil {
+		t.Fatalf("claim seed-wa: %v %v", leasedWA, err)
+	}
+	heldTask := &contracts.Task{
+		ID: "task-wa-1", Title: "Held for approval", Status: contracts.TaskWaitingApproval,
+		Revision: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	if _, err := store.CompleteLeasedSignal(ctx, leasedWA.Seq, "w1", assistant.DecisionCommit{
+		SignalSource: leasedWA.Signal.Source, SignalEventID: leasedWA.Signal.EventID,
+		Task: heldTask, IsNewTask: true, CommittedAt: now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	capReg := assistant.NewCapabilityRegistry([]assistant.CapabilitySpec{{
+		Name: "dagu-workflows", Kind: "consumer", Consumer: dagu.ConsumerName,
+		Operations: []string{"enqueue_dag"}, Workflows: []string{"github-issue-fix"},
+	}})
+	guardedHandler := buildBackendPoolHandlerWithOptions(
+		store,
+		stubTriageModel{decision: assistant.TriageDecision{
+			Decision: assistant.DecisionDelegate,
+			Delegate: &assistant.DelegateSpec{
+				Consumer:  dagu.ConsumerName,
+				Operation: "enqueue_dag",
+				Input:     json.RawMessage(`{"dag":"unlisted-dag"}`),
+			},
+		}},
+		nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0),
+		backendPoolOptions{Capabilities: capReg},
+	)
+	waPayload, _ := json.Marshal(map[string]any{"task_id": heldTask.ID, "text": "retry"})
+	waOut, err := guardedHandler(ctx, assistant.StoredSignal{
+		Seq: 702,
+		Signal: contracts.Signal{
+			SchemaVersion: "1", Source: "assistant:offload", EventID: "offload-wa-1",
+			Kind: "backend.job", Lane: contracts.LaneBackend, Payload: waPayload,
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
+	if err != nil {
+		t.Fatalf("guardedHandler failed: %v", err)
+	}
+	if len(waOut.Outbox) != 0 {
+		t.Fatalf("expected waiting_approval hold to emit no outbox actions, got outbox=%+v", waOut.Outbox)
+	}
+	if waOut.Task != nil && waOut.Task.Status != contracts.TaskWaitingApproval {
+		t.Fatalf("expected waiting_approval hold to remain preserved, got %+v", waOut.Task)
+	}
+	storedHeld, err := store.GetTask(ctx, heldTask.ID)
+	if err != nil || storedHeld.Status != contracts.TaskWaitingApproval {
+		t.Fatalf("expected stored task to remain waiting_approval, got %+v err=%v", storedHeld, err)
+	}
+
+	// Verify Lane 2 blocks unregistered DAG delegation on an active/waiting_worker task.
+	unregPayload, _ := json.Marshal(map[string]any{"task_id": parentTask.ID, "text": "run unlisted dag"})
+	unregOut, err := guardedHandler(ctx, assistant.StoredSignal{
+		Seq: 703,
+		Signal: contracts.Signal{
+			SchemaVersion: "1", Source: "assistant:offload", EventID: "offload-unreg-1",
+			Kind: "backend.job", Lane: contracts.LaneBackend, Payload: unregPayload,
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
+	if err != nil {
+		t.Fatalf("guardedHandler unlisted dag failed: %v", err)
+	}
+	if len(unregOut.Outbox) != 0 {
+		t.Fatalf("expected unregistered DAG to be blocked in Lane 2, got outbox=%+v", unregOut.Outbox)
+	}
+	if unregOut.Task == nil || unregOut.Task.Status != contracts.TaskCompleted {
+		t.Fatalf("expected blocked unlisted DAG offload to complete cleanly, got %+v", unregOut.Task)
+	}
+}
