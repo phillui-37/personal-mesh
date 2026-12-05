@@ -2,6 +2,7 @@ package companion
 
 import (
 	"errors"
+	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -59,7 +60,10 @@ func (c *Config) ApplyDefaults() {
 }
 
 func (c Config) Validate() error {
-	if err := config.ValidateBindAddr(c.ListenAddr, c.AllowNonLoopback); err != nil {
+	if c.AllowNonLoopback {
+		return errors.New("companiond must bind to loopback; allow_non_loopback is not supported")
+	}
+	if err := config.ValidateBindAddr(c.ListenAddr, false); err != nil {
 		return err
 	}
 	required := map[string]string{
@@ -77,6 +81,9 @@ func (c Config) Validate() error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return errors.New("server_url must be an absolute http or https URL with a hostname")
 	}
+	if u.Scheme == "http" && !isLoopbackHostname(u.Hostname()) {
+		return errors.New("non-loopback server_url must use https")
+	}
 	if c.SyncIntervalMS <= 0 || c.HTTPTimeoutMS <= 0 {
 		return errors.New("sync_interval_ms and http_timeout_ms must be positive")
 	}
@@ -84,6 +91,17 @@ func (c Config) Validate() error {
 		return err
 	}
 	return nil
+}
+
+func isLoopbackHostname(host string) bool {
+	h := strings.TrimSpace(strings.ToLower(host))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 func (c Config) SyncInterval() time.Duration {

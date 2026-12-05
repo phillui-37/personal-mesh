@@ -536,14 +536,14 @@ func validateComposeHardening(document composeDocument, configExists func(string
 		"model-hub":      {"hub_cluster_token", "hub_client_token", "cloud_api_key"},
 		"model-edge":     {"hub_cluster_token", "edge_ingress_token"},
 		"postgres":       {"postgres_password"},
-		"assistant-core": {"assistant_api_token", "hub_client_token", "postgres_password", "telegram_bot_token", "webhook_hmac_secret"},
+		"assistant-core": {"assistant_api_token", "hub_client_token", "database_url", "postgres_password", "telegram_bot_token", "webhook_hmac_secret"},
 		"assistantctl":   {},
 	}
 	requiredSecretEnv := map[string]map[string]string{
 		"model-hub": {"HUB_CLUSTER_TOKEN_FILE": "hub_cluster_token", "HUB_CLIENT_TOKEN_FILE": "hub_client_token", "CLOUD_API_KEY_FILE": "cloud_api_key"},
 		"model-edge": {"HUB_CLUSTER_TOKEN_FILE": "hub_cluster_token", "EDGE_INGRESS_TOKEN_FILE": "edge_ingress_token"},
 		"postgres": {"POSTGRES_PASSWORD_FILE": "postgres_password"},
-		"assistant-core": {"ASSISTANT_API_TOKEN_FILE": "assistant_api_token", "HUB_CLIENT_TOKEN_FILE": "hub_client_token", "DB_PASSWORD_FILE": "postgres_password", "TELEGRAM_BOT_TOKEN_FILE": "telegram_bot_token", "WEBHOOK_HMAC_SECRET_FILE": "webhook_hmac_secret"},
+		"assistant-core": {"ASSISTANT_API_TOKEN_FILE": "assistant_api_token", "HUB_CLIENT_TOKEN_FILE": "hub_client_token", "DATABASE_URL_FILE": "database_url", "DB_PASSWORD_FILE": "postgres_password", "TELEGRAM_BOT_TOKEN_FILE": "telegram_bot_token", "WEBHOOK_HMAC_SECRET_FILE": "webhook_hmac_secret"},
 		"assistantctl": {},
 	}
 	interpolation := regexp.MustCompile(`^\$\{([A-Z][A-Z0-9_]*):-([0-9]+)\}$`)

@@ -30,7 +30,7 @@ func TestGitHubWebhookHMACAndLane2Routing(t *testing.T) {
 	}
 	h, err := gh.NewWebhookHandler(gh.WebhookConfig{
 		Secret:       "whsec-test-123",
-		AllowedRepos: []string{"phillui-37/personal_ai_infra"},
+		AllowedRepos: []string{"example/personal-mesh"},
 	}, func(ctx context.Context, msg contracts.ChannelMessage) error {
 		_, err := agg.Ingest(ctx, msg)
 		return err
@@ -39,7 +39,7 @@ func TestGitHubWebhookHMACAndLane2Routing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prBody := []byte(`{"action":"opened","repository":{"full_name":"phillui-37/personal_ai_infra"},"sender":{"login":"phillui-37"},"pull_request":{"number":74,"title":"PR D test","html_url":"https://github.com/phillui-37/personal_ai_infra/pull/74","base":{"sha":"aaa111"},"head":{"sha":"bbb222","ref":"feat/pr-d"}}}`)
+	prBody := []byte(`{"action":"opened","repository":{"full_name":"example/personal-mesh"},"sender":{"login":"example-owner"},"pull_request":{"number":74,"title":"PR D test","html_url":"https://github.com/example/personal-mesh/pull/74","base":{"sha":"aaa111"},"head":{"sha":"bbb222","ref":"feat/pr-d"}}}`)
 
 	// 1. Invalid signature -> 401.
 	badReq := httptest.NewRequest(http.MethodPost, "/v1/ingress/webhook/github", bytes.NewReader(prBody))
@@ -106,7 +106,7 @@ func TestGitHubWebhookHMACAndLane2Routing(t *testing.T) {
 
 	// 5. Noisy non-actionable burst actions (e.g. issues/labeled, pull_request/labeled)
 	// must return 202 ignored=true and NOT enqueue duplicate Lane 2 work.
-	labeledBody := []byte(`{"action":"labeled","repository":{"full_name":"phillui-37/personal_ai_infra"},"sender":{"login":"phillui-37"},"issue":{"number":6,"title":"Issue 6"}}`)
+	labeledBody := []byte(`{"action":"labeled","repository":{"full_name":"example/personal-mesh"},"sender":{"login":"example-owner"},"issue":{"number":6,"title":"Issue 6"}}`)
 	labeledReq := httptest.NewRequest(http.MethodPost, "/v1/ingress/webhook/github", bytes.NewReader(labeledBody))
 	labeledReq.Header.Set("X-GitHub-Event", "issues")
 	labeledReq.Header.Set("X-GitHub-Delivery", "deliv-labeled-1")

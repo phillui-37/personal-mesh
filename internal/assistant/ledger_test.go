@@ -291,7 +291,7 @@ func TestSharedMemoryBoundedRetrieveRouteGatingAndAudit(t *testing.T) {
 	ledger := assistant.NewMemoryLedger()
 
 	// Sensitive claim allowed only on pool/local-*.
-	sens := baseCreateReq("device-pc", "mut-sens", "Local workstation SSH alias xps-9520")
+	sens := baseCreateReq("device-pc", "mut-sens", "Local workstation SSH alias worker-edge")
 	sens.Scope = "infra"
 	sens.DataClass = contracts.DataClassSensitive
 	sens.PermittedRoutes = []string{"pool/local-*"}

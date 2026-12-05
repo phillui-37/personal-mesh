@@ -26,12 +26,12 @@ func TestOwnerCommandsApprovalFlowAndPersonaIsolation(t *testing.T) {
 	now := time.Now().UTC()
 
 	// Seed a waiting_approval task with cryptographic ApprovalBinding.
-	binding := assistant.ComputeApprovalBinding("phillui-37/personal_ai_infra", "base1", "head1", "merge_pr", []byte(`{"pr":71}`), 1)
+	binding := assistant.ComputeApprovalBinding("example/personal-mesh", "base1", "head1", "merge_pr", []byte(`{"pr":71}`), 1)
 	waitTask := &contracts.Task{
 		ID:              "task-approve-71",
 		Title:           "Merge PR #71",
 		Status:          contracts.TaskWaitingApproval,
-		ConversationID:  "telegram:bot:646056329",
+		ConversationID:  "telegram:bot:100001",
 		ApprovalBinding: &binding,
 		Revision:        1,
 		CreatedAt:       now,
@@ -104,8 +104,8 @@ func TestOwnerCommandsApprovalFlowAndPersonaIsolation(t *testing.T) {
 	// 1. /status runs deterministically at $0 (no LLM call) and writes reply to outbox_actions.
 	if _, err := agg.Ingest(ctx, contracts.ChannelMessage{
 		Provider: "telegram", AccountID: "bot", SourceEventID: "tg-1",
-		PrincipalID: "646056329", IsDirect: true,
-		ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "646056329"},
+		PrincipalID: "100001", IsDirect: true,
+		ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "100001"},
 		Text:        "/status",
 	}); err != nil {
 		t.Fatal(err)
@@ -120,8 +120,8 @@ func TestOwnerCommandsApprovalFlowAndPersonaIsolation(t *testing.T) {
 	// 2. /approve transitions waiting_approval -> active and offloads approved action to Lane 2 deterministic pool.
 	if _, err := agg.Ingest(ctx, contracts.ChannelMessage{
 		Provider: "telegram", AccountID: "bot", SourceEventID: "tg-2",
-		PrincipalID: "646056329", IsDirect: true,
-		ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "646056329"},
+		PrincipalID: "100001", IsDirect: true,
+		ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "100001"},
 		Text:        "/approve task-approve-71",
 	}); err != nil {
 		t.Fatal(err)
@@ -137,8 +137,8 @@ func TestOwnerCommandsApprovalFlowAndPersonaIsolation(t *testing.T) {
 	// 3. Natural language message invokes Lane 1 client WITH persona prompt.
 	if _, err := agg.Ingest(ctx, contracts.ChannelMessage{
 		Provider: "telegram", AccountID: "bot", SourceEventID: "tg-3",
-		PrincipalID: "646056329", IsDirect: true,
-		ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "646056329"},
+		PrincipalID: "100001", IsDirect: true,
+		ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "100001"},
 		Text:        "hello assistant",
 	}); err != nil {
 		t.Fatal(err)
@@ -243,8 +243,8 @@ func TestApprovalFailsClosedWithoutBinding(t *testing.T) {
 	agg, _ := assistant.NewMessageAggregator(store)
 	if _, err := agg.Ingest(ctx, contracts.ChannelMessage{
 		Provider: "telegram", AccountID: "phil-bot", SourceEventID: "tg-unbound-1",
-		PrincipalID: "646056329", IsDirect: true,
-		ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "646056329"},
+		PrincipalID: "100001", IsDirect: true,
+		ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "100001"},
 		Text:        "/approve task-unbound",
 	}); err != nil {
 		t.Fatal(err)
@@ -278,7 +278,7 @@ func TestApprovalFailsClosedWithoutBinding(t *testing.T) {
 	if err := json.Unmarshal(intent.Input, &rp); err != nil {
 		t.Fatalf("WorkIntent.Input must unmarshal to ReplyPayload: %v", err)
 	}
-	if rp.Channel != "telegram" || rp.Address != "646056329" || strings.TrimSpace(rp.Text) == "" {
+	if rp.Channel != "telegram" || rp.Address != "100001" || strings.TrimSpace(rp.Text) == "" {
 		t.Fatalf("unexpected ReplyPayload inside WorkIntent: %+v", rp)
 	}
 }

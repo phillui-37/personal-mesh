@@ -135,6 +135,7 @@ services:
       LOG_LEVEL: "${LOG_LEVEL:-info}"
       ASSISTANT_API_TOKEN_FILE: "/run/secrets/assistant_api_token"
       HUB_CLIENT_TOKEN_FILE: "/run/secrets/hub_client_token"
+      DATABASE_URL_FILE: "/run/secrets/database_url"
       DB_PASSWORD_FILE: "/run/secrets/postgres_password"
       TELEGRAM_BOT_TOKEN_FILE: "/run/secrets/telegram_bot_token"
       WEBHOOK_HMAC_SECRET_FILE: "/run/secrets/webhook_hmac_secret"
@@ -144,6 +145,7 @@ services:
     secrets:
       - assistant_api_token
       - hub_client_token
+      - database_url
       - postgres_password
       - telegram_bot_token
       - webhook_hmac_secret
@@ -179,6 +181,8 @@ secrets:
     file: "${SECRETS_DIR:-./secrets}/cloud_api_key.txt"
   postgres_password:
     file: "${SECRETS_DIR:-./secrets}/postgres_password.txt"
+  database_url:
+    file: "${SECRETS_DIR:-./secrets}/database_url.txt"
   assistant_api_token:
     file: "${SECRETS_DIR:-./secrets}/assistant_api_token.txt"
   telegram_bot_token:

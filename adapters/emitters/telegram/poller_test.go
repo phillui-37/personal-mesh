@@ -28,13 +28,13 @@ func TestPollerEnforcesAllowlistAndCommitBeforeOffsetAdvance(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenOffsets = append(seenOffsets, r.URL.Query().Get("offset"))
 		if r.URL.Query().Get("offset") == "102" {
-			fmt.Fprint(w, `{"ok":true,"result":[{"update_id":102,"message":{"message_id":3,"date":1796490002,"from":{"id":646056329,"username":"owner"},"chat":{"id":646056329,"type":"private"},"text":"second msg"}}]}`)
+			fmt.Fprint(w, `{"ok":true,"result":[{"update_id":102,"message":{"message_id":3,"date":1796490002,"from":{"id":100001,"username":"owner"},"chat":{"id":100001,"type":"private"},"text":"second msg"}}]}`)
 			return
 		}
 		fmt.Fprint(w, `{"ok":true,"result":[
 			{"update_id":100,"message":{"message_id":1,"date":1796490000,"from":{"id":999999,"username":"stranger"},"chat":{"id":999999,"type":"private"},"text":"untrusted"}},
-			{"update_id":101,"message":{"message_id":2,"date":1796490001,"from":{"id":646056329,"username":"owner"},"chat":{"id":646056329,"type":"private"},"text":"first msg"}},
-			{"update_id":102,"message":{"message_id":3,"date":1796490002,"from":{"id":646056329,"username":"owner"},"chat":{"id":646056329,"type":"private"},"text":"second msg"}}
+			{"update_id":101,"message":{"message_id":2,"date":1796490001,"from":{"id":100001,"username":"owner"},"chat":{"id":100001,"type":"private"},"text":"first msg"}},
+			{"update_id":102,"message":{"message_id":3,"date":1796490002,"from":{"id":100001,"username":"owner"},"chat":{"id":100001,"type":"private"},"text":"second msg"}}
 		]}`)
 	}))
 	defer srv.Close()
@@ -45,7 +45,7 @@ func TestPollerEnforcesAllowlistAndCommitBeforeOffsetAdvance(t *testing.T) {
 		APIBase:        srv.URL,
 		Token:          "secret-bot-token",
 		AccountID:      "phil-bot",
-		AllowedUserIDs: []int64{646056329},
+		AllowedUserIDs: []int64{100001},
 		PollTimeout:    time.Second,
 		OffsetFile:     offsetFile,
 	}, func(ctx context.Context, msg contracts.ChannelMessage) error {
@@ -73,7 +73,7 @@ func TestPollerEnforcesAllowlistAndCommitBeforeOffsetAdvance(t *testing.T) {
 		APIBase:        srv.URL,
 		Token:          "secret-bot-token",
 		AccountID:      "phil-bot",
-		AllowedUserIDs: []int64{646056329},
+		AllowedUserIDs: []int64{100001},
 		PollTimeout:    time.Second,
 		OffsetFile:     offsetFile,
 	}, func(ctx context.Context, msg contracts.ChannelMessage) error {
