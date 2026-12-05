@@ -305,3 +305,65 @@ func TestOwnerCommandCatalogAndHelpParity(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelTransitionsWaitingConsumerTask(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Now().UTC()
+	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{Source: "seed", EventID: "s-stuck", Kind: "github.webhook", Payload: json.RawMessage(`{}`)})
+	if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{
+		SignalSource: "seed",
+		SignalEventID: "s-stuck",
+		Task: &contracts.Task{
+			ID:        "task-stuck-consumer",
+			Title:     "Stuck Dagu task",
+			Status:    contracts.TaskWaitingConsumer,
+			Revision:  1,
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		IsNewTask:   true,
+		CommittedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agg, err := assistant.NewMessageAggregator(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orch, err := assistant.NewTwoLaneOrchestrator(
+		store,
+		assistant.TwoLaneConfig{InteractiveWorkers: 1, BackendWorkers: 0},
+		assistant.DefaultReceptionist(store, nil, nil, func() time.Time { return now }),
+		nil,
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agg.Ingest(ctx, contracts.ChannelMessage{
+		Provider:      "web",
+		AccountID:     "dev-1",
+		SourceEventID: "cancel-stuck-1",
+		PrincipalID:   "owner-1",
+		IsDirect:      true,
+		Text:          "/cancel task-stuck-consumer",
+		ReplyTarget:   &contracts.ReplyTarget{Channel: "web", Address: "dev-1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := orch.StepLane(ctx, contracts.LaneInteractive, "w1"); err != nil || !claimed {
+		t.Fatalf("StepLane /cancel: claimed=%v err=%v", claimed, err)
+	}
+	updated, err := store.GetTask(ctx, "task-stuck-consumer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != contracts.TaskCancelled {
+		t.Fatalf("status = %s, want cancelled", updated.Status)
+	}
+	if updated.Revision != 2 {
+		t.Fatalf("revision = %d, want 2", updated.Revision)
+	}
+}

@@ -494,15 +494,45 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		if cmd.TaskID == "" {
 			return TriageOutcome{Reply: &ReplyPayload{Text: "請指定要取消嘅 task ID：/cancel <task_id>"}}, nil
 		}
-		if _, err := store.GetTask(ctx, cmd.TaskID); errors.Is(err, ErrNotFound) {
+		existing, err := store.GetTask(ctx, cmd.TaskID)
+		if errors.Is(err, ErrNotFound) {
 			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("搵唔到任務 %s。", cmd.TaskID)}}, nil
 		} else if err != nil {
 			return TriageOutcome{}, err
 		}
+		if existing.Status == contracts.TaskCompleted || existing.Status == contracts.TaskCancelled || existing.Status == contracts.TaskFailed {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: fmt.Sprintf("任務 %s 已經係終止狀態（%s）。", existing.ID, existing.Status)},
+			}, nil
+		}
+		if contracts.ValidTaskTransition(existing.Status, contracts.TaskCancelled) {
+			cp := *existing
+			cp.Status = contracts.TaskCancelled
+			cp.Revision = existing.Revision + 1
+			cp.UpdatedAt = now
+			ev := contracts.TaskEvent{
+				ID:            deterministicID("ev", existing.ID, sig.Source, sig.EventID, string(contracts.TaskCancelled)),
+				TaskID:        existing.ID,
+				SignalSource:  sig.Source,
+				SignalEventID: sig.EventID,
+				FromStatus:    existing.Status,
+				ToStatus:      contracts.TaskCancelled,
+				Rationale:     fmt.Sprintf("owner cancel via %s", sig.Source),
+				CreatedAt:     now,
+			}
+			return TriageOutcome{
+				Task:         &cp,
+				IsNewTask:    false,
+				Events:       []contracts.TaskEvent{ev},
+				CancelTaskID: existing.ID,
+				FollowUpKind: contracts.FollowUpCancel,
+				Reply:        &ReplyPayload{Text: fmt.Sprintf("已取消任務 %s（原狀態：%s）。", existing.ID, existing.Status)},
+			}, nil
+		}
 		return TriageOutcome{
-			CancelTaskID: cmd.TaskID,
+			CancelTaskID: existing.ID,
 			FollowUpKind: contracts.FollowUpCancel,
-			Reply:        &ReplyPayload{Text: fmt.Sprintf("已標記取消任務 %s。", cmd.TaskID)},
+			Reply:        &ReplyPayload{Text: fmt.Sprintf("已標記取消任務 %s。", existing.ID)},
 		}, nil
 	}
 	return TriageOutcome{}, nil
