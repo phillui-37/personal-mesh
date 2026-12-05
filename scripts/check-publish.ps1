@@ -176,24 +176,54 @@ foreach ($name in $requiredSchemas) {
     }
 }
 
+function Get-ExactJsonProperty {
+    param(
+        [Parameter(Mandatory = $true)]
+        $Object,
+        [Parameter(Mandatory = $true)]
+        [string]$Name
+    )
+    foreach ($prop in $Object.PSObject.Properties) {
+        if ($prop.Name -ceq $Name) {
+            return $prop
+        }
+    }
+    return $null
+}
+
 $schemaFiles = Get-ChildItem -LiteralPath $specDir -Filter '*.json' -File -ErrorAction SilentlyContinue
 $validatedJsonCount = 0
 foreach ($sf in $schemaFiles) {
     $rel = Get-RelativePosixPath -BaseDir $FrameworkDir -FullPath $sf.FullName
     try {
-        $doc = Get-Content -LiteralPath $sf.FullName -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        $raw = Get-Content -LiteralPath $sf.FullName -Raw -Encoding UTF8 -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            Add-Violation ("{0}: invalid JSON (empty file)" -f $rel)
+            continue
+        }
+        $trimmed = $raw.TrimStart()
+        if ($sf.Name -like '*.schema.json' -and -not $trimmed.StartsWith('{')) {
+            Add-Violation ("{0}: schema root must be a JSON object" -f $rel)
+            continue
+        }
+        $doc = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+        if ($null -eq $doc) {
+            Add-Violation ("{0}: invalid JSON (null root)" -f $rel)
+            continue
+        }
         $validatedJsonCount++
         if ($sf.Name -like '*.schema.json') {
-            $schemaProperty = $doc.PSObject.Properties['$schema']
-            $titleProperty = $doc.PSObject.Properties['title']
-            $typeProperty = $doc.PSObject.Properties['type']
+            $schemaProperty = Get-ExactJsonProperty -Object $doc -Name '$schema'
+            $titleProperty = Get-ExactJsonProperty -Object $doc -Name 'title'
+            $typeProperty = Get-ExactJsonProperty -Object $doc -Name 'type'
             $schemaValue = if ($null -eq $schemaProperty) { $null } else { $schemaProperty.Value }
             $titleValue = if ($null -eq $titleProperty) { $null } else { $titleProperty.Value }
             $typeValue = if ($null -eq $typeProperty) { $null } else { $typeProperty.Value }
-            if ($schemaValue -ne 'https://json-schema.org/draft/2020-12/schema') {
+            if (-not ($schemaValue -is [string]) -or $schemaValue -cne 'https://json-schema.org/draft/2020-12/schema') {
                 Add-Violation ("{0}: expected draft 2020-12 `$schema, got '{1}'" -f $rel, $schemaValue)
             }
-            if ([string]::IsNullOrWhiteSpace([string]$titleValue) -or [string]::IsNullOrWhiteSpace([string]$typeValue)) {
+            if (-not ($titleValue -is [string]) -or [string]::IsNullOrWhiteSpace($titleValue) -or
+                -not ($typeValue -is [string]) -or [string]::IsNullOrWhiteSpace($typeValue)) {
                 Add-Violation ("{0}: schema must define non-empty title and type" -f $rel)
             }
         }
@@ -223,7 +253,12 @@ $configFiles = Get-ChildItem -LiteralPath $configDir -Filter '*.json' -File -Err
 foreach ($cf in $configFiles) {
     $rel = Get-RelativePosixPath -BaseDir $FrameworkDir -FullPath $cf.FullName
     try {
-        $null = Get-Content -LiteralPath $cf.FullName -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        $raw = Get-Content -LiteralPath $cf.FullName -Raw -Encoding UTF8 -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            Add-Violation ("{0}: invalid JSON (empty file)" -f $rel)
+            continue
+        }
+        $null = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
         $validatedJsonCount++
     }
     catch {
