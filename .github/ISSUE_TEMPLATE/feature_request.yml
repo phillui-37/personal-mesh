@@ -1,0 +1,49 @@
+name: Feature Request
+description: Propose a new capability, API improvement, or Cockpit UX enhancement
+title: "feat(<area>): "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - control-plane (assistant-core)
+        - companion (companiond / Cockpit UI)
+        - model-hub / model-edge
+        - adapters (github / dagu / telegram / webhook)
+        - storage (PostgreSQL / SQLite / migrations)
+        - docs / tooling
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution / UX or API Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria & Test Expectations
+    validations:
+      required: true
+  - type: textarea
+    id: compat
+    attributes:
+      label: Backwards Compatibility Notes
+      description: Optional migration or rollout notes for existing deployments.
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Public Repository Hygiene Confirmation
+      options:
+        - label: I confirm this proposal contains NO secrets, tokens, private domains/IPs, or personal/PII data.
+          required: true

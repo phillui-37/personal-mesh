@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 // RuleConsolidator is a deterministic, zero-network Consolidator suitable for offline runs,

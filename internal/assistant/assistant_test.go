@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-personal-ai/framework/adapters/consumers/dagu"
-	"github.com/open-personal-ai/framework/adapters/consumers/reply"
-	"github.com/open-personal-ai/framework/internal/assistant"
-	"github.com/open-personal-ai/framework/pkg/config"
-	"github.com/open-personal-ai/framework/pkg/contracts"
-	"github.com/open-personal-ai/framework/pkg/logging"
+	"github.com/phillui-37/personal-mesh/adapters/consumers/dagu"
+	"github.com/phillui-37/personal-mesh/adapters/consumers/reply"
+	"github.com/phillui-37/personal-mesh/internal/assistant"
+	"github.com/phillui-37/personal-mesh/pkg/config"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/logging"
 )
 
 type stubModelClient struct {

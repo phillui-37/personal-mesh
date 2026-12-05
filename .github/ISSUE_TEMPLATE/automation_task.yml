@@ -1,0 +1,50 @@
+name: Automation Task
+description: Structured specification for an autonomous issue-to-PR coding worker run
+title: "feat(<area>): "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: Single-sentence objective for the autonomous worker.
+    validations:
+      required: true
+  - type: textarea
+    id: targets
+    attributes:
+      label: Target Files / Packages
+      placeholder: |
+        - internal/assistant/...
+        - internal/companion/...
+    validations:
+      required: true
+  - type: textarea
+    id: requirements
+    attributes:
+      label: Explicit Requirements
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification Commands
+      value: |
+        - `go vet ./...`
+        - `go test -count=1 ./...`
+        - `node internal/companion/web/behavior_test.cjs`
+        - `scripts/check-publish.ps1` (or `./scripts/check-publish.sh`)
+    validations:
+      required: true
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: Out-of-Scope Boundaries
+      description: Files, systems, or behavior the worker must NOT modify.
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Public Repository Hygiene Confirmation
+      options:
+        - label: I confirm this task contains NO secrets, tokens, private domains/IPs, or personal/PII data.
+          required: true

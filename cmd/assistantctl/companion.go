@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-personal-ai/framework/internal/assistant"
-	"github.com/open-personal-ai/framework/pkg/config"
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/internal/assistant"
+	"github.com/phillui-37/personal-mesh/pkg/config"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 const defaultCompanionURL = "http://127.0.0.1:18090"

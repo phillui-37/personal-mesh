@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-personal-ai/framework/internal/assistant"
+	"github.com/phillui-37/personal-mesh/internal/assistant"
 )
 
 func TestCompanionPortalChatTasksAndPersonaEndToEnd(t *testing.T) {

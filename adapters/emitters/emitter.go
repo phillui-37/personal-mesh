@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 // Sink accepts normalized signals from emitters and returns whether the signal was newly inserted.

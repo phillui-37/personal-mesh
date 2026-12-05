@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/open-personal-ai/framework/internal/companion"
-	"github.com/open-personal-ai/framework/pkg/config"
+	"github.com/phillui-37/personal-mesh/internal/companion"
+	"github.com/phillui-37/personal-mesh/pkg/config"
 )
 
 func TestStartupRejectsDifferentStateProfile(t *testing.T) {

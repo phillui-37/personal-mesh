@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-personal-ai/framework/adapters/emitters"
-	"github.com/open-personal-ai/framework/adapters/emitters/cron"
-	"github.com/open-personal-ai/framework/adapters/emitters/telegram"
-	"github.com/open-personal-ai/framework/adapters/emitters/webhook"
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/adapters/emitters"
+	"github.com/phillui-37/personal-mesh/adapters/emitters/cron"
+	"github.com/phillui-37/personal-mesh/adapters/emitters/telegram"
+	"github.com/phillui-37/personal-mesh/adapters/emitters/webhook"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 func TestTelegramEmitterAllowlistAndNormalization(t *testing.T) {

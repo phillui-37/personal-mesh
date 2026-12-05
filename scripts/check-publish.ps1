@@ -63,7 +63,7 @@ $allFiles = Get-ChildItem -LiteralPath $FrameworkDir -Recurse -Force -File | Whe
 foreach ($file in $allFiles) {
     $rel = Get-RelativePosixPath -BaseDir $FrameworkDir -FullPath $file.FullName
 
-    if ($rel -match '(^|/)\.github/workflows(/|$)' -or
+    if (($rel -match '(^|/)\.github/workflows(/|$)' -and $rel -ne '.github/workflows/ci.yml') -or
         $rel -match '(^|/)\.gitlab-ci\.ya?ml$' -or
         $rel -match '(^|/)Jenkinsfile$' -or
         $rel -match '(^|/)\.circleci(/|$)' -or

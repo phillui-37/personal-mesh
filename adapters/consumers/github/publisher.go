@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 // ConsumerName is the outbox consumer name for transactional approved GitHub actions.

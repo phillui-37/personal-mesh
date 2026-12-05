@@ -7,8 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	ghpub "github.com/open-personal-ai/framework/adapters/consumers/github"
-	"github.com/open-personal-ai/framework/internal/assistant"
+	ghpub "github.com/phillui-37/personal-mesh/adapters/consumers/github"
+	"github.com/phillui-37/personal-mesh/internal/assistant"
 )
 
 func TestGitHubPublisherBindingVerificationAndMerge(t *testing.T) {

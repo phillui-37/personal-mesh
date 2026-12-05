@@ -7,6 +7,14 @@
   "default_model": "pool/local-fast",
   "database_url_env": "DATABASE_URL",
   "state_dir": "/var/lib/framework",
+  "device_tokens": [
+    {
+      "device_id": "device-example",
+      "owner_id": "owner-example",
+      "token_env": "COMPANION_AUTH_TOKEN",
+      "role": "user"
+    }
+  ],
   "poll_interval_ms": 1000,
   "dispatch_interval_ms": 1000,
   "max_outbox_attempts": 5,

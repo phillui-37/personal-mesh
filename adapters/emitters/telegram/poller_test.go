@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/open-personal-ai/framework/adapters/emitters/telegram"
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/adapters/emitters/telegram"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 func TestPollerEnforcesAllowlistAndCommitBeforeOffsetAdvance(t *testing.T) {

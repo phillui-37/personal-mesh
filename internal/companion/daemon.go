@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 // Daemon owns local state and synchronizes it with the shared-memory service.

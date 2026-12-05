@@ -101,7 +101,7 @@ for dirpath, dirnames, filenames in os.walk(root):
     for fn in filenames:
         full = os.path.join(dirpath, fn)
         rel = os.path.relpath(full, root).replace(os.sep, "/")
-        if ci_re.search(rel):
+        if ci_re.search(rel) and rel != ".github/workflows/ci.yml":
             fail(f"CI workflow file prohibited in public framework: {rel}")
         if (fn == ".env" or fn.startswith(".env.")) and fn != "env.example":
             fail(f"Committed environment file prohibited: {rel}")
@@ -191,6 +191,8 @@ while IFS= read -r -d '' file; do
   rel="${file#"${FRAMEWORK_DIR}"/}"
 
   case "${rel}" in
+    .github/workflows/ci.yml)
+      ;;
     .github/workflows/*|*/.github/workflows/*|.gitlab-ci.yml|.gitlab-ci.yaml|*/.gitlab-ci.yml|*/.gitlab-ci.yaml|Jenkinsfile|*/Jenkinsfile|.circleci/*|*/.circleci/*|azure-pipelines.yml|azure-pipelines.yaml|*/azure-pipelines.yml|*/azure-pipelines.yaml)
       add_violation "CI workflow file prohibited in public framework: ${rel}"
       ;;

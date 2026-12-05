@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-personal-ai/framework/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 // OwnerCommandSpec describes one deterministic Lane 1 owner command.

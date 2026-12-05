@@ -35,23 +35,29 @@ fi
 echo "==> Step 2: Running Go vet and tests (${PACKAGES})"
 if command -v go >/dev/null 2>&1; then
   echo "Using native Go: $(command -v go)"
-  (cd "${FRAMEWORK_DIR}" && go vet "${PACKAGES}" && go test -v "${PACKAGES}")
-  exit 0
-fi
-
-RUNTIME=""
-if command -v podman >/dev/null 2>&1; then
-  RUNTIME="podman"
-elif command -v docker >/dev/null 2>&1; then
-  RUNTIME="docker"
+  (cd "${FRAMEWORK_DIR}" && go vet "${PACKAGES}" && go test -count=1 "${PACKAGES}")
 else
-  echo "ERROR: neither native 'go' nor 'podman'/'docker' found on PATH." >&2
-  exit 1
+  RUNTIME=""
+  if command -v podman >/dev/null 2>&1; then
+    RUNTIME="podman"
+  elif command -v docker >/dev/null 2>&1; then
+    RUNTIME="docker"
+  else
+    echo "ERROR: neither native 'go' nor 'podman'/'docker' found on PATH." >&2
+    exit 1
+  fi
+
+  echo "Using container fallback: ${RUNTIME} (${GO_IMAGE})"
+  "${RUNTIME}" run --rm \
+    -v "${FRAMEWORK_DIR}:/src:Z" \
+    -w /src \
+    "${GO_IMAGE}" \
+    sh -c "go vet ${PACKAGES} && go test -count=1 ${PACKAGES}"
 fi
 
-echo "Using container fallback: ${RUNTIME} (${GO_IMAGE})"
-"${RUNTIME}" run --rm \
-  -v "${FRAMEWORK_DIR}:/src:Z" \
-  -w /src \
-  "${GO_IMAGE}" \
-  sh -c "go vet ${PACKAGES} && go test -v ${PACKAGES}"
+echo "==> Step 3: Running Cockpit Web UI behavior tests"
+if command -v node >/dev/null 2>&1; then
+  node "${FRAMEWORK_DIR}/internal/companion/web/behavior_test.cjs"
+else
+  echo "WARNING: node not found on PATH; skipped internal/companion/web/behavior_test.cjs (install Node.js 22+ to run Web UI checks)." >&2
+fi

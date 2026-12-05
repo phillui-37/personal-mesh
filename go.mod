@@ -1,4 +1,4 @@
-module github.com/open-personal-ai/framework
+module github.com/phillui-37/personal-mesh
 
 go 1.24
 

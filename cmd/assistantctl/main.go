@@ -13,11 +13,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/open-personal-ai/framework/internal/dreaming"
-	"github.com/open-personal-ai/framework/internal/memory"
-	"github.com/open-personal-ai/framework/pkg/config"
-	"github.com/open-personal-ai/framework/pkg/contracts"
-	"github.com/open-personal-ai/framework/pkg/logging"
+	"github.com/phillui-37/personal-mesh/internal/dreaming"
+	"github.com/phillui-37/personal-mesh/internal/memory"
+	"github.com/phillui-37/personal-mesh/pkg/config"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
+	"github.com/phillui-37/personal-mesh/pkg/logging"
 )
 
 func main() {
