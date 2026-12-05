@@ -207,23 +207,22 @@ foreach ($sf in $schemaFiles) {
             continue
         }
         $doc = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
-        if ($null -eq $doc) {
-            Add-Violation ("{0}: invalid JSON (null root)" -f $rel)
-            continue
-        }
         $validatedJsonCount++
         if ($sf.Name -like '*.schema.json') {
+            if ($null -eq $doc) {
+                Add-Violation ("{0}: schema root must be a JSON object" -f $rel)
+                continue
+            }
             $schemaProperty = Get-ExactJsonProperty -Object $doc -Name '$schema'
             $titleProperty = Get-ExactJsonProperty -Object $doc -Name 'title'
             $typeProperty = Get-ExactJsonProperty -Object $doc -Name 'type'
-            $schemaValue = if ($null -eq $schemaProperty) { $null } else { $schemaProperty.Value }
-            $titleValue = if ($null -eq $titleProperty) { $null } else { $titleProperty.Value }
-            $typeValue = if ($null -eq $typeProperty) { $null } else { $typeProperty.Value }
-            if (-not ($schemaValue -is [string]) -or $schemaValue -cne 'https://json-schema.org/draft/2020-12/schema') {
-                Add-Violation ("{0}: expected draft 2020-12 `$schema, got '{1}'" -f $rel, $schemaValue)
+            if ($null -eq $schemaProperty -or -not ($schemaProperty.Value -is [string]) -or
+                $schemaProperty.Value -cne 'https://json-schema.org/draft/2020-12/schema') {
+                $gotSchema = if ($null -eq $schemaProperty) { '' } else { [string]$schemaProperty.Value }
+                Add-Violation ("{0}: expected draft 2020-12 `$schema, got '{1}'" -f $rel, $gotSchema)
             }
-            if (-not ($titleValue -is [string]) -or [string]::IsNullOrWhiteSpace($titleValue) -or
-                -not ($typeValue -is [string]) -or [string]::IsNullOrWhiteSpace($typeValue)) {
+            if ($null -eq $titleProperty -or -not ($titleProperty.Value -is [string]) -or [string]::IsNullOrWhiteSpace($titleProperty.Value) -or
+                $null -eq $typeProperty -or -not ($typeProperty.Value -is [string]) -or [string]::IsNullOrWhiteSpace($typeProperty.Value)) {
                 Add-Violation ("{0}: schema must define non-empty title and type" -f $rel)
             }
         }
