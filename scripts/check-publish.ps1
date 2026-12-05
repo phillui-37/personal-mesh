@@ -197,7 +197,7 @@ function Get-ExactDictionaryValue {
         [Parameter(Mandatory = $true)]
         [string]$Name
     )
-    foreach ($key in $Dict.Keys) {
+    foreach ($key in $Dict.psbase.Keys) {
         if ($key -ceq $Name) {
             return @{ Found = $true; Value = $Dict[$key] }
         }
