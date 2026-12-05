@@ -86,8 +86,11 @@ func (c RuleFirstClassifier) Classify(ctx context.Context, stored StoredSignal) 
 
 	// Zero-cost deterministic pool: approved clean PR merges, label/close actions, routine health acks.
 	action := strings.ToLower(strings.TrimSpace(body.Action))
-	if body.Approved && (action == "merge_pr" || action == "close_issue" || action == "apply_label" || action == "post_comment") {
+	if body.Approved && (action == "merge_pr" || action == "close_issue" || action == "apply_label" || action == "post_comment" || action == "dispatch_github_issue") {
 		return ClassificationResult{Pool: contracts.PoolDeterministic, Reason: "approved deterministic github action"}, nil
+	}
+	if sig.Source == "assistant:dispatch" || action == "manual_dispatch_issue" {
+		return ClassificationResult{Pool: contracts.PoolDeterministic, Reason: "owner manual issue dispatch"}, nil
 	}
 	if kind == "consumer_result" || kind == "node.ready" || strings.HasPrefix(kind, "dagu.health") {
 		return ClassificationResult{Pool: contracts.PoolDeterministic, Reason: "deterministic operational status event"}, nil
@@ -99,7 +102,7 @@ func (c RuleFirstClassifier) Classify(ctx context.Context, stored StoredSignal) 
 	// GitHub webhooks: triage/review/fix -> coding_standard; simple comments/summaries -> mechanical.
 	if sig.Provider == "github" || strings.HasPrefix(kind, "github.") {
 		metaEvent := strings.ToLower(fmt.Sprint(body.Metadata["github_event"]))
-		if metaEvent == "pull_request" || metaEvent == "check_suite" || metaEvent == "issues" {
+		if metaEvent == "pull_request" || metaEvent == "pull_request_review" || metaEvent == "check_suite" || metaEvent == "issues" {
 			return ClassificationResult{Pool: contracts.PoolCodingStandard, Reason: "github code/issue event"}, nil
 		}
 		return ClassificationResult{Pool: contracts.PoolMechanical, Reason: "github lightweight event"}, nil

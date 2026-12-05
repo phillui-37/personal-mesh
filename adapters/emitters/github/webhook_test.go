@@ -180,4 +180,20 @@ func TestGitHubWebhookReviewReworkAndLinkedIssues(t *testing.T) {
 	if captured[1].Metadata["title"] != "Add feature X" || captured[1].Metadata["body"] != "Detailed implementation notes" {
 		t.Fatalf("expected issue title/body metadata, got %+v", captured[1].Metadata)
 	}
+
+	// 4. issues/status_changed -> Todo is accepted, whereas Backlog is ignored.
+	todoBody := []byte(`{"action":"status_changed","repository":{"full_name":"example/personal-mesh"},"sender":{"login":"example"},"issue":{"number":100,"title":"Ready task","status":"Todo","user":{"login":"example"}}}`)
+	if code := send("issues", "d-todo-1", todoBody); code != http.StatusAccepted {
+		t.Fatalf("status_changed Todo status=%d", code)
+	}
+	if len(captured) != 3 || captured[2].Metadata["issue_status"] != "Todo" {
+		t.Fatalf("expected status_changed Todo captured, got len=%d", len(captured))
+	}
+	backlogBody := []byte(`{"action":"status_changed","repository":{"full_name":"example/personal-mesh"},"sender":{"login":"example"},"issue":{"number":101,"title":"Backlog task","status":"Backlog","user":{"login":"example"}}}`)
+	if code := send("issues", "d-backlog-1", backlogBody); code != http.StatusAccepted {
+		t.Fatalf("status_changed Backlog status=%d", code)
+	}
+	if len(captured) != 3 {
+		t.Fatalf("status_changed Backlog must be ignored, got len=%d", len(captured))
+	}
 }

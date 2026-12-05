@@ -48,6 +48,20 @@ func TestWorkerCircuitBreakerLifecycleAndMeltdown(t *testing.T) {
 	if melt.Health != "unhealthy" || !melt.CircuitOpen || cb.Allow("worker-b", now.Add(time.Minute)) {
 		t.Fatalf("expected immediate open circuit on meltdown, got %+v", melt)
 	}
+
+	// Probe-only failure self-heals on RecordProbeSuccess, while execution failure is preserved.
+	cb.RecordProbeFailure("worker-probe", "health probe failed", now)
+	if st := cb.State("worker-probe", now); st.Health != "degraded" {
+		t.Fatalf("expected degraded on probe failure, got %+v", st)
+	}
+	cb.RecordProbeSuccess("worker-probe")
+	if st := cb.State("worker-probe", now); st.Health != "healthy" {
+		t.Fatalf("expected probe-only failure to self-heal, got %+v", st)
+	}
+	cb.RecordProbeSuccess("worker-b")
+	if st := cb.State("worker-b", now); st.Health != "unhealthy" || !st.CircuitOpen {
+		t.Fatalf("probe success must NOT clear meltdown/execution circuit, got %+v", st)
+	}
 }
 
 func TestStallWatchdogDetectsStalledTasksAndTripsBreaker(t *testing.T) {

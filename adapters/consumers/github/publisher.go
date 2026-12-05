@@ -372,3 +372,62 @@ func (p *Publisher) doJSONWithVersion(ctx context.Context, method, path, apiVers
 	}
 	return resp.StatusCode, nil
 }
+
+// OpenIssueInfo captures minimal metadata from GET /repos/{repo}/issues for reconciliation.
+type OpenIssueInfo struct {
+	Repo      string
+	Number    int
+	Title     string
+	Status    string
+	UpdatedAt time.Time
+}
+
+// ListOpenIssues lists open non-PR issues on an allowlisted repository.
+func (p *Publisher) ListOpenIssues(ctx context.Context, repo string, limit int) ([]OpenIssueInfo, error) {
+	repo = strings.TrimSpace(repo)
+	if !validRepoSlugRe.MatchString(repo) || !p.allowedRepos[strings.ToLower(repo)] {
+		return nil, fmt.Errorf("repository %q is not allowlisted for GitHub publisher", repo)
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/issues?state=open&per_page=%d", p.apiBase, repo, limit), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Authorization", "Bearer "+p.token)
+	req.Header.Set("X-GitHub-Api-Version", issueStatusGitHubAPIVersion)
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("list open issues on %s: %w", repo, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("list open issues on %s returned HTTP %d", repo, resp.StatusCode)
+	}
+	var raw []struct {
+		Number      int             `json:"number"`
+		Title       string          `json:"title"`
+		Status      string          `json:"status"`
+		UpdatedAt   time.Time       `json:"updated_at"`
+		PullRequest json.RawMessage `json:"pull_request"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&raw); err != nil {
+		return nil, err
+	}
+	out := make([]OpenIssueInfo, 0, len(raw))
+	for _, item := range raw {
+		if len(bytes.TrimSpace(item.PullRequest)) > 0 {
+			continue
+		}
+		out = append(out, OpenIssueInfo{
+			Repo:      repo,
+			Number:    item.Number,
+			Title:     strings.TrimSpace(item.Title),
+			Status:    strings.TrimSpace(item.Status),
+			UpdatedAt: item.UpdatedAt,
+		})
+	}
+	return out, nil
+}

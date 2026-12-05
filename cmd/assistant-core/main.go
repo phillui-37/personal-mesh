@@ -369,9 +369,23 @@ func runContext(ctx context.Context, args []string) error {
 
 		workerBreaker := assistant.NewWorkerCircuitBreaker(assistant.CircuitBreakerConfig{})
 		affinityStore := assistant.NewWorkerAffinityStore(cfg.StateDir)
+		allowedRepos := make([]string, 0, len(cfg.GitHubWebhook.AllowedRepos)+len(cfg.GitHubPublisher.AllowedRepos))
+		allowedRepos = append(allowedRepos, cfg.GitHubWebhook.AllowedRepos...)
+		allowedRepos = append(allowedRepos, cfg.GitHubPublisher.AllowedRepos...)
+		defaultGHRepo := ""
+		if len(allowedRepos) > 0 {
+			defaultGHRepo = strings.TrimSpace(allowedRepos[0])
+		}
+		var guardReviewer assistant.IssueGuardReviewer
+		if len(cfg.IssueGuardModels) > 0 {
+			guardReviewer = assistant.NewOpenAIIssueGuardReviewer(cfg.ModelHubURL, hubToken)
+		}
 		poolOpts := backendPoolOptions{
-			Breaker:  workerBreaker,
-			Affinity: affinityStore,
+			Breaker:          workerBreaker,
+			Affinity:         affinityStore,
+			IssueGuardModels: cfg.IssueGuardModels,
+			GuardReviewer:    guardReviewer,
+			AllowedRepos:     allowedRepos,
 		}
 		pools := map[string]assistant.PoolHandler{
 			contracts.PoolDeterministic:  buildBackendPoolHandlerWithOptions(store, nil, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
@@ -413,6 +427,103 @@ func runContext(ctx context.Context, args []string) error {
 				}
 			}
 		}()
+		dlqReviewer := assistant.NewPersistentDLQReviewer(cfg.StateDir, 1)
+		go func() {
+			ticker := time.NewTicker(1 * time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case nowTick := <-ticker.C:
+					rep, derr := dlqReviewer.Sweep(ctx, store, nowTick.UTC())
+					if derr != nil {
+						logger.Warn("dlq review sweep failed", "error", derr.Error())
+						continue
+					}
+					if rep.TotalInspected > 0 {
+						logger.Info("dlq review sweep complete",
+							"inspected", rep.TotalInspected,
+							"auto_replayed", len(rep.AutoReplayed),
+							"unresolved", len(rep.Unresolved),
+							"digest", assistant.FormatDLQDigest(rep))
+					}
+				}
+			}
+		}()
+		if ghPublisher != nil && len(allowedRepos) > 0 {
+			reposCopy := append([]string(nil), allowedRepos...)
+			go func() {
+				ticker := time.NewTicker(15 * time.Minute)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case nowTick := <-ticker.C:
+						activeTasks, lerr := store.ListTasks(ctx, assistant.TaskFilter{ExcludeTerminal: true, Limit: 200})
+						if lerr != nil {
+							continue
+						}
+						seenRepo := make(map[string]bool)
+						for _, r := range reposCopy {
+							rNorm := strings.ToLower(strings.TrimSpace(r))
+							if rNorm == "" || seenRepo[rNorm] {
+								continue
+							}
+							seenRepo[rNorm] = true
+							openIssues, oerr := ghPublisher.ListOpenIssues(ctx, strings.TrimSpace(r), 30)
+							if oerr != nil {
+								logger.Warn("dangling issue reconciler list failed", "repo", r, "error", oerr.Error())
+								continue
+							}
+							snaps := make([]assistant.GitHubIssueSnapshot, 0, len(openIssues))
+							for _, oi := range openIssues {
+								snaps = append(snaps, assistant.GitHubIssueSnapshot{
+									Repo:      oi.Repo,
+									Number:    oi.Number,
+									Title:     oi.Title,
+									Status:    oi.Status,
+									UpdatedAt: oi.UpdatedAt,
+								})
+							}
+							plan := assistant.ReconcileGitHubIssues(snaps, activeTasks, assistant.IssueReconcileConfig{MaxDispatchPerSweep: 2}, nowTick.UTC())
+							for _, resetIss := range plan.ToResetTodo {
+								syncGitHubIssueStatusBestEffort(ctx, ghPublisher, resetIss.Repo, resetIss.Number, "Todo", logger)
+								logger.Warn("reset dangling in-progress github issue to Todo", "repo", resetIss.Repo, "issue", resetIss.Number)
+							}
+							for _, dispIss := range plan.ToDispatch {
+								p0 := contracts.PriorityEvent
+								payload, _ := json.Marshal(map[string]any{
+									"action":       "manual_dispatch_issue",
+									"pool_hint":    contracts.PoolDeterministic,
+									"repo":         dispIss.Repo,
+									"issue_number": dispIss.Number,
+								})
+								_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
+									SchemaVersion:  "1",
+									Source:         "assistant:dispatch",
+									EventID:        fmt.Sprintf("reconcile-%s-%d-%s", strings.ToLower(dispIss.Repo), dispIss.Number, nowTick.UTC().Format("2006010215")),
+									EmittedAt:      nowTick.UTC(),
+									Actor:          "reconciler",
+									Kind:           "backend.job",
+									Payload:        payload,
+									Priority:       &p0,
+									Lane:           contracts.LaneBackend,
+									Provider:       "assistant",
+									AccountID:      "dispatch",
+									ConversationID: fmt.Sprintf("github:%s#%d", strings.ToLower(dispIss.Repo), dispIss.Number),
+									EventKind:      contracts.EventMessage,
+								})
+							}
+							if len(plan.BacklogDigest) > 0 {
+								logger.Info("stale backlog issues awaiting owner promotion", "repo", r, "count", len(plan.BacklogDigest))
+							}
+						}
+					}
+				}
+			}()
+		}
 		twoLane, err = assistant.NewTwoLaneOrchestrator(
 			store,
 			assistant.TwoLaneConfig{
@@ -430,6 +541,7 @@ func runContext(ctx context.Context, args []string) error {
 				DeviceStatus:       deviceProvider,
 				AuthorizedOwnerID:  fleetOwner,
 				RequireSingleOwner: len(deviceTokens) > 0,
+				DefaultGitHubRepo:  defaultGHRepo,
 			}),
 			assistant.RuleFirstClassifier{},
 			pools,
@@ -792,8 +904,11 @@ func serveDaemonFull(
 }
 
 type backendPoolOptions struct {
-	Breaker  *assistant.WorkerCircuitBreaker
-	Affinity *assistant.WorkerAffinityStore
+	Breaker          *assistant.WorkerCircuitBreaker
+	Affinity         *assistant.WorkerAffinityStore
+	IssueGuardModels []string
+	GuardReviewer    assistant.IssueGuardReviewer
+	AllowedRepos     []string
 }
 
 func buildBackendPoolHandler(
@@ -990,6 +1105,84 @@ func buildBackendPoolHandlerWithOptions(
 					Outbox:    outbox,
 				}, nil
 			}
+			if sig.Source == "assistant:dispatch" {
+				var disp struct {
+					Repo        string `json:"repo"`
+					IssueNumber int    `json:"issue_number"`
+				}
+				if err := json.Unmarshal(sig.Payload, &disp); err != nil || !isSafeGitHubRepo(strings.TrimSpace(disp.Repo)) || disp.IssueNumber <= 0 {
+					return assistant.BackendOutcome{}, errors.New("invalid manual issue dispatch payload")
+				}
+				repo := strings.TrimSpace(disp.Repo)
+				if len(opts.AllowedRepos) > 0 {
+					allowed := false
+					for _, r := range opts.AllowedRepos {
+						if strings.EqualFold(strings.TrimSpace(r), repo) {
+							allowed = true
+							break
+						}
+					}
+					if !allowed {
+						return assistant.BackendOutcome{}, fmt.Errorf("repository %q is not allowlisted for manual dispatch", repo)
+					}
+				}
+				daguInput, _ := json.Marshal(map[string]any{
+					"dag":    "github-issue-fix",
+					"params": fmt.Sprintf("REPO=%s ISSUE_NUMBER=%d", repo, disp.IssueNumber),
+				})
+				taskID := fmt.Sprintf("task-bg-%d", stored.Seq)
+				actionID := fmt.Sprintf("act-bg-%d-delegate", stored.Seq)
+				rawIntent, _ := json.Marshal(contracts.WorkIntent{
+					SchemaVersion: "1",
+					ActionID:      actionID,
+					TaskID:        taskID,
+					Consumer:      dagu.ConsumerName,
+					Operation:     "enqueue_dag",
+					Input:         daguInput,
+				})
+				if publisher != nil {
+					syncGitHubIssueStatusBestEffort(ctx, publisher, repo, disp.IssueNumber, "In progress", logger)
+				}
+				shortRepo := repo
+				if idx := strings.LastIndex(repo, "/"); idx >= 0 && idx+1 < len(repo) {
+					shortRepo = repo[idx+1:]
+				}
+				task := &contracts.Task{
+					ID:             taskID,
+					Title:          fmt.Sprintf("Implement %s issue #%d", shortRepo, disp.IssueNumber),
+					Status:         contracts.TaskWaitingConsumer,
+					OriginChannel:  sig.ReplyTarget,
+					Summary:        fmt.Sprintf("Owner manually dispatched %s#%d via /dispatch", repo, disp.IssueNumber),
+					ConversationID: fmt.Sprintf("github:%s#%d", strings.ToLower(repo), disp.IssueNumber),
+					Pool:           contracts.PoolDeterministic,
+					Revision:       1,
+					CreatedAt:      now,
+					UpdatedAt:      now,
+				}
+				return assistant.BackendOutcome{
+					Task:      task,
+					IsNewTask: true,
+					Events: []contracts.TaskEvent{{
+						ID:            fmt.Sprintf("ev-dispatch-%d", stored.Seq),
+						TaskID:        taskID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    contracts.TaskNew,
+						ToStatus:      contracts.TaskWaitingConsumer,
+						Rationale:     task.Summary,
+						CreatedAt:     now,
+					}},
+					Outbox: []contracts.OutboxAction{{
+						ActionID:  actionID,
+						TaskID:    taskID,
+						Consumer:  dagu.ConsumerName,
+						Operation: "enqueue_dag",
+						Payload:   rawIntent,
+						Status:    contracts.OutboxPending,
+						CreatedAt: now,
+					}},
+				}, nil
+			}
 			if strings.EqualFold(strings.TrimSpace(sig.Kind), "consumer_result") {
 				return handleDeterministicConsumerResult(ctx, store, sig, stored.Seq, now, logger, publisher, opts)
 			}
@@ -1027,7 +1220,7 @@ func buildBackendPoolHandlerWithOptions(
 						existingTitles = append(existingTitles, t.Title)
 					}
 				}
-				screen := assistant.ScreenGitHubIssue(assistant.IssueScreeningInput{
+				screen := assistant.RunMultiModelIssueGuard(ctx, assistant.IssueScreeningInput{
 					Repo:           ghMeta.Repo,
 					Number:         ghMeta.Number,
 					Author:         ghMeta.Author,
@@ -1035,7 +1228,7 @@ func buildBackendPoolHandlerWithOptions(
 					Title:          ghMeta.Title,
 					Body:           ghMeta.Body,
 					ExistingTitles: existingTitles,
-				})
+				}, opts.IssueGuardModels, opts.GuardReviewer, nil)
 				switch screen.Decision {
 				case assistant.ScreenReject:
 					logger.Info("rejected github issue during screening",
