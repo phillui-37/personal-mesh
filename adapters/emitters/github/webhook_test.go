@@ -103,4 +103,20 @@ func TestGitHubWebhookHMACAndLane2Routing(t *testing.T) {
 	if dup, err := store.ClaimNextSignal(context.Background(), contracts.LaneBackend, "w3", time.Minute, now); err != nil || dup != nil {
 		t.Fatalf("replayed body under new delivery ID must deduplicate: dup=%+v err=%v", dup, err)
 	}
+
+	// 5. Noisy non-actionable burst actions (e.g. issues/labeled, pull_request/labeled)
+	// must return 202 ignored=true and NOT enqueue duplicate Lane 2 work.
+	labeledBody := []byte(`{"action":"labeled","repository":{"full_name":"phillui-37/personal_ai_infra"},"sender":{"login":"phillui-37"},"issue":{"number":6,"title":"Issue 6"}}`)
+	labeledReq := httptest.NewRequest(http.MethodPost, "/v1/ingress/webhook/github", bytes.NewReader(labeledBody))
+	labeledReq.Header.Set("X-GitHub-Event", "issues")
+	labeledReq.Header.Set("X-GitHub-Delivery", "deliv-labeled-1")
+	labeledReq.Header.Set("X-Hub-Signature-256", signBody("whsec-test-123", labeledBody))
+	labeledRec := httptest.NewRecorder()
+	h.ServeHTTP(labeledRec, labeledReq)
+	if labeledRec.Code != http.StatusAccepted {
+		t.Fatalf("labeled issue status = %d, want 202", labeledRec.Code)
+	}
+	if got, err := store.ClaimNextSignal(context.Background(), contracts.LaneBackend, "w4", time.Minute, now); err != nil || got != nil {
+		t.Fatalf("issues/labeled burst must be ignored, got signal=%+v err=%v", got, err)
+	}
 }

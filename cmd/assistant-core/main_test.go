@@ -540,3 +540,50 @@ func TestAssistantCoreStateDirDurableRestart(t *testing.T) {
 		t.Fatal(detail, err)
 	}
 }
+
+func TestResolveDaguDelegateInput(t *testing.T) {
+	// 1. Issues webhook without LLM-supplied dag name -> resolves to github-issue-fix.
+	issueSig := contracts.Signal{
+		Provider: "github",
+		Payload:  json.RawMessage(`{"metadata":{"github_event":"issues","repo":"example/personal-mesh","number":6}}`),
+	}
+	got, ok := resolveDaguDelegateInput(issueSig, json.RawMessage(`{}`))
+	if !ok {
+		t.Fatal("expected github-issue-fix resolution")
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal(got, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed["dag"] != "github-issue-fix" || parsed["params"] != "REPO=example/personal-mesh ISSUE_NUMBER=6" {
+		t.Fatalf("got = %+v", parsed)
+	}
+
+	// 2. Pull request webhook -> resolves to github-pr-review with validated SHAs.
+	base := strings.Repeat("a", 40)
+	head := strings.Repeat("b", 40)
+	prSig := contracts.Signal{
+		Provider: "github",
+		Payload:  json.RawMessage(fmt.Sprintf(`{"metadata":{"github_event":"pull_request","repo":"example/personal-mesh","number":7,"base_sha":"%s","head_sha":"%s"}}`, base, head)),
+	}
+	gotPR, ok := resolveDaguDelegateInput(prSig, nil)
+	if !ok {
+		t.Fatal("expected github-pr-review resolution")
+	}
+	parsed = nil
+	if err := json.Unmarshal(gotPR, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed["dag"] != "github-pr-review" || !strings.Contains(parsed["params"], "PR_NUMBER=7") {
+		t.Fatalf("gotPR = %+v", parsed)
+	}
+
+	// 3. Unsafe repo path traversal must fail closed.
+	badSig := contracts.Signal{
+		Provider: "github",
+		Payload:  json.RawMessage(`{"metadata":{"github_event":"issues","repo":"../evil","number":1}}`),
+	}
+	if _, ok := resolveDaguDelegateInput(badSig, nil); ok {
+		t.Fatal("unsafe repo must be rejected")
+	}
+}
