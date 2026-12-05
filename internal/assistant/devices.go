@@ -274,8 +274,10 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 		info.ProbeOK = &okCopy
 		if pr.ok {
 			online[targetID] = true
-			// Keep liveness reachability separate from execution recovery: a healthy /healthz
-			// probe must NOT reset an open execution-failure or meltdown circuit breaker.
+			// Clear probe-only transient blips while keeping execution/meltdown circuit breakers intact.
+			if cfg.CircuitBreaker != nil {
+				cfg.CircuitBreaker.RecordProbeSuccess(targetID)
+			}
 		} else if cfg.CircuitBreaker != nil {
 			cfg.CircuitBreaker.RecordProbeFailure(targetID, "health probe failed", now)
 		}

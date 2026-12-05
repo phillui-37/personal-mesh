@@ -34,6 +34,7 @@ type WorkerHealthState struct {
 
 type workerBreakerEntry struct {
 	consecutiveFailures int
+	execFailures        int
 	openedAt            *time.Time
 	cooldownUntil       *time.Time
 	reason              string
@@ -103,6 +104,7 @@ func (b *WorkerCircuitBreaker) RecordFailure(workerID, reason string, now time.T
 		b.entries[key] = e
 	}
 	e.consecutiveFailures++
+	e.execFailures++
 	if strings.TrimSpace(reason) != "" {
 		e.reason = strings.TrimSpace(reason)
 	}
@@ -141,6 +143,9 @@ func (b *WorkerCircuitBreaker) TripMeltdown(workerID, reason string, now time.Ti
 	if e.consecutiveFailures < b.failureThreshold {
 		e.consecutiveFailures = b.failureThreshold
 	}
+	if e.execFailures < b.failureThreshold {
+		e.execFailures = b.failureThreshold
+	}
 	e.reason = strings.TrimSpace(reason)
 	opened := now
 	until := now.Add(b.cooldown)
@@ -149,10 +154,56 @@ func (b *WorkerCircuitBreaker) TripMeltdown(workerID, reason string, now time.Ti
 	return b.stateLocked(workerID, e, now)
 }
 
-// RecordProbeFailure increments failures for an unreachable health probe.
-// Successful HTTP liveness probes intentionally do NOT reset execution-failure circuits during cooldown.
+// RecordProbeFailure increments probe-caused failures for an unreachable health probe.
 func (b *WorkerCircuitBreaker) RecordProbeFailure(workerID, reason string, now time.Time) WorkerHealthState {
-	return b.RecordFailure(workerID, reason, now)
+	if b == nil {
+		return WorkerHealthState{WorkerID: workerID, Health: "healthy"}
+	}
+	key := breakerKey(workerID)
+	if key == "" {
+		return WorkerHealthState{Health: "healthy"}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e, ok := b.entries[key]
+	if !ok {
+		e = &workerBreakerEntry{}
+		b.entries[key] = e
+	}
+	e.consecutiveFailures++
+	if strings.TrimSpace(reason) != "" {
+		e.reason = strings.TrimSpace(reason)
+	}
+	if e.consecutiveFailures >= b.failureThreshold {
+		opened := now
+		until := now.Add(b.cooldown)
+		e.openedAt = &opened
+		e.cooldownUntil = &until
+	}
+	return b.stateLocked(workerID, e, now)
+}
+
+// RecordProbeSuccess clears probe-only degradation once the worker's health endpoint responds 2xx again,
+// while intentionally preserving any execution-failure or meltdown circuit breaker state.
+func (b *WorkerCircuitBreaker) RecordProbeSuccess(workerID string) {
+	if b == nil {
+		return
+	}
+	key := breakerKey(workerID)
+	if key == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e, ok := b.entries[key]
+	if !ok || e.execFailures > 0 {
+		return
+	}
+	b.entries[key] = &workerBreakerEntry{}
 }
 
 // OpenWorkers returns a sorted list of worker IDs whose circuit breaker is currently open.

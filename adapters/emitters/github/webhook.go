@@ -136,6 +136,7 @@ type webhookEnvelope struct {
 		Number  int    `json:"number"`
 		Title   string `json:"title"`
 		Body    string `json:"body"`
+		Status  string `json:"status"`
 		HTMLURL string `json:"html_url"`
 		User    struct {
 			Login string `json:"login"`
@@ -248,7 +249,10 @@ func isActionableGitHubAction(eventName string, env webhookEnvelope) bool {
 	act := strings.ToLower(strings.TrimSpace(env.Action))
 	switch strings.ToLower(strings.TrimSpace(eventName)) {
 	case "issues":
-		return act == "opened" || act == "reopened"
+		if act == "opened" || act == "reopened" {
+			return true
+		}
+		return act == "status_changed" && env.Issue != nil && strings.EqualFold(strings.TrimSpace(env.Issue.Status), "todo")
 	case "pull_request":
 		return act == "opened" || act == "synchronize" || act == "reopened"
 	case "pull_request_review":
@@ -321,6 +325,9 @@ func normalizeWebhook(eventName, deliveryID string, rawBody []byte, env webhookE
 		meta["title"] = strings.TrimSpace(iss.Title)
 		if author := strings.TrimSpace(iss.User.Login); author != "" {
 			meta["author"] = author
+		}
+		if issStatus := strings.TrimSpace(iss.Status); issStatus != "" {
+			meta["issue_status"] = issStatus
 		}
 		fullBody := strings.TrimSpace(iss.Body)
 		if fullBody != "" {

@@ -84,6 +84,7 @@ type Config struct {
 	DefaultModel       string               `json:"default_model,omitempty"`
 	TriageModel        string               `json:"triage_model,omitempty"`
 	DeepModel          string               `json:"deep_model,omitempty"`
+	IssueGuardModels   []string             `json:"issue_guard_models,omitempty"`
 	PersonaFile        string               `json:"persona_file,omitempty"`
 	TwoLaneEnabled     bool                     `json:"two_lane_enabled,omitempty"`
 	TelegramPoller     TelegramPollerConfig     `json:"telegram_poller,omitempty"`

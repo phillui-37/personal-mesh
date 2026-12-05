@@ -35,6 +35,11 @@ func OwnerCommandCatalog() []OwnerCommandSpec {
 			Description: "Show devices status (idle/busy/offline) and task counts",
 		},
 		{
+			Command:     "dispatch",
+			Usage:       "/dispatch <issue_number> [owner/repo]",
+			Description: "Manually dispatch an open GitHub issue to coding workers",
+		},
+		{
 			Command:     "help",
 			Usage:       "/help",
 			Description: "List available assistant commands and usage",
@@ -108,6 +113,15 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 		return OwnerCommand{Kind: "status"}, true
 	case "devices":
 		return OwnerCommand{Kind: "devices"}, true
+	case "dispatch":
+		if len(fields) < 2 {
+			return OwnerCommand{Kind: "dispatch"}, true
+		}
+		repo := ""
+		if len(fields) >= 3 {
+			repo = fields[2]
+		}
+		return OwnerCommand{Kind: "dispatch", TaskID: strings.TrimPrefix(fields[1], "#"), Note: repo}, true
 	case "approve":
 		if len(fields) < 2 {
 			return OwnerCommand{Kind: "approve"}, true
@@ -133,6 +147,7 @@ type ReceptionistOptions struct {
 	DeviceStatus       DeviceStatusProvider
 	AuthorizedOwnerID  string
 	RequireSingleOwner bool
+	DefaultGitHubRepo  string
 }
 
 // DefaultReceptionist returns a Lane 1 ReceptionistFunc that:
@@ -442,6 +457,83 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 			return TriageOutcome{}, err
 		}
 		return TriageOutcome{Reply: &ReplyPayload{Text: FormatDevicesSummary(snap)}}, nil
+
+	case "dispatch":
+		// Fail closed on multi-owner deployments, untrusted channels, or mismatched web principals.
+		if opts.RequireSingleOwner && strings.TrimSpace(opts.AuthorizedOwnerID) == "" {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /dispatch requires a single owning principal."},
+			}, nil
+		}
+		srcLower := strings.ToLower(strings.TrimSpace(sig.Source))
+		isWeb := strings.HasPrefix(srcLower, "web:")
+		isTelegram := strings.HasPrefix(srcLower, "telegram:")
+		if !isWeb && !isTelegram {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /dispatch is only permitted from authenticated web or Telegram owner sessions."},
+			}, nil
+		}
+		if isWeb && opts.AuthorizedOwnerID != "" &&
+			!strings.EqualFold(strings.TrimSpace(sig.Actor), strings.TrimSpace(opts.AuthorizedOwnerID)) {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /dispatch is restricted to the owning principal."},
+			}, nil
+		}
+		if isTelegram && strings.TrimSpace(sig.Actor) == "" {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /dispatch requires an authenticated actor."},
+			}, nil
+		}
+		numStr := strings.TrimSpace(cmd.TaskID)
+		if numStr == "" {
+			return TriageOutcome{Reply: &ReplyPayload{Text: "請指定 issue 編號：/dispatch <issue_number> [owner/repo]"}}, nil
+		}
+		issueNum := 0
+		for _, r := range numStr {
+			if r < '0' || r > '9' {
+				issueNum = -1
+				break
+			}
+			issueNum = issueNum*10 + int(r-'0')
+		}
+		if issueNum <= 0 {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("無效 issue 編號：%s（請輸入正整數）", numStr)}}, nil
+		}
+		repo := strings.TrimSpace(cmd.Note)
+		if repo == "" {
+			repo = strings.TrimSpace(opts.DefaultGitHubRepo)
+		}
+		if repo == "" || strings.Count(repo, "/") != 1 {
+			return TriageOutcome{Reply: &ReplyPayload{Text: "請指定目標 repo：/dispatch <issue_number> <owner/repo>"}}, nil
+		}
+		convID := fmt.Sprintf("github:%s#%d", strings.ToLower(repo), issueNum)
+		payload, _ := json.Marshal(map[string]any{
+			"action":       "manual_dispatch_issue",
+			"pool_hint":    contracts.PoolDeterministic,
+			"repo":         repo,
+			"issue_number": issueNum,
+		})
+		p0 := contracts.PriorityUrgent
+		offload := &contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         "assistant:dispatch",
+			EventID:        deterministicID("dispatch", repo, numStr, sig.Source, sig.EventID),
+			EmittedAt:      now,
+			Actor:          sig.Actor,
+			ReplyTarget:    cloneReplyTarget(sig.ReplyTarget),
+			Kind:           "backend.job",
+			Payload:        payload,
+			Priority:       &p0,
+			Lane:           contracts.LaneBackend,
+			Provider:       "assistant",
+			AccountID:      "dispatch",
+			ConversationID: convID,
+			EventKind:      contracts.EventMessage,
+		}
+		return TriageOutcome{
+			Reply:   &ReplyPayload{Text: fmt.Sprintf("已派發 %s#%d 去 coding worker 處理。", repo, issueNum)},
+			Offload: offload,
+		}, nil
 
 	case "status":
 		active, err := store.ListTasks(ctx, TaskFilter{ExcludeTerminal: true, Limit: 20})
