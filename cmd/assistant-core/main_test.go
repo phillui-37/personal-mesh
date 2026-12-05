@@ -842,7 +842,7 @@ func TestDeterministicConsumerResultDeferredSiblingAndSafeParentReply(t *testing
 	now := time.Now().UTC()
 	handler := buildBackendPoolHandler(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0))
 
-	// 1. Sibling action A deferred, sibling action B succeeds -> task must stay waiting (not complete prematurely).
+	// 1. Sibling action A deferred, sibling action B (later timestamp, different work) succeeds -> task must stay waiting.
 	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
 		SchemaVersion: "1", Source: "web:dev", EventID: "seed-def", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
 	})
@@ -851,8 +851,8 @@ func TestDeterministicConsumerResultDeferredSiblingAndSafeParentReply(t *testing
 	if _, err := store.CompleteLeasedSignal(ctx, l1.Seq, "w1", assistant.DecisionCommit{
 		SignalSource: l1.Signal.Source, SignalEventID: l1.Signal.EventID, Task: tDef, IsNewTask: true,
 		OutboxActions: []contracts.OutboxAction{
-			{ActionID: "act-a", TaskID: tDef.ID, Consumer: dagu.ConsumerName, Operation: "enqueue_dag", Payload: json.RawMessage(`{}`), Status: contracts.OutboxDelivered, CreatedAt: now},
-			{ActionID: "act-b", TaskID: tDef.ID, Consumer: dagu.ConsumerName, Operation: "enqueue_dag", Payload: json.RawMessage(`{}`), Status: contracts.OutboxDelivered, CreatedAt: now},
+			{ActionID: "act-a", TaskID: tDef.ID, Consumer: dagu.ConsumerName, Operation: "enqueue_dag", Payload: json.RawMessage(`{"input":{"dag":"job-a"}}`), Status: contracts.OutboxDelivered, CreatedAt: now},
+			{ActionID: "act-b", TaskID: tDef.ID, Consumer: dagu.ConsumerName, Operation: "enqueue_dag", Payload: json.RawMessage(`{"input":{"dag":"job-b"}}`), Status: contracts.OutboxDelivered, CreatedAt: now.Add(time.Second)},
 		},
 		CommittedAt: now,
 	}, nil); err != nil {
@@ -883,8 +883,9 @@ func TestDeterministicConsumerResultDeferredSiblingAndSafeParentReply(t *testing
 		t.Fatalf("expected task to stay waiting_worker while deferred sibling act-a is unresolved, got %+v", outB.Task)
 	}
 
-	// 2. Parent with pre-upgrade raw secret in Summary must NOT leak that secret in final parent reply.
+	// 2. Parent with pre-upgrade raw secret in Summary + free-form secret in child Summary must NOT leak in final parent reply.
 	const legacySecret = "LEGACY_PREUPGRADE_SECRET_777"
+	const summarySecret = "CHILD_SUMMARY_SECRET_888"
 	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
 		SchemaVersion: "1", Source: "web:dev", EventID: "seed-psec", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
 	})
@@ -902,7 +903,7 @@ func TestDeterministicConsumerResultDeferredSiblingAndSafeParentReply(t *testing
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	cPayload, _ := json.Marshal(contracts.ConsumerResult{ActionID: "act-csec", TaskID: cSec.ID, Status: "succeeded", WorkerID: "w1", Summary: "child ok"})
+	cPayload, _ := json.Marshal(contracts.ConsumerResult{ActionID: "act-csec", TaskID: cSec.ID, Status: "succeeded", WorkerID: "w1", Summary: "leaked " + summarySecret})
 	outP, err := handler(ctx, assistant.StoredSignal{
 		Seq: 211, Signal: contracts.Signal{SchemaVersion: "1", Source: dagu.ConsumerName, EventID: "act-csec:succeeded", Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: cPayload},
 	}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
@@ -912,8 +913,8 @@ func TestDeterministicConsumerResultDeferredSiblingAndSafeParentReply(t *testing
 	if len(outP.Outbox) != 1 {
 		t.Fatalf("expected 1 parent reply, got %d", len(outP.Outbox))
 	}
-	if strings.Contains(string(outP.Outbox[0].Payload), legacySecret) {
-		t.Fatalf("legacy secret leaked into parent reply: %s", string(outP.Outbox[0].Payload))
+	if strings.Contains(string(outP.Outbox[0].Payload), legacySecret) || strings.Contains(string(outP.Outbox[0].Payload), summarySecret) {
+		t.Fatalf("secret leaked into parent reply: %s", string(outP.Outbox[0].Payload))
 	}
 }
 

@@ -1180,6 +1180,18 @@ func isTerminalTaskStatus(st contracts.TaskStatus) bool {
 	return st == contracts.TaskCompleted || st == contracts.TaskFailed || st == contracts.TaskCancelled
 }
 
+func sameOutboxWork(a, b contracts.OutboxAction) bool {
+	if a.Consumer != b.Consumer || a.Operation != b.Operation {
+		return false
+	}
+	var ia, ib contracts.WorkIntent
+	if err := json.Unmarshal(a.Payload, &ia); err == nil && json.Unmarshal(b.Payload, &ib) == nil &&
+		(len(bytes.TrimSpace(ia.Input)) > 0 || len(bytes.TrimSpace(ib.Input)) > 0) {
+		return bytes.Equal(bytes.TrimSpace(ia.Input), bytes.TrimSpace(ib.Input))
+	}
+	return len(bytes.TrimSpace(a.Payload)) > 0 && bytes.Equal(bytes.TrimSpace(a.Payload), bytes.TrimSpace(b.Payload))
+}
+
 func joinTaskWork(
 	ctx context.Context,
 	store assistant.PriorityQueueStore,
@@ -1212,19 +1224,8 @@ func joinTaskWork(
 		return false, false, childCount, err
 	}
 	byID := make(map[string]contracts.TaskEvent, len(events))
-	legacyResultByAction := make(map[string]contracts.TaskEvent)
 	for _, ev := range events {
 		byID[ev.ID] = ev
-		// Upgrade compatibility: recognize completion events written by the legacy single-lane Engine.
-		if strings.HasPrefix(ev.Rationale, "consumer succeeded:") ||
-			strings.HasPrefix(ev.Rationale, "consumer failed:") ||
-			strings.HasPrefix(ev.Rationale, "consumer cancelled:") {
-			if idx := strings.LastIndex(ev.SignalEventID, ":"); idx > 0 {
-				legacyResultByAction[ev.SignalEventID[:idx]] = ev
-			} else if ev.SignalEventID != "" {
-				legacyResultByAction[ev.SignalEventID] = ev
-			}
-		}
 	}
 	for i, a := range actions {
 		if a.ActionID == currentActionID || strings.HasPrefix(strings.ToLower(strings.TrimSpace(a.Consumer)), "reply.") {
@@ -1236,20 +1237,25 @@ func joinTaskWork(
 			}
 			continue
 		}
-		if ev, ok := legacyResultByAction[a.ActionID]; ok {
+		// Upgrade compatibility: look up completion events keyed by the legacy single-lane Engine.
+		if ev, ok := byID[assistant.DeterministicEventID("result", a.ActionID)]; ok {
 			if strings.HasPrefix(ev.Rationale, "consumer failed:") || strings.HasPrefix(ev.Rationale, "consumer cancelled:") {
 				failed = true
 			}
 			continue
 		}
-		if _, ok := byID["ev-cr-def-"+a.ActionID]; ok {
-			// A deferred action remains outstanding unless superseded by a newer replacement action for the same consumer.
+		_, isDeferred := byID["ev-cr-def-"+a.ActionID]
+		if !isDeferred {
+			_, isDeferred = byID[assistant.DeterministicEventID("deferred", a.ActionID)]
+		}
+		if isDeferred {
+			// A deferred action stays waiting unless superseded by a newer replacement action for the same work.
 			superseded := false
 			for j, other := range actions {
 				if j == i || strings.HasPrefix(strings.ToLower(strings.TrimSpace(other.Consumer)), "reply.") {
 					continue
 				}
-				if other.Consumer == a.Consumer && other.CreatedAt.After(a.CreatedAt) {
+				if other.CreatedAt.After(a.CreatedAt) && sameOutboxWork(a, other) {
 					superseded = true
 					break
 				}
@@ -1374,15 +1380,8 @@ func handleDeterministicConsumerResult(
 		return assistant.BackendOutcome{}, nil
 	}
 
-	// Keep user-facing summary channel-safe (never forward raw res.Error verbatim to chat).
-	safeParts := make([]string, 0, 3)
-	if status == "failed" {
-		safeParts = append(safeParts, fmt.Sprintf("Consumer %s failed (see server logs for diagnostics)", sig.Source))
-	} else if s := strings.TrimSpace(res.Summary); s != "" {
-		safeParts = append(safeParts, s)
-	} else {
-		safeParts = append(safeParts, fmt.Sprintf("Consumer %s %s", sig.Source, status))
-	}
+	// Keep user-facing summary strictly structured and channel-safe (never forward raw res.Error or free-form res.Summary to chat).
+	safeParts := []string{fmt.Sprintf("consumer=%s status=%s", sig.Source, status)}
 	if w := strings.TrimSpace(res.WorkerID); w != "" {
 		safeParts = append(safeParts, "worker="+w)
 	}
