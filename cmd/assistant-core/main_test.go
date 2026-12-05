@@ -952,3 +952,53 @@ func TestGitHubWebhookFallsBackToDeterministicDaguDelegateOnIgnore(t *testing.T)
 		t.Fatalf("outbox = %+v, want 1 consumer.dagu action", outcome.Outbox)
 	}
 }
+
+func TestGitHubWebhookStripsLLMWorkerSelector(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	handler := buildBackendPoolHandler(
+		store,
+		stubTriageModel{decision: assistant.TriageDecision{
+			Decision:  assistant.DecisionDelegate,
+			TaskTitle: "Implement personal-mesh issue #13",
+			Delegate: &assistant.DelegateSpec{
+				Consumer:  dagu.ConsumerName,
+				Operation: "enqueue_dag",
+				Constraints: contracts.ConsumerConstraints{
+					DataPolicy:     "local_only",
+					WorkerSelector: map[string]string{"node": "local"},
+				},
+			},
+		}},
+		nil,
+		nil,
+		assistant.PersonaDreamDigestConfig{},
+		logging.NewJSONLogger(io.Discard, 0),
+	)
+	outcome, err := handler(ctx, assistant.StoredSignal{
+		Seq: 179,
+		Signal: contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         "github:example/personal-mesh",
+			EventID:        "delivery-13",
+			Provider:       "github",
+			ConversationID: "github:example/personal-mesh:issue:13",
+			Kind:           "github.webhook",
+			Lane:           contracts.LaneBackend,
+			Payload:        json.RawMessage(`{"metadata":{"github_event":"issues","repo":"example/personal-mesh","number":13}}`),
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard, Reason: "github code/issue event"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(outcome.Outbox) != 1 {
+		t.Fatalf("expected 1 outbox action, got %d", len(outcome.Outbox))
+	}
+	var intent contracts.WorkIntent
+	if err := json.Unmarshal(outcome.Outbox[0].Payload, &intent); err != nil {
+		t.Fatal(err)
+	}
+	if len(intent.Constraints.WorkerSelector) != 0 {
+		t.Fatalf("expected LLM worker_selector to be stripped for GitHub DAG, got %+v", intent.Constraints.WorkerSelector)
+	}
+}

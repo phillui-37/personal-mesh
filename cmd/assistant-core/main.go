@@ -970,13 +970,18 @@ func buildBackendPoolHandler(
 				canDelegate = false
 			}
 			if canDelegate {
+				constraints := decision.Delegate.Constraints
+				if decision.Delegate.Consumer == dagu.ConsumerName && strings.EqualFold(strings.TrimSpace(sig.Provider), "github") {
+					// Never let untrusted LLM output override a trusted GitHub DAG's worker_selector.
+					constraints.WorkerSelector = nil
+				}
 				rawIntent, _ := json.Marshal(contracts.WorkIntent{
 					SchemaVersion: "1",
 					ActionID:      fmt.Sprintf("act-bg-%d-delegate", stored.Seq),
 					TaskID:        taskID,
 					Consumer:      decision.Delegate.Consumer,
 					Operation:     decision.Delegate.Operation,
-					Constraints:   decision.Delegate.Constraints,
+					Constraints:   constraints,
 					Input:         delegateInput,
 				})
 				outbox = append(outbox, contracts.OutboxAction{
