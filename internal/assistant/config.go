@@ -92,6 +92,7 @@ type Config struct {
 	GitHubPublisher    GitHubPublisherConfig    `json:"github_publisher,omitempty"`
 	PersonaDigest      PersonaDreamDigestConfig `json:"persona_digest,omitempty"`
 	Cockpit            CockpitConfig            `json:"cockpit,omitempty"`
+	Housekeep          HousekeepConfig          `json:"housekeep,omitempty"`
 	DatabaseURLEnv     string               `json:"database_url_env,omitempty"`
 	PollIntervalMS     int               `json:"poll_interval_ms,omitempty"`
 	DispatchIntervalMS int               `json:"dispatch_interval_ms,omitempty"`
