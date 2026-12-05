@@ -185,6 +185,15 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGHJSON(w, http.StatusAccepted, map[string]any{"accepted": false, "ignored": true, "event": eventName})
 		return
 	}
+	if !isActionableGitHubAction(eventName, env.Action) {
+		writeGHJSON(w, http.StatusAccepted, map[string]any{
+			"accepted": false,
+			"ignored":  true,
+			"event":    eventName,
+			"action":   strings.TrimSpace(env.Action),
+		})
+		return
+	}
 
 	msg := normalizeWebhook(eventName, deliveryID, body, env)
 	if err := h.ingestor(r.Context(), msg); err != nil {
@@ -198,6 +207,22 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"repo":        repo,
 		"lane":        contracts.LaneBackend,
 	})
+}
+
+func isActionableGitHubAction(eventName, action string) bool {
+	act := strings.ToLower(strings.TrimSpace(action))
+	switch strings.ToLower(strings.TrimSpace(eventName)) {
+	case "issues":
+		return act == "opened" || act == "reopened"
+	case "pull_request":
+		return act == "opened" || act == "synchronize" || act == "reopened"
+	case "issue_comment":
+		return act == "created"
+	case "check_suite":
+		return act == "completed"
+	default:
+		return true
+	}
 }
 
 func normalizeWebhook(eventName, deliveryID string, rawBody []byte, env webhookEnvelope) contracts.ChannelMessage {

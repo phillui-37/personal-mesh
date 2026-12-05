@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -864,6 +865,15 @@ func buildBackendPoolHandler(
 		if err != nil {
 			return assistant.BackendOutcome{}, err
 		}
+		if parent == nil && strings.TrimSpace(sig.ConversationID) != "" {
+			for i := range active {
+				if active[i].ConversationID == sig.ConversationID {
+					cp := active[i]
+					parent = &cp
+					break
+				}
+			}
+		}
 		decision, err := model.Triage(ctx, assistant.TriageRequest{Signal: sig, ActiveTasks: active})
 		if err != nil {
 			return assistant.BackendOutcome{}, err
@@ -920,29 +930,49 @@ func buildBackendPoolHandler(
 				CreatedAt: now,
 			})
 		}
+		delegated := false
 		if decision.Delegate != nil && decision.Delegate.Consumer != "" {
-			rawIntent, _ := json.Marshal(contracts.WorkIntent{
-				SchemaVersion: "1",
-				ActionID:      fmt.Sprintf("act-bg-%d-delegate", stored.Seq),
-				TaskID:        taskID,
-				Consumer:      decision.Delegate.Consumer,
-				Operation:     decision.Delegate.Operation,
-				Constraints:   decision.Delegate.Constraints,
-				Input:         decision.Delegate.Input,
-			})
-			outbox = append(outbox, contracts.OutboxAction{
-				ActionID:  fmt.Sprintf("act-bg-%d-delegate", stored.Seq),
-				TaskID:    taskID,
-				Consumer:  decision.Delegate.Consumer,
-				Operation: decision.Delegate.Operation,
-				Payload:   rawIntent,
-				Status:    contracts.OutboxPending,
-				CreatedAt: now,
-			})
+			delegateInput := decision.Delegate.Input
+			canDelegate := true
+			if decision.Delegate.Consumer == dagu.ConsumerName {
+				resolved, ok := resolveDaguDelegateInput(sig, delegateInput)
+				if !ok {
+					logger.Warn("skipping consumer.dagu delegation without valid dag name",
+						"source", sig.Source, "event_id", sig.EventID, "task_id", taskID)
+					canDelegate = false
+				} else {
+					delegateInput = resolved
+				}
+			}
+			// Avoid re-enqueueing duplicate Dagu runs when an existing task is already waiting on consumer.
+			if canDelegate && parent != nil && parent.Status == contracts.TaskWaitingConsumer {
+				canDelegate = false
+			}
+			if canDelegate {
+				rawIntent, _ := json.Marshal(contracts.WorkIntent{
+					SchemaVersion: "1",
+					ActionID:      fmt.Sprintf("act-bg-%d-delegate", stored.Seq),
+					TaskID:        taskID,
+					Consumer:      decision.Delegate.Consumer,
+					Operation:     decision.Delegate.Operation,
+					Constraints:   decision.Delegate.Constraints,
+					Input:         delegateInput,
+				})
+				outbox = append(outbox, contracts.OutboxAction{
+					ActionID:  fmt.Sprintf("act-bg-%d-delegate", stored.Seq),
+					TaskID:    taskID,
+					Consumer:  decision.Delegate.Consumer,
+					Operation: decision.Delegate.Operation,
+					Payload:   rawIntent,
+					Status:    contracts.OutboxPending,
+					CreatedAt: now,
+				})
+				delegated = true
+			}
 		}
 
 		targetStatus := contracts.TaskCompleted
-		if decision.Delegate != nil && decision.Delegate.Consumer != "" {
+		if delegated || (parent != nil && parent.Status == contracts.TaskWaitingConsumer) {
 			targetStatus = contracts.TaskWaitingConsumer
 		}
 
@@ -1004,4 +1034,87 @@ func buildBackendPoolHandler(
 			Outbox:    outbox,
 		}, nil
 	}
+}
+
+func resolveDaguDelegateInput(sig contracts.Signal, rawInput json.RawMessage) (json.RawMessage, bool) {
+	if len(bytes.TrimSpace(rawInput)) > 0 {
+		var existing struct {
+			DAG string `json:"dag"`
+		}
+		if err := json.Unmarshal(rawInput, &existing); err == nil && strings.TrimSpace(existing.DAG) != "" {
+			return rawInput, true
+		}
+	}
+	if !strings.EqualFold(strings.TrimSpace(sig.Provider), "github") {
+		return nil, false
+	}
+	var payload struct {
+		Metadata map[string]any `json:"metadata"`
+	}
+	if err := json.Unmarshal(sig.Payload, &payload); err != nil || len(payload.Metadata) == 0 {
+		return nil, false
+	}
+	ghEvent, _ := payload.Metadata["github_event"].(string)
+	repo, _ := payload.Metadata["repo"].(string)
+	repo = strings.TrimSpace(repo)
+	if !isSafeGitHubRepo(repo) {
+		return nil, false
+	}
+	num := 0
+	switch v := payload.Metadata["number"].(type) {
+	case float64:
+		num = int(v)
+	case int:
+		num = v
+	}
+	if num <= 0 {
+		return nil, false
+	}
+	switch strings.ToLower(strings.TrimSpace(ghEvent)) {
+	case "pull_request":
+		baseSHA, _ := payload.Metadata["base_sha"].(string)
+		headSHA, _ := payload.Metadata["head_sha"].(string)
+		if !isHex40(baseSHA) || !isHex40(headSHA) {
+			return nil, false
+		}
+		out, err := json.Marshal(map[string]any{
+			"dag":    "github-pr-review",
+			"params": fmt.Sprintf("REPO=%s PR_NUMBER=%d BASE_SHA=%s HEAD_SHA=%s", repo, num, strings.TrimSpace(baseSHA), strings.TrimSpace(headSHA)),
+		})
+		return out, err == nil
+	case "issues":
+		out, err := json.Marshal(map[string]any{
+			"dag":    "github-issue-fix",
+			"params": fmt.Sprintf("REPO=%s ISSUE_NUMBER=%d", repo, num),
+		})
+		return out, err == nil
+	default:
+		return nil, false
+	}
+}
+
+func isSafeGitHubRepo(repo string) bool {
+	parts := strings.Split(repo, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.Contains(repo, "..") {
+		return false
+	}
+	for _, r := range repo {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' || r == '/') {
+			return false
+		}
+	}
+	return true
+}
+
+func isHex40(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) != 40 {
+		return false
+	}
+	for _, r := range trimmed {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
