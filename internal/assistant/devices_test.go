@@ -273,6 +273,9 @@ func TestDevicesOwnerIsolationMultiActionRedirectAndPartial(t *testing.T) {
 	if redirectFollowed {
 		t.Fatal("probe must not follow redirects even with injected HTTPClient")
 	}
+	if got := snap.TaskNodes[tm.ID]; got != "edge-worker" {
+		t.Fatalf("linked task node = %q, want edge-worker", got)
+	}
 	if snap.TotalWorking != 1 || snap.TotalPending != 1 {
 		t.Fatalf("totals = (%d working, %d pending), want (1, 1) with no double counting", snap.TotalWorking, snap.TotalPending)
 	}

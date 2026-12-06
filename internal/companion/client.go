@@ -659,7 +659,8 @@ type TaskDetailDoc struct {
 
 // DeviceFleetSnapshotDoc mirrors assistant-core GET /v1/devices.
 type DeviceFleetSnapshotDoc struct {
-	CheckedAt time.Time `json:"checked_at"`
+	TaskNodes map[string]string `json:"task_nodes,omitempty"`
+	CheckedAt time.Time         `json:"checked_at"`
 	Devices   []struct {
 		contracts.DeviceProfileInfo
 		LastSeen      *time.Time `json:"last_seen,omitempty"`

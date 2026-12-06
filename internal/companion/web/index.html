@@ -2877,6 +2877,8 @@
       let traceRequestSeq = 0;
 
       const inferTaskNode = (task) => {
+        const resolvedNode = cachedDevicesSnapshot.task_nodes?.[task?.id];
+        if (typeof resolvedNode === "string" && resolvedNode) return resolvedNode;
         const devices = cachedDevicesSnapshot.devices;
         const worker = String(task?.summary || "").match(/\bworker=([A-Za-z0-9._-]+)/)?.[1];
         if (worker) {
