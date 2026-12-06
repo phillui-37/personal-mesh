@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -18,15 +19,16 @@ type signalKey struct {
 
 // MemoryStore is a thread-safe in-memory transactional Store for offline tests and embedded mode.
 type MemoryStore struct {
-	mu           sync.Mutex
-	nextSeq      int64
-	signals      []*StoredSignal
-	signalByKey  map[signalKey]*StoredSignal
-	tasks        map[string]*contracts.Task
-	taskEvents   map[string][]contracts.TaskEvent
-	outbox       map[string]*contracts.OutboxAction
-	outboxOrder  []string
-	outboxByTask map[string][]string
+	mu              sync.Mutex
+	nextSeq         int64
+	signals         []*StoredSignal
+	signalByKey     map[signalKey]*StoredSignal
+	tasks           map[string]*contracts.Task
+	ackCandidateIDs []string // Sorted snapshot; nil when membership changes.
+	taskEvents      map[string][]contracts.TaskEvent
+	outbox          map[string]*contracts.OutboxAction
+	outboxOrder     []string
+	outboxByTask    map[string][]string
 }
 
 // NewMemoryStore creates an initialized empty MemoryStore.
@@ -159,6 +161,11 @@ func (m *MemoryStore) CommitDecision(_ context.Context, commit DecisionCommit) (
 			}
 		}
 		tCopy.UpdatedAt = now
+		previous := m.tasks[tCopy.ID]
+		wasCandidate := previous != nil && isAckCandidate(previous.Status)
+		if wasCandidate != isAckCandidate(tCopy.Status) {
+			m.ackCandidateIDs = nil
+		}
 		m.tasks[tCopy.ID] = &tCopy
 		if commit.Task == u.Task {
 			sig.DecisionTaskID = tCopy.ID
@@ -204,6 +211,29 @@ func (m *MemoryStore) GetTask(_ context.Context, taskID string) (*contracts.Task
 	}
 	cp := cloneTask(*t)
 	return &cp, nil
+}
+
+func isAckCandidate(status contracts.TaskStatus) bool {
+	return status == contracts.TaskCompleted || status == contracts.TaskCancelled
+}
+
+func (m *MemoryStore) ListTaskAckCandidateIDs(_ context.Context, after string, limit int) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.ackCandidateIDs == nil {
+		ids := make([]string, 0)
+		for id, task := range m.tasks {
+			if isAckCandidate(task.Status) {
+				ids = append(ids, id)
+			}
+		}
+		slices.Sort(ids)
+		m.ackCandidateIDs = ids
+	}
+	start := sort.Search(len(m.ackCandidateIDs), func(i int) bool { return m.ackCandidateIDs[i] > after })
+	page := m.ackCandidateIDs[start:]
+	return slices.Clone(page[:min(limit, len(page))]), nil
 }
 
 func (m *MemoryStore) ListTasks(_ context.Context, filter TaskFilter) ([]contracts.Task, error) {

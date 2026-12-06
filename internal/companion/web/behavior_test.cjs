@@ -474,6 +474,34 @@ const run = async () => {
   assert.ok(get("tasks-list").textContent.includes("waiting_approval"));
   assert.ok(get("chat-feed").textContent.includes("Reply: " + hostile));
 
+  const replies = Array.from({ length: 50 }, (_, i) => ({ action_id: "reply-" + i }));
+  enqueue("GET", "/local/chat/replies", response(200, { replies }));
+  for (const reply of replies) {
+    enqueue("POST", "/local/chat/replies/" + reply.action_id + "/ack", response(200, {}));
+  }
+  enqueue("GET", "/local/chat/replies", response(200, { replies: [{ action_id: "older" }] }));
+  enqueue("POST", "/local/chat/replies/older/ack", response(200, {}));
+  const dismissAll = get("chat-dismiss-all");
+  const dismissing = dismissAll.dispatch("click");
+  assert.equal(dismissAll.disabled, true);
+  await dismissing;
+  assert.equal(dismissAll.disabled, false);
+  assert.equal(get("message").textContent, "Dismissed replies: 51.");
+  assert.equal(planned.length, 0);
+
+  // A full candidate page may already be acknowledged. Follow its cursor even when it returns no IDs.
+  enqueue("GET", "/local/tasks/ack/candidates", response(200, { ids: [], next: "page/1" }));
+  enqueue("GET", "/local/tasks/ack/candidates?after=page%2F1", response(200, { ids: ["completed", "cancelled"] }));
+  enqueue("POST", "/local/tasks/completed/ack", response(500, { error: "try again" }));
+  enqueue("POST", "/local/tasks/cancelled/ack", response(200, {}));
+  const beforeAck = calls.length;
+  await get("tasks-ack-all").dispatch("click");
+  assert.deepEqual(calls.slice(beforeAck).filter(call => call.method === "POST").map(call => call.url),
+    ["/local/tasks/completed/ack", "/local/tasks/cancelled/ack"]);
+  assert.equal(get("message").textContent, "Acknowledged tasks: 1. 1 failed.");
+  assert.equal(get("message").className, "error");
+  assert.equal(planned.length, 0);
+
   const highlight = get("persona-highlight");
   assert.equal(highlight.textContent, "Initial base persona");
   const brackets = "[".repeat(100_000);

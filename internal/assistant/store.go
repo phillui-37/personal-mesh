@@ -117,6 +117,9 @@ type Store interface {
 	// GetTask fetches a single task by ID or returns ErrNotFound.
 	GetTask(ctx context.Context, taskID string) (*contracts.Task, error)
 
+	// ListTaskAckCandidateIDs returns up to limit completed or cancelled IDs strictly after the cursor.
+	ListTaskAckCandidateIDs(ctx context.Context, after string, limit int) ([]string, error)
+
 	// ListTasks lists tasks matching filter, ordered newest-updated first.
 	ListTasks(ctx context.Context, filter TaskFilter) ([]contracts.Task, error)
 

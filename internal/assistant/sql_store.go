@@ -331,6 +331,25 @@ func (s *SQLStore) GetTask(ctx context.Context, taskID string) (*contracts.Task,
 	return &t, nil
 }
 
+func (s *SQLStore) ListTaskAckCandidateIDs(ctx context.Context, after string, limit int) ([]string, error) {
+	const query = `SELECT id FROM tasks WHERE status IN ('completed', 'cancelled') AND id > $1 ORDER BY id LIMIT $2`
+	rows, err := s.db.QueryContext(ctx, query, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (s *SQLStore) ListTasks(ctx context.Context, filter TaskFilter) ([]contracts.Task, error) {
 	q := "SELECT " + taskSelectColumns + " FROM tasks"
 	var predicates []string
