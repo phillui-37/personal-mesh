@@ -381,7 +381,7 @@ func (m *MemoryLedger) ListHandoffs(ctx context.Context, identity DeviceIdentity
 	return out, nil
 }
 
-func (m *MemoryLedger) BeginDispatch(ctx context.Context, identity DeviceIdentity, id string, now time.Time) (DispatchTicket, error) {
+func (m *MemoryLedger) BeginDispatch(ctx context.Context, identity DeviceIdentity, id string, now time.Time, detached func(string) bool) (DispatchTicket, error) {
 	if err := ctx.Err(); err != nil {
 		return DispatchTicket{}, err
 	}
@@ -402,6 +402,10 @@ func (m *MemoryLedger) BeginDispatch(ctx context.Context, identity DeviceIdentit
 				return DispatchTicket{}, err
 			}
 			return DispatchTicket{}, ErrDeadlineExpired
+		}
+		// Check before consuming the one-time enqueue ticket. Later retries only look up the run.
+		if detached != nil && detached(entry.Route) {
+			return DispatchTicket{}, ErrWorkerUnavailable
 		}
 		if err := m.validateMemorySourcesLocked(entry.Resource.OwnerID, entry.Handoff, entry.Route, now); err != nil {
 			return DispatchTicket{}, err

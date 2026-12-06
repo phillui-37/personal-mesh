@@ -60,10 +60,19 @@ func NewRoutineScheduler(store HandoffRoutineStore, reconciler DaguReconciler, c
 	return &RoutineScheduler{store: store, reconciler: reconciler, clock: clock}
 }
 
+func (s *RoutineScheduler) routeDetached(route string) bool {
+	policy, ok := s.reconciler.(interface{ RouteDetached(string) bool })
+	return ok && policy.RouteDetached(route)
+}
+
+func (a daguReconcilerAdapter) RouteDetached(route string) bool {
+	return a.reconciler.RouteDetached(route)
+}
+
 func (s *RoutineScheduler) DispatchHandoff(ctx context.Context, identity DeviceIdentity, handoffID string, now time.Time) (contracts.Handoff, bool, error) {
 	if s.store == nil { return contracts.Handoff{}, false, ErrStoreUnavailable }
 	if s.reconciler == nil { return contracts.Handoff{}, false, ErrDaguUnavailable }
-	ticket, err := s.store.BeginDispatch(ctx, identity, handoffID, now)
+	ticket, err := s.store.BeginDispatch(ctx, identity, handoffID, now, s.routeDetached)
 	if err != nil { return ticket.Handoff, false, err }
 	key := RunKey{DAG: ticket.Handoff.DaguDAG, RunID: ticket.Handoff.DaguRunID}
 	var obs RunObservation
@@ -85,7 +94,7 @@ func (s *RoutineScheduler) ReconcileHandoff(ctx context.Context, identity Device
 	if err != nil { return handoff, false, err }
 	if handoff.State == "accepted" { return handoff, false, ErrInvalidTransition }
 	if handoff.State != "uncertain" && handoff.State != "dispatched" { return handoff, false, nil }
-	ticket, err := s.store.BeginDispatch(ctx, identity, handoffID, now)
+	ticket, err := s.store.BeginDispatch(ctx, identity, handoffID, now, s.routeDetached)
 	if err != nil { return handoff, false, err }
 	obs, err := s.reconciler.Lookup(ctx, RunKey{DAG: handoff.DaguDAG, RunID: handoff.DaguRunID})
 	if err != nil || !obs.Found { return ticket.Handoff, handoff.State == "uncertain", nil }

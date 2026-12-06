@@ -17,6 +17,7 @@ type schedulerFakeDagu struct {
 	lookup     RunObservation
 	available  bool
 	availableRoutes map[string]bool
+	detachedRoute string
 }
 
 func (f *schedulerFakeDagu) Available(_ context.Context, route string) (bool, error) {
@@ -339,5 +340,29 @@ func TestRoutineSchedulerTickUsesUTCAndStableEmptyDependencies(t *testing.T) {
 	_, err := scheduler.TickRoutine(context.Background(), DeviceIdentity{OwnerID: "owner"}, "missing", time.Now())
 	if err == nil {
 		t.Fatal("expected missing routine error")
+	}
+}
+
+func (f *schedulerFakeDagu) RouteDetached(route string) bool {
+	return route == f.detachedRoute
+}
+
+func TestDispatchAfterRouteReattached(t *testing.T) {
+	now := time.Now().UTC()
+	ctx := context.Background()
+	ledger, owner, handoff := newSchedulerHandoff(t, now)
+	fake := &schedulerFakeDagu{detachedRoute: "worker-route"}
+	scheduler := NewRoutineScheduler(ledger, fake, nil)
+	if _, _, err := scheduler.DispatchHandoff(ctx, owner, handoff.HandoffID, now); err != ErrWorkerUnavailable {
+		t.Fatalf("detached dispatch: %v", err)
+	}
+	stored, err := ledger.GetHandoff(ctx, owner, handoff.HandoffID)
+	if err != nil || stored.State != "accepted" || fake.enqueues != 0 {
+		t.Fatalf("detached handoff state=%s enqueues=%d err=%v", stored.State, fake.enqueues, err)
+	}
+	fake.detachedRoute = ""
+	result, pending, err := scheduler.DispatchHandoff(ctx, owner, handoff.HandoffID, now)
+	if err != nil || pending || result.State != "dispatched" || fake.enqueues != 1 {
+		t.Fatalf("reattached handoff state=%s pending=%v enqueues=%d err=%v", result.State, pending, fake.enqueues, err)
 	}
 }

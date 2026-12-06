@@ -455,11 +455,14 @@ func TestSQLHandoffSubmitReplayMismatchAndTransactions(t *testing.T) {
 	if err != nil || !fresh {
 		t.Fatalf("submit fresh=%v err=%v", fresh, err)
 	}
-	ticket, err := store.BeginDispatch(context.Background(), identity, state.handoffID, now)
+	if _, err := store.BeginDispatch(context.Background(), identity, state.handoffID, now, func(string) bool { return true }); err != assistant.ErrWorkerUnavailable {
+		t.Fatalf("detached dispatch: %v", err)
+	}
+	ticket, err := store.BeginDispatch(context.Background(), identity, state.handoffID, now, nil)
 	if err != nil || !ticket.MayPost || ticket.Generation != 1 || ticket.Handoff.State != "uncertain" {
 		t.Fatalf("ticket=%+v err=%v", ticket, err)
 	}
-	ticket, err = store.BeginDispatch(context.Background(), identity, state.handoffID, now)
+	ticket, err = store.BeginDispatch(context.Background(), identity, state.handoffID, now, nil)
 	if err != nil || ticket.MayPost || ticket.Generation != 1 {
 		t.Fatalf("lookup ticket=%+v err=%v", ticket, err)
 	}
@@ -730,7 +733,7 @@ func TestSQLFallbackWorkerCanClaimSelectedHandoff(t *testing.T) {
 	identity := assistant.DeviceIdentity{OwnerID: "owner", DeviceID: "device", Role: "user"}
 	occurrence, err := store.PrepareOccurrence(context.Background(), identity, "routine", scheduled, false, true, now)
 	if err != nil || occurrence.HandoffID == nil { t.Fatalf("prepare = %+v, %v", occurrence, err) }
-	ticket, err := store.BeginDispatch(context.Background(), identity, *occurrence.HandoffID, now)
+	ticket, err := store.BeginDispatch(context.Background(), identity, *occurrence.HandoffID, now, nil)
 	if err != nil { t.Fatal(err) }
 	handoff, err := store.Observe(context.Background(), identity, ticket, assistant.RunObservation{Found: true, WorkerID: "fallback", Status: "running"}, now)
 	if err != nil { t.Fatal(err) }
@@ -872,7 +875,7 @@ func TestSQLHandoffDeadlineTransitions(t *testing.T) {
 			switch tc.op {
 			case "dispatch":
 				var ticket assistant.DispatchTicket
-				ticket, err = store.BeginDispatch(ctx, identity, id, late)
+				ticket, err = store.BeginDispatch(ctx, identity, id, late, nil)
 				if ticket.MayPost { t.Fatal("late ticket permits posting") }
 			case "cancel":
 				_, err = store.Cancel(ctx, identity, id, late)

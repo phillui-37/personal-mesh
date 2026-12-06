@@ -236,3 +236,30 @@ func TestManageDeviceRejectsDetachOfUnmappedDiscoveredWorker(t *testing.T) {
 		t.Fatalf("rejected detach wrote an overlay: %v", err)
 	}
 }
+
+func TestDetachRefreshesFleetBeforeChangingMetadataProfile(t *testing.T) {
+	tokens := map[string]DeviceIdentity{"caller": {OwnerID: "owner", DeviceID: "console", Role: "user"}}
+	srv := NewServerWithOptions(NewMemoryStore(), NewMemoryLedger(), "", tokens, nil)
+	if err := srv.ConfigureDeviceProfiles(t.TempDir(), "owner", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var fleet DeviceFleetSnapshot
+	srv.SetDeviceStatusProvider(func(context.Context) (DeviceFleetSnapshot, error) { return fleet, nil }, "owner")
+	call := func(method, path, body string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer caller")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s: got %d, want %d", method, path, rec.Code, want)
+		}
+	}
+	call("POST", "/v1/devices/managed", `{"device_id":"discovered"}`, 201)
+	call("GET", "/v1/devices", "", 200)
+	fleet.Devices = []DeviceInfo{{ID: "discovered", CodeWorker: true}}
+	call("POST", "/v1/devices/managed/discovered/detach", "", 409)
+	if srv.profiles.entries["discovered"].Detached {
+		t.Fatal("unmapped worker was marked detached")
+	}
+}

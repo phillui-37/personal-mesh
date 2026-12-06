@@ -157,7 +157,7 @@ func (s *SQLLedger) ListHandoffs(ctx context.Context, identity DeviceIdentity) (
 	return out, nil
 }
 
-func (s *SQLLedger) BeginDispatch(ctx context.Context, identity DeviceIdentity, id string, now time.Time) (DispatchTicket, error) {
+func (s *SQLLedger) BeginDispatch(ctx context.Context, identity DeviceIdentity, id string, now time.Time, detached func(string) bool) (DispatchTicket, error) {
 	tx, err := s.db.BeginTx(ctx, nil); if err != nil { return DispatchTicket{}, err }; defer tx.Rollback()
 	h, err := s.getHandoff(ctx, tx, identity, id); if err != nil { return DispatchTicket{}, err }
 	var route string; var generation int64
@@ -168,6 +168,10 @@ func (s *SQLLedger) BeginDispatch(ctx context.Context, identity DeviceIdentity, 
 		return DispatchTicket{}, err
 	}
 	if h.State == "accepted" {
+		// Check before consuming the one-time enqueue ticket. Later retries only look up the run.
+		if detached != nil && detached(route) {
+			return DispatchTicket{}, ErrWorkerUnavailable
+		}
 		if err := validateSQLMemorySources(ctx, tx, identity.OwnerID, h.HandoffOffer, route, now); err != nil { return DispatchTicket{}, err }
 		generation++
 		if _, err := tx.ExecContext(ctx, `UPDATE handoffs SET state='uncertain',generation=$3 WHERE owner_id=$1 AND handoff_id=$2`, identity.OwnerID, id, generation); err != nil { return DispatchTicket{}, err }

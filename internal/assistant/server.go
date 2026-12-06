@@ -255,24 +255,7 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizePersonaOwner(w, r, ownerID) {
 		return
 	}
-	if provider == nil {
-		pqStore, _ := s.store.(PriorityQueueStore)
-		snap, err := BuildDeviceFleetSnapshot(r.Context(), pqStore, DeviceFleetConfig{
-			Tracker: s.deviceTracker,
-			OwnerID: ownerID,
-		}, s.clock().UTC())
-		if err != nil {
-			s.logger.Error("list devices failed", "error", err.Error())
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to build device fleet snapshot"})
-			return
-		}
-		s.mergeDeviceProfiles(&snap)
-		writeJSON(w, http.StatusOK, snap)
-		return
-	}
-	dctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
-	defer cancel()
-	snap, err := provider(dctx)
+	snap, err := s.liveDeviceFleet(r.Context(), provider, ownerID)
 	if err != nil {
 		s.logger.Error("list devices failed", "error", err.Error())
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to load device fleet status"})
@@ -280,6 +263,16 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mergeDeviceProfiles(&snap)
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) liveDeviceFleet(ctx context.Context, provider DeviceStatusProvider, ownerID string) (DeviceFleetSnapshot, error) {
+	if provider == nil {
+		pqStore, _ := s.store.(PriorityQueueStore)
+		return BuildDeviceFleetSnapshot(ctx, pqStore, DeviceFleetConfig{Tracker: s.deviceTracker, OwnerID: ownerID}, s.clock().UTC())
+	}
+	dctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	return provider(dctx)
 }
 
 // SetCockpit binds the owner-only Infra Cockpit probe and allowlisted log tail configuration.

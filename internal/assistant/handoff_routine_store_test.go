@@ -186,7 +186,7 @@ func TestMemoryFallbackWorkerCanClaimSelectedHandoff(t *testing.T) {
 	store.mu.Unlock()
 	occurrence, err := store.PrepareOccurrence(context.Background(), identity, routine.RoutineID, at, false, true, at)
 	if err != nil || occurrence.HandoffID == nil { t.Fatalf("fallback prepare = %+v, %v", occurrence, err) }
-	ticket, err := store.BeginDispatch(context.Background(), identity, *occurrence.HandoffID, at)
+	ticket, err := store.BeginDispatch(context.Background(), identity, *occurrence.HandoffID, at, nil)
 	if err != nil { t.Fatal(err) }
 	handoff, err := store.Observe(context.Background(), identity, ticket, RunObservation{Found: true, WorkerID: "worker-b", Status: "running"}, at)
 	if err != nil { t.Fatal(err) }
@@ -345,7 +345,7 @@ func TestRoutinePrepareOverlapAndChildLifecycle(t *testing.T) {
 		store.mu.Unlock()
 		first, err := store.PrepareOccurrence(ctx, identity, routine.RoutineID, firstAt, true, false, firstAt)
 		if err != nil { t.Fatal(err) }
-		if _, err := store.BeginDispatch(ctx, identity, *first.HandoffID, firstAt); err != nil { t.Fatal(err) }
+		if _, err := store.BeginDispatch(ctx, identity, *first.HandoffID, firstAt, nil); err != nil { t.Fatal(err) }
 		queued, err := store.PrepareOccurrence(ctx, identity, routine.RoutineID, secondAt, true, false, firstAt)
 		if err != nil || queued.HandoffID != nil { t.Fatalf("fenced slot: %+v %v", queued, err) }
 	})
@@ -407,7 +407,7 @@ func TestRoutineTerminalTransitionsEmitAtomicResults(t *testing.T) {
 	store.mu.Unlock()
 	occurrence, err := store.PrepareOccurrence(ctx, identity, routine.RoutineID, at, true, false, at)
 	if err != nil || occurrence.HandoffID == nil { t.Fatalf("prepare: %+v %v", occurrence, err) }
-	ticket, err := store.BeginDispatch(ctx, identity, *occurrence.HandoffID, at)
+	ticket, err := store.BeginDispatch(ctx, identity, *occurrence.HandoffID, at, nil)
 	if err != nil || !ticket.MayPost { t.Fatalf("dispatch: %+v %v", ticket, err) }
 	dispatched, err := store.Observe(ctx, identity, ticket, RunObservation{Found:true, Status:"running"}, at)
 	if err != nil || dispatched.State != "dispatched" { t.Fatalf("observe: %+v %v", dispatched, err) }
@@ -477,7 +477,7 @@ func TestMemoryHandoffDeadlineTransitions(t *testing.T) {
 				wantErr = ErrForbidden
 				wantHandoff, wantOccurrence = "cancelled", "skipped"
 			default:
-				ticket, dispatchErr := store.BeginDispatch(ctx, owner, id, at)
+				ticket, dispatchErr := store.BeginDispatch(ctx, owner, id, at, nil)
 				if dispatchErr != nil || !ticket.MayPost {
 					t.Fatalf("dispatch = %+v, %v", ticket, dispatchErr)
 				}

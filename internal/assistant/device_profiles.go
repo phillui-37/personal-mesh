@@ -270,11 +270,32 @@ func (s *Server) manageDevice(w http.ResponseWriter, r *http.Request) {
 		fail(400, "invalid device ID")
 		return
 	}
+	detaching := r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/detach")
+	var liveWorker, liveObserved bool
+	unmappedDetach := detaching && !slices.ContainsFunc(p.targets, func(t workerTarget) bool { return t.deviceID == id })
+	if unmappedDetach {
+		s.personaMu.Lock()
+		provider := s.deviceStatusProvider
+		s.personaMu.Unlock()
+		snap, err := s.liveDeviceFleet(r.Context(), provider, p.owner)
+		if err != nil {
+			fail(http.StatusServiceUnavailable, "device fleet unavailable")
+			return
+		}
+		for _, device := range snap.Devices {
+			if device.ID == id {
+				liveObserved = true
+				liveWorker = device.CodeWorker || device.Role == "worker"
+				break
+			}
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	entry, managed := p.entries[id]
 	base, static := p.base[id]
 	worker, observed := p.observed[id]
+	observed = observed || liveObserved
 	if create && (managed || static || observed || p.reserved[id]) {
 		fail(409, "device already exists")
 		return
@@ -283,8 +304,7 @@ func (s *Server) manageDevice(w http.ResponseWriter, r *http.Request) {
 		fail(404, "unknown device")
 		return
 	}
-	detaching := r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/detach")
-	if detaching && worker && !slices.ContainsFunc(p.targets, func(t workerTarget) bool { return t.deviceID == id }) {
+	if unmappedDetach && (liveWorker || worker) {
 		fail(http.StatusConflict, "worker requires a configured scheduling node before it can be detached")
 		return
 	}
