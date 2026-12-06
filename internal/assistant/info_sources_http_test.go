@@ -65,6 +65,17 @@ func TestInfoSourcesHTTPEndpointsAndOwnerAuthorization(t *testing.T) {
 		t.Fatalf("expected 403 for non-owner, got %d", recOther.Code)
 	}
 
+	// Empty object or null sources must be rejected so registry is never wiped accidentally.
+	for _, bad := range []string{`{}`, `{"sources":null}`} {
+		reqBad := httptest.NewRequest(http.MethodPut, "/v1/info-sources", bytes.NewBufferString(bad))
+		reqBad.Header.Set("Authorization", "Bearer owner-tok")
+		recBad := httptest.NewRecorder()
+		srv.ServeHTTP(recBad, reqBad)
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d body=%s", bad, recBad.Code, recBad.Body.String())
+		}
+	}
+
 	// Owner PUT saves sources.
 	payload := `{"sources":[{"id":"example-rss","kind":"rss","name":"Example RSS","feed_url":"` + feedSrv.URL + `/feed.xml"}]}`
 	reqPut := httptest.NewRequest(http.MethodPut, "/v1/info-sources", bytes.NewBufferString(payload))

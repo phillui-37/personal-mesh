@@ -71,6 +71,10 @@ func (s *Server) handlePutInfoSources(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if req.Sources == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sources array is required (use [] to clear)"})
+		return
+	}
 	saved, err := runner.SaveSources(req.Sources)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})

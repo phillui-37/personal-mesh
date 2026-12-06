@@ -489,7 +489,7 @@ func ParseFeed(data []byte, baseURL string) ([]CrawledItem, error) {
 			} `xml:"item"`
 		} `xml:"channel"`
 	}
-	if err := xml.Unmarshal(data, &rss); err == nil && len(rss.Channel.Items) > 0 {
+	if err := xml.Unmarshal(data, &rss); err == nil {
 		items := make([]CrawledItem, 0, len(rss.Channel.Items))
 		for _, it := range rss.Channel.Items {
 			title := cleanPlainText(it.Title)
@@ -535,7 +535,7 @@ func ParseFeed(data []byte, baseURL string) ([]CrawledItem, error) {
 			} `xml:"link"`
 		} `xml:"entry"`
 	}
-	if err := xml.Unmarshal(data, &atom); err == nil && len(atom.Entries) > 0 {
+	if err := xml.Unmarshal(data, &atom); err == nil {
 		items := make([]CrawledItem, 0, len(atom.Entries))
 		for _, e := range atom.Entries {
 			link := ""
@@ -636,24 +636,41 @@ func ExtractBlogFallback(htmlBytes []byte, pageURL string) []CrawledItem {
 		}
 	}
 	summary := truncateRunes(strings.Join(parts, "\n"), maxSummaryRunes)
+	safeURL := sanitizePublicURL(pageURL)
 	if title == "" {
-		title = pageURL
+		title = safeURL
 	}
 	if summary == "" {
 		return nil
 	}
 	h := sha256.Sum256([]byte(title + "\n" + summary))
 	return []CrawledItem{{
-		ExternalID: pageURL + "#" + hex.EncodeToString(h[:8]),
+		ExternalID: safeURL + "#" + hex.EncodeToString(h[:8]),
 		Title:      truncateRunes(title, 180),
-		Link:       pageURL,
+		Link:       safeURL,
 		Summary:    summary,
 	}}
+}
+
+func sanitizePublicURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	return u.String()
 }
 
 func fetchURL(ctx context.Context, client *http.Client, rawURL string, allowPrivate bool, bearer string) ([]byte, string, string, error) {
 	if err := validateTargetURL(rawURL, allowPrivate); err != nil {
 		return nil, "", "", err
+	}
+	parsedOrigin, _ := url.Parse(strings.TrimSpace(rawURL))
+	if bearer != "" && !allowPrivate && !strings.EqualFold(parsedOrigin.Scheme, "https") {
+		return nil, "", "", errors.New("bearer-authenticated requests require https")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -661,10 +678,26 @@ func fetchURL(ctx context.Context, client *http.Client, rawURL string, allowPriv
 	}
 	req.Header.Set("User-Agent", "personal-mesh-info-crawler/1.0")
 	req.Header.Set("Accept", "application/rss+xml, application/atom+xml, application/xml, text/xml, text/html, application/json;q=0.9")
+	useClient := client
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
+		// Clone client with strict same-origin / no-downgrade redirect guard for bearer calls.
+		cp := *client
+		baseCheck := client.CheckRedirect
+		cp.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if baseCheck != nil {
+				if err := baseCheck(next, via); err != nil {
+					return err
+				}
+			}
+			if !strings.EqualFold(next.URL.Scheme, parsedOrigin.Scheme) || !strings.EqualFold(next.URL.Host, parsedOrigin.Host) {
+				return errors.New("bearer-authenticated request refused cross-origin or scheme-downgrade redirect")
+			}
+			return nil
+		}
+		useClient = &cp
 	}
-	resp, err := client.Do(req)
+	resp, err := useClient.Do(req)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -718,6 +751,9 @@ func safeCrawlerClient(base *http.Client, allowPrivate bool) *http.Client {
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("too many redirects")
+		}
+		if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return errors.New("refused https to http redirect downgrade")
 		}
 		return validateTargetURL(req.URL.String(), allowPrivate)
 	}

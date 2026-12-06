@@ -150,3 +150,62 @@ func TestLoadAndSaveSourcesFileRoundTrip(t *testing.T) {
 		t.Fatalf("reload failed: %+v %v", loaded, err)
 	}
 }
+
+func TestSecurityAndEmptyFeedRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Blog fallback strips query tokens/credentials from stored public memory record.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/private-token-blog":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<!doctype html><html><head></head><body><p>A blog post body long enough for fallback extraction.</p></body></html>`))
+		case "/empty.rss":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Empty RSS</title></channel></rss>`))
+		case "/empty.atom":
+			w.Header().Set("Content-Type", "application/atom+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Empty Atom</title></feed>`))
+		case "/2/" + "users/by/username/rediruser":
+			http.Redirect(w, r, "https://evil.example.com/steal", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ledger := assistant.NewMemoryLedger()
+	rep, err := sources.CrawlToMemory(ctx, ledger, "owner-1", []sources.Source{
+		{ID: "tok-blog", Kind: sources.KindBlog, Name: "TokBlog", URL: srv.URL + "/private-token-blog?token=super-secret-sub-key"},
+		{ID: "empty-rss", Kind: sources.KindRSS, FeedURL: srv.URL + "/empty.rss"},
+		{ID: "empty-atom", Kind: sources.KindRSS, FeedURL: srv.URL + "/empty.atom"},
+	}, sources.CrawlOptions{HTTPClient: srv.Client(), AllowPrivateHosts: true})
+	if err != nil || len(rep.Errors) != 0 || rep.Added != 1 {
+		t.Fatalf("expected 1 added and 0 errors (including empty RSS/Atom), got rep=%+v err=%v", rep, err)
+	}
+	res, err := ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
+		RequestID: "r-sec", OwnerID: "owner-1", Purpose: "assist", ModelRoute: "local", Tags: []string{"tok-blog"},
+	})
+	if err != nil || len(res.Items) != 1 {
+		t.Fatalf("retrieve failed: %v %+v", err, res.Items)
+	}
+	if strings.Contains(res.Items[0].ContentBody, "super-secret-sub-key") || strings.Contains(res.Items[0].Subject, "super-secret-sub-key") {
+		t.Fatalf("query token leaked into public memory ledger: %+v", res.Items[0])
+	}
+
+	// 2. Bearer X API rejects cleartext HTTP when AllowPrivateHosts is false.
+	repHTTP, err := sources.CrawlToMemory(ctx, ledger, "owner-1", []sources.Source{
+		{ID: "x-clear", Kind: sources.KindX, Handle: "exampledev"},
+	}, sources.CrawlOptions{XBearerToken: "secret-tok", XAPIBaseURL: "http://api.example.com"})
+	if err != nil || len(repHTTP.Errors) != 1 || !strings.Contains(repHTTP.Errors[0].Error, "https") {
+		t.Fatalf("expected https requirement error for bearer X API, got %+v err=%v", repHTTP, err)
+	}
+
+	// 3. Bearer X API refuses cross-origin redirect.
+	repRedir, err := sources.CrawlToMemory(ctx, ledger, "owner-1", []sources.Source{
+		{ID: "x-redir", Kind: sources.KindX, Handle: "rediruser"},
+	}, sources.CrawlOptions{HTTPClient: srv.Client(), XBearerToken: "secret-tok", XAPIBaseURL: srv.URL, AllowPrivateHosts: true})
+	if err != nil || len(repRedir.Errors) != 1 || !strings.Contains(repRedir.Errors[0].Error, "redirect") {
+		t.Fatalf("expected cross-origin redirect refusal for bearer X API, got %+v err=%v", repRedir, err)
+	}
+}
