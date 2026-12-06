@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -418,11 +419,8 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 					}
 				}
 			}
-			if matchedDev == "" && task.OriginChannel != nil {
-				addr := strings.TrimSpace(task.OriginChannel.Address)
-				if addr != "" && byID[addr] != nil {
-					matchedDev = addr
-				}
+			if matchedDev == "" {
+				matchedDev = taskNodeFallback(byID, task)
 			}
 
 			if linkedRunningCount > 0 || linkedQueuedCount > 0 {
@@ -538,6 +536,28 @@ func matchRouteToDevice(byID map[string]*DeviceInfo, route string) string {
 		return prefixMatch
 	}
 	return key
+}
+
+var taskSummaryWorker = regexp.MustCompile(`\bworker=([A-Za-z0-9._-]+)`)
+
+// Keep task-only attribution aligned with Cockpit's inferTaskNode.
+func taskNodeFallback(byID map[string]*DeviceInfo, task contracts.Task) string {
+	if match := taskSummaryWorker.FindStringSubmatch(task.Summary); match != nil {
+		return matchWorkerToDevice(byID, match[1])
+	}
+	if task.OriginChannel != nil && task.OriginChannel.Channel == "web" && strings.TrimSpace(task.Pool) == "" {
+		switch task.Status {
+		case contracts.TaskWaitingWorker, contracts.TaskWaitingConsumer, contracts.TaskWaitingApproval:
+		default:
+			addr := strings.TrimSpace(task.OriginChannel.Address)
+			for id := range byID {
+				if strings.EqualFold(id, addr) {
+					return id
+				}
+			}
+		}
+	}
+	return "control-plane"
 }
 
 func matchWorkerToDevice(byID map[string]*DeviceInfo, workerID string) string {
