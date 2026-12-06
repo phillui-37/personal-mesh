@@ -682,13 +682,19 @@ func runContext(ctx context.Context, args []string) error {
 		if (skillRegistry != nil && skillRegistry.Len() > 0) || visionAnalyzer != nil {
 			interactiveTimeout = 45 * time.Second
 		}
+		backendTimeout := 3 * time.Minute
+		if cfg.ImageGen.Enabled {
+			if need := time.Duration(cfg.ImageGen.TimeoutSeconds)*time.Second + 30*time.Second; need > backendTimeout {
+				backendTimeout = need
+			}
+		}
 		twoLane, err = assistant.NewTwoLaneOrchestrator(
 			store,
 			assistant.TwoLaneConfig{
 				InteractiveWorkers: 2,
 				BackendWorkers:     2,
 				InteractiveTimeout: interactiveTimeout,
-				BackendTimeout:     3 * time.Minute,
+				BackendTimeout:     backendTimeout,
 				PollInterval:       cfg.PollInterval(),
 				PoolLimits: map[string]int{
 					contracts.PoolDeepPlanner:    1,

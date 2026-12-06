@@ -51,9 +51,27 @@ func TestVisionAndImageGenConfigValidation(t *testing.T) {
 
 	noBackend := cfg
 	noBackend.ImageGen.ComfyUIURL = ""
+	noBackend.ImageGen.ComfyUIGatewayURL = ""
 	noBackend.ImageGen.MagpieFallback = false
 	if err := noBackend.Validate(); err == nil {
-		t.Fatal("expected error when image_gen has neither comfyui_url nor magpie_fallback")
+		t.Fatal("expected error when image_gen has neither comfyui_gateway_url, comfyui_url, nor magpie_fallback")
+	}
+
+	gwCfg := cfg
+	gwCfg.ImageGen = ImageGenConfig{
+		Enabled:           true,
+		ComfyUIGatewayURL: "http://127.0.0.1:48769",
+		MagpieFallback:    false,
+		TimeoutSeconds:    320,
+	}
+	gwCfg.ApplyDefaults()
+	if err := gwCfg.Validate(); err != nil {
+		t.Fatalf("expected valid comfyui_gateway_url config, got %v", err)
+	}
+	badTimeout := gwCfg
+	badTimeout.ImageGen.TimeoutSeconds = 361
+	if err := badTimeout.Validate(); err == nil {
+		t.Fatal("expected error when image_gen.timeout_seconds exceeds 360")
 	}
 }
 
@@ -228,6 +246,146 @@ func TestChainedImageGeneratorPrimaryComfyUIAndFallbackMagpie(t *testing.T) {
 		}
 		if !strings.Contains(strings.Join(gotArgs, " "), "--prompt=cyberpunk cat") || !strings.Contains(strings.Join(gotArgs, " "), "--size=1024x1024") {
 			t.Fatalf("unexpected magpie args: %v", gotArgs)
+		}
+	})
+}
+
+func TestChainedImageGeneratorComfyUIGateway(t *testing.T) {
+	pngData := minimalPNGBytes()
+
+	t.Run("gateway ready returns raw png directly via comfyui", func(t *testing.T) {
+		var sawHealth, sawGenerate bool
+		gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/health":
+				sawHealth = true
+				_, _ = w.Write([]byte(`{"status":"ready","reason":null,"pid":4242}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/generate":
+				sawGenerate = true
+				if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+					t.Errorf("expected application/json content-type, got %q", r.Header.Get("Content-Type"))
+				}
+				if len(r.TransferEncoding) > 0 {
+					t.Errorf("gateway rejects Transfer-Encoding, got %v", r.TransferEncoding)
+				}
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode body: %v", err)
+				}
+				if len(body) != 1 || body["prompt"] != "neon hong kong alley cat" {
+					t.Errorf("unexpected generate payload: %+v", body)
+				}
+				w.Header().Set("Content-Type", "image/png")
+				_, _ = w.Write(pngData)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer gwSrv.Close()
+
+		mediaDir := t.TempDir()
+		magpieCalled := false
+		gen := NewChainedImageGenerator(ImageGenConfig{
+			Enabled:           true,
+			ComfyUIGatewayURL: gwSrv.URL,
+			MagpieFallback:    true,
+			TimeoutSeconds:    15,
+		}, "", mediaDir, "http://127.0.0.1:3425")
+		gen.runCmd = func(_ context.Context, _ string, _, _ []string) ([]byte, []byte, error) {
+			magpieCalled = true
+			return nil, nil, nil
+		}
+
+		res, err := gen.Generate(context.Background(), ImageGenRequest{TaskID: "task-gw-1", Prompt: "neon hong kong alley cat"})
+		if err != nil {
+			t.Fatalf("Generate failed: %v", err)
+		}
+		if !sawHealth || !sawGenerate || magpieCalled {
+			t.Fatalf("expected health+generate without magpie: health=%v generate=%v magpie=%v", sawHealth, sawGenerate, magpieCalled)
+		}
+		if res.Backend != "comfyui" || res.FallbackReason != "" {
+			t.Fatalf("unexpected gateway result: %+v", res)
+		}
+		saved, readErr := os.ReadFile(res.PhotoPath)
+		if readErr != nil || len(saved) != len(pngData) {
+			t.Fatalf("saved png mismatch: len=%d err=%v", len(saved), readErr)
+		}
+	})
+
+	t.Run("gateway unavailable on health skips generate and falls back to magpie", func(t *testing.T) {
+		generateCalled := false
+		gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" {
+				_, _ = w.Write([]byte(`{"status":"unavailable","reason":"gaming_guard","pid":4242}`))
+				return
+			}
+			generateCalled = true
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer gwSrv.Close()
+
+		mediaDir := t.TempDir()
+		gen := NewChainedImageGenerator(ImageGenConfig{
+			Enabled:           true,
+			ComfyUIGatewayURL: gwSrv.URL,
+			MagpieFallback:    true,
+			TimeoutSeconds:    15,
+		}, "", mediaDir, "http://127.0.0.1:3425")
+		gen.runCmd = func(_ context.Context, _ string, args, _ []string) ([]byte, []byte, error) {
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "-o" {
+					_ = os.WriteFile(args[i+1], pngData, 0o600)
+				}
+			}
+			return []byte("saved"), nil, nil
+		}
+
+		res, err := gen.Generate(context.Background(), ImageGenRequest{TaskID: "task-gw-fb-1", Prompt: "sleepy cat"})
+		if err != nil {
+			t.Fatalf("expected fallback success, got %v", err)
+		}
+		if generateCalled {
+			t.Fatal("expected POST /generate to be skipped when /health is unavailable")
+		}
+		if res.Backend != "magpie" || !strings.Contains(res.FallbackReason, "gaming_guard") {
+			t.Fatalf("unexpected fallback result: %+v", res)
+		}
+	})
+
+	t.Run("gateway 409 strata_lock_busy falls back to magpie with error code", func(t *testing.T) {
+		gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" {
+				_, _ = w.Write([]byte(`{"status":"ready","reason":null,"pid":4242}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"strata_lock_busy"}}`))
+		}))
+		defer gwSrv.Close()
+
+		mediaDir := t.TempDir()
+		gen := NewChainedImageGenerator(ImageGenConfig{
+			Enabled:           true,
+			ComfyUIGatewayURL: gwSrv.URL,
+			MagpieFallback:    true,
+			TimeoutSeconds:    15,
+		}, "", mediaDir, "http://127.0.0.1:3425")
+		gen.runCmd = func(_ context.Context, _ string, args, _ []string) ([]byte, []byte, error) {
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "-o" {
+					_ = os.WriteFile(args[i+1], pngData, 0o600)
+				}
+			}
+			return []byte("saved"), nil, nil
+		}
+
+		res, err := gen.Generate(context.Background(), ImageGenRequest{TaskID: "task-gw-fb-2", Prompt: "space cat"})
+		if err != nil {
+			t.Fatalf("expected fallback success, got %v", err)
+		}
+		if res.Backend != "magpie" || !strings.Contains(res.FallbackReason, "strata_lock_busy") {
+			t.Fatalf("unexpected fallback result: %+v", res)
 		}
 	})
 }
