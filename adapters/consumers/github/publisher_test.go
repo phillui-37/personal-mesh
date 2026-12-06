@@ -202,3 +202,39 @@ func TestResolveIssueFromMergedPRCommentsAndClosesIdempotently(t *testing.T) {
 		t.Fatalf("expected issue closed and status synced to Done, closed=%d statuses=%+v", closedCount, statusUpdates)
 	}
 }
+
+func TestPublisherOwnerWildcardAllowlist(t *testing.T) {
+	for _, bad := range []string{"*", "*/*", "example/pre*", "example/*suf", "../repo", "example/a/b"} {
+		if _, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+			Token:        "ghp-test",
+			AllowedRepos: []string{bad},
+		}); err == nil {
+			t.Fatalf("expected NewPublisher to reject invalid pattern %q", bad)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase:      srv.URL,
+		Token:        "ghp-test",
+		AllowedRepos: []string{"example/*"},
+		HTTPClient:   srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewPublisher(owner/*) failed: %v", err)
+	}
+	if _, err := pub.ListOpenIssues(context.Background(), "example/any-public-repo", 10); err != nil {
+		t.Fatalf("expected owner/* to allow example/any-public-repo, got %v", err)
+	}
+	if _, err := pub.ListOpenIssues(context.Background(), "other-owner/any-repo", 10); err == nil {
+		t.Fatal("expected owner/* to reject other-owner/any-repo")
+	}
+	if _, err := pub.ListOpenIssues(context.Background(), "example/*", 10); err == nil {
+		t.Fatal("expected wildcard literal example/* to be rejected as runtime repo")
+	}
+}
