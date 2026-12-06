@@ -272,6 +272,9 @@ func CrawlToMemory(ctx context.Context, ledger MemoryApplier, ownerID string, so
 		defaultMax = MaxItemsHardCap
 	}
 	client := safeCrawlerClient(opts.HTTPClient, opts.AllowPrivateHosts)
+	if opts.HTTPClient == nil {
+		defer client.CloseIdleConnections()
+	}
 
 	for _, src := range valid {
 		if !src.IsEnabled() {
@@ -730,6 +733,8 @@ func safeCrawlerClient(base *http.Client, allowPrivate bool) *http.Client {
 	if cp.Transport == nil && !allowPrivate {
 		dialer := &net.Dialer{Timeout: 8 * time.Second}
 		cp.Transport = &http.Transport{
+			IdleConnTimeout:     30 * time.Second,
+			MaxIdleConnsPerHost: 4,
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				host, port, err := net.SplitHostPort(addr)
 				if err != nil {
@@ -920,23 +925,20 @@ func formatSubject(sourceName, title string) string {
 	return truncateRunes(t, 200)
 }
 
-func formatContentBody(item CrawledItem, crawledAt time.Time) string {
+func formatContentBody(item CrawledItem, _ time.Time) string {
 	var b strings.Builder
 	if s := strings.TrimSpace(item.Summary); s != "" {
 		b.WriteString(s)
 	} else {
 		b.WriteString(strings.TrimSpace(item.Title))
 	}
-	if item.Link != "" {
+	if safeLink := sanitizePublicURL(item.Link); safeLink != "" {
 		b.WriteString("\nSource: ")
-		b.WriteString(item.Link)
+		b.WriteString(safeLink)
 	}
 	if !item.PublishedAt.IsZero() {
 		b.WriteString("\nPublished: ")
 		b.WriteString(item.PublishedAt.UTC().Format(time.RFC3339))
-	} else {
-		b.WriteString("\nCrawled: ")
-		b.WriteString(crawledAt.UTC().Format(time.RFC3339))
 	}
 	return b.String()
 }

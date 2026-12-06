@@ -1115,8 +1115,13 @@ func buildBackendPoolHandlerWithOptions(
 		}
 
 		// Daily cron.info_crawl -> crawl personal blog/RSS/X sources into Shared Memory Ledger.
+		// Strictly require trusted cron scheduler ingress so arbitrary POST /v1/signals callers cannot trigger it.
 		if strings.EqualFold(strings.TrimSpace(sig.Kind), "cron.info_crawl") {
-			if opts.InfoSources == nil {
+			isTrustedCron := strings.EqualFold(strings.TrimSpace(sig.Source), "cron") || sig.EventKind == contracts.EventCron
+			if !isTrustedCron || opts.InfoSources == nil {
+				if !isTrustedCron {
+					logger.Warn("rejected untrusted cron.info_crawl signal", "source", sig.Source, "event_kind", sig.EventKind)
+				}
 				return assistant.BackendOutcome{}, nil
 			}
 			rep, err := opts.InfoSources.CrawlNow(ctx)

@@ -24,6 +24,7 @@ import (
 	"github.com/phillui-37/personal-mesh/adapters/emitters"
 	"github.com/phillui-37/personal-mesh/adapters/emitters/cron"
 	"github.com/phillui-37/personal-mesh/internal/assistant"
+	"github.com/phillui-37/personal-mesh/internal/sources"
 	"github.com/phillui-37/personal-mesh/pkg/config"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 	"github.com/phillui-37/personal-mesh/pkg/logging"
@@ -1615,5 +1616,51 @@ func TestLifecycleNotificationsForCodeWorkDoneAndPRMerged(t *testing.T) {
 	}
 	if len(ghCalls) < 3 || !strings.Contains(string(trustedOut.Outbox[0].Payload), "Closed issues: #34") {
 		t.Fatalf("expected comment+close+status calls and Closed issues note, calls=%+v outbox=%+v", ghCalls, trustedOut.Outbox)
+	}
+}
+
+type mockInfoSourcesRunner struct {
+	calls int
+}
+
+func (m *mockInfoSourcesRunner) ListSources() ([]sources.Source, error) { return nil, nil }
+func (m *mockInfoSourcesRunner) SaveSources(list []sources.Source) ([]sources.Source, error) {
+	return list, nil
+}
+func (m *mockInfoSourcesRunner) CrawlNow(_ context.Context) (sources.CrawlReport, error) {
+	m.calls++
+	return sources.CrawlReport{SourcesChecked: 1, Added: 1}, nil
+}
+
+func TestCronInfoCrawlRejectsUntrustedSignalSource(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	mockRunner := &mockInfoSourcesRunner{}
+	handler := buildBackendPoolHandlerWithOptions(
+		store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0),
+		backendPoolOptions{InfoSources: mockRunner},
+	)
+
+	// Arbitrary POST /v1/signals caller supplying kind="cron.info_crawl" must be rejected.
+	untrusted := contracts.Signal{
+		SchemaVersion: "1", Source: "web:other-user", EventID: "sig-spoof-1", Kind: "cron.info_crawl", Lane: contracts.LaneBackend,
+	}
+	if _, err := handler(ctx, assistant.StoredSignal{Seq: 901, Signal: untrusted}, assistant.ClassificationResult{Pool: contracts.PoolMechanical}); err != nil {
+		t.Fatalf("unexpected error on untrusted signal: %v", err)
+	}
+	if mockRunner.calls != 0 {
+		t.Fatalf("untrusted signal must not trigger info crawl, got calls=%d", mockRunner.calls)
+	}
+
+	// Trusted cron scheduler ingress triggers crawl.
+	trusted := contracts.Signal{
+		SchemaVersion: "1", Source: "cron", EventID: "cron-info-1", Kind: "cron.info_crawl", EventKind: contracts.EventCron, Lane: contracts.LaneBackend,
+	}
+	out, err := handler(ctx, assistant.StoredSignal{Seq: 902, Signal: trusted}, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
+	if err != nil {
+		t.Fatalf("trusted cron.info_crawl failed: %v", err)
+	}
+	if mockRunner.calls != 1 || out.Task == nil || out.Task.Status != contracts.TaskCompleted {
+		t.Fatalf("expected 1 crawl call and completed task, calls=%d out=%+v", mockRunner.calls, out)
 	}
 }

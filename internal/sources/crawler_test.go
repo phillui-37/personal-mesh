@@ -92,13 +92,16 @@ func TestCrawlToMemorySupportsBlogAutoRSSAtomFallbackXAndIdempotency(t *testing.
 		t.Fatalf("unexpected first crawl report: %+v", rep1)
 	}
 
-	// Re-crawling the exact same items must deduplicate cleanly with 0 new claims.
-	rep2, err := sources.CrawlToMemory(ctx, ledger, "owner-1", srcs, opts)
+	// Re-crawling the exact same items on a later day (advanced clock) must deduplicate cleanly with 0 new claims,
+	// including undated items.
+	optsDay2 := opts
+	optsDay2.Now = func() time.Time { return now.Add(24 * time.Hour) }
+	rep2, err := sources.CrawlToMemory(ctx, ledger, "owner-1", srcs, optsDay2)
 	if err != nil {
 		t.Fatalf("second crawl failed: %v", err)
 	}
 	if rep2.Added != 0 || rep2.Deduplicated != 5 || len(rep2.Errors) != 0 {
-		t.Fatalf("expected full deduplication on second crawl, got %+v", rep2)
+		t.Fatalf("expected full deduplication on second crawl with advanced clock, got %+v", rep2)
 	}
 
 	// Verify crawled memories are immediately retrievable by tag and keyword.
@@ -166,6 +169,12 @@ func TestSecurityAndEmptyFeedRegressions(t *testing.T) {
 		case "/empty.atom":
 			w.Header().Set("Content-Type", "application/atom+xml")
 			_, _ = w.Write([]byte(`<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Empty Atom</title></feed>`))
+		case "/signed.rss":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Signed RSS</title><item><title>Signed Post</title><link>https://example.com/p1?sig=rss-secret-999</link><guid>sg1</guid><description>Summary text.</description></item></channel></rss>`))
+		case "/signed.atom":
+			w.Header().Set("Content-Type", "application/atom+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Signed Atom</title><entry><id>sa1</id><title>Signed Atom Post</title><link rel="alternate" href="https://example.com/a1?sig=atom-secret-888"/><summary>Atom summary.</summary></entry></feed>`))
 		case "/2/" + "users/by/username/rediruser":
 			http.Redirect(w, r, "https://evil.example.com/steal", http.StatusFound)
 		default:
@@ -179,18 +188,24 @@ func TestSecurityAndEmptyFeedRegressions(t *testing.T) {
 		{ID: "tok-blog", Kind: sources.KindBlog, Name: "TokBlog", URL: srv.URL + "/private-token-blog?token=super-secret-sub-key"},
 		{ID: "empty-rss", Kind: sources.KindRSS, FeedURL: srv.URL + "/empty.rss"},
 		{ID: "empty-atom", Kind: sources.KindRSS, FeedURL: srv.URL + "/empty.atom"},
+		{ID: "signed-rss", Kind: sources.KindRSS, FeedURL: srv.URL + "/signed.rss"},
+		{ID: "signed-atom", Kind: sources.KindRSS, FeedURL: srv.URL + "/signed.atom"},
 	}, sources.CrawlOptions{HTTPClient: srv.Client(), AllowPrivateHosts: true})
-	if err != nil || len(rep.Errors) != 0 || rep.Added != 1 {
-		t.Fatalf("expected 1 added and 0 errors (including empty RSS/Atom), got rep=%+v err=%v", rep, err)
+	if err != nil || len(rep.Errors) != 0 || rep.Added != 3 {
+		t.Fatalf("expected 3 added and 0 errors (including empty RSS/Atom), got rep=%+v err=%v", rep, err)
 	}
 	res, err := ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
-		RequestID: "r-sec", OwnerID: "owner-1", Purpose: "assist", ModelRoute: "local", Tags: []string{"tok-blog"},
+		RequestID: "r-sec", OwnerID: "owner-1", Purpose: "assist", ModelRoute: "local", Tags: []string{"info-source"},
 	})
-	if err != nil || len(res.Items) != 1 {
+	if err != nil || len(res.Items) != 3 {
 		t.Fatalf("retrieve failed: %v %+v", err, res.Items)
 	}
-	if strings.Contains(res.Items[0].ContentBody, "super-secret-sub-key") || strings.Contains(res.Items[0].Subject, "super-secret-sub-key") {
-		t.Fatalf("query token leaked into public memory ledger: %+v", res.Items[0])
+	for _, it := range res.Items {
+		for _, secret := range []string{"super-secret-sub-key", "rss-secret-999", "atom-secret-888"} {
+			if strings.Contains(it.ContentBody, secret) || strings.Contains(it.Subject, secret) {
+				t.Fatalf("query token %q leaked into public memory ledger: %+v", secret, it)
+			}
+		}
 	}
 
 	// 2. Bearer X API rejects cleartext HTTP when AllowPrivateHosts is false.
