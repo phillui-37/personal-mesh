@@ -3,14 +3,19 @@ package reply
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/phillui-37/personal-mesh/adapters/consumers"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
@@ -74,6 +79,7 @@ type Config struct {
 	ConsumerName    string
 	TelegramAPIBase string
 	TelegramToken   string
+	AllowedMediaDir string
 	WebhookURL      string
 	WebhookToken    string
 	QuietHours      QuietHours
@@ -86,6 +92,7 @@ type Consumer struct {
 	name            string
 	telegramAPIBase string
 	telegramToken   string
+	allowedMediaDir string
 	webhookURL      string
 	webhookToken    string
 	quietHours      QuietHours
@@ -119,6 +126,7 @@ func NewConsumer(cfg Config) *Consumer {
 		name:            name,
 		telegramAPIBase: tgBase,
 		telegramToken:   cfg.TelegramToken,
+		allowedMediaDir: strings.TrimSpace(cfg.AllowedMediaDir),
 		webhookURL:      strings.TrimSpace(cfg.WebhookURL),
 		webhookToken:    cfg.WebhookToken,
 		quietHours:      cfg.QuietHours,
@@ -132,10 +140,18 @@ func (c *Consumer) Name() string {
 }
 
 type replyInput struct {
-	Channel string `json:"channel"`
-	Address string `json:"address"`
-	Text    string `json:"text"`
-	Urgency string `json:"urgency,omitempty"`
+	Channel       string `json:"channel"`
+	Address       string `json:"address"`
+	Text          string `json:"text"`
+	Urgency       string `json:"urgency,omitempty"`
+	PhotoPath     string `json:"photo_path,omitempty"`
+	PhotoBase64   string `json:"photo_base64,omitempty"`
+	PhotoFilename string `json:"photo_filename,omitempty"`
+	PhotoURL      string `json:"photo_url,omitempty"`
+}
+
+func (in replyInput) hasPhoto() bool {
+	return strings.TrimSpace(in.PhotoPath) != "" || strings.TrimSpace(in.PhotoBase64) != "" || strings.TrimSpace(in.PhotoURL) != ""
 }
 
 func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) (*contracts.ConsumerResult, error) {
@@ -148,8 +164,8 @@ func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) 
 	if err := json.Unmarshal(intent.Input, &in); err != nil {
 		return nil, fmt.Errorf("decode reply input: %w", err)
 	}
-	if strings.TrimSpace(in.Text) == "" {
-		return nil, errors.New("reply input text is required")
+	if strings.TrimSpace(in.Text) == "" && !in.hasPhoto() {
+		return nil, errors.New("reply input text or photo is required")
 	}
 
 	inQuiet, err := c.quietHours.ActiveAt(c.nowFn())
@@ -177,6 +193,9 @@ func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxActi
 	}
 	if strings.TrimSpace(in.Address) == "" {
 		return nil, errors.New("telegram chat_id address is required")
+	}
+	if in.hasPhoto() {
+		return c.sendTelegramPhoto(ctx, action, in)
 	}
 	body, err := json.Marshal(map[string]any{
 		"chat_id": in.Address,
@@ -208,6 +227,159 @@ func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxActi
 		Status:        "succeeded",
 		ExternalRunID: action.ActionID,
 		Summary:       "delivered telegram reply",
+	}, nil
+}
+
+const maxTelegramPhotoBytes = 10 << 20
+
+func (c *Consumer) sendTelegramPhoto(ctx context.Context, action contracts.OutboxAction, in replyInput) (*contracts.ConsumerResult, error) {
+	caption := strings.TrimSpace(in.Text)
+	extraText := ""
+	if utf8.RuneCountInString(caption) > 1024 {
+		extraText = caption
+		runes := []rune(caption)
+		caption = string(runes[:1020]) + "..."
+	}
+
+	var photoBytes []byte
+	filename := strings.TrimSpace(in.PhotoFilename)
+	if filename == "" {
+		filename = "image.png"
+	}
+
+	switch {
+	case strings.TrimSpace(in.PhotoBase64) != "":
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in.PhotoBase64))
+		if err != nil {
+			return nil, fmt.Errorf("decode photo_base64: %w", err)
+		}
+		if len(decoded) == 0 || len(decoded) > maxTelegramPhotoBytes {
+			return nil, errors.New("photo_base64 size invalid")
+		}
+		photoBytes = decoded
+	case strings.TrimSpace(in.PhotoPath) != "":
+		if c.allowedMediaDir == "" {
+			return nil, errors.New("photo_path delivery requires allowed_media_dir")
+		}
+		absMedia, err := filepath.Abs(c.allowedMediaDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve allowed_media_dir: %w", err)
+		}
+		absPhoto, err := filepath.Abs(strings.TrimSpace(in.PhotoPath))
+		if err != nil {
+			return nil, fmt.Errorf("resolve photo_path: %w", err)
+		}
+		rel, err := filepath.Rel(absMedia, absPhoto)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+			return nil, errors.New("photo_path is outside allowed_media_dir")
+		}
+		root, err := os.OpenRoot(absMedia)
+		if err != nil {
+			return nil, fmt.Errorf("open allowed_media_dir: %w", err)
+		}
+		defer root.Close()
+		f, err := root.Open(rel)
+		if err != nil {
+			return nil, fmt.Errorf("open photo_path: %w", err)
+		}
+		data, rerr := io.ReadAll(io.LimitReader(f, maxTelegramPhotoBytes+1))
+		f.Close()
+		if rerr != nil {
+			return nil, fmt.Errorf("read photo_path: %w", rerr)
+		}
+		if len(data) == 0 || len(data) > maxTelegramPhotoBytes {
+			return nil, errors.New("photo_path size invalid")
+		}
+		photoBytes = data
+		if in.PhotoFilename == "" {
+			filename = filepath.Base(rel)
+		}
+	case strings.TrimSpace(in.PhotoURL) != "":
+		payload := map[string]any{
+			"chat_id": in.Address,
+			"photo":   strings.TrimSpace(in.PhotoURL),
+		}
+		if caption != "" {
+			payload["caption"] = caption
+		}
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		endpoint := fmt.Sprintf("%s/bot%s/sendPhoto", c.telegramAPIBase, c.telegramToken)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("send telegram photo: %w", err)
+		}
+		defer resp.Body.Close()
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("telegram sendPhoto returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		}
+		if extraText != "" {
+			inTextOnly := replyInput{Channel: in.Channel, Address: in.Address, Text: extraText, Urgency: in.Urgency}
+			_, _ = c.sendTelegram(ctx, action, inTextOnly)
+		}
+		return &contracts.ConsumerResult{
+			ActionID:      action.ActionID,
+			TaskID:        action.TaskID,
+			Status:        "succeeded",
+			ExternalRunID: action.ActionID,
+			Summary:       "delivered telegram photo",
+		}, nil
+	}
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("chat_id", in.Address); err != nil {
+		return nil, err
+	}
+	if caption != "" {
+		if err := mw.WriteField("caption", caption); err != nil {
+			return nil, err
+		}
+	}
+	part, err := mw.CreateFormFile("photo", filepath.Base(filename))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := part.Write(photoBytes); err != nil {
+		return nil, err
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
+	}
+
+	endpoint := fmt.Sprintf("%s/bot%s/sendPhoto", c.telegramAPIBase, c.telegramToken)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &buf)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("send telegram photo: %w", err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("telegram sendPhoto returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	if extraText != "" {
+		inTextOnly := replyInput{Channel: in.Channel, Address: in.Address, Text: extraText, Urgency: in.Urgency}
+		_, _ = c.sendTelegram(ctx, action, inTextOnly)
+	}
+	return &contracts.ConsumerResult{
+		ActionID:      action.ActionID,
+		TaskID:        action.TaskID,
+		Status:        "succeeded",
+		ExternalRunID: action.ActionID,
+		Summary:       "delivered telegram photo",
 	}, nil
 }
 

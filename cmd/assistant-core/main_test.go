@@ -1461,6 +1461,20 @@ func TestBuildRuntimeCapabilityRegistryAlignment(t *testing.T) {
 	if snap := withSkill.Snapshot(context.Background()); len(snap.Skills) != 1 || snap.Skills[0].Name != "web_search" {
 		t.Fatalf("expected web_search skill in capability snapshot, got %+v", snap.Skills)
 	}
+	withMedia := buildRuntimeCapabilityRegistry(assistant.Config{
+		Vision:   assistant.VisionConfig{Enabled: true},
+		ImageGen: assistant.ImageGenConfig{Enabled: true, MagpieFallback: true},
+	}, daguCredentials{}, nil)
+	if snap := withMedia.Snapshot(context.Background()); len(snap.Skills) != 1 || snap.Skills[0].Name != "image_vision" {
+		t.Fatalf("expected image_vision skill in snapshot, got %+v", snap.Skills)
+	}
+	if ok, reason := withMedia.ValidateDelegate(&assistant.DelegateSpec{
+		Consumer:  assistant.ImageGenConsumerName,
+		Operation: "generate_image",
+		Input:     json.RawMessage(`{"prompt":"cat"}`),
+	}); !ok {
+		t.Fatalf("expected consumer.image_gen delegate to validate, got %q", reason)
+	}
 	if ok, _ := reconcilerOnly.ValidateDelegate(&assistant.DelegateSpec{
 		Consumer:  dagu.ConsumerName,
 		Operation: "enqueue_dag",
@@ -1482,6 +1496,56 @@ func TestBuildRuntimeCapabilityRegistryAlignment(t *testing.T) {
 		Input:     json.RawMessage(`{}`),
 	}); ok {
 		t.Fatal("create_comment must not be accepted (publisher uses post_comment)")
+	}
+}
+
+type stubImageGen struct {
+	res assistant.ImageGenResult
+	err error
+}
+
+func (s stubImageGen) Generate(_ context.Context, _ assistant.ImageGenRequest) (assistant.ImageGenResult, error) {
+	return s.res, s.err
+}
+
+func TestHandleLane2ImageGenEmitsTelegramPhotoOutbox(t *testing.T) {
+	now := time.Now().UTC()
+	parent := &contracts.Task{
+		ID:            "task-img-1",
+		Title:         "Draw cat",
+		Status:        contracts.TaskWaitingWorker,
+		OriginChannel: &contracts.ReplyTarget{Channel: "telegram", Address: "100001"},
+		Revision:      1,
+	}
+	sig := contracts.Signal{
+		Source:      "assistant:offload",
+		EventID:     "offload-img-1",
+		ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "100001"},
+	}
+	out, err := handleLane2ImageGen(context.Background(), sig, parent, "purple catgirl", "1024x1024", stubImageGen{
+		res: assistant.ImageGenResult{
+			PhotoPath:      "/var/lib/assistant/media/task-img-1.png",
+			PhotoFilename:  "task-img-1.png",
+			Backend:        "magpie",
+			FallbackReason: "windows guard blocked (fullscreen-active:chrome)",
+		},
+	}, now)
+	if err != nil {
+		t.Fatalf("handleLane2ImageGen error: %v", err)
+	}
+	if out.Task == nil || out.Task.Status != contracts.TaskCompleted || len(out.Outbox) != 1 || out.Outbox[0].Consumer != "reply.telegram" {
+		t.Fatalf("unexpected outcome: task=%+v outbox=%+v", out.Task, out.Outbox)
+	}
+	var intent contracts.WorkIntent
+	if err := json.Unmarshal(out.Outbox[0].Payload, &intent); err != nil {
+		t.Fatal(err)
+	}
+	var rp assistant.ReplyPayload
+	if err := json.Unmarshal(intent.Input, &rp); err != nil {
+		t.Fatal(err)
+	}
+	if rp.PhotoPath != "/var/lib/assistant/media/task-img-1.png" || !strings.Contains(rp.Text, "fallback") {
+		t.Fatalf("unexpected reply payload: %+v", rp)
 	}
 }
 

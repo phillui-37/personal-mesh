@@ -244,3 +244,110 @@ func TestPollerForwardsReplyToMessageContext(t *testing.T) {
 		t.Fatalf("expected bounded UTF-8 truncated quoted caption, len=%d val=%q", len(quoted2), quoted2)
 	}
 }
+
+func TestPollerIngestsStickersPhotosAndAnimations(t *testing.T) {
+	updatePayload, err := json.Marshal(map[string]any{
+		"ok": true,
+		"result": []map[string]any{
+			{
+				"update_id": 301,
+				"message": map[string]any{
+					"message_id": 101,
+					"date":       1796490100,
+					"from":       map[string]any{"id": 100001, "username": "owner"},
+					"chat":       map[string]any{"id": 100001, "type": "private"},
+					"sticker": map[string]any{
+						"file_id":  "st-static-1",
+						"emoji":    "😼",
+						"set_name": "gemini_cat",
+						"width":    512,
+						"height":   512,
+					},
+				},
+			},
+			{
+				"update_id": 302,
+				"message": map[string]any{
+					"message_id": 102,
+					"date":       1796490101,
+					"from":       map[string]any{"id": 100001, "username": "owner"},
+					"chat":       map[string]any{"id": 100001, "type": "private"},
+					"sticker": map[string]any{
+						"file_id":     "st-anim-1",
+						"emoji":       "🔥",
+						"is_animated": true,
+						"thumbnail":   map[string]any{"file_id": "st-thumb-1", "width": 128, "height": 128},
+					},
+				},
+			},
+			{
+				"update_id": 303,
+				"message": map[string]any{
+					"message_id": 103,
+					"date":       1796490102,
+					"from":       map[string]any{"id": 100001, "username": "owner"},
+					"chat":       map[string]any{"id": 100001, "type": "private"},
+					"caption":    "幫我睇下呢張圖",
+					"photo": []map[string]any{
+						{"file_id": "ph-small", "width": 90, "height": 90, "file_size": 1200},
+						{"file_id": "ph-large", "width": 1280, "height": 720, "file_size": 95000},
+					},
+				},
+			},
+			{
+				"update_id": 304,
+				"message": map[string]any{
+					"message_id": 104,
+					"date":       1796490103,
+					"from":       map[string]any{"id": 100001, "username": "owner"},
+					"chat":       map[string]any{"id": 100001, "type": "private"},
+					"animation": map[string]any{
+						"file_id":   "anim-1",
+						"mime_type": "video/mp4",
+						"thumbnail": map[string]any{"file_id": "anim-thumb-1", "width": 320, "height": 240},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(updatePayload)
+	}))
+	defer srv.Close()
+
+	var received []contracts.ChannelMessage
+	poller, err := telegram.NewPoller(telegram.PollerConfig{
+		APIBase:        srv.URL,
+		Token:          "secret-bot-token",
+		AccountID:      "phil-bot",
+		AllowedUserIDs: []int64{100001},
+		PollTimeout:    time.Second,
+	}, func(_ context.Context, msg contracts.ChannelMessage) error {
+		received = append(received, msg)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := poller.PollOnce(context.Background())
+	if err != nil || n != 4 {
+		t.Fatalf("PollOnce = (%d, %v), want (4, nil)", n, err)
+	}
+	if received[0].Text != "[sticker: 😼 (pack: gemini_cat)]" || len(received[0].Attachments) != 1 || received[0].Attachments[0].ID != "st-static-1" {
+		t.Fatalf("unexpected static sticker message: %+v", received[0])
+	}
+	animMedia, ok := received[1].Metadata["media"].(map[string]any)
+	if !ok || animMedia["thumbnail_file_id"] != "st-thumb-1" || animMedia["is_animated"] != true {
+		t.Fatalf("unexpected animated sticker metadata: %+v", received[1].Metadata)
+	}
+	if received[2].Text != "幫我睇下呢張圖" || len(received[2].Attachments) != 1 || received[2].Attachments[0].ID != "ph-large" {
+		t.Fatalf("expected largest photo ph-large with caption preserved, got %+v", received[2])
+	}
+	gifMedia, ok := received[3].Metadata["media"].(map[string]any)
+	if !ok || gifMedia["kind"] != "animation" || gifMedia["thumbnail_file_id"] != "anim-thumb-1" || received[3].Text != "[animation]" {
+		t.Fatalf("unexpected animation message: %+v", received[3])
+	}
+}

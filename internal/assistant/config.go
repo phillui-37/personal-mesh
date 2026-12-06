@@ -100,6 +100,31 @@ type WebSearchConfig struct {
 	MaxResultBytes int    `json:"max_result_bytes,omitempty"` // 256..12000 (default 4000)
 }
 
+// VisionConfig configures inbound image/sticker recognition via an ordered model
+// fallback chain (e.g. primary local Mac Ollama Qwen4 -> fallback group/workhorse).
+type VisionConfig struct {
+	Enabled        bool     `json:"enabled,omitempty"`
+	Models         []string `json:"models,omitempty"`           // ordered fallback chain (defaults to ["group/workhorse"])
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`  // per-model attempt timeout 1..45 (default 15)
+	MaxImageBytes  int      `json:"max_image_bytes,omitempty"`  // download cap 1024..10485760 (default 4 MiB)
+	MaxOutputBytes int      `json:"max_output_bytes,omitempty"` // description cap 256..6000 (default 2000)
+}
+
+// ImageGenConfig configures async Lane 2 image generation with ComfyUI primary (B)
+// and Magpie CLI fallback (A) when the primary GPU worker is offline or gaming-guarded.
+type ImageGenConfig struct {
+	Enabled          bool   `json:"enabled,omitempty"`
+	ComfyUIURL       string `json:"comfyui_url,omitempty"`
+	ComfyUIGuardURL  string `json:"comfyui_guard_url,omitempty"`
+	ComfyUITokenEnv  string `json:"comfyui_token_env,omitempty"`
+	ComfyUIWorkflow  string `json:"comfyui_workflow_file,omitempty"`
+	MagpieFallback   bool   `json:"magpie_fallback,omitempty"`
+	MagpieBin        string `json:"magpie_bin,omitempty"`
+	MagpieGatewayURL string `json:"magpie_gateway_url,omitempty"`
+	MagpieModel      string `json:"magpie_model,omitempty"`
+	TimeoutSeconds   int    `json:"timeout_seconds,omitempty"`
+}
+
 // Config defines strict fail-fast configuration for assistant-core.
 type Config struct {
 	ListenAddr         string               `json:"listen_addr"`
@@ -121,6 +146,8 @@ type Config struct {
 	GitHubPublisher    GitHubPublisherConfig    `json:"github_publisher,omitempty"`
 	InfoSources        InfoSourcesConfig        `json:"info_sources,omitempty"`
 	WebSearch          WebSearchConfig          `json:"web_search,omitempty"`
+	Vision             VisionConfig             `json:"vision,omitempty"`
+	ImageGen           ImageGenConfig           `json:"image_gen,omitempty"`
 	PersonaDigest      PersonaDreamDigestConfig `json:"persona_digest,omitempty"`
 	Notifications      NotificationsConfig      `json:"notifications,omitempty"`
 	Cockpit            CockpitConfig            `json:"cockpit,omitempty"`
@@ -204,6 +231,28 @@ func (c *Config) ApplyDefaults() {
 		}
 		if c.WebSearch.MaxResultBytes == 0 {
 			c.WebSearch.MaxResultBytes = defaultWebSearchMaxBytes
+		}
+	}
+	if c.Vision.Enabled {
+		if len(c.Vision.Models) == 0 {
+			c.Vision.Models = []string{"group/workhorse"}
+		}
+		if c.Vision.TimeoutSeconds == 0 {
+			c.Vision.TimeoutSeconds = defaultVisionTimeoutSec
+		}
+		if c.Vision.MaxImageBytes == 0 {
+			c.Vision.MaxImageBytes = defaultVisionMaxBytes
+		}
+		if c.Vision.MaxOutputBytes == 0 {
+			c.Vision.MaxOutputBytes = defaultVisionOutputCap
+		}
+	}
+	if c.ImageGen.Enabled {
+		if strings.TrimSpace(c.ImageGen.MagpieBin) == "" {
+			c.ImageGen.MagpieBin = "magpie"
+		}
+		if c.ImageGen.TimeoutSeconds == 0 {
+			c.ImageGen.TimeoutSeconds = defaultImageGenTimeout
 		}
 	}
 }
@@ -334,6 +383,49 @@ func (c Config) Validate() error {
 		}
 		if c.WebSearch.MaxResultBytes < minWebSearchMaxBytes || c.WebSearch.MaxResultBytes > maxWebSearchMaxBytes {
 			return fmt.Errorf("web_search.max_result_bytes must be between %d and %d", minWebSearchMaxBytes, maxWebSearchMaxBytes)
+		}
+	}
+	if c.Vision.Enabled {
+		if len(c.Vision.Models) == 0 {
+			return errors.New("vision requires at least one model")
+		}
+		for _, m := range c.Vision.Models {
+			if strings.TrimSpace(m) == "" {
+				return errors.New("vision.models must not contain empty entries")
+			}
+		}
+		if c.Vision.TimeoutSeconds < 1 || c.Vision.TimeoutSeconds > maxVisionTimeoutSec {
+			return fmt.Errorf("vision.timeout_seconds must be between 1 and %d", maxVisionTimeoutSec)
+		}
+		if c.Vision.MaxImageBytes < 1024 || c.Vision.MaxImageBytes > maxVisionMaxBytes {
+			return fmt.Errorf("vision.max_image_bytes must be between 1024 and %d", maxVisionMaxBytes)
+		}
+		if c.Vision.MaxOutputBytes < 256 || c.Vision.MaxOutputBytes > maxVisionOutputCap {
+			return fmt.Errorf("vision.max_output_bytes must be between 256 and %d", maxVisionOutputCap)
+		}
+	}
+	if c.ImageGen.Enabled {
+		hasComfy := strings.TrimSpace(c.ImageGen.ComfyUIURL) != ""
+		if !hasComfy && !c.ImageGen.MagpieFallback {
+			return errors.New("image_gen requires comfyui_url or magpie_fallback=true")
+		}
+		for label, rawURL := range map[string]string{
+			"image_gen.comfyui_url":        c.ImageGen.ComfyUIURL,
+			"image_gen.comfyui_guard_url":  c.ImageGen.ComfyUIGuardURL,
+			"image_gen.magpie_gateway_url": c.ImageGen.MagpieGatewayURL,
+		} {
+			if trimmed := strings.TrimSpace(rawURL); trimmed != "" {
+				parsed, err := url.Parse(trimmed)
+				if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+					return fmt.Errorf("%s must be a valid http:// or https:// URL", label)
+				}
+			}
+		}
+		if c.ImageGen.MagpieFallback && (strings.TrimSpace(c.ImageGen.MagpieBin) == "" || strings.ContainsAny(c.ImageGen.MagpieBin, "\x00\r\n")) {
+			return errors.New("image_gen.magpie_bin is invalid")
+		}
+		if c.ImageGen.TimeoutSeconds < 1 || c.ImageGen.TimeoutSeconds > maxImageGenTimeout {
+			return fmt.Errorf("image_gen.timeout_seconds must be between 1 and %d", maxImageGenTimeout)
 		}
 	}
 	return nil
