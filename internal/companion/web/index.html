@@ -3293,16 +3293,32 @@
       };
       const highlightPersona = () => {
         const source = personaInput.value;
-        const tokens = /^ {0,3}(?:#{1,6}(?=\s|$).*|>|[-+*](?=[ \t])|\d+\.(?=[ \t])|`{3,}.*|~{3,}.*)|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\([^()\n]+\)/gm;
-        const nodes = [];
+        const tokens = /^ {0,3}(?:#{1,6}(?=\s|$).*|>|[-+*](?=[ \t])|\d+\.(?=[ \t])|`{3,}.*|~{3,}.*)|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[/gm;
+        const nodes = document.createDocumentFragment();
+        const linkEnd = /[\]\n]/g;
+        const destination = /\]\([^()\n]+\)/y;
+        let labelEnd = -1;
+        let linkLength = 0;
         let offset = 0;
-        for (const match of source.matchAll(tokens)) {
-          if (offset < match.index) nodes.push(element("span", source.slice(offset, match.index)));
-          nodes.push(element("span", match[0], "persona-markdown"));
-          offset = match.index + match[0].length;
+        let match;
+        while ((match = tokens.exec(source))) {
+          if (match[0] === "[") {
+            // Open brackets before the same label terminator share one destination scan.
+            if (match.index >= labelEnd) {
+              linkEnd.lastIndex = tokens.lastIndex;
+              labelEnd = linkEnd.exec(source)?.index ?? source.length;
+              destination.lastIndex = labelEnd;
+              linkLength = destination.exec(source)?.[0].length ?? 0;
+            }
+            if (!linkLength || tokens.lastIndex === labelEnd) continue;
+            tokens.lastIndex = labelEnd + linkLength;
+          }
+          if (offset < match.index) nodes.appendChild(element("span", source.slice(offset, match.index)));
+          nodes.appendChild(element("span", source.slice(match.index, tokens.lastIndex), "persona-markdown"));
+          offset = tokens.lastIndex;
         }
-        if (offset < source.length) nodes.push(element("span", source.slice(offset)));
-        personaHighlight.replaceChildren(...nodes);
+        if (offset < source.length) nodes.appendChild(element("span", source.slice(offset)));
+        personaHighlight.replaceChildren(nodes);
         syncPersonaScroll();
       };
       personaInput.addEventListener("input", highlightPersona);

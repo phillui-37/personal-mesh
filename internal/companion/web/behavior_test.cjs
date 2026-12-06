@@ -9,6 +9,15 @@ const script = process.argv.includes("--stdin")
   : html.match(/<script>([\s\S]+?)<\/script>/)[1];
 const hostile = "<img src=x onerror=alert(1)>";
 
+class DocumentFragment {
+  children = [];
+
+  appendChild(child) {
+    this.children.push(child);
+    return child;
+  }
+}
+
 class Element {
   children = [];
   dataset = {};
@@ -35,7 +44,9 @@ class Element {
 
   replaceChildren(...children) {
     this.ownText = "";
-    this.children = children;
+    this.children = children.length === 1 && children[0] instanceof DocumentFragment
+      ? children[0].children.splice(0)
+      : children;
   }
 
   addEventListener(type, listener) {
@@ -152,6 +163,7 @@ let nextID = 0;
 const context = vm.createContext({
   document: {
     getElementById: get,
+    createDocumentFragment: () => new DocumentFragment(),
     createElement: () => new Element(),
     querySelectorAll: () => []
   },
@@ -459,6 +471,20 @@ const run = async () => {
 
   const highlight = get("persona-highlight");
   assert.equal(highlight.textContent, "Initial base persona");
+  const brackets = "[".repeat(100_000);
+  get("persona-content").value = brackets + "\n[label](target)";
+  vm.runInContext('document.getElementById("persona-content").dispatch("input")', context, { timeout: 2000 });
+  assert.equal(highlight.textContent, get("persona-content").value);
+  assert.equal(highlight.children.length, 2);
+  assert.equal(highlight.children[1].className, "persona-markdown");
+  assert.equal(highlight.children[1].textContent, "[label](target)");
+
+  const dense = "`x` ".repeat(70_000);
+  get("persona-content").value = dense;
+  await get("persona-content").dispatch("input");
+  assert.equal(highlight.children.length, 140_000);
+  assert.equal(highlight.textContent, dense);
+
   const markdown = "# Heading\nPlain **bold** and `code` " + hostile + "\n";
   get("persona-content").value = markdown;
   await get("persona-content").dispatch("input");
