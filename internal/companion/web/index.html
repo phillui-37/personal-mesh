@@ -2877,20 +2877,34 @@
       let traceRequestSeq = 0;
 
       const inferTaskNode = (task) => {
-        const sum = String(task?.summary || "");
-        const m = sum.match(/\bworker=([A-Za-z0-9._-]+)/);
-        if (m && m[1]) return m[1];
-        const addr = String(task?.origin_channel?.address || "").trim();
-        if (addr && task?.origin_channel?.channel === "web") return addr;
-        const pool = String(task?.pool || "").trim();
-        if (pool) return pool;
+        const devices = cachedDevicesSnapshot.devices;
+        const worker = String(task?.summary || "").match(/\bworker=([A-Za-z0-9._-]+)/)?.[1];
+        if (worker) {
+          const key = worker.toLowerCase();
+          const exact = devices.find((d) => d.id?.toLowerCase() === key);
+          if (exact) return exact.id;
+          // Match the unique first hostname token, as in matchWorkerToDevice.
+          const dash = key.indexOf("-");
+          const token = dash > 0 ? key.slice(0, dash) : key;
+          const matches = devices.filter((d) => {
+            const id = d.id?.toLowerCase();
+            return id === token || id?.startsWith(token + "-");
+          });
+          return matches.length === 1 ? matches[0].id : worker;
+        }
+        if (task?.origin_channel?.channel === "web" && !String(task.pool || "").trim()
+            && !["waiting_worker", "waiting_consumer", "waiting_approval"].includes(task.status)) {
+          const addr = String(task.origin_channel.address || "").trim().toLowerCase();
+          const device = devices.find((d) => d.id?.toLowerCase() === addr);
+          if (device) return device.id;
+        }
         return "control-plane";
       };
 
       const syncTaskNodeFilterOptions = () => {
         const sel = document.getElementById("tasks-node-filter");
         if (!sel) return;
-        const names = new Set();
+        const names = new Set(["control-plane"]);
         for (const d of (cachedDevicesSnapshot?.devices || [])) {
           if (d?.id) names.add(String(d.id));
         }
@@ -3113,15 +3127,13 @@
         const activeTasks = cachedTasks.filter((t) => !terminalStates.includes(String(t.status || "")));
         let devices = Array.isArray(cachedDevicesSnapshot?.devices) ? [...cachedDevicesSnapshot.devices] : [];
 
-        // If /local/devices has not reported nodes yet, derive dynamic placeholder nodes from active tasks.
-        if (!devices.length && activeTasks.length) {
-          const seen = new Set();
-          for (const t of activeTasks) {
-            const n = inferTaskNode(t);
-            if (!seen.has(n)) {
-              seen.add(n);
-              devices.push({ id: n, role: "worker", status: "busy", health: "healthy", working: 1, pending: 0 });
-            }
+        // Keep tasks visible when their execution node is absent from the fleet snapshot.
+        const seen = new Set(devices.map((d) => d.id.toLowerCase()));
+        for (const task of activeTasks) {
+          const node = inferTaskNode(task);
+          if (!seen.has(node.toLowerCase())) {
+            seen.add(node.toLowerCase());
+            devices.push({ id: node, role: node === "control-plane" ? "control-plane" : "worker", status: "busy", health: "healthy", working: 1, pending: 0 });
           }
         }
 

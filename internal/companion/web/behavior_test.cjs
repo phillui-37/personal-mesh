@@ -590,6 +590,36 @@ const run = async () => {
   assert.ok(get("mesh-flow-canvas").textContent.includes("Control Plane Hub"));
   assert.ok(get("mesh-flow-canvas").textContent.includes("worker-alpha"));
 
+  const pools = ["coding_standard", "deterministic", "mechanical", "deep_planner"];
+  const origin = { channel: "web", address: "windows-workstation" };
+  const nodeTasks = [
+    ...pools.map((pool) => ({ id: pool + "-job", status: "queued", pool })),
+    ...["waiting_worker", "waiting_consumer", "waiting_approval"].map((status) => ({
+      id: status + "-job", status, origin_channel: origin
+    })),
+    { id: "queued-web-job", status: "queued", pool: pools[0], origin_channel: origin },
+    { id: "assigned-job", status: "running", summary: "worker=xps-9520", pool: pools[0] },
+    { id: "client-job", status: "running", origin_channel: origin }
+  ];
+  vm.runInContext(`cachedDevicesSnapshot = { devices: [{ id: "xps-worker" }, { id: "windows-workstation" }] };
+    renderTasks(${JSON.stringify(nodeTasks)}); renderMeshFlow();`, context);
+  const nodeFilter = get("tasks-node-filter");
+  assert.deepEqual(nodeFilter.children.map((option) => option.value),
+    ["", "control-plane", "windows-workstation", "xps-worker"]);
+  for (const [node, expected] of [
+    ["xps-worker", ["assigned-job"]],
+    ["windows-workstation", ["client-job"]],
+    ["control-plane", nodeTasks.slice(0, -2).map((task) => task.id)]
+  ]) {
+    nodeFilter.value = node;
+    await nodeFilter.dispatch("change");
+    for (const task of nodeTasks) {
+      assert.equal(get("tasks-list").textContent.includes("ID: " + task.id + " · Node: " + node),
+        expected.includes(task.id), task.id);
+    }
+  }
+  assert.ok(get("mesh-flow-canvas").textContent.includes("coding_standard-job"));
+
   get("cockpit-log-service").value = "assistant-core";
   enqueue("GET", "/local/cockpit/logs?service=assistant-core&lines=80", response(200, {
     service: "assistant-core",
