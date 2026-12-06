@@ -1,0 +1,315 @@
+package assistant
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/phillui-37/personal-mesh/internal/sources"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
+)
+
+const sourcesUsageText = "Daily info sources commands:\n" +
+	"- /sources — list configured sources\n" +
+	"- /sources add blog <url> [tag1,tag2]\n" +
+	"- /sources add rss <feed_url> [tag1,tag2]\n" +
+	"- /sources add x <@handle|url> [feed_url] [tag1,tag2]\n" +
+	"- /sources remove <id>\n" +
+	"- /sources crawl — crawl now into shared memory"
+
+func handleSourcesOwnerCommand(ctx context.Context, sig contracts.Signal, cmd OwnerCommand, opts ReceptionistOptions) (TriageOutcome, error) {
+	// Fail closed on multi-owner deployments, untrusted channels, or mismatched web principals.
+	if opts.RequireSingleOwner && strings.TrimSpace(opts.AuthorizedOwnerID) == "" {
+		return TriageOutcome{
+			Reply: &ReplyPayload{Text: "Unauthorized: /sources requires a single owning principal."},
+		}, nil
+	}
+	srcLower := strings.ToLower(strings.TrimSpace(sig.Source))
+	isWeb := strings.HasPrefix(srcLower, "web:")
+	isTelegram := strings.HasPrefix(srcLower, "telegram:")
+	if !isWeb && !isTelegram {
+		return TriageOutcome{
+			Reply: &ReplyPayload{Text: "Unauthorized: /sources is only permitted from authenticated web or Telegram owner sessions."},
+		}, nil
+	}
+	if isWeb && opts.AuthorizedOwnerID != "" &&
+		!strings.EqualFold(strings.TrimSpace(sig.Actor), strings.TrimSpace(opts.AuthorizedOwnerID)) {
+		return TriageOutcome{
+			Reply: &ReplyPayload{Text: "Unauthorized: /sources is restricted to the owning principal."},
+		}, nil
+	}
+	if isTelegram && strings.TrimSpace(sig.Actor) == "" {
+		return TriageOutcome{
+			Reply: &ReplyPayload{Text: "Unauthorized: /sources requires an authenticated actor."},
+		}, nil
+	}
+	if opts.InfoSources == nil {
+		return TriageOutcome{
+			Reply: &ReplyPayload{Text: "Info sources crawler is not enabled on assistant-core."},
+		}, nil
+	}
+
+	args := strings.Fields(strings.TrimSpace(cmd.Note))
+	if len(args) == 0 || strings.EqualFold(args[0], "list") || strings.EqualFold(args[0], "ls") {
+		list, err := opts.InfoSources.ListSources()
+		if err != nil {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Failed to load info sources: %v", err)}}, nil
+		}
+		return TriageOutcome{Reply: &ReplyPayload{Text: formatInfoSourcesList(list)}}, nil
+	}
+
+	sub := strings.ToLower(args[0])
+	switch sub {
+	case "help":
+		return TriageOutcome{Reply: &ReplyPayload{Text: sourcesUsageText}}, nil
+
+	case "add":
+		if len(args) < 3 {
+			return TriageOutcome{Reply: &ReplyPayload{Text: sourcesUsageText}}, nil
+		}
+		kind := strings.ToLower(strings.TrimSpace(args[1]))
+		existing, err := opts.InfoSources.ListSources()
+		if err != nil {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Failed to load info sources: %v", err)}}, nil
+		}
+		newSrc, parseErr := buildSourceFromIMArgs(kind, args[2:], existing)
+		if parseErr != "" {
+			return TriageOutcome{Reply: &ReplyPayload{Text: parseErr}}, nil
+		}
+		updated := append(existing, newSrc)
+		saved, err := opts.InfoSources.SaveSources(updated)
+		if err != nil {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Invalid source: %v", err)}}, nil
+		}
+		return TriageOutcome{
+			Reply: &ReplyPayload{
+				Text: fmt.Sprintf("Added %s source `%s` (%s). Total sources: %d.\nRun `/sources crawl` to crawl immediately or wait for the daily schedule.",
+					newSrc.Kind, newSrc.ID, newSrc.Name, len(saved)),
+			},
+		}, nil
+
+	case "remove", "rm", "del", "delete":
+		if len(args) < 2 {
+			return TriageOutcome{Reply: &ReplyPayload{Text: "Usage: /sources remove <id>"}}, nil
+		}
+		targetID := strings.ToLower(strings.TrimSpace(args[1]))
+		existing, err := opts.InfoSources.ListSources()
+		if err != nil {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Failed to load info sources: %v", err)}}, nil
+		}
+		filtered := make([]sources.Source, 0, len(existing))
+		found := false
+		for _, s := range existing {
+			if strings.EqualFold(s.ID, targetID) {
+				found = true
+				continue
+			}
+			filtered = append(filtered, s)
+		}
+		if !found {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Source `%s` not found.", targetID)}}, nil
+		}
+		saved, err := opts.InfoSources.SaveSources(filtered)
+		if err != nil {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Failed to update sources: %v", err)}}, nil
+		}
+		return TriageOutcome{
+			Reply: &ReplyPayload{Text: fmt.Sprintf("Removed source `%s`. Remaining sources: %d.", targetID, len(saved))},
+		}, nil
+
+	case "crawl", "run", "sync":
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		rep, err := opts.InfoSources.CrawlNow(cctx)
+		if err != nil {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Crawl failed: %v", err)}}, nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Info sources crawl complete: checked %d, added %d new memory claim(s), deduplicated %d, errors %d.",
+			rep.SourcesChecked, rep.Added, rep.Deduplicated, len(rep.Errors))
+		for i, ce := range rep.Errors {
+			if i >= 3 {
+				fmt.Fprintf(&b, "\n...and %d more error(s).", len(rep.Errors)-3)
+				break
+			}
+			fmt.Fprintf(&b, "\n- %s (%s): %s", ce.SourceID, ce.Kind, SanitizeNotificationLine(ce.Error, 140))
+		}
+		return TriageOutcome{Reply: &ReplyPayload{Text: b.String()}}, nil
+
+	default:
+		return TriageOutcome{Reply: &ReplyPayload{Text: sourcesUsageText}}, nil
+	}
+}
+
+func buildSourceFromIMArgs(kind string, rest []string, existing []sources.Source) (sources.Source, string) {
+	switch kind {
+	case sources.KindBlog:
+		rawURL := strings.TrimSpace(rest[0])
+		tags := parseCommaTags(rest[1:])
+		baseSlug := slugFromURL(rawURL, "blog")
+		id := uniqueSourceID(baseSlug, existing)
+		return sources.Source{
+			ID:   id,
+			Kind: sources.KindBlog,
+			Name: displayHost(rawURL, id),
+			URL:  rawURL,
+			Tags: tags,
+		}, ""
+	case sources.KindRSS:
+		rawURL := strings.TrimSpace(rest[0])
+		tags := parseCommaTags(rest[1:])
+		baseSlug := slugFromURL(rawURL, "rss")
+		id := uniqueSourceID(baseSlug, existing)
+		return sources.Source{
+			ID:      id,
+			Kind:    sources.KindRSS,
+			Name:    displayHost(rawURL, id),
+			FeedURL: rawURL,
+			Tags:    tags,
+		}, ""
+	case sources.KindX:
+		target := strings.TrimSpace(rest[0])
+		var src sources.Source
+		src.Kind = sources.KindX
+		if strings.HasPrefix(strings.ToLower(target), "http://") || strings.HasPrefix(strings.ToLower(target), "https://") {
+			src.URL = target
+		} else {
+			src.Handle = strings.TrimPrefix(target, "@")
+		}
+		tagStart := 1
+		if len(rest) >= 2 && (strings.HasPrefix(strings.ToLower(rest[1]), "http://") || strings.HasPrefix(strings.ToLower(rest[1]), "https://")) {
+			src.FeedURL = strings.TrimSpace(rest[1])
+			tagStart = 2
+		}
+		src.Tags = parseCommaTags(rest[tagStart:])
+		baseSlug := "x-" + strings.ToLower(src.Handle)
+		if src.Handle == "" {
+			baseSlug = slugFromURL(src.URL, "x")
+		}
+		src.ID = uniqueSourceID(sanitizeSourceSlug(baseSlug, "x"), existing)
+		if src.Handle != "" {
+			src.Name = "@" + src.Handle
+		} else {
+			src.Name = src.ID
+		}
+		return src, ""
+	default:
+		return sources.Source{}, fmt.Sprintf("Unsupported source kind %q. Supported: blog, rss, x.\n\n%s", kind, sourcesUsageText)
+	}
+}
+
+func formatInfoSourcesList(list []sources.Source) string {
+	if len(list) == 0 {
+		return "No personal info sources configured yet.\n\n" + sourcesUsageText
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Personal info sources (%d):", len(list))
+	for _, s := range list {
+		target := ""
+		switch {
+		case s.Handle != "":
+			target = "@" + s.Handle
+		case s.FeedURL != "":
+			target = redactURLForDisplay(s.FeedURL)
+		default:
+			target = redactURLForDisplay(s.URL)
+		}
+		tagStr := ""
+		if len(s.Tags) > 0 {
+			tagStr = " [" + strings.Join(s.Tags, ", ") + "]"
+		}
+		fmt.Fprintf(&b, "\n- %s (%s): %s%s", s.ID, s.Kind, target, tagStr)
+	}
+	b.WriteString("\n\nTip: /sources add <blog|rss|x> ... | /sources remove <id> | /sources crawl")
+	return b.String()
+}
+
+func redactURLForDisplay(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return raw
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	return u.String()
+}
+
+func parseCommaTags(parts []string) []string {
+	var out []string
+	for _, p := range parts {
+		for _, tok := range strings.Split(p, ",") {
+			t := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(tok, "#")))
+			if t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+func displayHost(rawURL, fallback string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || strings.TrimSpace(u.Hostname()) == "" {
+		return fallback
+	}
+	return strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+}
+
+func slugFromURL(rawURL, prefix string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || strings.TrimSpace(u.Hostname()) == "" {
+		return prefix
+	}
+	host := strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+	base := host
+	if p := strings.Trim(u.Path, "/"); p != "" {
+		seg := strings.Split(p, "/")[0]
+		if seg != "" && seg != "feed" && seg != "rss" && seg != "feed.xml" && seg != "atom.xml" {
+			base += "-" + seg
+		}
+	}
+	return sanitizeSourceSlug(base, prefix)
+}
+
+func sanitizeSourceSlug(raw, fallback string) string {
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+		if b.Len() >= 48 {
+			break
+		}
+	}
+	s := strings.Trim(b.String(), "-")
+	if s == "" {
+		return fallback
+	}
+	return s
+}
+
+func uniqueSourceID(base string, existing []sources.Source) string {
+	used := make(map[string]struct{}, len(existing))
+	for _, s := range existing {
+		used[strings.ToLower(s.ID)] = struct{}{}
+	}
+	if _, exists := used[base]; !exists {
+		return base
+	}
+	for i := 2; i < 100; i++ {
+		cand := fmt.Sprintf("%s-%d", base, i)
+		if _, exists := used[cand]; !exists {
+			return cand
+		}
+	}
+	return base
+}

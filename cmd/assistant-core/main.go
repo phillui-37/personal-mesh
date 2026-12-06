@@ -627,6 +627,7 @@ func runContext(ctx context.Context, args []string) error {
 				RequireSingleOwner: len(deviceTokens) > 0,
 				DefaultGitHubRepo:  defaultGHRepo,
 				Capabilities:       capabilityRegistry,
+				InfoSources:        infoSourcesRunner,
 			}),
 			assistant.RuleFirstClassifier{},
 			pools,

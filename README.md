@@ -442,7 +442,7 @@ Because Tier 2–4 builds and official images accumulate disk space over time, c
 - **Blog & RSS/Atom (`blog`, `rss`)**: supports direct RSS 2.0 / Atom 1.0 feeds, automatic `<link rel="alternate">` RSS/Atom discovery from blog homepages, and clean HTML fallback extraction for blogs without feeds.
 - **X (`x`)**: supports per-source `feed_url` (or `info_sources.x_feed_base_url` RSSHub/Nitter template) as well as official X API v2 via `info_sources.x_bearer_token_env` (`*_FILE` supported).
 - **SSRF & Deduplication**: blocks private/loopback/link-local targets by default and deduplicates every crawled item via deterministic `(device_id, client_mutation_id)` hashes so re-running never creates duplicate memory claims.
-- **Scheduling & API**: enable `info_sources` in `assistant.json`, schedule `{"name": "info_crawl", "interval_seconds": 86400}` under `cron_jobs`, and manage/trigger anytime via owner-authenticated `GET /v1/info-sources`, `PUT /v1/info-sources`, and `POST /v1/info-sources/crawl`:
+- **Scheduling, IM & API**: enable `info_sources` in `assistant.json`, schedule `{"name": "info_crawl", "interval_seconds": 86400}` under `cron_jobs`, and manage/trigger directly from Telegram or Cockpit chat (`/sources`, `/sources add blog <url> [tags]`, `/sources add rss <feed_url> [tags]`, `/sources add x <@handle> [feed_url] [tags]`, `/sources remove <id>`, `/sources crawl`) or via owner-authenticated `GET /v1/info-sources`, `PUT /v1/info-sources`, and `POST /v1/info-sources/crawl`:
   ```json
   {
     "sources": [
