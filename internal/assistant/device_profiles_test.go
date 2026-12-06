@@ -72,16 +72,16 @@ func TestManagedDeviceLifecycle(t *testing.T) {
 	if !srv.RouteDetached("edge") {
 		t.Fatal("detached worker retained route")
 	}
-	if _, err := srv.SelectAttachedWorker(nil); err == nil {
+	if _, err := srv.SelectAttachedWorker(context.Background(), nil); err == nil {
 		t.Fatal("unrestricted default dispatch")
 	}
-	if _, err := srv.SelectAttachedWorker(map[string]string{"node": "edge"}); err == nil {
+	if _, err := srv.SelectAttachedWorker(context.Background(), map[string]string{"node": "edge"}); err == nil {
 		t.Fatal("explicit selection accepted detached route")
 	}
 	cfg = append(cfg, DeviceTokenConfig{DeviceID: "spare", OwnerID: "owner", Role: "worker", WorkerLabels: map[string]string{"os": "linux"}})
 	srv = open("owner")
 	original := map[string]string{"os": "linux"}
-	selected, err := srv.SelectAttachedWorker(original)
+	selected, err := srv.SelectAttachedWorker(context.Background(), original)
 	if err != nil || selected["node"] != "spare" || selected["os"] != "linux" || original["node"] != "" {
 		t.Fatalf("unexpected attached worker selector %v, error %v", selected, err)
 	}
@@ -90,7 +90,7 @@ func TestManagedDeviceLifecycle(t *testing.T) {
 		t.Fatalf("overlay permissions: %v %v", file, err)
 	}
 	call("POST", base+"/edge-worker/attach", "caller", "", 200)
-	if sel, err := srv.SelectAttachedWorker(nil); err != nil || sel != nil || srv.RouteDetached("edge") {
+	if sel, err := srv.SelectAttachedWorker(context.Background(), nil); err != nil || sel != nil || srv.RouteDetached("edge") {
 		t.Fatal("reattachment did not restore scheduling")
 	}
 	call("DELETE", base+"/edge-worker", "caller", "", 200)
@@ -116,7 +116,7 @@ func TestSelectAttachedWorkerIgnoresMetadataOnlyDetach(t *testing.T) {
 	}
 	srv.profiles.entries["metadata-only"] = contracts.DeviceProfileInfo{Detached: true}
 	for _, selector := range []map[string]string{nil, {"os": "linux"}} {
-		got, err := srv.SelectAttachedWorker(selector)
+		got, err := srv.SelectAttachedWorker(context.Background(), selector)
 		if err != nil || !maps.Equal(got, selector) || (got == nil) != (selector == nil) {
 			t.Fatalf("selector %v: got %v, error %v", selector, got, err)
 		}
@@ -137,11 +137,11 @@ func TestSelectAttachedWorkerMatchesEveryLabel(t *testing.T) {
 	srv.profiles.entries["detached"] = contracts.DeviceProfileInfo{Detached: true}
 	selector := map[string]string{"os": "linux", "coding": "true"}
 	want := map[string]string{"node": "third", "os": "linux", "coding": "true"}
-	got, err := srv.SelectAttachedWorker(selector)
+	got, err := srv.SelectAttachedWorker(context.Background(), selector)
 	if err != nil || !maps.Equal(got, want) || len(selector) != 2 {
 		t.Fatalf("got %v, error %v, original %v, want %v", got, err, selector, want)
 	}
-	if got, err := srv.SelectAttachedWorker(map[string]string{"os": "linux", "coding": ""}); err == nil {
+	if got, err := srv.SelectAttachedWorker(context.Background(), map[string]string{"os": "linux", "coding": ""}); err == nil {
 		t.Fatalf("accepted a worker without the requested coding label: %v", got)
 	}
 }
@@ -192,17 +192,17 @@ func TestSelectAttachedWorkerUsesConfiguredNodeLabels(t *testing.T) {
 		t.Fatal("configured node label retained its route")
 	}
 	for _, node := range []string{"edge", "edge-worker"} {
-		if _, err := srv.SelectAttachedWorker(map[string]string{"node": node}); err == nil {
+		if _, err := srv.SelectAttachedWorker(context.Background(), map[string]string{"node": node}); err == nil {
 			t.Errorf("accepted explicit selection for detached node %q", node)
 		}
 	}
 	want := map[string]string{"node": "reserve", "os": "linux"}
-	if got, err := srv.SelectAttachedWorker(map[string]string{"os": "linux"}); err != nil || !maps.Equal(got, want) {
+	if got, err := srv.SelectAttachedWorker(context.Background(), map[string]string{"os": "linux"}); err != nil || !maps.Equal(got, want) {
 		t.Fatalf("selected %v, error %v, want %v", got, err, want)
 	}
 	// A second device sharing the detached node must also be skipped.
 	srv.profiles.entries["reserve-worker"] = contracts.DeviceProfileInfo{Detached: true}
-	if got, err := srv.SelectAttachedWorker(map[string]string{"os": "linux"}); err == nil {
+	if got, err := srv.SelectAttachedWorker(context.Background(), map[string]string{"os": "linux"}); err == nil {
 		t.Fatalf("selected a shared detached node: %v", got)
 	}
 }
@@ -240,7 +240,8 @@ func TestManageDeviceRejectsDetachOfUnmappedDiscoveredWorker(t *testing.T) {
 func TestDetachRefreshesFleetBeforeChangingMetadataProfile(t *testing.T) {
 	tokens := map[string]DeviceIdentity{"caller": {OwnerID: "owner", DeviceID: "console", Role: "user"}}
 	srv := NewServerWithOptions(NewMemoryStore(), NewMemoryLedger(), "", tokens, nil)
-	if err := srv.ConfigureDeviceProfiles(t.TempDir(), "owner", nil, nil); err != nil {
+	dir := t.TempDir()
+	if err := srv.ConfigureDeviceProfiles(dir, "owner", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	var fleet DeviceFleetSnapshot
@@ -259,7 +260,35 @@ func TestDetachRefreshesFleetBeforeChangingMetadataProfile(t *testing.T) {
 	call("GET", "/v1/devices", "", 200)
 	fleet.Devices = []DeviceInfo{{ID: "discovered", CodeWorker: true}}
 	call("POST", "/v1/devices/managed/discovered/detach", "", 409)
+	// Reload the overlay after the run ages out of Dagu's history.
+	call("GET", "/v1/devices", "", 200)
+	fleet = DeviceFleetSnapshot{daguDiscovery: true}
+	srv = NewServerWithOptions(NewMemoryStore(), NewMemoryLedger(), "", tokens, nil)
+	if err := srv.ConfigureDeviceProfiles(dir, "owner", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv.SetDeviceStatusProvider(func(context.Context) (DeviceFleetSnapshot, error) { return fleet, nil }, "owner")
+	call("POST", "/v1/devices/managed/discovered/detach", "", 409)
 	if srv.profiles.entries["discovered"].Detached {
 		t.Fatal("unmapped worker was marked detached")
+	}
+}
+
+func TestSelectionPrefersLiveMatchingWorker(t *testing.T) {
+	srv := NewServerWithOptions(NewMemoryStore(), NewMemoryLedger(), "", nil, nil)
+	var devices []DeviceTokenConfig
+	for _, id := range []string{"detached", "first", "second"} {
+		devices = append(devices, DeviceTokenConfig{DeviceID: id, OwnerID: "owner", Role: "worker", WorkerLabels: map[string]string{"os": "linux"}})
+	}
+	if err := srv.ConfigureDeviceProfiles(t.TempDir(), "owner", devices, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv.profiles.entries["detached"] = contracts.DeviceProfileInfo{Detached: true}
+	srv.SetDeviceStatusProvider(func(context.Context) (DeviceFleetSnapshot, error) {
+		return DeviceFleetSnapshot{Devices: []DeviceInfo{{ID: "first", Status: DeviceOffline}, {ID: "second", Status: DeviceIdle}}}, nil
+	}, "owner")
+	got, err := srv.SelectAttachedWorker(context.Background(), map[string]string{"os": "linux"})
+	if err != nil || got["node"] != "second" {
+		t.Fatalf("got %v, %v; want second", got, err)
 	}
 }

@@ -398,7 +398,7 @@ When delegating GitHub issue implementation workflows (such as a `github-issue-f
 | Container runtime | Rootless `podman` (with `podman-compose`) or `docker` (with `docker compose`) | Eliminates the need to pre-install every language SDK on the host. |
 | Dagu worker labels | `coding: "true"`, `shell_posix: "true"` (plus node selector) | Ensures coding DAGs land only on provisioned coding workers. |
 
-Set optional `worker_labels` on a worker's `device_tokens` entry to mirror its Dagu labels, for example `"worker_labels": {"os": "linux", "coding": "true"}`. When detaching a configured worker restricts Dagu scheduling, assistant-core uses these labels to select an attached node that satisfies the job's selector.
+Set optional `worker_labels` on a worker's `device_tokens` entry to mirror its Dagu labels, for example `"worker_labels": {"os": "linux", "coding": "true"}`. When detaching a configured worker restricts Dagu scheduling, assistant-core uses these labels to select an attached node that satisfies the job's selector, preferring a live worker when several match. Dagu run history is bounded. When Dagu discovery is enabled, an unmapped device missing from the live fleet requires a configured scheduling node before detach. Handoff dispatch checks route eligibility before consuming the one-time enqueue attempt so an accepted handoff can proceed after reattachment.
 
 ### 2. Four-Tier Rootless Container Sandbox
 

@@ -272,7 +272,7 @@ func TestDispatchRecoversExistingRunWhenWorkerSelectionFails(t *testing.T) {
 			consumer := NewConsumer(Config{
 				BaseURL:    "http://dagu.example",
 				HTTPClient: &http.Client{Transport: transport},
-				SelectWorker: func(map[string]string) (map[string]string, error) {
+				SelectWorker: func(context.Context, map[string]string) (map[string]string, error) {
 					return nil, routingErr
 				},
 			})

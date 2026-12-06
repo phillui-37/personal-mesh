@@ -800,7 +800,7 @@ func routineOwners(deviceTokens map[string]assistant.DeviceIdentity) func() []as
 
 func registerConfiguredConsumers(
 	dispatcher *assistant.Dispatcher,
-	selectWorker func(map[string]string) (map[string]string, error),
+	selectWorker func(context.Context, map[string]string) (map[string]string, error),
 	ep assistant.ConsumerEndpoints,
 	daguToken, comfyToken, tgToken, replyWebhookToken, emailToken string,
 ) {

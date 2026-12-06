@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -271,7 +272,7 @@ func (s *Server) manageDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	detaching := r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/detach")
-	var liveWorker, liveObserved bool
+	var liveWorker, liveObserved, unknownDaguWorker bool
 	unmappedDetach := detaching && !slices.ContainsFunc(p.targets, func(t workerTarget) bool { return t.deviceID == id })
 	if unmappedDetach {
 		s.personaMu.Lock()
@@ -289,6 +290,7 @@ func (s *Server) manageDevice(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		unknownDaguWorker = snap.daguDiscovery && !liveObserved
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -304,7 +306,7 @@ func (s *Server) manageDevice(w http.ResponseWriter, r *http.Request) {
 		fail(404, "unknown device")
 		return
 	}
-	if unmappedDetach && (liveWorker || worker) {
+	if unmappedDetach && (liveWorker || worker || unknownDaguWorker) {
 		fail(http.StatusConflict, "worker requires a configured scheduling node before it can be detached")
 		return
 	}
@@ -360,15 +362,15 @@ func (s *Server) RouteDetached(route string) bool {
 }
 
 // SelectAttachedWorker preserves Dagu's default scheduling until a worker is detached.
-func (s *Server) SelectAttachedWorker(selector map[string]string) (map[string]string, error) {
+func (s *Server) SelectAttachedWorker(ctx context.Context, selector map[string]string) (map[string]string, error) {
 	p := s.profiles
 	if p == nil {
 		return selector, nil
 	}
 	p.mu.RLock()
-	defer p.mu.RUnlock()
 	detached := p.detachedNodes()
 	if node := selector["node"]; node != "" {
+		defer p.mu.RUnlock()
 		if detached[node] || p.entries[p.routes[node]].Detached ||
 			slices.ContainsFunc(p.targets, func(t workerTarget) bool {
 				return t.deviceID == node && p.entries[node].Detached
@@ -378,8 +380,60 @@ func (s *Server) SelectAttachedWorker(selector map[string]string) (map[string]st
 		return selector, nil
 	}
 	if len(detached) == 0 {
+		p.mu.RUnlock()
 		return selector, nil
 	}
+	candidates := p.matchingTargets(selector, detached)
+	p.mu.RUnlock()
+
+	var availability map[string]int
+	if len(candidates) > 1 {
+		s.personaMu.Lock()
+		provider := s.deviceStatusProvider
+		s.personaMu.Unlock()
+		snap, err := s.liveDeviceFleet(ctx, provider, p.owner)
+		if err != nil {
+			return nil, err
+		}
+		availability = make(map[string]int, len(snap.Devices))
+		for _, d := range snap.Devices {
+			switch d.Status {
+			case DeviceOffline:
+				availability[d.ID] = -1
+			case DeviceIdle:
+				availability[d.ID] = 2
+			case DeviceBusy:
+				availability[d.ID] = 1
+			}
+		}
+		// A detach or reattach may have completed during the fleet probes.
+		p.mu.RLock()
+		detached = p.detachedNodes()
+		candidates = p.matchingTargets(selector, detached)
+		p.mu.RUnlock()
+		if len(detached) == 0 {
+			return selector, nil
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, errors.New("no attached worker available")
+	}
+	best := candidates[0]
+	for _, target := range candidates[1:] {
+		if availability[target.deviceID] > availability[best.deviceID] {
+			best = target
+		}
+	}
+	out := maps.Clone(selector)
+	if out == nil {
+		out = map[string]string{}
+	}
+	out["node"] = best.node
+	return out, nil
+}
+
+func (p *deviceProfiles) matchingTargets(selector map[string]string, detached map[string]bool) []workerTarget {
+	var candidates []workerTarget
 	for _, target := range p.targets {
 		if detached[target.node] {
 			continue
@@ -394,15 +448,9 @@ func (s *Server) SelectAttachedWorker(selector map[string]string) (map[string]st
 				break
 			}
 		}
-		if !matches {
-			continue
+		if matches {
+			candidates = append(candidates, target)
 		}
-		out := maps.Clone(selector)
-		if out == nil {
-			out = map[string]string{}
-		}
-		out["node"] = target.node
-		return out, nil
 	}
-	return nil, errors.New("no attached worker available")
+	return candidates
 }

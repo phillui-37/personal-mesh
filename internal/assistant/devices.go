@@ -48,11 +48,12 @@ type DeviceInfo struct {
 
 // DeviceFleetSnapshot captures all known mesh devices and aggregate working/pending task counts.
 type DeviceFleetSnapshot struct {
-	Devices      []DeviceInfo `json:"devices"`
-	TotalWorking int          `json:"total_working"`
-	TotalPending int          `json:"total_pending"`
-	Partial      bool         `json:"partial,omitempty"`
-	CheckedAt    time.Time    `json:"checked_at"`
+	daguDiscovery bool         // Dagu history is bounded and cannot disprove worker membership.
+	Devices       []DeviceInfo `json:"devices"`
+	TotalWorking  int          `json:"total_working"`
+	TotalPending  int          `json:"total_pending"`
+	Partial       bool         `json:"partial,omitempty"`
+	CheckedAt     time.Time    `json:"checked_at"`
 }
 
 // DeviceStatusProvider builds a live fleet snapshot for deterministic Lane 1 commands like /devices.
@@ -507,11 +508,12 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 	})
 
 	return DeviceFleetSnapshot{
-		Devices:      devices,
-		TotalWorking: totalWorking,
-		TotalPending: totalPending,
-		Partial:      partial,
-		CheckedAt:    now,
+		daguDiscovery: strings.TrimSpace(cfg.DaguBaseURL) != "",
+		Devices:       devices,
+		TotalWorking:  totalWorking,
+		TotalPending:  totalPending,
+		Partial:       partial,
+		CheckedAt:     now,
 	}, nil
 }
 
