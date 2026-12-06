@@ -41,11 +41,12 @@ type ConsumerEndpoints struct {
 
 type DeviceTokenConfig struct {
 	contracts.DeviceProfile
-	DeviceID   string `json:"device_id"`
-	OwnerID    string `json:"owner_id"`
-	TokenEnv   string `json:"token_env"`
-	Role       string `json:"role,omitempty"`
-	CodeWorker bool   `json:"code_worker,omitempty"`
+	DeviceID     string            `json:"device_id"`
+	OwnerID      string            `json:"owner_id"`
+	TokenEnv     string            `json:"token_env"`
+	Role         string            `json:"role,omitempty"`
+	CodeWorker   bool              `json:"code_worker,omitempty"`
+	WorkerLabels map[string]string `json:"worker_labels,omitempty"` // Dagu labels used to match selectors during detach.
 }
 
 // TelegramPollerConfig configures outbound-only Telegram Bot API long-polling.

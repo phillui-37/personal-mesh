@@ -603,15 +603,24 @@ const run = async () => {
 
   const deviceList = get("managed-device-list");
   const fleet = defaults.get("/local/devices");
+  fleet.devices[0] = { ...fleet.devices[0], os: "", package_managers: ["nix", "apt"] };
   await refresh("refreshDevices");
   const button = (label) => deviceList.children[0].children.find((el) => el.textContent === label);
   button("Edit").dispatch("click");
   assert.equal(get("device-id").value, "worker-alpha");
   assert.equal(get("device-id").disabled, true);
   get("device-name").value = hostile;
+  get("device-os").value = "linux";
+  get("device-os").dispatch("change");
+  assert.equal(get("device-presets").children[0].children[0].checked, true);
+  assert.equal(get("device-package_managers").value, "nix");
+  get("device-os").value = "windows";
+  get("device-os").dispatch("change");
   enqueue("PUT", "/local/devices/managed/worker-alpha", response(200, {}));
   await get("device-editor").dispatch("submit");
-  assert.equal(JSON.parse(calls.findLast((c) => c.method === "PUT").body).name, hostile);
+  const editedDevice = JSON.parse(calls.findLast((c) => c.method === "PUT").body);
+  assert.equal(editedDevice.name, hostile);
+  assert.deepEqual(editedDevice.package_managers, ["apt", "nix"]);
   get("device-add").dispatch("click");
   get("device-id").value = "new-node";
   for (const [os, presets] of Object.entries({ macos: ["brew","macports"], windows: ["winget","scoop","chocolatey"], linux: ["apt","dnf","pacman","zypper"] })) {

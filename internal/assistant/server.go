@@ -244,7 +244,7 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	s.personaMu.Lock()
 	provider := s.deviceStatusProvider
 	ownerID := s.deviceStatusOwnerID
-	if s.profiles != nil {
+	if s.profiles != nil && s.profiles.owner != "" {
 		ownerID = s.profiles.owner
 	}
 	s.personaMu.Unlock()

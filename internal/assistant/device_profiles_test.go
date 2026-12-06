@@ -1,7 +1,10 @@
 package assistant
 
 import (
+	"context"
 	"encoding/json"
+	"maps"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -75,7 +78,7 @@ func TestManagedDeviceLifecycle(t *testing.T) {
 	if _, err := srv.SelectAttachedWorker(map[string]string{"node": "edge"}); err == nil {
 		t.Fatal("explicit selection accepted detached route")
 	}
-	cfg = append(cfg, DeviceTokenConfig{DeviceID: "spare", OwnerID: "owner", Role: "worker"})
+	cfg = append(cfg, DeviceTokenConfig{DeviceID: "spare", OwnerID: "owner", Role: "worker", WorkerLabels: map[string]string{"os": "linux"}})
 	srv = open("owner")
 	original := map[string]string{"os": "linux"}
 	selected, err := srv.SelectAttachedWorker(original)
@@ -104,4 +107,72 @@ func TestManagedDeviceLifecycle(t *testing.T) {
 	cfg = append(cfg, DeviceTokenConfig{DeviceID: "foreign-node", OwnerID: "other", Role: "worker"})
 	srv = open("owner")
 	call("POST", base, "caller", `{"device_id":"another"}`, 403)
+}
+
+func TestSelectAttachedWorkerIgnoresMetadataOnlyDetach(t *testing.T) {
+	srv := NewServerWithOptions(NewMemoryStore(), NewMemoryLedger(), "", nil, nil)
+	if err := srv.ConfigureDeviceProfiles(t.TempDir(), "owner", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv.profiles.entries["metadata-only"] = contracts.DeviceProfileInfo{Detached: true}
+	for _, selector := range []map[string]string{nil, {"os": "linux"}} {
+		got, err := srv.SelectAttachedWorker(selector)
+		if err != nil || !maps.Equal(got, selector) || (got == nil) != (selector == nil) {
+			t.Fatalf("selector %v: got %v, error %v", selector, got, err)
+		}
+	}
+}
+
+func TestSelectAttachedWorkerMatchesEveryLabel(t *testing.T) {
+	srv := NewServerWithOptions(NewMemoryStore(), NewMemoryLedger(), "", nil, nil)
+	devices := []DeviceTokenConfig{
+		{DeviceID: "first-worker", OwnerID: "owner", Role: "worker", WorkerLabels: map[string]string{"os": "windows", "coding": "true"}},
+		{DeviceID: "second-worker", OwnerID: "owner", Role: "worker", WorkerLabels: map[string]string{"os": "linux"}},
+		{DeviceID: "third-worker", OwnerID: "owner", Role: "worker", WorkerLabels: map[string]string{"os": "linux", "coding": "true"}},
+	}
+	routes := map[string]string{"first": "", "second": "", "third": "", "detached": ""}
+	if err := srv.ConfigureDeviceProfiles(t.TempDir(), "owner", devices, routes); err != nil {
+		t.Fatal(err)
+	}
+	srv.profiles.entries["detached"] = contracts.DeviceProfileInfo{Detached: true}
+	selector := map[string]string{"os": "linux", "coding": "true"}
+	want := map[string]string{"node": "third", "os": "linux", "coding": "true"}
+	got, err := srv.SelectAttachedWorker(selector)
+	if err != nil || !maps.Equal(got, want) || len(selector) != 2 {
+		t.Fatalf("got %v, error %v, original %v, want %v", got, err, selector, want)
+	}
+	if got, err := srv.SelectAttachedWorker(map[string]string{"os": "linux", "coding": ""}); err == nil {
+		t.Fatalf("accepted a worker without the requested coding label: %v", got)
+	}
+}
+
+func TestFleetReadKeepsOwnerWhenProfilesDisabled(t *testing.T) {
+	tokens := map[string]DeviceIdentity{
+		"caller": {OwnerID: "owner", DeviceID: "console", Role: "user"},
+		"agent":  {OwnerID: "other", DeviceID: "foreign-node", Role: "worker"},
+	}
+	srv := NewServerWithOptions(NewMemoryStore(), NewMemoryLedger(), "", tokens, nil)
+	srv.SetDeviceStatusProvider(func(context.Context) (DeviceFleetSnapshot, error) {
+		return DeviceFleetSnapshot{Devices: []DeviceInfo{{ID: "console"}}}, nil
+	}, "owner")
+	devices := []DeviceTokenConfig{{DeviceID: "foreign-node", OwnerID: "other", Role: "worker"}}
+	if err := srv.ConfigureDeviceProfiles(t.TempDir(), "owner", devices, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method, path, caller string
+		status               int
+	}{
+		{http.MethodGet, "/v1/devices", "caller", http.StatusOK},
+		{http.MethodGet, "/v1/devices", "agent", http.StatusForbidden},
+		{http.MethodPost, "/v1/devices/managed", "caller", http.StatusForbidden},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{"device_id":"new-device"}`))
+		req.Header.Set("Authorization", "Bearer "+tc.caller)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != tc.status {
+			t.Errorf("%s %s as %s: got %d, want %d", tc.method, tc.path, tc.caller, rec.Code, tc.status)
+		}
+	}
 }

@@ -398,6 +398,8 @@ When delegating GitHub issue implementation workflows (such as a `github-issue-f
 | Container runtime | Rootless `podman` (with `podman-compose`) or `docker` (with `docker compose`) | Eliminates the need to pre-install every language SDK on the host. |
 | Dagu worker labels | `coding: "true"`, `shell_posix: "true"` (plus node selector) | Ensures coding DAGs land only on provisioned coding workers. |
 
+Set optional `worker_labels` on a worker's `device_tokens` entry to mirror its Dagu labels, for example `"worker_labels": {"os": "linux", "coding": "true"}`. When detaching a configured worker restricts Dagu scheduling, assistant-core uses these labels to select an attached node that satisfies the job's selector.
+
 ### 2. Four-Tier Rootless Container Sandbox
 
 Verification runs automatically inside rootless containers with `--rm --cap-drop=ALL --security-opt=no-new-privileges` (and `--network=none` for hermetic offline checks), resolving the execution environment in strict priority order:

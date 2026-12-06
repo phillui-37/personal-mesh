@@ -23,14 +23,15 @@ var profileID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 var hostLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 
 type deviceProfiles struct {
-	mu          sync.RWMutex
-	path, owner string
-	base        map[string]contracts.DeviceProfile
-	reserved    map[string]bool
-	observed    map[string]bool // IDs in the most recent owner-scoped fleet snapshot
-	workers     []string
-	routes      map[string]string
-	entries     map[string]contracts.DeviceProfileInfo
+	mu           sync.RWMutex
+	path, owner  string
+	base         map[string]contracts.DeviceProfile
+	reserved     map[string]bool
+	observed     map[string]bool // IDs in the most recent owner-scoped fleet snapshot
+	nodes        []string        // Route labels first, followed by configured worker device IDs.
+	workerLabels map[string]map[string]string
+	routes       map[string]string
+	entries      map[string]contracts.DeviceProfileInfo
 }
 
 type profileFile struct {
@@ -48,13 +49,15 @@ func (s *Server) ConfigureDeviceProfiles(dir, owner string, devices []DeviceToke
 		}
 	}
 	p := &deviceProfiles{
-		owner:    owner,
-		base:     make(map[string]contracts.DeviceProfile),
-		reserved: make(map[string]bool),
-		routes:   make(map[string]string),
-		entries:  make(map[string]contracts.DeviceProfileInfo),
+		owner:        owner,
+		base:         make(map[string]contracts.DeviceProfile),
+		reserved:     make(map[string]bool),
+		routes:       make(map[string]string),
+		entries:      make(map[string]contracts.DeviceProfileInfo),
+		workerLabels: make(map[string]map[string]string),
 	}
 	known := map[string]*DeviceInfo{}
+	var workers []string
 	for _, d := range devices {
 		d.DeviceID = strings.TrimSpace(d.DeviceID)
 		d.OwnerID = strings.TrimSpace(d.OwnerID)
@@ -67,9 +70,10 @@ func (s *Server) ConfigureDeviceProfiles(dir, owner string, devices []DeviceToke
 			return fmt.Errorf("configured device %q: %w", d.DeviceID, err)
 		}
 		p.base[d.DeviceID] = d.DeviceProfile
+		p.workerLabels[d.DeviceID] = maps.Clone(d.WorkerLabels)
 		known[d.DeviceID] = &DeviceInfo{Role: d.Role}
 		if d.CodeWorker || d.Role == "worker" {
-			p.workers = append(p.workers, d.DeviceID)
+			workers = append(workers, d.DeviceID)
 		}
 	}
 	for route := range routes {
@@ -79,7 +83,8 @@ func (s *Server) ConfigureDeviceProfiles(dir, owner string, devices []DeviceToke
 			p.base[id] = contracts.DeviceProfile{}
 		}
 	}
-	sort.Strings(p.workers)
+	slices.Sort(workers)
+	p.nodes = append(slices.Sorted(maps.Keys(p.routes)), workers...)
 	if dir != "" && owner != "" {
 		p.path = filepath.Join(dir, "devices.json")
 		raw, err := os.ReadFile(p.path)
@@ -316,19 +321,28 @@ func (s *Server) SelectAttachedWorker(selector map[string]string) (map[string]st
 		}
 		return selector, nil
 	}
-	restricted := false
-	for id, entry := range p.entries {
-		if entry.Detached && (!p.reserved[id] || slices.Contains(p.workers, id)) {
-			restricted = true
-			break
-		}
-	}
-	if !restricted {
+	if !slices.ContainsFunc(p.nodes, p.detached) {
 		return selector, nil
 	}
-	// Prefer configured node labels. A metadata-only profile cannot add a routing target.
-	for _, node := range append(slices.Sorted(maps.Keys(p.routes)), p.workers...) {
+	for _, node := range p.nodes {
 		if p.detached(node) {
+			continue
+		}
+		id := node
+		if routeID, ok := p.routes[node]; ok {
+			id = routeID
+		}
+		matches := true
+		for key, value := range selector {
+			if key == "node" {
+				continue // An empty node selector is unpinned.
+			}
+			if label, ok := p.workerLabels[id][key]; !ok || label != value {
+				matches = false
+				break
+			}
+		}
+		if !matches {
 			continue
 		}
 		out := maps.Clone(selector)

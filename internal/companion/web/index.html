@@ -2662,6 +2662,10 @@
       const deviceValues = (key) => deviceField(key).value.split(",").map((s) => s.trim()).filter(Boolean);
       let editingDevice = "";
       let presetInputs = [];
+      const selectedPackageManagers = () => [
+        ...presetInputs.filter((box) => box.checked).map((box) => box.value),
+        ...deviceValues("package_managers")
+      ];
       const showDistroFields = () => {
         const linux = deviceField("os").value === "linux";
         deviceField("field-linux_distro").hidden = !linux;
@@ -2697,7 +2701,7 @@
       };
       deviceField("add").addEventListener("click", () => editDevice());
       deviceField("cancel").addEventListener("click", () => { deviceField("editor").hidden = true; });
-      deviceField("os").addEventListener("change", () => showPackageChoices());
+      deviceField("os").addEventListener("change", () => showPackageChoices(selectedPackageManagers()));
       deviceField("linux_distro").addEventListener("input", showDistroFields);
       const managedPath = (id) => "/local/devices/managed" + (id ? "/" + encodeURIComponent(id) : "");
       deviceField("editor").addEventListener("submit", async (event) => {
@@ -2708,7 +2712,7 @@
         for (const key of deviceLists) {
           if (key !== "aur_helpers" || !deviceField("field-aur_helpers").hidden) profile[key] = deviceValues(key);
         }
-        profile.package_managers = [...presetInputs.filter((box) => box.checked).map((box) => box.value), ...deviceValues("package_managers")];
+        profile.package_managers = selectedPackageManagers();
         profile.worker_capabilities = {
           code_worker: deviceField("code_worker").checked, layerfs_available: deviceField("layerfs_available").checked,
           sandbox_runtime: deviceField("sandbox_runtime").value, git_workspace_mode: deviceField("git_workspace_mode").value,
