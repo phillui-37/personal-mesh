@@ -15,7 +15,7 @@ import (
 
 func TestDevicesCommandIdleBusyOfflineAndTaskCounts(t *testing.T) {
 	ctx := context.Background()
-	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Add(time.Second)
 	store := assistant.NewMemoryStore()
 
 	// Seed 4 non-terminal tasks:
@@ -182,7 +182,7 @@ func TestDevicesCommandIdleBusyOfflineAndTaskCounts(t *testing.T) {
 
 func TestDevicesOwnerIsolationMultiActionRedirectAndPartial(t *testing.T) {
 	ctx := context.Background()
-	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Add(time.Second)
 	store := assistant.NewMemoryStore()
 
 	// 1. Two-owner denial: web signal from another owner must be rejected before invoking provider.

@@ -124,3 +124,102 @@ func TestLocalManagedDevicesProxy(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalPersonaTemplatesProxy(t *testing.T) {
+	cases := []struct {
+		method         string
+		suffix         string
+		body           string
+		upstreamStatus int
+		upstreamBody   string
+	}{
+		{http.MethodGet, "", "", http.StatusOK, `{"brief":{"last_version":1,"versions":[{"version":1,"content":"v1"}]}}`},
+		{http.MethodPost, "", `{"name":"brief","content":"first"}`, http.StatusCreated, `{"last_version":1,"versions":[{"version":1,"content":"first"}]}`},
+		{http.MethodGet, "/brief", "", http.StatusOK, `{"last_version":1,"versions":[{"version":1,"content":"first"}]}`},
+		{http.MethodPut, "/brief", `{"content":"second"}`, http.StatusOK, `{"last_version":2,"versions":[{"version":1,"content":"first"},{"version":2,"content":"second"}]}`},
+		{http.MethodPost, "/brief/versions/2/apply", `{"expected_sha256":"abc123"}`, http.StatusOK, `{"editable":true,"content":"second","sha256":"def456","bytes":6}`},
+		{http.MethodDelete, "/brief/versions/2", "", http.StatusNoContent, ""},
+		{http.MethodDelete, "/brief", "", http.StatusNoContent, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method+tc.suffix, func(t *testing.T) {
+			calls := 0
+			client := NewClient("http://example.org", "tok-1", time.Second)
+			client.http.Transport = deviceProxyTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Header.Get("Authorization") != "Bearer tok-1" {
+					t.Fatalf("missing auth header")
+				}
+				if r.Method != tc.method || r.URL.Path != "/v1/persona/templates"+tc.suffix {
+					t.Fatalf("unexpected upstream request %s %s", r.Method, r.URL.Path)
+				}
+				if tc.body != "" {
+					raw, err := io.ReadAll(r.Body)
+					if err != nil || string(raw) != tc.body {
+						t.Fatalf("body %q, error %v", raw, err)
+					}
+				}
+				return &http.Response{
+					StatusCode: tc.upstreamStatus,
+					Body:       io.NopCloser(strings.NewReader(tc.upstreamBody)),
+				}, nil
+			})
+			srv := NewServer(&Daemon{client: client})
+
+			// Non-loopback host rejected fail-closed.
+			badHost := httptest.NewRequest(tc.method, "http://evil.example/local/persona/templates"+tc.suffix, strings.NewReader(tc.body))
+			badHost.Host = "evil.example"
+			badHost.Header.Set("Content-Type", "application/json")
+			badRec := httptest.NewRecorder()
+			srv.ServeHTTP(badRec, badHost)
+			if badRec.Code != http.StatusForbidden || calls != 0 {
+				t.Fatalf("non-loopback request reached upstream: status=%d calls=%d", badRec.Code, calls)
+			}
+
+			// Cross-origin mutation rejected fail-closed.
+			if tc.method != http.MethodGet {
+				csrf := httptest.NewRequest(tc.method, "http://localhost/local/persona/templates"+tc.suffix, strings.NewReader(tc.body))
+				csrf.Header.Set("Content-Type", "application/json")
+				csrf.Header.Set("Origin", "https://evil.example")
+				csrfRec := httptest.NewRecorder()
+				srv.ServeHTTP(csrfRec, csrf)
+				if csrfRec.Code != http.StatusForbidden || calls != 0 {
+					t.Fatalf("cross-origin mutation reached upstream: status=%d calls=%d", csrfRec.Code, calls)
+				}
+			}
+
+			req := httptest.NewRequest(tc.method, "http://localhost/local/persona/templates"+tc.suffix, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != tc.upstreamStatus || calls != 1 || rec.Body.String() != tc.upstreamBody {
+				t.Fatalf("got status=%d calls=%d body=%q, want status=%d body=%q", rec.Code, calls, rec.Body.String(), tc.upstreamStatus, tc.upstreamBody)
+			}
+		})
+	}
+
+	// Reject invalid version & malformed JSON without calling upstream.
+	calls := 0
+	client := NewClient("http://example.org", "tok-1", time.Second)
+	client.http.Transport = deviceProxyTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})
+	srv := NewServer(&Daemon{client: client})
+
+	badVer := httptest.NewRequest(http.MethodDelete, "http://localhost/local/persona/templates/brief/versions/0", nil)
+	badVer.Header.Set("Content-Type", "application/json")
+	badVerRec := httptest.NewRecorder()
+	srv.ServeHTTP(badVerRec, badVer)
+	if badVerRec.Code != http.StatusBadRequest || calls != 0 {
+		t.Fatalf("invalid version got %d calls=%d, want 400/0", badVerRec.Code, calls)
+	}
+
+	badJSON := httptest.NewRequest(http.MethodPost, "http://localhost/local/persona/templates", strings.NewReader(`{bad`))
+	badJSON.Header.Set("Content-Type", "application/json")
+	badJSONRec := httptest.NewRecorder()
+	srv.ServeHTTP(badJSONRec, badJSON)
+	if badJSONRec.Code != http.StatusBadRequest || calls != 0 {
+		t.Fatalf("invalid json got %d calls=%d, want 400/0", badJSONRec.Code, calls)
+	}
+}
