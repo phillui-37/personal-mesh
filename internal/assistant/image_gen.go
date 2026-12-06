@@ -21,7 +21,7 @@ import (
 const (
 	ImageGenConsumerName    = "consumer.image_gen"
 	defaultImageGenTimeout  = 120
-	maxImageGenTimeout      = 300
+	maxImageGenTimeout      = 360
 	maxImageGenPromptBytes  = 2000
 	maxGeneratedImageBytes  = 15 << 20
 	comfyPollInterval       = 500 * time.Millisecond
@@ -119,7 +119,16 @@ func (g *ChainedImageGenerator) Generate(ctx context.Context, req ImageGenReques
 	defer cancel()
 
 	var primaryReason string
-	if strings.TrimSpace(g.cfg.ComfyUIURL) != "" {
+	if strings.TrimSpace(g.cfg.ComfyUIGatewayURL) != "" {
+		res, err := g.generateViaComfyGateway(runCtx, prompt, outPath, filename)
+		if err == nil {
+			return res, nil
+		}
+		primaryReason = err.Error()
+		if !g.cfg.MagpieFallback {
+			return ImageGenResult{}, fmt.Errorf("comfyui failed (fallback disabled): %s", primaryReason)
+		}
+	} else if strings.TrimSpace(g.cfg.ComfyUIURL) != "" {
 		res, err := g.generateViaComfyUI(runCtx, prompt, outPath, filename)
 		if err == nil {
 			return res, nil
@@ -143,6 +152,101 @@ func (g *ChainedImageGenerator) Generate(ctx context.Context, req ImageGenReques
 	}
 
 	return ImageGenResult{}, errors.New("no image generation backend is configured")
+}
+
+func (g *ChainedImageGenerator) checkComfyGatewayHealth(ctx context.Context, base string) error {
+	hCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(hCtx, http.MethodGet, base+"/health", nil)
+	if err != nil {
+		return errors.New("invalid comfyui gateway URL")
+	}
+	if g.comfyToken != "" {
+		req.Header.Set("Authorization", "Bearer "+g.comfyToken)
+	}
+	resp, err := g.httpClient.Do(req)
+	if err != nil {
+		return errors.New("windows comfyui gateway unreachable")
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("windows comfyui gateway health HTTP %d", resp.StatusCode)
+	}
+	var parsed struct {
+		Status string `json:"status"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return errors.New("invalid windows comfyui gateway health payload")
+	}
+	st := strings.ToLower(strings.TrimSpace(parsed.Status))
+	if st != "ready" {
+		if st == "" {
+			st = "unavailable"
+		}
+		if reason := strings.TrimSpace(parsed.Reason); reason != "" {
+			return fmt.Errorf("windows comfyui %s (%s)", st, reason)
+		}
+		return fmt.Errorf("windows comfyui %s", st)
+	}
+	return nil
+}
+
+func (g *ChainedImageGenerator) generateViaComfyGateway(ctx context.Context, prompt, outPath, filename string) (ImageGenResult, error) {
+	base := strings.TrimRight(strings.TrimSpace(g.cfg.ComfyUIGatewayURL), "/")
+	if err := g.checkComfyGatewayHealth(ctx, base); err != nil {
+		return ImageGenResult{}, err
+	}
+	reqBody, err := json.Marshal(struct {
+		Prompt string `json:"prompt"`
+	}{Prompt: prompt})
+	if err != nil {
+		return ImageGenResult{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/generate", bytes.NewReader(reqBody))
+	if err != nil {
+		return ImageGenResult{}, errors.New("invalid comfyui gateway generate URL")
+	}
+	req.ContentLength = int64(len(reqBody))
+	req.Header.Set("Content-Type", "application/json")
+	if g.comfyToken != "" {
+		req.Header.Set("Authorization", "Bearer "+g.comfyToken)
+	}
+	resp, err := g.httpClient.Do(req)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return ImageGenResult{}, errors.New("windows comfyui generation timed out")
+		}
+		return ImageGenResult{}, errors.New("windows comfyui gateway unreachable")
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxGeneratedImageBytes+1))
+	if err != nil {
+		return ImageGenResult{}, errors.New("read windows comfyui response failed")
+	}
+	if resp.StatusCode != http.StatusOK {
+		var errBody struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(data, &errBody) == nil && strings.TrimSpace(errBody.Error.Code) != "" {
+			return ImageGenResult{}, fmt.Errorf("windows comfyui rejected (%d: %s)", resp.StatusCode, strings.TrimSpace(errBody.Error.Code))
+		}
+		return ImageGenResult{}, fmt.Errorf("windows comfyui HTTP %d", resp.StatusCode)
+	}
+	if len(data) == 0 || len(data) > maxGeneratedImageBytes || detectSupportedImageMIME(data) == "" {
+		return ImageGenResult{}, errors.New("windows comfyui output is not a valid image")
+	}
+	if err := os.WriteFile(outPath, data, 0o600); err != nil {
+		return ImageGenResult{}, fmt.Errorf("write comfyui output: %w", err)
+	}
+	return ImageGenResult{
+		PhotoPath:     outPath,
+		PhotoFilename: filename,
+		Backend:       "comfyui",
+	}, nil
 }
 
 func (g *ChainedImageGenerator) checkComfyGuard(ctx context.Context) error {
