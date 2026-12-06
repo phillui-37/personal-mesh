@@ -1421,7 +1421,10 @@
                 <h2>Routine / Handoff Outbox &amp; Epoch Review</h2>
                 <h3>Mutation review</h3>
                 <div id="mutations"></div>
-                <h3>Unread events</h3>
+                <div class="card-header">
+                  <h3 style="margin: 0;">Unread events</h3>
+                  <button id="outbox-ack-all" class="secondary" type="button" style="margin: 0;" disabled="disabled">Ack All Unread</button>
+                </div>
                 <div id="outbox"></div>
               </section>
 
@@ -2254,9 +2257,20 @@
         target.replaceChildren(...cards);
       };
 
+      let cachedUnreadOutbox = [];
+      let outboxAckAllRunning = false;
+
+      const syncOutboxAckAllButton = () => {
+        const btn = document.getElementById("outbox-ack-all");
+        if (!btn) return;
+        btn.disabled = outboxAckAllRunning || cachedUnreadOutbox.length === 0;
+      };
+
       const renderOutbox = (events) => {
         const target = document.getElementById("outbox");
-        const unread = events.filter((event) => !event.acked);
+        const unread = (events || []).filter((event) => !event.acked);
+        cachedUnreadOutbox = unread;
+        syncOutboxAckAllButton();
         if (!unread.length) {
           target.replaceChildren(emptyBox("No unread routine or handoff events."));
           return;
@@ -2291,6 +2305,45 @@
         });
         target.replaceChildren(...cards);
       };
+
+      const outboxAckAllBtn = document.getElementById("outbox-ack-all");
+      if (outboxAckAllBtn) {
+        outboxAckAllBtn.addEventListener("click", async () => {
+          const seqs = cachedUnreadOutbox
+            .map((event) => String(event?.event_seq ?? "").trim())
+            .filter(Boolean);
+          if (outboxAckAllRunning || !seqs.length) {
+            return;
+          }
+          outboxAckAllRunning = true;
+          syncOutboxAckAllButton();
+          let acked = 0;
+          const failures = [];
+          try {
+            for (const seq of seqs) {
+              try {
+                await request(`/local/outbox/${encodeURIComponent(seq)}/ack`, { method: "POST" });
+                acked += 1;
+              } catch (error) {
+                failures.push(`${seq}: ${error.message}`);
+              }
+            }
+          } finally {
+            outboxAckAllRunning = false;
+            try {
+              await refresh();
+            } catch (error) {
+              failures.push(error.message);
+            }
+            syncOutboxAckAllButton();
+          }
+          if (failures.length) {
+            showMessage(`Acknowledged ${acked}/${seqs.length} unread event(s); ${failures.length} failed (${failures[0]}).`, true);
+          } else {
+            showMessage(`Acknowledged ${acked} unread event(s).`);
+          }
+        });
+      }
 
       const handoffLabel = (record) => record.handoff_id ||
         (record.status === "pending" ? "pending" : `none (${record.status})`);
