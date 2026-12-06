@@ -717,6 +717,56 @@ const run = async () => {
     await button(label).dispatch("click");
     assert.ok(deviceList.textContent.includes(hostile));
   }
+
+  // Routine / Handoff Outbox Ack All Unread button behavior.
+  const outboxAckAll = get("outbox-ack-all");
+  assert.equal(outboxAckAll.disabled, true);
+  defaults.set("/local/outbox", {
+    events: [
+      { event_seq: 11, event_id: "ev-11", origin_kind: "routine_result", source_label: "Daily", acked: false, payload: { ok: true } },
+      { event_seq: 12, event_id: "ev-12", origin_kind: "handoff_result", source_label: "Already Acked", acked: true, payload: {} },
+      { event_seq: 13, event_id: "ev-13", origin_kind: "handoff_result", source_label: "Handoff", acked: false, payload: { ok: true } }
+    ]
+  });
+  await refresh("refresh");
+  assert.equal(outboxAckAll.disabled, false);
+  const beforeAckAllCalls = calls.length;
+  enqueue("POST", "/local/outbox/11/ack", response(200, {}));
+  enqueue("POST", "/local/outbox/13/ack", response(200, {}));
+  defaults.set("/local/outbox", { events: [] });
+  await outboxAckAll.dispatch("click");
+  assert.deepEqual(
+    calls.slice(beforeAckAllCalls).filter((c) => c.method === "POST").map((c) => c.url),
+    ["/local/outbox/11/ack", "/local/outbox/13/ack"]
+  );
+  assert.equal(outboxAckAll.disabled, true);
+
+  // Partial failure surfaces error while still acknowledging remaining items and refreshing.
+  defaults.set("/local/outbox", {
+    events: [
+      { event_seq: 21, event_id: "ev-21", origin_kind: "routine_result", source_label: "FailOne", acked: false, payload: {} },
+      { event_seq: 22, event_id: "ev-22", origin_kind: "handoff_result", source_label: "PassTwo", acked: false, payload: {} }
+    ]
+  });
+  await refresh("refresh");
+  assert.equal(outboxAckAll.disabled, false);
+  const beforePartialCalls = calls.length;
+  enqueue("POST", "/local/outbox/21/ack", response(500, { error: "backend unavailable" }));
+  enqueue("POST", "/local/outbox/22/ack", response(200, {}));
+  defaults.set("/local/outbox", {
+    events: [
+      { event_seq: 21, event_id: "ev-21", origin_kind: "routine_result", source_label: "FailOne", acked: false, payload: {} }
+    ]
+  });
+  await outboxAckAll.dispatch("click");
+  assert.deepEqual(
+    calls.slice(beforePartialCalls).filter((c) => c.method === "POST").map((c) => c.url),
+    ["/local/outbox/21/ack", "/local/outbox/22/ack"]
+  );
+  assertError(/Acknowledged 1\/2 unread event\(s\); 1 failed/);
+  assert.equal(outboxAckAll.disabled, false);
+  defaults.set("/local/outbox", {});
+
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");
 };
