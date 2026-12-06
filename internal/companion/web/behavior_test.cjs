@@ -620,6 +620,14 @@ const run = async () => {
   }
   assert.ok(get("mesh-flow-canvas").textContent.includes("coding_standard-job"));
 
+  assert.ok(get("mesh-flow-canvas").textContent.includes("control-planeidle · unknown · w:0 p:8"));
+
+  const workerTasks = ["active", "active", "waiting_worker", "completed"].map((status, i) => ({
+    id: "worker-job-" + i, status, summary: "worker=unlisted-worker"
+  }));
+  vm.runInContext(`renderTasks(${JSON.stringify(workerTasks)}); renderMeshFlow();`, context);
+  assert.ok(get("mesh-flow-canvas").textContent.includes("unlisted-workerbusy · unknown · w:2 p:1"));
+
   get("cockpit-log-service").value = "assistant-core";
   enqueue("GET", "/local/cockpit/logs?service=assistant-core&lines=80", response(200, {
     service: "assistant-core",

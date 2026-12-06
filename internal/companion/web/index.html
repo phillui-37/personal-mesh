@@ -3125,20 +3125,26 @@
 
         const terminalStates = ["completed", "failed", "cancelled"];
         const activeTasks = cachedTasks.filter((t) => !terminalStates.includes(String(t.status || "")));
-        let devices = Array.isArray(cachedDevicesSnapshot?.devices) ? [...cachedDevicesSnapshot.devices] : [];
+        const devices = [...cachedDevicesSnapshot.devices];
+        const tasksByNode = new Map();
+        const isWorkingTask = (task) => task.status === "active" || task.status === "running";
+        const registered = new Set(devices.map((device) => device.id.toLowerCase()));
 
-        // Keep tasks visible when their execution node is absent from the fleet snapshot.
-        const seen = new Set(devices.map((d) => d.id.toLowerCase()));
         for (const task of activeTasks) {
           const node = inferTaskNode(task);
-          if (!seen.has(node.toLowerCase())) {
-            seen.add(node.toLowerCase());
-            devices.push({ id: node, role: node === "control-plane" ? "control-plane" : "worker", status: "busy", health: "healthy", working: 1, pending: 0 });
+          const key = node.toLowerCase();
+          if (!tasksByNode.has(key)) {
+            tasksByNode.set(key, []);
+            if (!registered.has(key)) {
+              devices.push({ id: node, role: key === "control-plane" ? "control-plane" : "worker", health: "unknown" });
+            }
           }
+          tasksByNode.get(key).push(task);
         }
 
-        const totalWorking = Number(cachedDevicesSnapshot?.total_working || activeTasks.length);
-        const totalPending = Number(cachedDevicesSnapshot?.total_pending || 0);
+        const workingTasks = activeTasks.filter(isWorkingTask).length;
+        const totalWorking = Number(cachedDevicesSnapshot.total_working ?? workingTasks);
+        const totalPending = Number(cachedDevicesSnapshot.total_pending ?? (activeTasks.length - workingTasks));
         if (summaryBadge) {
           summaryBadge.textContent = devicesUnavailableReason
             ? "Mesh status unavailable"
@@ -3191,8 +3197,13 @@
           const cy = Math.round(20 + spacing * idx + spacing / 2);
           const devID = String(dev.id || "node-" + idx);
           const devNorm = devID.trim().toLowerCase();
-          const devTasks = activeTasks.filter((t) => inferTaskNode(t).trim().toLowerCase() === devNorm);
-          const isBusy = dev.status === "busy" || Number(dev.working || 0) > 0 || devTasks.length > 0;
+          const devTasks = tasksByNode.get(devNorm) || [];
+          if (!registered.has(devNorm)) {
+            dev.working = devTasks.filter(isWorkingTask).length;
+            dev.pending = devTasks.length - dev.working;
+            dev.status = dev.working ? "busy" : "idle";
+          }
+          const isBusy = dev.status === "busy" || Number(dev.working || 0) > 0;
           const isOffline = dev.status === "offline";
           const isUnhealthy = dev.health === "unhealthy";
           const isDegraded = dev.health === "degraded";
@@ -3211,7 +3222,7 @@
               ? "var(--accent)"
               : isDegraded
                 ? "var(--warn)"
-                : "var(--ok)";
+                : dev.health === "unknown" ? "var(--text-muted)" : "var(--ok)";
 
           const nodeGroup = svgEl("g", { class: "mesh-node-group" });
           const subLabel = `${String(dev.status || "idle")}${dev.health && dev.health !== "healthy" ? " · " + String(dev.health) : ""} · w:${Number(dev.working || 0)} p:${Number(dev.pending || 0)}`;
