@@ -20,8 +20,13 @@ const sourcesUsageText = "Daily info sources commands:\n" +
 	"- /sources crawl — crawl now into shared memory"
 
 func handleSourcesOwnerCommand(ctx context.Context, sig contracts.Signal, cmd OwnerCommand, opts ReceptionistOptions) (TriageOutcome, error) {
+	// Authorize strictly against the configured info_sources owner (falling back to single fleet owner).
+	expectedOwner := strings.TrimSpace(opts.InfoSourcesOwnerID)
+	if expectedOwner == "" {
+		expectedOwner = strings.TrimSpace(opts.AuthorizedOwnerID)
+	}
 	// Fail closed on multi-owner deployments, untrusted channels, or mismatched web principals.
-	if opts.RequireSingleOwner && strings.TrimSpace(opts.AuthorizedOwnerID) == "" {
+	if opts.RequireSingleOwner && expectedOwner == "" {
 		return TriageOutcome{
 			Reply: &ReplyPayload{Text: "Unauthorized: /sources requires a single owning principal."},
 		}, nil
@@ -34,10 +39,10 @@ func handleSourcesOwnerCommand(ctx context.Context, sig contracts.Signal, cmd Ow
 			Reply: &ReplyPayload{Text: "Unauthorized: /sources is only permitted from authenticated web or Telegram owner sessions."},
 		}, nil
 	}
-	if isWeb && opts.AuthorizedOwnerID != "" &&
-		!strings.EqualFold(strings.TrimSpace(sig.Actor), strings.TrimSpace(opts.AuthorizedOwnerID)) {
+	if isWeb && expectedOwner != "" &&
+		!strings.EqualFold(strings.TrimSpace(sig.Actor), expectedOwner) {
 		return TriageOutcome{
-			Reply: &ReplyPayload{Text: "Unauthorized: /sources is restricted to the owning principal."},
+			Reply: &ReplyPayload{Text: "Unauthorized: /sources is restricted to the configured info_sources owner."},
 		}, nil
 	}
 	if isTelegram && strings.TrimSpace(sig.Actor) == "" {
@@ -70,23 +75,44 @@ func handleSourcesOwnerCommand(ctx context.Context, sig contracts.Signal, cmd Ow
 			return TriageOutcome{Reply: &ReplyPayload{Text: sourcesUsageText}}, nil
 		}
 		kind := strings.ToLower(strings.TrimSpace(args[1]))
-		existing, err := opts.InfoSources.ListSources()
-		if err != nil {
-			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Failed to load info sources: %v", err)}}, nil
-		}
-		newSrc, parseErr := buildSourceFromIMArgs(kind, args[2:], existing)
+		var addedSrc sources.Source
+		var alreadyExisted bool
+		var parseErr string
+		saved, err := opts.InfoSources.MutateSources(func(existing []sources.Source) ([]sources.Source, error) {
+			candidate, pErr := buildSourceFromIMArgs(kind, args[2:], existing)
+			if pErr != "" {
+				parseErr = pErr
+				return nil, fmt.Errorf("invalid args")
+			}
+			// Idempotency: if an equivalent source is already registered, do not allocate a duplicate on replay.
+			for _, cur := range existing {
+				if sameInfoSourceTarget(cur, candidate) {
+					addedSrc = cur
+					alreadyExisted = true
+					return existing, nil
+				}
+			}
+			addedSrc = candidate
+			return append(existing, candidate), nil
+		})
 		if parseErr != "" {
 			return TriageOutcome{Reply: &ReplyPayload{Text: parseErr}}, nil
 		}
-		updated := append(existing, newSrc)
-		saved, err := opts.InfoSources.SaveSources(updated)
 		if err != nil {
-			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Invalid source: %v", err)}}, nil
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Invalid source: %s", redactErrorURLs(err.Error()))}}, nil
+		}
+		if alreadyExisted {
+			return TriageOutcome{
+				Reply: &ReplyPayload{
+					Text: fmt.Sprintf("Source `%s` (%s) is already configured. Total sources: %d.",
+						addedSrc.ID, addedSrc.Name, len(saved)),
+				},
+			}, nil
 		}
 		return TriageOutcome{
 			Reply: &ReplyPayload{
 				Text: fmt.Sprintf("Added %s source `%s` (%s). Total sources: %d.\nRun `/sources crawl` to crawl immediately or wait for the daily schedule.",
-					newSrc.Kind, newSrc.ID, newSrc.Name, len(saved)),
+					addedSrc.Kind, addedSrc.ID, addedSrc.Name, len(saved)),
 			},
 		}, nil
 
@@ -95,25 +121,26 @@ func handleSourcesOwnerCommand(ctx context.Context, sig contracts.Signal, cmd Ow
 			return TriageOutcome{Reply: &ReplyPayload{Text: "Usage: /sources remove <id>"}}, nil
 		}
 		targetID := strings.ToLower(strings.TrimSpace(args[1]))
-		existing, err := opts.InfoSources.ListSources()
-		if err != nil {
-			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Failed to load info sources: %v", err)}}, nil
-		}
-		filtered := make([]sources.Source, 0, len(existing))
 		found := false
-		for _, s := range existing {
-			if strings.EqualFold(s.ID, targetID) {
-				found = true
-				continue
+		saved, err := opts.InfoSources.MutateSources(func(existing []sources.Source) ([]sources.Source, error) {
+			filtered := make([]sources.Source, 0, len(existing))
+			for _, s := range existing {
+				if strings.EqualFold(s.ID, targetID) {
+					found = true
+					continue
+				}
+				filtered = append(filtered, s)
 			}
-			filtered = append(filtered, s)
+			if !found {
+				return existing, nil
+			}
+			return filtered, nil
+		})
+		if err != nil {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Failed to update sources: %s", redactErrorURLs(err.Error()))}}, nil
 		}
 		if !found {
 			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Source `%s` not found.", targetID)}}, nil
-		}
-		saved, err := opts.InfoSources.SaveSources(filtered)
-		if err != nil {
-			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Failed to update sources: %v", err)}}, nil
 		}
 		return TriageOutcome{
 			Reply: &ReplyPayload{Text: fmt.Sprintf("Removed source `%s`. Remaining sources: %d.", targetID, len(saved))},
@@ -124,7 +151,7 @@ func handleSourcesOwnerCommand(ctx context.Context, sig contracts.Signal, cmd Ow
 		defer cancel()
 		rep, err := opts.InfoSources.CrawlNow(cctx)
 		if err != nil {
-			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Crawl failed: %v", err)}}, nil
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Crawl failed: %s", redactErrorURLs(err.Error()))}}, nil
 		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "Info sources crawl complete: checked %d, added %d new memory claim(s), deduplicated %d, errors %d.",
@@ -134,7 +161,7 @@ func handleSourcesOwnerCommand(ctx context.Context, sig contracts.Signal, cmd Ow
 				fmt.Fprintf(&b, "\n...and %d more error(s).", len(rep.Errors)-3)
 				break
 			}
-			fmt.Fprintf(&b, "\n- %s (%s): %s", ce.SourceID, ce.Kind, SanitizeNotificationLine(ce.Error, 140))
+			fmt.Fprintf(&b, "\n- %s (%s): %s", ce.SourceID, ce.Kind, SanitizeNotificationLine(redactErrorURLs(ce.Error), 140))
 		}
 		return TriageOutcome{Reply: &ReplyPayload{Text: b.String()}}, nil
 
@@ -236,6 +263,38 @@ func redactURLForDisplay(raw string) string {
 	u.ForceQuery = false
 	u.Fragment = ""
 	return u.String()
+}
+
+func redactErrorURLs(msg string) string {
+	words := strings.Fields(msg)
+	for i, w := range words {
+		trimmed := strings.Trim(w, `"'.,;()[]`)
+		low := strings.ToLower(trimmed)
+		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+			words[i] = strings.Replace(w, trimmed, redactURLForDisplay(trimmed), 1)
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+func sameInfoSourceTarget(a, b sources.Source) bool {
+	if !strings.EqualFold(a.Kind, b.Kind) {
+		return false
+	}
+	switch strings.ToLower(a.Kind) {
+	case sources.KindX:
+		if a.Handle != "" && b.Handle != "" && strings.EqualFold(a.Handle, b.Handle) {
+			return true
+		}
+		return a.FeedURL != "" && b.FeedURL != "" && strings.EqualFold(a.FeedURL, b.FeedURL)
+	case sources.KindRSS:
+		return strings.EqualFold(strings.TrimSpace(a.FeedURL), strings.TrimSpace(b.FeedURL))
+	case sources.KindBlog:
+		return strings.EqualFold(strings.TrimSpace(a.URL), strings.TrimSpace(b.URL)) &&
+			strings.EqualFold(strings.TrimSpace(a.FeedURL), strings.TrimSpace(b.FeedURL))
+	default:
+		return false
+	}
 }
 
 func parseCommaTags(parts []string) []string {

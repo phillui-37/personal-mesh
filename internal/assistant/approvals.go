@@ -166,6 +166,7 @@ type ReceptionistOptions struct {
 	DefaultGitHubRepo  string
 	Capabilities       *CapabilityRegistry
 	InfoSources        InfoSourcesRunner
+	InfoSourcesOwnerID string
 }
 
 // DefaultReceptionist returns a Lane 1 ReceptionistFunc that:

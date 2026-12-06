@@ -24,6 +24,8 @@ func TestSourcesOwnerCommandIMLifecycleAndAuth(t *testing.T) {
 		case "/feed.xml":
 			w.Header().Set("Content-Type", "application/rss+xml")
 			_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Example</title><item><title>IM Added Post</title><link>https://example.com/im-1</link><guid>im-1</guid><description>Crawled via IM command.</description></item></channel></rss>`))
+		case "/forbidden.xml":
+			w.WriteHeader(http.StatusForbidden)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -103,5 +105,37 @@ func TestSourcesOwnerCommandIMLifecycleAndAuth(t *testing.T) {
 	rRm := callIM("telegram:6460", "6460", "/sources remove x-sampledev")
 	if !strings.Contains(rRm, "Removed source `x-sampledev`") {
 		t.Fatalf("remove failed: %s", rRm)
+	}
+
+	// 3. Replaying the same add command must be idempotent (no duplicate source created).
+	rDup := callIM("telegram:6460", "6460", "/sources add rss "+feedSrv.URL+"/feed.xml?token=secret123 ai,dev")
+	if !strings.Contains(rDup, "already configured") {
+		t.Fatalf("expected idempotent already-configured reply on replay, got: %s", rDup)
+	}
+
+	// 4. Token-bearing feed returning HTTP 403 must NOT leak query token in crawl error reply.
+	_ = callIM("telegram:6460", "6460", "/sources add rss "+feedSrv.URL+"/forbidden.xml?api_key=leak-me-not")
+	rErrCrawl := callIM("telegram:6460", "6460", "/sources crawl")
+	if !strings.Contains(rErrCrawl, "HTTP 403") || strings.Contains(rErrCrawl, "leak-me-not") {
+		t.Fatalf("expected sanitized 403 error without secret token, got: %s", rErrCrawl)
+	}
+
+	// 5. Explicit InfoSourcesOwnerID mismatch must deny even the fleet owner on web.
+	recSeparateOwner := assistant.DefaultReceptionistWithOptions(store, nil, nil, func() time.Time { return now }, assistant.ReceptionistOptions{
+		AuthorizedOwnerID:  "owner-a",
+		InfoSourcesOwnerID: "owner-b",
+		RequireSingleOwner: true,
+		InfoSources:        runner,
+	})
+	payload, _ := json.Marshal(map[string]string{"text": "/sources"})
+	denied, err := recSeparateOwner(ctx, assistant.StoredSignal{
+		Seq: 2,
+		Signal: contracts.Signal{
+			SchemaVersion: "1", Source: "web:dev-a", Actor: "owner-a", EventID: "ev-wrong-owner",
+			Kind: "user.message", Lane: contracts.LaneInteractive, Payload: payload,
+		},
+	})
+	if err != nil || denied.Reply == nil || !strings.Contains(denied.Reply.Text, "Unauthorized") {
+		t.Fatalf("expected Unauthorized when InfoSourcesOwnerID != web actor, got %+v err=%v", denied.Reply, err)
 	}
 }

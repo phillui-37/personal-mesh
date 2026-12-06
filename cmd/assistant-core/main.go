@@ -437,6 +437,7 @@ func runContext(ctx context.Context, args []string) error {
 		fleetOwner := singleOwnerID(deviceTokens)
 		apiServer.SetCapabilityRegistry(capabilityRegistry, fleetOwner)
 		var infoSourcesRunner assistant.InfoSourcesRunner
+		var infoSourcesOwner string
 		if cfg.InfoSources.Enabled {
 			infoOwner := strings.TrimSpace(cfg.InfoSources.OwnerID)
 			if infoOwner == "" {
@@ -447,6 +448,7 @@ func runContext(ctx context.Context, args []string) error {
 				srcFile = filepath.Join(cfg.StateDir, "info-sources.json")
 			}
 			if srcFile != "" && infoOwner != "" {
+				infoSourcesOwner = infoOwner
 				infoSourcesRunner = &fileInfoSourcesRunner{
 					path:    srcFile,
 					ledger:  ledger,
@@ -628,6 +630,7 @@ func runContext(ctx context.Context, args []string) error {
 				DefaultGitHubRepo:  defaultGHRepo,
 				Capabilities:       capabilityRegistry,
 				InfoSources:        infoSourcesRunner,
+				InfoSourcesOwnerID: infoSourcesOwner,
 			}),
 			assistant.RuleFirstClassifier{},
 			pools,
@@ -1018,6 +1021,20 @@ func (r *fileInfoSourcesRunner) SaveSources(list []sources.Source) ([]sources.So
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return sources.SaveSourcesFile(r.path, list)
+}
+
+func (r *fileInfoSourcesRunner) MutateSources(fn func(current []sources.Source) ([]sources.Source, error)) ([]sources.Source, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur, err := sources.LoadSourcesFile(r.path)
+	if err != nil {
+		return nil, err
+	}
+	next, err := fn(cur)
+	if err != nil {
+		return nil, err
+	}
+	return sources.SaveSourcesFile(r.path, next)
 }
 
 func (r *fileInfoSourcesRunner) CrawlNow(ctx context.Context) (sources.CrawlReport, error) {
