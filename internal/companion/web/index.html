@@ -187,6 +187,20 @@
         white-space: nowrap;
       }
 
+      #cockpit-home {
+        margin: 0;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        letter-spacing: inherit;
+      }
+
+      #cockpit-home:hover {
+        text-decoration: underline;
+      }
+
       /* Workspace Navigation */
       nav.workspace-nav {
         display: flex;
@@ -1208,7 +1222,7 @@
           <div class="topbar-left">
             <div class="brand">
               <span id="brand-dot" class="brand-dot" aria-hidden="true"></span>
-              <h1>Assistant Cockpit</h1>
+              <h1><button id="cockpit-home" type="button">Assistant Cockpit</button></h1>
             </div>
             <nav class="workspace-nav" aria-label="Cockpit workspaces">
               <button id="nav-operate" class="nav-tab" type="button" aria-current="page">
@@ -1741,6 +1755,7 @@
           else removeAttr(entry.tab, "aria-current");
         });
       };
+      document.getElementById("cockpit-home").addEventListener("click", () => switchView("operate"));
       Object.entries(views).forEach(([key, entry]) => {
         entry.tab.addEventListener("click", () => switchView(key));
       });
