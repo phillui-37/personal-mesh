@@ -88,6 +88,18 @@ type InfoSourcesConfig struct {
 	MaxItemsPerSource int    `json:"max_items_per_source,omitempty"`
 }
 
+// WebSearchConfig configures the optional read-only Lane 1 web_search skill
+// backed by Magpie's local gateway CLI (`magpie tool web_search --json`).
+type WebSearchConfig struct {
+	Enabled        bool   `json:"enabled,omitempty"`
+	Provider       string `json:"provider,omitempty"`         // "magpie_cli" (default)
+	MagpieBin      string `json:"magpie_bin,omitempty"`       // path to magpie binary (default "magpie")
+	GatewayURL     string `json:"gateway_url,omitempty"`      // optional MAGPIE_GATEWAY override (defaults to model_hub_url)
+	DefaultCount   int    `json:"default_count,omitempty"`    // 1..10 (default 4)
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`  // 1..30 (default 15)
+	MaxResultBytes int    `json:"max_result_bytes,omitempty"` // 256..12000 (default 4000)
+}
+
 // Config defines strict fail-fast configuration for assistant-core.
 type Config struct {
 	ListenAddr         string               `json:"listen_addr"`
@@ -108,6 +120,7 @@ type Config struct {
 	GitHubWebhook      GitHubWebhookConfig      `json:"github_webhook,omitempty"`
 	GitHubPublisher    GitHubPublisherConfig    `json:"github_publisher,omitempty"`
 	InfoSources        InfoSourcesConfig        `json:"info_sources,omitempty"`
+	WebSearch          WebSearchConfig          `json:"web_search,omitempty"`
 	PersonaDigest      PersonaDreamDigestConfig `json:"persona_digest,omitempty"`
 	Notifications      NotificationsConfig      `json:"notifications,omitempty"`
 	Cockpit            CockpitConfig            `json:"cockpit,omitempty"`
@@ -175,6 +188,23 @@ func (c *Config) ApplyDefaults() {
 	}
 	if strings.TrimSpace(c.LogLevel) == "" {
 		c.LogLevel = "info"
+	}
+	if c.WebSearch.Enabled {
+		if strings.TrimSpace(c.WebSearch.Provider) == "" {
+			c.WebSearch.Provider = "magpie_cli"
+		}
+		if strings.TrimSpace(c.WebSearch.MagpieBin) == "" {
+			c.WebSearch.MagpieBin = "magpie"
+		}
+		if c.WebSearch.DefaultCount == 0 {
+			c.WebSearch.DefaultCount = defaultWebSearchCount
+		}
+		if c.WebSearch.TimeoutSeconds == 0 {
+			c.WebSearch.TimeoutSeconds = defaultWebSearchTimeout
+		}
+		if c.WebSearch.MaxResultBytes == 0 {
+			c.WebSearch.MaxResultBytes = defaultWebSearchMaxBytes
+		}
 	}
 }
 
@@ -281,6 +311,30 @@ func (c Config) Validate() error {
 	}
 	if err := ValidateCockpitConfig(c.Cockpit); err != nil {
 		return err
+	}
+	if c.WebSearch.Enabled {
+		prov := strings.ToLower(strings.TrimSpace(c.WebSearch.Provider))
+		if prov != "" && prov != "magpie_cli" {
+			return fmt.Errorf("web_search.provider %q is unsupported", c.WebSearch.Provider)
+		}
+		if strings.TrimSpace(c.WebSearch.MagpieBin) == "" || strings.ContainsAny(c.WebSearch.MagpieBin, "\x00\r\n") {
+			return errors.New("web_search.magpie_bin is invalid")
+		}
+		if gw := strings.TrimSpace(c.WebSearch.GatewayURL); gw != "" {
+			parsed, err := url.Parse(gw)
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+				return errors.New("web_search.gateway_url must be a valid http:// or https:// URL")
+			}
+		}
+		if c.WebSearch.DefaultCount < 1 || c.WebSearch.DefaultCount > maxWebSearchCount {
+			return fmt.Errorf("web_search.default_count must be between 1 and %d", maxWebSearchCount)
+		}
+		if c.WebSearch.TimeoutSeconds < 1 || c.WebSearch.TimeoutSeconds > maxWebSearchTimeout {
+			return fmt.Errorf("web_search.timeout_seconds must be between 1 and %d", maxWebSearchTimeout)
+		}
+		if c.WebSearch.MaxResultBytes < minWebSearchMaxBytes || c.WebSearch.MaxResultBytes > maxWebSearchMaxBytes {
+			return fmt.Errorf("web_search.max_result_bytes must be between %d and %d", minWebSearchMaxBytes, maxWebSearchMaxBytes)
+		}
 	}
 	return nil
 }

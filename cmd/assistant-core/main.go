@@ -440,7 +440,13 @@ func runContext(ctx context.Context, args []string) error {
 		if len(cfg.IssueGuardModels) > 0 {
 			guardReviewer = assistant.NewOpenAIIssueGuardReviewer(cfg.ModelHubURL, hubToken)
 		}
-		capabilityRegistry := buildRuntimeCapabilityRegistry(cfg, daguCreds)
+		var skillRegistry *assistant.SkillRegistry
+		if cfg.WebSearch.Enabled {
+			skillRegistry = assistant.NewSkillRegistry(
+				assistant.NewMagpieWebSearchSkill(cfg.WebSearch, cfg.ModelHubURL),
+			)
+		}
+		capabilityRegistry := buildRuntimeCapabilityRegistry(cfg, daguCreds, skillRegistry)
 		fleetOwner := singleOwnerID(deviceTokens)
 		apiServer.SetCapabilityRegistry(capabilityRegistry, fleetOwner)
 		var infoSourcesRunner assistant.InfoSourcesRunner
@@ -646,12 +652,16 @@ func runContext(ctx context.Context, args []string) error {
 				tgAllowedActors = append(tgAllowedActors, strconv.FormatInt(uid, 10))
 			}
 		}
+		interactiveTimeout := 20 * time.Second
+		if skillRegistry != nil && skillRegistry.Len() > 0 {
+			interactiveTimeout = 45 * time.Second
+		}
 		twoLane, err = assistant.NewTwoLaneOrchestrator(
 			store,
 			assistant.TwoLaneConfig{
 				InteractiveWorkers: 2,
 				BackendWorkers:     2,
-				InteractiveTimeout: 20 * time.Second,
+				InteractiveTimeout: interactiveTimeout,
 				BackendTimeout:     3 * time.Minute,
 				PollInterval:       cfg.PollInterval(),
 				PoolLimits: map[string]int{
@@ -666,6 +676,7 @@ func runContext(ctx context.Context, args []string) error {
 				RequireSingleOwner:    len(deviceTokens) > 0,
 				DefaultGitHubRepo:     defaultGHRepo,
 				Capabilities:          capabilityRegistry,
+				Skills:                skillRegistry,
 				InfoSources:           infoSourcesRunner,
 				InfoSourcesOwnerID:    infoSourcesOwner,
 				AllowedTelegramActors: tgAllowedActors,
@@ -1087,8 +1098,11 @@ func (r *fileInfoSourcesRunner) CrawlNow(ctx context.Context) (sources.CrawlRepo
 	return sources.CrawlToMemory(ctx, r.ledger, r.ownerID, list, r.opts)
 }
 
-func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredentials) *assistant.CapabilityRegistry {
+func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredentials, skills *assistant.SkillRegistry) *assistant.CapabilityRegistry {
 	var specs []assistant.CapabilitySpec
+	if skills != nil {
+		specs = append(specs, skills.Specs()...)
+	}
 	// Match dispatcher registration strictly: only advertise consumer.dagu when
 	// cfg.Consumers.DaguBaseURL is configured (not reconciler-only cfg.DaguBaseURL).
 	if strings.TrimSpace(cfg.Consumers.DaguBaseURL) != "" {
