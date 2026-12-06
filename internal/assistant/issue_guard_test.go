@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -132,4 +133,159 @@ func TestOpenAIIssueGuardReviewerHTTP(t *testing.T) {
 	if vote.Decision != ScreenReview || vote.Category != "duplicate" {
 		t.Fatalf("unexpected vote: %+v", vote)
 	}
+}
+
+func TestRunMultiModelIssueGuard429Fallback(t *testing.T) {
+	ctx := context.Background()
+	ownerIssue := IssueScreeningInput{
+		Repo:   "example/personal-mesh",
+		Number: 49,
+		Author: "example",
+		Sender: "example",
+		Title:  "feat(cockpit): bulk dismiss and acknowledge controls",
+		Body:   "Add bulk dismissal and acknowledgment controls for specified items.",
+	}
+
+	// 1. One model returns HTTP 429 -> falls back to another cross-family model (preferring a different provider prefix) and reaches unanimous allow.
+	pool := []string{
+		"opencode-go/minimax-m4",
+		"opencode-go/qwen4-max",
+		"kimi-code/k3.1-pro",
+		"codex/gpt-6.2-astra",
+	}
+	var callsMu sync.Mutex
+	var calls []string
+	rev := reviewerFunc(func(_ context.Context, model string, _ IssueScreeningInput) (IssueGuardVote, error) {
+		callsMu.Lock()
+		calls = append(calls, model)
+		callsMu.Unlock()
+		if model == "opencode-go/minimax-m4" {
+			return IssueGuardVote{Model: model}, errors.New("HTTP 429 from guard model opencode-go/minimax-m4")
+		}
+		return IssueGuardVote{Model: model, Decision: ScreenAllow, Category: "ok", Reason: "safe scoped UI request"}, nil
+	})
+	// Find a deterministic seed where the initial pair includes opencode-go/minimax-m4.
+	var seed int64
+	for s := int64(1); s < 1000; s++ {
+		pair := SelectRandomCrossFamilyPair(pool, mrand.New(mrand.NewSource(s)))
+		if pair[0] == "opencode-go/minimax-m4" || pair[1] == "opencode-go/minimax-m4" {
+			seed = s
+			break
+		}
+	}
+	if seed == 0 {
+		t.Fatal("failed to find seed picking opencode-go/minimax-m4")
+	}
+	res := RunMultiModelIssueGuard(ctx, ownerIssue, pool, rev, mrand.New(mrand.NewSource(seed)))
+	if res.Decision != ScreenAllow {
+		t.Fatalf("expected ScreenAllow after 429 fallback, got %+v (calls=%v)", res, calls)
+	}
+	if strings.Contains(res.Reason, "opencode-go/minimax-m4") {
+		t.Fatalf("expected rate-limited model to be replaced in final votes, got %q", res.Reason)
+	}
+	if len(calls) < 3 {
+		t.Fatalf("expected fallback call after 429, got calls=%v", calls)
+	}
+
+	// 2. Both initial models return HTTP 429 -> both slots fall back to two distinct remaining families.
+	initialPair := SelectRandomCrossFamilyPair(pool, mrand.New(mrand.NewSource(seed)))
+	rateLimitedSet := map[string]bool{
+		initialPair[0]: true,
+		initialPair[1]: true,
+	}
+	resBoth := RunMultiModelIssueGuard(ctx, ownerIssue, pool, reviewerFunc(func(_ context.Context, model string, _ IssueScreeningInput) (IssueGuardVote, error) {
+		if rateLimitedSet[model] {
+			return IssueGuardVote{Model: model}, errors.New("HTTP 429 from guard model " + model)
+		}
+		return IssueGuardVote{Model: model, Decision: ScreenAllow, Category: "ok", Reason: "looks good"}, nil
+	}), mrand.New(mrand.NewSource(seed)))
+	if resBoth.Decision != ScreenAllow {
+		t.Fatalf("expected ScreenAllow when both initial models 429 and 2 distinct families remain, got %+v", resBoth)
+	}
+
+	// 3. Cannot break cross-family invariant: pool [A1, B1, B2] where A1 returns 429 must fail closed instead of using (B1, B2).
+	twoFamilyPool := []string{"codex/gpt-6.2-astra", "kimi-code/k3.1-pro", "kimi-code/k3.1-fast"}
+	resNoCross := RunMultiModelIssueGuard(ctx, ownerIssue, twoFamilyPool, stubGuardReviewer{
+		errs: map[string]error{
+			"codex/gpt-6.2-astra": errors.New("HTTP 429 from guard model codex/gpt-6.2-astra"),
+		},
+	}, mrand.New(mrand.NewSource(1)))
+	if resNoCross.Decision != ScreenReview || resNoCross.Category != "guard_error" {
+		t.Fatalf("expected fail-closed review/guard_error when no distinct-family fallback exists, got %+v", resNoCross)
+	}
+
+	// 4. All eligible models return HTTP 429 -> fail closed with guard_error.
+	resAll429 := RunMultiModelIssueGuard(ctx, ownerIssue, pool, reviewerFunc(func(_ context.Context, model string, _ IssueScreeningInput) (IssueGuardVote, error) {
+		return IssueGuardVote{Model: model}, errors.New("HTTP 429 from guard model " + model)
+	}), mrand.New(mrand.NewSource(seed)))
+	if resAll429.Decision != ScreenReview || resAll429.Category != "guard_error" {
+		t.Fatalf("expected fail-closed review/guard_error when all models 429, got %+v", resAll429)
+	}
+
+	// 5. Non-429 error (e.g. HTTP 503) must NOT fall back to another model; fail closed immediately.
+	var calls503Mu sync.Mutex
+	var calls503 []string
+	res503 := RunMultiModelIssueGuard(ctx, ownerIssue, pool, reviewerFunc(func(_ context.Context, model string, _ IssueScreeningInput) (IssueGuardVote, error) {
+		calls503Mu.Lock()
+		calls503 = append(calls503, model)
+		calls503Mu.Unlock()
+		if model == initialPair[0] {
+			return IssueGuardVote{Model: model}, errors.New("HTTP 503 from guard model " + model)
+		}
+		return IssueGuardVote{Model: model, Decision: ScreenAllow, Category: "ok", Reason: "ok"}, nil
+	}), mrand.New(mrand.NewSource(seed)))
+	if res503.Decision != ScreenReview || res503.Category != "guard_error" {
+		t.Fatalf("expected fail-closed on non-429 503, got %+v", res503)
+	}
+	if len(calls503) != 2 {
+		t.Fatalf("expected no fallback on 503 (only 2 calls), got %v", calls503)
+	}
+}
+
+func TestOpenAIIssueGuardReviewerHTTP429Fallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Model == "opencode-go/minimax-m4" {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"decision\":\"allow\",\"category\":\"ok\",\"reason\":\"clear feature request\"}"}}]}`))
+	}))
+	defer srv.Close()
+
+	pool := []string{"opencode-go/minimax-m4", "kimi-code/k3.1-pro", "codex/gpt-6.2-astra"}
+	var seed int64
+	for s := int64(1); s < 1000; s++ {
+		pair := SelectRandomCrossFamilyPair(pool, mrand.New(mrand.NewSource(s)))
+		if pair[0] == "opencode-go/minimax-m4" || pair[1] == "opencode-go/minimax-m4" {
+			seed = s
+			break
+		}
+	}
+	rev := NewOpenAIIssueGuardReviewer(srv.URL, "tok")
+	res := RunMultiModelIssueGuard(context.Background(), IssueScreeningInput{
+		Repo:   "example/personal-mesh",
+		Number: 49,
+		Author: "example",
+		Sender: "example",
+		Title:  "Add bulk dismiss controls",
+		Body:   "Add bulk dismissal and acknowledgment controls in cockpit.",
+	}, pool, rev, mrand.New(mrand.NewSource(seed)))
+	if res.Decision != ScreenAllow {
+		t.Fatalf("expected ScreenAllow after HTTP 429 fallback, got %+v", res)
+	}
+	if !strings.Contains(res.Reason, "kimi-code/k3.1-pro") || !strings.Contains(res.Reason, "codex/gpt-6.2-astra") {
+		t.Fatalf("expected both healthy cross-family models in summary, got %q", res.Reason)
+	}
+}
+
+type reviewerFunc func(ctx context.Context, model string, in IssueScreeningInput) (IssueGuardVote, error)
+
+func (f reviewerFunc) ReviewIssue(ctx context.Context, model string, in IssueScreeningInput) (IssueGuardVote, error) {
+	return f(ctx, model, in)
 }

@@ -30,6 +30,67 @@ type IssueGuardReviewer interface {
 	ReviewIssue(ctx context.Context, model string, in IssueScreeningInput) (IssueGuardVote, error)
 }
 
+// GuardModelHTTPError captures a non-2xx HTTP status returned by an upstream guard model.
+type GuardModelHTTPError struct {
+	StatusCode int
+	Model      string
+}
+
+func (e *GuardModelHTTPError) Error() string {
+	return fmt.Sprintf("HTTP %d from guard model %s", e.StatusCode, e.Model)
+}
+
+func isGuardRateLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *GuardModelHTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusTooManyRequests
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "http 429") ||
+		strings.Contains(msg, "too many requests") ||
+		(strings.Contains(msg, "429") && strings.Contains(msg, "rate"))
+}
+
+func modelProviderPrefix(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if idx := strings.IndexByte(m, '/'); idx > 0 {
+		return m[:idx]
+	}
+	return ModelFamily(m)
+}
+
+func cleanGuardModels(pool []string) []string {
+	clean := make([]string, 0, len(pool))
+	seen := make(map[string]struct{}, len(pool))
+	for _, raw := range pool {
+		m := strings.TrimSpace(raw)
+		if m == "" {
+			continue
+		}
+		key := strings.ToLower(m)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		clean = append(clean, m)
+	}
+	return clean
+}
+
+func newGuardRand(rng *mrand.Rand) *mrand.Rand {
+	if rng != nil {
+		return rng
+	}
+	var seedBytes [8]byte
+	if _, err := rand.Read(seedBytes[:]); err == nil {
+		return mrand.New(mrand.NewSource(int64(binary.LittleEndian.Uint64(seedBytes[:]))))
+	}
+	return mrand.New(mrand.NewSource(time.Now().UnixNano()))
+}
+
 // ModelFamily extracts the provider/family bucket from a gateway model ID (e.g. "codex/gpt-6.2-astra" -> "codex").
 func ModelFamily(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
@@ -57,31 +118,11 @@ func ModelFamily(model string) string {
 // SelectRandomCrossFamilyPair randomly selects up to 2 distinct models from pool,
 // prioritizing models from distinct provider/model families to eliminate correlated blind spots.
 func SelectRandomCrossFamilyPair(pool []string, rng *mrand.Rand) []string {
-	clean := make([]string, 0, len(pool))
-	seen := make(map[string]struct{}, len(pool))
-	for _, raw := range pool {
-		m := strings.TrimSpace(raw)
-		if m == "" {
-			continue
-		}
-		key := strings.ToLower(m)
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		clean = append(clean, m)
-	}
+	clean := cleanGuardModels(pool)
 	if len(clean) <= 1 {
 		return clean
 	}
-	if rng == nil {
-		var seedBytes [8]byte
-		if _, err := rand.Read(seedBytes[:]); err == nil {
-			rng = mrand.New(mrand.NewSource(int64(binary.LittleEndian.Uint64(seedBytes[:]))))
-		} else {
-			rng = mrand.New(mrand.NewSource(time.Now().UnixNano()))
-		}
-	}
+	rng = newGuardRand(rng)
 
 	// Group by model family.
 	byFamily := make(map[string][]string)
@@ -135,7 +176,9 @@ func RunMultiModelIssueGuard(
 			Reason:   "issue body exceeds automated multi-model guard size limit; requires owner review",
 		}
 	}
-	chosen := SelectRandomCrossFamilyPair(models, rng)
+	clean := cleanGuardModels(models)
+	rng = newGuardRand(rng)
+	chosen := SelectRandomCrossFamilyPair(clean, rng)
 	if len(chosen) < 2 || ModelFamily(chosen[0]) == ModelFamily(chosen[1]) || reviewer == nil {
 		return IssueScreeningResult{
 			Decision: ScreenReview,
@@ -144,31 +187,91 @@ func RunMultiModelIssueGuard(
 		}
 	}
 
+	fallbackPool := append([]string(nil), clean...)
+	rng.Shuffle(len(fallbackPool), func(i, j int) { fallbackPool[i], fallbackPool[j] = fallbackPool[j], fallbackPool[i] })
+
+	var mu sync.Mutex
+	slotModel := [2]string{chosen[0], chosen[1]}
+	tried := map[string]bool{
+		strings.ToLower(chosen[0]): true,
+		strings.ToLower(chosen[1]): true,
+	}
+	claimFallback := func(slotIdx int, failedModel string) (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		otherFamily := ModelFamily(slotModel[1-slotIdx])
+		failedProvider := modelProviderPrefix(failedModel)
+		for _, preferDifferentProvider := range []bool{true, false} {
+			for _, cand := range fallbackPool {
+				key := strings.ToLower(cand)
+				if tried[key] {
+					continue
+				}
+				if ModelFamily(cand) == otherFamily {
+					continue
+				}
+				if preferDifferentProvider && modelProviderPrefix(cand) == failedProvider {
+					continue
+				}
+				tried[key] = true
+				slotModel[slotIdx] = cand
+				return cand, true
+			}
+		}
+		return "", false
+	}
+
 	votes := make([]IssueGuardVote, len(chosen))
 	var wg sync.WaitGroup
 	for i, model := range chosen {
 		wg.Add(1)
-		go func(idx int, mdl string) {
+		go func(idx int, initialModel string) {
 			defer wg.Done()
-			rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			defer cancel()
-			v, err := reviewer.ReviewIssue(rctx, mdl, in)
-			v.Model = mdl
-			if err != nil {
-				v.Decision = ScreenReview
-				v.Category = "guard_error"
-				v.Err = err.Error()
-				v.Reason = "reviewer unavailable: " + err.Error()
-			} else if v.Decision != ScreenAllow && v.Decision != ScreenReview && v.Decision != ScreenReject {
-				v.Decision = ScreenReview
-				v.Category = "guard_invalid"
-				v.Reason = "invalid reviewer decision"
+			mdl := initialModel
+			var rateLimited []string
+			for {
+				rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				v, err := reviewer.ReviewIssue(rctx, mdl, in)
+				cancel()
+				v.Model = mdl
+				if err != nil {
+					if isGuardRateLimitError(err) && ctx.Err() == nil {
+						if nextModel, ok := claimFallback(idx, mdl); ok {
+							rateLimited = append(rateLimited, mdl)
+							mdl = nextModel
+							continue
+						}
+					}
+					v.Decision = ScreenReview
+					v.Category = "guard_error"
+					v.Err = err.Error()
+					if len(rateLimited) > 0 {
+						v.Reason = fmt.Sprintf("reviewer unavailable: %s (after 429 fallback from %s)", err.Error(), strings.Join(rateLimited, ", "))
+					} else {
+						v.Reason = "reviewer unavailable: " + err.Error()
+					}
+					votes[idx] = v
+					return
+				}
+				if v.Decision != ScreenAllow && v.Decision != ScreenReview && v.Decision != ScreenReject {
+					v.Decision = ScreenReview
+					v.Category = "guard_invalid"
+					v.Reason = "invalid reviewer decision"
+				}
+				votes[idx] = v
+				return
 			}
-			votes[idx] = v
 		}(i, model)
 	}
 	wg.Wait()
 
+	if len(votes) < 2 || ModelFamily(votes[0].Model) == ModelFamily(votes[1].Model) {
+		return IssueScreeningResult{
+			Decision: ScreenReview,
+			Category: "guard_quorum_unavailable",
+			Reason:   "multi-model guard requires at least 2 distinct model families and an active reviewer; holding for owner review",
+		}
+	}
 	return aggregateGuardVotes(votes)
 }
 
@@ -311,7 +414,7 @@ func (r *OpenAIIssueGuardReviewer) ReviewIssue(ctx context.Context, model string
 		return IssueGuardVote{}, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return IssueGuardVote{}, fmt.Errorf("HTTP %d from guard model %s", resp.StatusCode, model)
+		return IssueGuardVote{}, &GuardModelHTTPError{StatusCode: resp.StatusCode, Model: model}
 	}
 	var completion chatCompletionResponse
 	if err := json.Unmarshal(raw, &completion); err != nil {

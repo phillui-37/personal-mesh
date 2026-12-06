@@ -240,3 +240,147 @@ func TestSQLiteRealDatabaseFullPersistenceAcrossReopen(t *testing.T) {
 		t.Fatalf("read after forget: %#v, %v", read, err)
 	}
 }
+
+func TestSQLStoreRoundTripsApprovalBindingAndApproves(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "state", "assistant.db")
+	db, _, err := OpenDatabase(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := NewSQLStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	p2 := contracts.PriorityEvent
+	sig := contracts.Signal{
+		SchemaVersion:  "1",
+		Source:         "github:webhook",
+		EventID:        "gh-49",
+		EmittedAt:      now,
+		Actor:          "owner",
+		Kind:           "github.webhook",
+		Payload:        []byte(`{"issue":49}`),
+		Priority:       &p2,
+		Lane:           contracts.LaneBackend,
+		Provider:       "github",
+		ConversationID: "github:example/personal-mesh#49",
+	}
+	seq, inserted, err := store.IngestPrioritySignal(ctx, sig)
+	if err != nil || !inserted || seq <= 0 {
+		t.Fatalf("IngestPrioritySignal = (%d, %v, %v)", seq, inserted, err)
+	}
+	leased, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "worker-1", time.Minute, now)
+	if err != nil || leased == nil || leased.Seq != seq {
+		t.Fatalf("ClaimNextSignal = (%+v, %v)", leased, err)
+	}
+
+	binding := ComputeApprovalBinding("example/personal-mesh", "", "deadbeef", "dispatch_github_issue", []byte(`{"ISSUE_NUMBER":"49"}`), 1)
+	cancelAt := now.Add(time.Minute)
+	waitTask := &contracts.Task{
+		ID:                "task-bg-1354",
+		Title:             "Implement personal-mesh issue #49",
+		Status:            contracts.TaskWaitingApproval,
+		Summary:           "Screened GitHub issue (guard_error)",
+		ConversationID:    "github:example/personal-mesh#49",
+		TurnID:            7,
+		Revision:          1,
+		SupersededBy:      "",
+		CancelRequestedAt: &cancelAt,
+		Pool:              contracts.PoolCodingStandard,
+		ApprovalBinding:   &binding,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	ok, err := store.CompleteLeasedSignal(ctx, seq, "worker-1", DecisionCommit{
+		SignalSource:  sig.Source,
+		SignalEventID: sig.EventID,
+		Task:          waitTask,
+		IsNewTask:     true,
+		Events: []contracts.TaskEvent{
+			{ID: "ev-1", TaskID: waitTask.ID, SignalSource: sig.Source, SignalEventID: sig.EventID, FromStatus: contracts.TaskNew, ToStatus: contracts.TaskActive, Rationale: "screen", CreatedAt: now},
+			{ID: "ev-2", TaskID: waitTask.ID, SignalSource: sig.Source, SignalEventID: sig.EventID, FromStatus: contracts.TaskActive, ToStatus: contracts.TaskWaitingApproval, Rationale: "review", CreatedAt: now},
+		},
+		CommittedAt: now,
+	}, nil)
+	if err != nil || !ok {
+		t.Fatalf("CompleteLeasedSignal = (%v, %v)", ok, err)
+	}
+
+	loaded, err := store.GetTask(ctx, waitTask.ID)
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if loaded.ApprovalBinding == nil || *loaded.ApprovalBinding != binding {
+		t.Fatalf("GetTask ApprovalBinding = %+v, want %+v", loaded.ApprovalBinding, binding)
+	}
+	if loaded.ConversationID != waitTask.ConversationID || loaded.TurnID != 7 || loaded.Revision != 1 || loaded.Pool != contracts.PoolCodingStandard {
+		t.Fatalf("GetTask metadata mismatch: %+v", loaded)
+	}
+	if loaded.CancelRequestedAt == nil || !loaded.CancelRequestedAt.UTC().Equal(cancelAt) {
+		t.Fatalf("GetTask CancelRequestedAt = %v, want %v", loaded.CancelRequestedAt, cancelAt)
+	}
+
+	listed, err := store.ListTasks(ctx, TaskFilter{Status: contracts.TaskWaitingApproval})
+	if err != nil || len(listed) != 1 || listed[0].ApprovalBinding == nil || *listed[0].ApprovalBinding != binding {
+		t.Fatalf("ListTasks ApprovalBinding = %+v, err=%v", listed, err)
+	}
+
+	// Owner /approve command must succeed instead of failing with "missing approval_binding".
+	approveSig := contracts.Signal{
+		SchemaVersion: "1",
+		Source:        "web:cockpit",
+		EventID:       "approve-1354",
+		EmittedAt:     now.Add(2 * time.Second),
+		Actor:         "owner",
+		Kind:          "message",
+		Lane:          contracts.LaneInteractive,
+		EventKind:     contracts.EventApproval,
+	}
+	out, err := handleOwnerCommand(ctx, store, approveSig, OwnerCommand{Kind: "approve", TaskID: waitTask.ID}, now.Add(2*time.Second), ReceptionistOptions{})
+	if err != nil {
+		t.Fatalf("handleOwnerCommand approve: %v", err)
+	}
+	if out.Task == nil || out.Task.Status != contracts.TaskActive || out.Offload == nil {
+		t.Fatalf("expected approval to activate task and emit offload, got task=%+v reply=%+v offload=%+v", out.Task, out.Reply, out.Offload)
+	}
+
+	// Also verify CommitDecision persists ApprovalBinding directly.
+	if _, err := store.IngestSignal(ctx, contracts.Signal{Source: "direct", EventID: "d1", Kind: "github.webhook", Payload: []byte(`{}`), EmittedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	directBinding := ComputeApprovalBinding("example/personal-mesh", "base1", "head1", "merge_pr", []byte(`{"pr":50}`), 1)
+	directTask := &contracts.Task{
+		ID:              "task-direct-50",
+		Title:           "Merge PR #50",
+		Status:          contracts.TaskWaitingApproval,
+		Revision:        1,
+		ApprovalBinding: &directBinding,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if committed, err := store.CommitDecision(ctx, DecisionCommit{
+		SignalSource:  "direct",
+		SignalEventID: "d1",
+		Task:          directTask,
+		IsNewTask:     true,
+		Events: []contracts.TaskEvent{
+			{ID: "ev-d1", TaskID: directTask.ID, SignalSource: "direct", SignalEventID: "d1", FromStatus: contracts.TaskNew, ToStatus: contracts.TaskActive, Rationale: "start", CreatedAt: now},
+			{ID: "ev-d2", TaskID: directTask.ID, SignalSource: "direct", SignalEventID: "d1", FromStatus: contracts.TaskActive, ToStatus: contracts.TaskWaitingApproval, Rationale: "approval", CreatedAt: now},
+		},
+		CommittedAt: now,
+	}); err != nil || !committed {
+		t.Fatalf("CommitDecision = (%v, %v)", committed, err)
+	}
+	directLoaded, err := store.GetTask(ctx, directTask.ID)
+	if err != nil {
+		t.Fatalf("GetTask direct: %v", err)
+	}
+	if directLoaded.ApprovalBinding == nil || *directLoaded.ApprovalBinding != directBinding {
+		t.Fatalf("CommitDecision ApprovalBinding = %+v, want %+v", directLoaded.ApprovalBinding, directBinding)
+	}
+}
