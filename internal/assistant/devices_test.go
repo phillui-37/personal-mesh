@@ -18,10 +18,11 @@ func TestDevicesCommandIdleBusyOfflineAndTaskCounts(t *testing.T) {
 	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	store := assistant.NewMemoryStore()
 
-	// Seed 3 non-terminal tasks:
+	// Seed 4 non-terminal tasks:
 	// 1) task-run-1 waiting_consumer with an outbox action matching a live running Dagu run on edge-node1
 	// 2) task-pend-1 waiting_approval on the control plane
 	// 3) task-assigned-1 waiting_consumer on a worker identified by its hostname
+	// 4) a pooled task linked to a queued run without a worker
 	_, _, err := store.IngestPrioritySignal(ctx, contracts.Signal{
 		SchemaVersion: "1", Source: "web:workstation-a", EventID: "seed-1", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
 	})
@@ -52,16 +53,22 @@ func TestDevicesCommandIdleBusyOfflineAndTaskCounts(t *testing.T) {
 				Summary: "worker=edge-node1", OriginChannel: t2.OriginChannel,
 				Revision: 1, CreatedAt: now, UpdatedAt: now,
 			}, IsNewTask: true},
+			{Task: &contracts.Task{
+				ID: "task-queued", Title: "Queued job", Status: contracts.TaskWaitingConsumer,
+				Pool: contracts.PoolCodingStandard, OriginChannel: t2.OriginChannel,
+				Revision: 1, CreatedAt: now, UpdatedAt: now,
+			}, IsNewTask: true},
 		},
 		OutboxActions: []contracts.OutboxAction{
 			{ActionID: "act-run-1", TaskID: t1.ID, Consumer: "consumer.dagu", Operation: "enqueue_dag", Payload: json.RawMessage(`{}`), Status: contracts.OutboxPending, CreatedAt: now},
+			{ActionID: "act-queued", TaskID: "task-queued", Consumer: "consumer.dagu", Operation: "enqueue_dag", Payload: json.RawMessage(`{}`), Status: contracts.OutboxPending, CreatedAt: now},
 		},
 		CommittedAt: now,
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	// Mock edge health probe + Dagu runs endpoint (1 linked running run + 1 unlinked queued run).
+	// Mock edge health probe and Dagu runs endpoint.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/edge/healthz":
@@ -71,6 +78,7 @@ func TestDevicesCommandIdleBusyOfflineAndTaskCounts(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"dagRuns": []map[string]any{
 					{"dagRunId": "act-run-1", "statusLabel": "running", "workerId": "edge-node1"},
+					{"dagRunId": "act-queued", "statusLabel": "queued", "workerId": "none"},
 					{"dagRunId": "cron-queued-1", "statusLabel": "queued", "workerId": ""},
 					{"dagRunId": "old-done-1", "statusLabel": "succeeded", "workerId": "edge-node1"},
 				},
@@ -157,9 +165,9 @@ func TestDevicesCommandIdleBusyOfflineAndTaskCounts(t *testing.T) {
 		t.Fatal("expected telegram reply for /devices")
 	}
 	for _, want := range []string{
-		"Devices: 4 (1 busy, 2 idle, 1 offline) | Tasks: 1 working, 3 pending",
+		"Devices: 4 (1 busy, 2 idle, 1 offline) | Tasks: 1 working, 4 pending",
 		"edge-worker [worker]: busy | working: 1, pending: 1",
-		"control-plane [server]: idle | working: 0, pending: 1",
+		"control-plane [server]: idle | working: 0, pending: 2",
 		"workstation-a [user]: idle | working: 0, pending: 0",
 		"laptop-b [user]: offline | working: 0, pending: 0",
 	} {

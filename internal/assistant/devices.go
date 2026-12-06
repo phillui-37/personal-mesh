@@ -381,6 +381,7 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 			runningDev, queuedDev := "", ""
 			linkedRunningCount := 0
 			linkedQueuedCount := 0
+			workerlessRunning, workerlessQueued := 0, 0
 
 			// Scan ALL outbox actions so multi-action tasks never double-count sibling runs.
 			for _, act := range actions {
@@ -395,6 +396,8 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 						if runningDev == "" {
 							runningDev = dev
 						}
+					} else {
+						workerlessRunning++
 					}
 					continue
 				}
@@ -408,6 +411,8 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 						if queuedDev == "" {
 							queuedDev = dev
 						}
+					} else {
+						workerlessQueued++
 					}
 					continue
 				}
@@ -435,6 +440,12 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 			}
 
 			if linkedRunningCount > 0 || linkedQueuedCount > 0 {
+				// Dagu can report a linked run before assigning a worker. Count
+				// those runs on the task's resolved node when it is in the fleet.
+				if node := byID[matchedDev]; node != nil {
+					node.Working += workerlessRunning
+					node.Pending += workerlessQueued
+				}
 				totalWorking += linkedRunningCount
 				totalPending += linkedQueuedCount
 				continue
