@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -195,7 +196,7 @@ func DefaultReceptionistWithOptions(
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	return func(ctx context.Context, stored StoredSignal) (TriageOutcome, error) {
+	return func(ctx context.Context, stored StoredSignal) (outcome TriageOutcome, outcomeErr error) {
 		sig := stored.Signal
 		now := nowFn()
 		var body struct {
@@ -259,6 +260,17 @@ func DefaultReceptionistWithOptions(
 		}
 		if !decision.Decision.Valid() {
 			return TriageOutcome{}, fmt.Errorf("invalid lane1 triage decision %q", decision.Decision)
+		}
+
+		if len(decision.WorkingMemoryOps) != 0 {
+			ops := slices.Clone(decision.WorkingMemoryOps)
+			defer func() {
+				if outcomeErr == nil {
+					outcome.afterCommit = func() {
+						_ = opts.WorkingMemory.apply(sig, ops)
+					}
+				}
+			}()
 		}
 
 		switch decision.Decision {

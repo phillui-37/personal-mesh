@@ -368,9 +368,8 @@ func triageWithWorkingMemory(ctx context.Context, model ModelClient, w *WorkingM
 		}
 	}
 	decision, err := model.Triage(ctx, req)
-	if err == nil && decision.Decision.Valid() && req.workingMemoryEnabled && ctx.Err() == nil {
-		// An invalid optional batch or unavailable snapshot must not break triage.
-		_ = w.apply(req.Signal, decision.WorkingMemoryOps)
+	if !req.workingMemoryEnabled {
+		decision.WorkingMemoryOps = nil
 	}
 	return decision, err
 }

@@ -178,7 +178,12 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) (RunResult, error) {
 	// Phase 2: Gather Signal — read-only delta extraction + threshold gating.
 	// =========================================================================
 	res.Phases = append(res.Phases, "gather_signal")
-	signals, err := e.episodic.ListSignalsSince(ctx, watermark)
+	var signals []EpisodicEvent
+	if source, ok := e.episodic.(BoundedEpisodicSource); ok {
+		signals, err = source.ListSignalsThrough(ctx, watermark, now)
+	} else {
+		signals, err = e.episodic.ListSignalsSince(ctx, watermark)
+	}
 	if err != nil {
 		return e.failRun(ctx, res, fmt.Errorf("gather_signal: list signals: %w", err))
 	}

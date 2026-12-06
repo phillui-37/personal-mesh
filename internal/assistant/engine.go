@@ -587,9 +587,17 @@ func (e *Engine) handleTriageSignal(ctx context.Context, sig contracts.Signal) (
 		return false, fmt.Errorf("invalid triage decision %q", decision.Decision)
 	}
 
+	commitTriage := func(commit DecisionCommit) (bool, error) {
+		committed, err := e.store.CommitDecision(ctx, commit)
+		if err == nil && committed && len(decision.WorkingMemoryOps) != 0 {
+			_ = e.workingMemory.apply(sig, decision.WorkingMemoryOps)
+		}
+		return committed, err
+	}
+
 	now := e.nowFn()
 	if decision.Decision == DecisionIgnore {
-		return e.store.CommitDecision(ctx, DecisionCommit{
+		return commitTriage(DecisionCommit{
 			SignalSource:  sig.Source,
 			SignalEventID: sig.EventID,
 			CommittedAt:   now,
@@ -788,7 +796,7 @@ func (e *Engine) handleTriageSignal(ctx context.Context, sig contracts.Signal) (
 	task.Status = cur
 	task.UpdatedAt = now
 
-	return e.store.CommitDecision(ctx, DecisionCommit{
+	return commitTriage(DecisionCommit{
 		SignalSource:  sig.Source,
 		SignalEventID: sig.EventID,
 		Task:          task,

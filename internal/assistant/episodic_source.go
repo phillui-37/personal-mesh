@@ -53,12 +53,21 @@ func NewStoreEpisodicSource(store SignalHistoryStore, additional ...dreaming.Epi
 	return storeEpisodicSource{store: store, additional: additional}
 }
 func (s storeEpisodicSource) ListSignalsSince(ctx context.Context, since time.Time) ([]dreaming.EpisodicEvent, error) {
+	return s.ListSignalsThrough(ctx, since, time.Time{})
+}
+
+// ListSignalsThrough excludes arrivals newer than the dream run's cutoff
+// from both sources, so neither can advance the shared watermark on its own.
+func (s storeEpisodicSource) ListSignalsThrough(ctx context.Context, since, through time.Time) ([]dreaming.EpisodicEvent, error) {
 	rows, err := s.store.ListProcessedSignalsSince(ctx, since, 0)
 	if err != nil {
 		return nil, err
 	}
 	var events []dreaming.EpisodicEvent
 	for _, row := range rows {
+		if !through.IsZero() && row.ProcessedAt.After(through) {
+			continue
+		}
 		kind := dreaming.EpisodicSignalKind(row.Signal.Kind)
 		switch kind {
 		case "consumer_result":
@@ -92,14 +101,16 @@ func (s storeEpisodicSource) ListSignalsSince(ctx context.Context, since time.Ti
 		}
 		events = append(events, dreaming.EpisodicEvent{ID: fmt.Sprintf("signal-%d", row.Seq), Kind: kind, Scope: payload.Scope, Text: payload.Statement, EmittedAt: *row.ProcessedAt})
 	}
-	// Read working memory after the persistent signal history so its events
-	// cannot be overtaken by a later processed signal in this run's watermark.
 	for _, source := range s.additional {
 		delta, err := source.ListSignalsSince(ctx, since)
 		if err != nil {
 			return nil, err
 		}
-		events = append(events, delta...)
+		for _, event := range delta {
+			if through.IsZero() || !event.EmittedAt.After(through) {
+				events = append(events, event)
+			}
+		}
 	}
 	return events, nil
 }

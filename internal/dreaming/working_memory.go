@@ -76,7 +76,7 @@ func (e *Engine) consolidate(ctx context.Context, input ConsolidationInput) (Con
 func filterPrivateSignals(events []EpisodicEvent) []EpisodicEvent {
 	var scoped []EpisodicEvent
 	for _, event := range events {
-		if event.Kind == SignalWorkingMemoryCandidate && IsWorkingMemoryScope(event.Scope) {
+		if IsWorkingMemoryScope(event.Scope) {
 			scoped = append(scoped, event)
 		}
 	}

@@ -19,14 +19,16 @@ import (
 // transaction as the signal completion, and optional heavy work is atomically enqueued
 // onto Lane 2 so Lane 1 frees its slot immediately.
 type TriageOutcome struct {
-	Task           *contracts.Task
-	IsNewTask      bool
-	Events         []contracts.TaskEvent
-	Reply          *ReplyPayload
-	ExtraOutbox    []contracts.OutboxAction
-	Offload        *contracts.Signal // Optional Lane 2 backend job enqueued atomically
-	CancelTaskID   string            // Optional active task to cooperatively mark cancel_requested_at
-	FollowUpKind   string            // independent | clarification | refinement | cancel
+	Task         *contracts.Task
+	IsNewTask    bool
+	Events       []contracts.TaskEvent
+	Reply        *ReplyPayload
+	ExtraOutbox  []contracts.OutboxAction
+	Offload      *contracts.Signal // Optional Lane 2 backend job enqueued atomically
+	CancelTaskID string            // Optional active task to cooperatively mark cancel_requested_at
+	FollowUpKind string            // independent | clarification | refinement | cancel
+
+	afterCommit func() // Optional volatile effects gated by the signal commit.
 }
 
 // ReceptionistFunc handles a single Lane 1 interactive user signal under a short deadline.
@@ -401,7 +403,12 @@ func (o *TwoLaneOrchestrator) executeInteractive(ctx context.Context, workerID s
 		OutboxActions: outbox,
 		CommittedAt:   now,
 	}
-	_, err = o.store.CompleteLeasedSignal(ctx, stored.Seq, workerID, commit, outcome.Offload)
+	committed, err := o.store.CompleteLeasedSignal(ctx, stored.Seq, workerID, commit, outcome.Offload)
+	// Completion is idempotent by signal identity. Only the winning lease
+	// may apply its volatile effects.
+	if err == nil && committed && outcome.afterCommit != nil {
+		outcome.afterCommit()
+	}
 	return err
 }
 

@@ -3,9 +3,11 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -145,12 +147,27 @@ func TestWorkingMemoryLane1(t *testing.T) {
 		}
 		return decision, nil
 	})
-	receptionist := DefaultReceptionistWithOptions(NewMemoryStore(), model, func(context.Context, contracts.Signal) ([]string, error) {
+	store := NewMemoryStore()
+	receptionist := DefaultReceptionistWithOptions(store, model, func(context.Context, contracts.Signal) ([]string, error) {
 		return []string{"curated note"}, nil
 	}, nil, ReceptionistOptions{WorkingMemory: w})
 	sig := workingSignal("lane-one")
+	orchestrator, err := NewTwoLaneOrchestrator(store, TwoLaneConfig{}, receptionist, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := 0
 	run := func() error {
-		_, err := receptionist(context.Background(), StoredSignal{Signal: sig})
+		turn++
+		sig.EventID = fmt.Sprintf("turn-%d", turn)
+		ctx := context.Background()
+		if _, _, err := store.IngestPrioritySignal(ctx, sig); err != nil {
+			t.Fatal(err)
+		}
+		claimed, err := orchestrator.StepLane(ctx, contracts.LaneInteractive, "worker")
+		if !claimed {
+			t.Fatalf("turn was not claimed: %v", err)
+		}
 		return err
 	}
 	decision = TriageDecision{Decision: DecisionIgnore, WorkingMemoryOps: []WorkingMemoryOp{
@@ -185,6 +202,127 @@ func TestWorkingMemoryLane1(t *testing.T) {
 	if note := w.notes(sig); note != "" {
 		t.Fatalf("delete left a slot behind: %q", note)
 	}
+}
+
+func TestWorkingMemoryOnlyAppliesCommittedDecision(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w := newTestWorkingMemory(t, dir)
+	store := &workingCommitStore{MemoryStore: NewMemoryStore(), commitErr: ErrLeaseLost}
+	sig := workingSignal("retry")
+	value := "Uncommitted follow-up"
+	decision := TriageDecision{
+		Decision: DecisionFastReply, TaskID: "missing-task",
+		WorkingMemoryOps: []WorkingMemoryOp{{Op: "set", Key: "followup", Value: value, PromoteCandidate: true}},
+	}
+	checkingRetry := true
+	model := workingModel(func(_ context.Context, req TriageRequest) (TriageDecision, error) {
+		if checkingRetry && len(req.ContextNotes) != 0 {
+			t.Fatalf("failed decision exposed to retry: %v", req.ContextNotes)
+		}
+		return decision, nil
+	})
+	receptionist := DefaultReceptionistWithOptions(store, model, nil, nil, ReceptionistOptions{WorkingMemory: w})
+	o, err := NewTwoLaneOrchestrator(store, TwoLaneConfig{}, receptionist, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(time.Minute)
+	o.SetClock(func() time.Time { return now })
+	seq, _, err := store.IngestPrioritySignal(ctx, sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := func(wantErr error) {
+		t.Helper()
+		claimed, err := o.StepLane(ctx, contracts.LaneInteractive, "worker")
+		if !claimed || !errors.Is(err, wantErr) {
+			t.Fatalf("step = %v, %v, want claimed with %v", claimed, err, wantErr)
+		}
+		now = now.Add(o.cfg.LeaseTTL + time.Minute)
+	}
+	assertEmpty := func(w *WorkingMemory) {
+		t.Helper()
+		events, err := w.ListSignalsSince(ctx, time.Time{})
+		if note := w.notes(sig); note != "" || err != nil || len(events) != 0 {
+			t.Fatalf("uncommitted memory = %q, events = %+v (%v)", note, events, err)
+		}
+	}
+	step(ErrNotFound)
+	assertEmpty(w)
+	decision.Decision = DecisionIgnore
+	step(ErrLeaseLost)
+	assertEmpty(w)
+	assertEmpty(newTestWorkingMemory(t, dir))
+
+	store.commitErr = nil
+	step(nil)
+	events, err := w.ListSignalsSince(ctx, time.Time{})
+	if err != nil || len(events) != 1 || events[0].Text != value {
+		t.Fatalf("committed candidate = %+v (%v)", events, err)
+	}
+
+	// Re-executing an already processed signal must honor the store's
+	// signal-ID deduplication even if the model returns different operations.
+	checkingRetry = false
+	decision.WorkingMemoryOps[0].Value = "Replay follow-up"
+	if err := o.executeInteractive(ctx, "", StoredSignal{Seq: seq, Signal: sig}); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := newTestWorkingMemory(t, dir)
+	for _, memory := range []*WorkingMemory{w, reloaded} {
+		got, err := memory.ListSignalsSince(ctx, time.Time{})
+		if err != nil || len(got) != 1 || got[0].ID != events[0].ID ||
+			!got[0].EmittedAt.Equal(events[0].EmittedAt) || got[0].Text != value {
+			t.Fatalf("replay changed candidate: %+v (%v)", got, err)
+		}
+	}
+}
+
+func TestWorkingMemoryLegacyCommitAndReplay(t *testing.T) {
+	ctx := context.Background()
+	w := newTestWorkingMemory(t, "")
+	store := NewMemoryStore()
+	sig := workingSignal("legacy-commit")
+	if _, err := store.IngestSignal(ctx, sig); err != nil {
+		t.Fatal(err)
+	}
+	decision := TriageDecision{
+		Decision: DecisionFastReply, TaskID: "missing",
+		WorkingMemoryOps: []WorkingMemoryOp{{Op: "set", Key: "topic", Value: "Committed topic"}},
+	}
+	model := workingModel(func(context.Context, TriageRequest) (TriageDecision, error) {
+		return decision, nil
+	})
+	engine := NewEngine(store, model, nil)
+	engine.SetWorkingMemory(w)
+	if committed, err := engine.handleTriageSignal(ctx, sig); committed || !errors.Is(err, ErrNotFound) || w.notes(sig) != "" {
+		t.Fatalf("failed decision changed memory: committed=%v, err=%v, notes=%q", committed, err, w.notes(sig))
+	}
+	decision.Decision = DecisionIgnore
+	if committed, err := engine.handleTriageSignal(ctx, sig); !committed || err != nil {
+		t.Fatalf("commit = %v, %v", committed, err)
+	}
+	note := w.notes(sig)
+	if !strings.Contains(note, "Committed topic") {
+		t.Fatalf("commit did not apply working memory: %q", note)
+	}
+	decision.WorkingMemoryOps = []WorkingMemoryOp{{Op: "delete", Key: "topic"}}
+	if committed, err := engine.handleTriageSignal(ctx, sig); committed || err != nil || w.notes(sig) != note {
+		t.Fatalf("replay changed memory: committed=%v, err=%v, notes=%q", committed, err, w.notes(sig))
+	}
+}
+
+type workingCommitStore struct {
+	*MemoryStore
+	commitErr error
+}
+
+func (s *workingCommitStore) CompleteLeasedSignal(ctx context.Context, seq int64, owner string, commit DecisionCommit, followUp *contracts.Signal) (bool, error) {
+	if s.commitErr != nil {
+		return false, s.commitErr
+	}
+	return s.MemoryStore.CompleteLeasedSignal(ctx, seq, owner, commit, followUp)
 }
 
 type dreamConsolidatorFunc func(context.Context, dreaming.ConsolidationInput) (dreaming.ConsolidationPlan, error)
@@ -322,5 +460,123 @@ func TestWorkingMemoryLegacySQLSignalIdentity(t *testing.T) {
 	rows, err := store.ListUnprocessedSignals(ctx, 1)
 	if err != nil || len(rows) != 1 || WorkingMemoryScope(rows[0].Signal) != WorkingMemoryScope(sig) {
 		t.Fatalf("legacy signal lost its conversation scope: %+v (%v)", rows, err)
+	}
+}
+
+type signalHistoryFunc func(context.Context, time.Time, int) ([]StoredSignal, error)
+
+func (f signalHistoryFunc) ListProcessedSignalsSince(ctx context.Context, since time.Time, limit int) ([]StoredSignal, error) {
+	return f(ctx, since, limit)
+}
+
+func TestWorkingMemoryDreamCutoff(t *testing.T) {
+	ctx := context.Background()
+	cutoff := time.Now().UTC()
+	now := cutoff
+	w := newTestWorkingMemory(t, "")
+	w.now = func() time.Time { return now }
+	sig := workingSignal("dream-cutoff")
+	history := NewMemoryStore()
+	late := contracts.Signal{
+		Source: "scheduler", EventID: "outcome", Kind: string(dreaming.SignalTaskOutcome),
+		Payload: json.RawMessage(`{"statement":"Build passed."}`),
+	}
+	if _, err := history.IngestSignal(ctx, late); err != nil {
+		t.Fatal(err)
+	}
+	firstRead := true
+	interleaved := signalHistoryFunc(func(ctx context.Context, since time.Time, limit int) ([]StoredSignal, error) {
+		rows, err := history.ListProcessedSignalsSince(ctx, since, limit)
+		if firstRead {
+			firstRead = false
+			committed, err := history.CommitDecision(ctx, DecisionCommit{
+				SignalSource: late.Source, SignalEventID: late.EventID, CommittedAt: cutoff.Add(time.Second),
+			})
+			if err != nil || !committed {
+				t.Fatalf("commit interleaved outcome: %v, %v", committed, err)
+			}
+			now = cutoff.Add(2 * time.Second)
+			setWorking(t, w, sig, WorkingMemoryOp{Key: "topic", Value: "Layout uses a grid.", PromoteCandidate: true})
+		}
+		return rows, err
+	})
+	store, err := memory.NewHybridStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := dreaming.NewEngine(store, NewStoreEpisodicSource(interleaved, w), dreaming.NewRuleConsolidator(), dreaming.EngineConfig{
+		NowFunc: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := engine.Run(ctx, dreaming.RunOptions{Force: true, DreamRunID: "first"})
+	if err != nil || first.Run.SignalsScanned != 0 || !first.Run.WatermarkTo.Equal(cutoff) {
+		t.Fatalf("first dream crossed its cutoff: %+v (%v)", first, err)
+	}
+	second, err := engine.Run(ctx, dreaming.RunOptions{Force: true, DreamRunID: "second"})
+	if err != nil || second.Run.SignalsScanned != 2 {
+		t.Fatalf("second dream lost an interleaved event: %+v (%v)", second, err)
+	}
+	entries, err := store.ListActive(ctx, now)
+	if err != nil || !slices.ContainsFunc(entries, func(entry contracts.MemoryEntry) bool {
+		return entry.Kind == contracts.MemoryLesson && entry.Statement == "Build passed."
+	}) {
+		t.Fatalf("task outcome did not consolidate: %+v (%v)", entries, err)
+	}
+}
+
+func TestWorkingMemoryDreamPrivateCorrection(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	scope := WorkingMemoryScope(workingSignal("private-correction"))
+	store, err := memory.NewHybridStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := store.Upsert(ctx, contracts.MemoryEntry{
+		Scope: scope, Kind: contracts.MemoryPreference, Statement: "Theme is blue.", Source: contracts.MemorySourceHumanEdit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := NewMemoryStore()
+	sig := contracts.Signal{Source: "web", EventID: "correction", Kind: string(dreaming.SignalUserCorrection)}
+	sig.Payload, err = json.Marshal(map[string]string{"scope": scope, "statement": "Theme is green."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := history.IngestSignal(ctx, sig); err != nil {
+		t.Fatal(err)
+	}
+	if committed, err := history.CommitDecision(ctx, DecisionCommit{
+		SignalSource: sig.Source, SignalEventID: sig.EventID, CommittedAt: now,
+	}); err != nil || !committed {
+		t.Fatalf("commit private correction: %v, %v", committed, err)
+	}
+
+	public := dreamConsolidatorFunc(func(_ context.Context, input dreaming.ConsolidationInput) (dreaming.ConsolidationPlan, error) {
+		if len(input.Signals) != 0 || len(input.ActiveEntries) != 0 {
+			t.Fatal("private correction reached the public consolidator")
+		}
+		return dreaming.ConsolidationPlan{}, nil
+	})
+	engine, err := dreaming.NewEngine(store, NewStoreEpisodicSource(history), public, dreaming.EngineConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := engine.Run(ctx, dreaming.RunOptions{Force: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(result.Proposals, func(p contracts.ImprovementProposal) bool {
+		return p.Target == "memory:"+entry.ID && p.Tier == contracts.TierHumanApproval && !p.Applied &&
+			slices.Contains(p.Evidence, "working-memory-private") && strings.Contains(p.Diff, "Theme is green.")
+	}) {
+		t.Fatalf("private correction did not reach governance: %+v", result.Proposals)
+	}
+	entries, err := store.ListActive(ctx, now)
+	if err != nil || len(entries) != 1 || entries[0].ID != entry.ID || entries[0].Statement != entry.Statement {
+		t.Fatalf("private human edit changed: %+v (%v)", entries, err)
 	}
 }
