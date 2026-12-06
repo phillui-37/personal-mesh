@@ -224,3 +224,53 @@ func TestSecurityAndEmptyFeedRegressions(t *testing.T) {
 		t.Fatalf("expected cross-origin redirect refusal for bearer X API, got %+v err=%v", repRedir, err)
 	}
 }
+
+func TestLoopbackXFeedBridgeAllowsAdminTemplateAndBlocksRedirectsAndUserSSRF(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/twitter/user/bridge_ok":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>@bridge_ok</title>
+<item><title>Loopback OpenCLI X bridge post</title><link>https://x.com/bridge_ok/status/777</link><guid>777</guid><description>Loopback OpenCLI X bridge post body.</description></item>
+</channel></rss>`))
+		case "/twitter/user/bridge_redir":
+			http.Redirect(w, r, "http://127.0.0.1:14300/internal", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ledger := assistant.NewMemoryLedger()
+	// AllowPrivateHosts is FALSE (production default):
+	// - Admin-configured literal loopback XFeedBaseURL succeeds.
+	// - Redirects from the loopback bridge are refused.
+	// - User-supplied loopback FeedURL on another source is still blocked.
+	rep, err := sources.CrawlToMemory(ctx, ledger, "owner-1", []sources.Source{
+		{ID: "x-ok", Kind: sources.KindX, Handle: "bridge_ok"},
+		{ID: "x-redir", Kind: sources.KindX, Handle: "bridge_redir"},
+		{ID: "user-ssrf", Kind: sources.KindX, Handle: "bridge_ok", FeedURL: srv.URL + "/twitter/user/bridge_ok"},
+	}, sources.CrawlOptions{
+		XFeedBaseURL: srv.URL + "/twitter/user/{handle}",
+	})
+	if err != nil {
+		t.Fatalf("unexpected fatal error: %v", err)
+	}
+	if rep.Added != 1 || rep.SourcesChecked != 3 || len(rep.Errors) != 2 {
+		t.Fatalf("expected 1 added and 2 errors (redirect + user SSRF), got %+v", rep)
+	}
+	var sawRedir, sawBlocked bool
+	for _, ce := range rep.Errors {
+		if ce.SourceID == "x-redir" && strings.Contains(ce.Error, "redirect") {
+			sawRedir = true
+		}
+		if ce.SourceID == "user-ssrf" && strings.Contains(ce.Error, "blocked") {
+			sawBlocked = true
+		}
+	}
+	if !sawRedir || !sawBlocked {
+		t.Fatalf("expected redirect refusal and user SSRF block, got errors=%+v", rep.Errors)
+	}
+}
