@@ -240,8 +240,16 @@ func DefaultReceptionistWithOptions(
 			}
 		}
 
+		var turns []ConversationTurn
+		if isInteractiveOwnerSignal(sig) && strings.TrimSpace(sig.ConversationID) != "" {
+			turns, err = store.RecentConversationTurns(ctx, stored)
+			if err != nil {
+				return TriageOutcome{}, fmt.Errorf("read recent conversation turns: %w", err)
+			}
+		}
 		decision, err := triageModel.Triage(ctx, TriageRequest{
 			Signal:       sig,
+			RecentTurns:  turns,
 			ActiveTasks:  activeTasks,
 			ContextNotes: notes,
 		})

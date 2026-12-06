@@ -22,6 +22,7 @@ var ErrLeaseLost = errors.New("assistant: signal lease lost or expired")
 // retry backoff, dead-letter visibility/replay, and cooperative task cancellation.
 type PriorityQueueStore interface {
 	Store
+	RecentConversationTurns(context.Context, StoredSignal) ([]ConversationTurn, error)
 
 	// IngestPrioritySignal durably persists a signal with its lane, priority, and
 	// canonical channel metadata, enforcing UNIQUE(source, event_id).

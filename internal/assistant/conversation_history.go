@@ -1,0 +1,139 @@
+package assistant
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
+)
+
+const historyTurns = 8
+
+type ConversationTurn struct {
+	User      string `json:"user"`
+	Assistant string `json:"assistant"`
+}
+
+// Keep each side of all eight turns within a combined 2560 bytes of text.
+func historyText(text string) string {
+	text = strings.TrimSpace(text)
+	if len(text) <= 160 {
+		return text
+	}
+	end := 160
+	for !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end]
+}
+
+func pairedTurn(inbound, payload []byte) (ConversationTurn, bool) {
+	var body struct {
+		Text string `json:"text"`
+	}
+	var intent struct {
+		Input ReplyPayload `json:"input"`
+	}
+	if json.Unmarshal(inbound, &body) != nil || json.Unmarshal(payload, &intent) != nil {
+		return ConversationTurn{}, false
+	}
+	turn := ConversationTurn{historyText(body.Text), historyText(intent.Input.Text)}
+	return turn, turn.User != "" && turn.Assistant != ""
+}
+
+func historyChannel(s contracts.Signal) string {
+	if s.ReplyTarget != nil && strings.TrimSpace(s.ReplyTarget.Channel) != "" {
+		return strings.TrimSpace(s.ReplyTarget.Channel)
+	}
+	return strings.TrimSpace(s.Provider)
+}
+
+func (m *MemoryStore) RecentConversationTurns(_ context.Context, current StoredSignal) ([]ConversationTurn, error) {
+	s := current.Signal
+	if strings.TrimSpace(s.ConversationID) == "" {
+		return nil, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var turns []ConversationTurn
+	for i := len(m.signals) - 1; i >= 0 && len(turns) < historyTurns; i-- {
+		prev := m.signals[i]
+		p := prev.Signal
+		if prev.Seq >= current.Seq || prev.ProcessedAt == nil || !isInteractiveOwnerSignal(p) || p.ConversationID != s.ConversationID || p.Source != s.Source || p.Actor != s.Actor || p.AccountID != s.AccountID || p.Provider != s.Provider || p.ThreadID != s.ThreadID {
+			continue
+		}
+		id := replyActionID(prev.DecisionTaskID, historyChannel(p), p.Source, p.EventID)
+		if action := m.outbox[id]; action != nil {
+			if turn, ok := pairedTurn(p.Payload, action.Payload); ok {
+				turns = append(turns, turn)
+			}
+		}
+	}
+	slices.Reverse(turns)
+	return turns, nil
+}
+
+func (s *SQLStore) RecentConversationTurns(ctx context.Context, current StoredSignal) ([]ConversationTurn, error) {
+	sig := current.Signal
+	if strings.TrimSpace(sig.ConversationID) == "" {
+		return nil, nil
+	}
+	var turns []ConversationTurn
+	before := current.Seq
+	// Page backwards since processed signals may have no reply. Close each cursor
+	// before looking up actions so the store also works with a single connection.
+	for len(turns) < historyTurns {
+		rows, err := s.db.QueryContext(ctx, `SELECT id, event_id, decision_task_id, payload, COALESCE(NULLIF(TRIM(reply_target->>'channel'),''),provider)
+ FROM signals WHERE conversation_id=$1 AND source=$2 AND provider=$3 AND account_id=$4 AND actor=$5 AND thread_id=$6 AND id<$7
+ AND lane='interactive' AND event_kind IN ('','message','approval') AND processed_at IS NOT NULL AND decision_task_id <> ''
+ ORDER BY id DESC LIMIT $8`, sig.ConversationID, sig.Source, sig.Provider, sig.AccountID, sig.Actor, sig.ThreadID, before, historyTurns)
+		if err != nil {
+			return nil, err
+		}
+		type candidate struct {
+			inbound []byte
+			id      string
+		}
+		var batch []candidate
+		for rows.Next() {
+			var event, task, channel string
+			var inbound []byte
+			if err = rows.Scan(&before, &event, &task, &inbound, &channel); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			batch = append(batch, candidate{inbound, replyActionID(task, strings.TrimSpace(channel), sig.Source, event)})
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range batch {
+			var payload []byte
+			err = s.db.QueryRowContext(ctx, `SELECT payload FROM outbox_actions WHERE action_id=$1`, c.id).Scan(&payload)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if turn, ok := pairedTurn(c.inbound, payload); ok {
+				turns = append(turns, turn)
+				if len(turns) == historyTurns {
+					break
+				}
+			}
+		}
+		if len(batch) < historyTurns {
+			break
+		}
+	}
+	slices.Reverse(turns)
+	return turns, nil
+}

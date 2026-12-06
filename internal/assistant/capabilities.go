@@ -335,7 +335,7 @@ func (r *CapabilityRegistry) FormatForPromptContext(ctx context.Context) string 
 			b.WriteString(line + "\n")
 		}
 	}
-	b.WriteString("- Unsupported requests: If the user asks to run a tool, probe, DAG, or external action NOT listed above, reply directly with decision=\"fast_reply\" and complete_task=true stating clearly that it is not supported and suggesting the closest supported command/capability. NEVER invent DAG names or offload unsupported requests to workers.")
+	b.WriteString("- Unsupported requests: Acknowledge conversational deferrals without listing commands. Only if the user explicitly asks this assistant to run a tool, probe, DAG, or external action NOT listed above, reply directly with decision=\"fast_reply\" and complete_task=true stating clearly that it is not supported and suggesting the closest supported command/capability. NEVER invent DAG names or offload unsupported requests to workers.")
 	return b.String()
 }
 

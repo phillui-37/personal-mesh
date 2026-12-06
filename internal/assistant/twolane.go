@@ -472,6 +472,10 @@ func (o *TwoLaneOrchestrator) releaseWithBackoff(ctx context.Context, stored Sto
 	return cause
 }
 
+func replyActionID(taskID, channel, source, eventID string) string {
+	return deterministicID("act", taskID, "reply", channel, source, eventID)
+}
+
 func buildReplyOutboxAction(taskID string, sig contracts.Signal, reply ReplyPayload, now time.Time) (contracts.OutboxAction, error) {
 	channel := strings.TrimSpace(reply.Channel)
 	if channel == "" && sig.ReplyTarget != nil {
@@ -494,7 +498,7 @@ func buildReplyOutboxAction(taskID string, sig contracts.Signal, reply ReplyPayl
 	if err != nil {
 		return contracts.OutboxAction{}, err
 	}
-	actionID := deterministicID("act", taskID, "reply", channel, sig.Source, sig.EventID)
+	actionID := replyActionID(taskID, channel, sig.Source, sig.EventID)
 	consumer := "reply." + channel
 	intentBytes, err := json.Marshal(contracts.WorkIntent{
 		SchemaVersion: "1",
