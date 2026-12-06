@@ -22,11 +22,12 @@ type HandoffRunObservation struct {
 }
 
 type HandoffReconcilerConfig struct {
-	BaseURL    string
-	Token      string
-	ProbeURLs  map[string]string
-	ProbeTokens map[string]string
-	HTTPClient *http.Client
+	RouteDetached func(string) bool
+	BaseURL       string
+	Token         string
+	ProbeURLs     map[string]string
+	ProbeTokens   map[string]string
+	HTTPClient    *http.Client
 }
 
 type HandoffReconciler struct {
@@ -46,6 +47,9 @@ func NewHandoffReconciler(cfg HandoffReconcilerConfig) *HandoffReconciler {
 }
 
 func (r *HandoffReconciler) Available(ctx context.Context, route string) (bool, error) {
+	if r.cfg.RouteDetached != nil && r.cfg.RouteDetached(route) {
+		return false, nil
+	}
 	probeURL := strings.TrimSpace(r.cfg.ProbeURLs[route])
 	if probeURL == "" {
 		return false, nil
@@ -100,6 +104,9 @@ func (r *HandoffReconciler) Lookup(ctx context.Context, dag, runID string) (Hand
 }
 
 func (r *HandoffReconciler) Enqueue(ctx context.Context, dag, runID, route string, offer contracts.HandoffOffer) (HandoffRunObservation, error) {
+	if r.cfg.RouteDetached != nil && r.cfg.RouteDetached(route) {
+		return HandoffRunObservation{}, errors.New("route detached")
+	}
 	body, err := json.Marshal(struct {
 		DAGRunID string                 `json:"dagRunId"`
 		Route    string                 `json:"route"`

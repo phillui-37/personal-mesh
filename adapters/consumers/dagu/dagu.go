@@ -21,6 +21,7 @@ const ConsumerName = "consumer.dagu"
 
 // Config configures the Dagu v1 REST API consumer adapter.
 type Config struct {
+	SelectWorker func(map[string]string) (map[string]string, error)
 	BaseURL      string
 	BearerToken  string
 	PollStatus   bool
@@ -31,6 +32,7 @@ type Config struct {
 
 // Consumer dispatches WorkIntents to Dagu v1 REST API using dagRunId = action.ActionID for idempotency.
 type Consumer struct {
+	selectWorker func(map[string]string) (map[string]string, error)
 	baseURL      string
 	token        string
 	pollStatus   bool
@@ -54,6 +56,7 @@ func NewConsumer(cfg Config) *Consumer {
 		pollTimeout = 30 * time.Second
 	}
 	return &Consumer{
+		selectWorker: cfg.SelectWorker,
 		baseURL:      strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
 		token:        cfg.BearerToken,
 		pollStatus:   cfg.PollStatus,
@@ -125,6 +128,12 @@ func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) 
 		WorkerSelector: maps.Clone(intent.Constraints.WorkerSelector),
 		DataPolicy:     intent.Constraints.DataPolicy,
 		DeadlineAt:     deadlineAt,
+	}
+	if c.selectWorker != nil {
+		enqReq.WorkerSelector, err = c.selectWorker(enqReq.WorkerSelector)
+		if err != nil {
+			return nil, err
+		}
 	}
 	bodyBytes, err := json.Marshal(enqReq)
 	if err != nil {

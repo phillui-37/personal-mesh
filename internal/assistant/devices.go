@@ -29,6 +29,7 @@ const (
 
 // DeviceInfo describes one mesh device/worker and its live task workload.
 type DeviceInfo struct {
+	contracts.DeviceProfileInfo
 	ID            string       `json:"id"`
 	Role          string       `json:"role,omitempty"`
 	Status        DeviceStatus `json:"status"`

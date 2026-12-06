@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/phillui-37/personal-mesh/pkg/config"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 // CronJobConfig configures a scheduled signal emitted by assistant-core.
@@ -39,6 +40,7 @@ type ConsumerEndpoints struct {
 }
 
 type DeviceTokenConfig struct {
+	contracts.DeviceProfile
 	DeviceID   string `json:"device_id"`
 	OwnerID    string `json:"owner_id"`
 	TokenEnv   string `json:"token_env"`

@@ -19,6 +19,7 @@ class DocumentFragment {
 }
 
 class Element {
+  style = {};
   children = [];
   dataset = {};
   listeners = new Map();
@@ -600,6 +601,40 @@ const run = async () => {
   await removeBtn2.dispatch("click");
   assert.ok(get("info-sources-meta").textContent.includes("0 sources"));
 
+  const deviceList = get("managed-device-list");
+  const fleet = defaults.get("/local/devices");
+  await refresh("refreshDevices");
+  const button = (label) => deviceList.children[0].children.find((el) => el.textContent === label);
+  button("Edit").dispatch("click");
+  assert.equal(get("device-id").value, "worker-alpha");
+  assert.equal(get("device-id").disabled, true);
+  get("device-name").value = hostile;
+  enqueue("PUT", "/local/devices/managed/worker-alpha", response(200, {}));
+  await get("device-editor").dispatch("submit");
+  assert.equal(JSON.parse(calls.findLast((c) => c.method === "PUT").body).name, hostile);
+  get("device-add").dispatch("click");
+  get("device-id").value = "new-node";
+  for (const [os, presets] of Object.entries({ macos: ["brew","macports"], windows: ["winget","scoop","chocolatey"], linux: ["apt","dnf","pacman","zypper"] })) {
+    get("device-os").value = os;
+    get("device-os").dispatch("change");
+    assert.deepEqual(Array.from(get("device-presets").children, (el) => el.textContent), presets);
+  }
+  get("device-presets").children[2].children[0].checked = true;
+  get("device-package_managers").value = "nix";
+  get("device-linux_distro").value = "arch";
+  get("device-linux_distro").dispatch("input");
+  assert.equal(get("device-field-aur_helpers").hidden, false);
+  get("device-aur_helpers").value = "yay, paru";
+  enqueue("POST", "/local/devices/managed", response(201, {}));
+  await get("device-editor").dispatch("submit");
+  assert.deepEqual(JSON.parse(lastPost().body).package_managers, ["pacman","nix"]);
+  assert.deepEqual(JSON.parse(lastPost().body).aur_helpers, ["yay","paru"]);
+  for (const [action, label] of [["detach","Detach"],["attach","Re-attach"]]) {
+    fleet.devices[0] = { ...fleet.devices[0], detached: action === "detach", name: hostile };
+    enqueue("POST", "/local/devices/managed/worker-alpha/" + action, response(200, {}));
+    await button(label).dispatch("click");
+    assert.ok(deviceList.textContent.includes(hostile));
+  }
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");
 };

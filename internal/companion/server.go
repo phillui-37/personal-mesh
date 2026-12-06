@@ -42,6 +42,9 @@ func NewServer(daemon *Daemon) http.Handler {
 	mux.HandleFunc("GET /local/tasks/{id}", server.requireLocalGuard(server.getTaskDetail))
 	mux.HandleFunc("POST /local/tasks/{id}/action", server.requireLocalGuard(server.taskAction))
 	mux.HandleFunc("POST /local/tasks/{id}/ack", server.requireLocalGuard(server.ackTask))
+	for _, pattern := range []string{"POST /local/devices/managed", "PUT /local/devices/managed/{id}", "DELETE /local/devices/managed/{id}", "POST /local/devices/managed/{id}/attach", "POST /local/devices/managed/{id}/detach"} {
+		mux.HandleFunc(pattern, server.requireLocalGuard(server.manageDevice))
+	}
 	mux.HandleFunc("GET /local/devices", server.requireLocalGuard(server.getDevices))
 	mux.HandleFunc("GET /local/capabilities", server.requireLocalGuard(server.getCapabilities))
 	mux.HandleFunc("GET /local/persona/base", server.requireLocalGuard(server.getPersonaBase))
@@ -829,4 +832,39 @@ func (s *Server) crawlInfoSources(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(rep)
+}
+
+func (s *Server) manageDevice(w http.ResponseWriter, r *http.Request) {
+	path := "/v1/devices/managed"
+	if id := r.PathValue("id"); id != "" {
+		if id == "." || id == ".." || strings.ContainsAny(id, "/\\") {
+			write(w, 400, map[string]string{"error": "invalid device ID"})
+			return
+		}
+		path += "/" + url.PathEscape(id)
+		if r.Method == http.MethodPost {
+			if strings.HasSuffix(r.Pattern, "/attach") {
+				path += "/attach"
+			} else {
+				path += "/detach"
+			}
+		}
+	}
+	var body any
+	if r.Method == http.MethodPut || path == "/v1/devices/managed" {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<10))
+		if err != nil || !json.Valid(raw) {
+			write(w, 400, map[string]string{"error": "invalid device profile"})
+			return
+		}
+		body = json.RawMessage(raw)
+	}
+	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
+	if err != nil {
+		write(w, 502, map[string]string{"error": "device management unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
 }
