@@ -12,27 +12,48 @@ import (
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
-const historyTurns = 8
+const (
+	historyTurns           = 8
+	historyRecentTurns     = 2
+	historyRecentMaxBytes  = 2000
+	historyOlderMaxBytes   = 600
+	historyTruncatedSuffix = "…[truncated]"
+)
 
 type ConversationTurn struct {
 	User      string `json:"user"`
 	Assistant string `json:"assistant"`
 }
 
-// Keep each side of all eight turns within a combined 2560 bytes of text.
-func historyText(text string) string {
-	text = strings.TrimSpace(text)
-	if len(text) <= 160 {
-		return text
+func historyByteLimit(ageIndex int) int {
+	if ageIndex < historyRecentTurns {
+		return historyRecentMaxBytes
 	}
-	end := 160
-	for !utf8.RuneStart(text[end]) {
-		end--
-	}
-	return text[:end]
+	return historyOlderMaxBytes
 }
 
-func pairedTurn(inbound, payload []byte) (ConversationTurn, bool) {
+// Bound each side of a conversation turn on a valid UTF-8 rune boundary, adding
+// an explicit marker when truncated so Lane 1 never treats a cut-off turn as complete.
+func historyTextLimit(text string, maxBytes int) string {
+	text = strings.TrimSpace(text)
+	if maxBytes <= 0 || len(text) <= maxBytes {
+		return text
+	}
+	if maxBytes <= len(historyTruncatedSuffix) {
+		end := maxBytes
+		for end > 0 && !utf8.RuneStart(text[end]) {
+			end--
+		}
+		return text[:end]
+	}
+	end := maxBytes - len(historyTruncatedSuffix)
+	for end > 0 && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return strings.TrimRight(text[:end], " \t\n\r") + historyTruncatedSuffix
+}
+
+func pairedTurn(inbound, payload []byte, maxBytes int) (ConversationTurn, bool) {
 	var body struct {
 		Text string `json:"text"`
 	}
@@ -42,7 +63,7 @@ func pairedTurn(inbound, payload []byte) (ConversationTurn, bool) {
 	if json.Unmarshal(inbound, &body) != nil || json.Unmarshal(payload, &intent) != nil {
 		return ConversationTurn{}, false
 	}
-	turn := ConversationTurn{historyText(body.Text), historyText(intent.Input.Text)}
+	turn := ConversationTurn{historyTextLimit(body.Text, maxBytes), historyTextLimit(intent.Input.Text, maxBytes)}
 	return turn, turn.User != "" && turn.Assistant != ""
 }
 
@@ -69,7 +90,7 @@ func (m *MemoryStore) RecentConversationTurns(_ context.Context, current StoredS
 		}
 		id := replyActionID(prev.DecisionTaskID, historyChannel(p), p.Source, p.EventID)
 		if action := m.outbox[id]; action != nil {
-			if turn, ok := pairedTurn(p.Payload, action.Payload); ok {
+			if turn, ok := pairedTurn(p.Payload, action.Payload, historyByteLimit(len(turns))); ok {
 				turns = append(turns, turn)
 			}
 		}
@@ -123,7 +144,7 @@ func (s *SQLStore) RecentConversationTurns(ctx context.Context, current StoredSi
 			if err != nil {
 				return nil, err
 			}
-			if turn, ok := pairedTurn(c.inbound, payload); ok {
+			if turn, ok := pairedTurn(c.inbound, payload, historyByteLimit(len(turns))); ok {
 				turns = append(turns, turn)
 				if len(turns) == historyTurns {
 					break

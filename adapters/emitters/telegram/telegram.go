@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/phillui-37/personal-mesh/adapters/emitters"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
@@ -31,19 +32,80 @@ type Update struct {
 
 // Message models an inbound Telegram message (free-form natural language, no slash-command lock-in).
 type Message struct {
-	MessageID int64     `json:"message_id"`
-	Date      int64     `json:"date"`
-	From      *User     `json:"from,omitempty"`
-	Chat      Chat      `json:"chat"`
-	Text      string    `json:"text,omitempty"`
-	Caption   string    `json:"caption,omitempty"`
-	Document  *Document `json:"document,omitempty"`
+	MessageID      int64     `json:"message_id"`
+	Date           int64     `json:"date"`
+	From           *User     `json:"from,omitempty"`
+	Chat           Chat      `json:"chat"`
+	Text           string    `json:"text,omitempty"`
+	Caption        string    `json:"caption,omitempty"`
+	Document       *Document `json:"document,omitempty"`
+	ReplyToMessage *Message  `json:"reply_to_message,omitempty"`
 }
 
 // User identifies the Telegram sender.
 type User struct {
 	ID       int64  `json:"id"`
+	IsBot    bool   `json:"is_bot,omitempty"`
 	Username string `json:"username,omitempty"`
+}
+
+const (
+	maxQuotedReplyBytes = 1000
+	quotedTruncSuffix   = "…[truncated]"
+)
+
+func truncateQuotedUTF8(text string, maxBytes int) string {
+	text = strings.TrimSpace(text)
+	if maxBytes <= 0 || len(text) <= maxBytes {
+		return text
+	}
+	if maxBytes <= len(quotedTruncSuffix) {
+		end := maxBytes
+		for end > 0 && !utf8.RuneStart(text[end]) {
+			end--
+		}
+		return text[:end]
+	}
+	end := maxBytes - len(quotedTruncSuffix)
+	for end > 0 && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return strings.TrimRight(text[:end], " \t\n\r") + quotedTruncSuffix
+}
+
+// extractReplyTo pulls bounded, non-recursive quote-reply context from a Telegram reply_to_message.
+func extractReplyTo(reply *Message) (string, map[string]any) {
+	if reply == nil {
+		return "", nil
+	}
+	replyToID := ""
+	if reply.MessageID > 0 {
+		replyToID = strconv.FormatInt(reply.MessageID, 10)
+	}
+	quotedText := strings.TrimSpace(reply.Text)
+	if quotedText == "" {
+		quotedText = strings.TrimSpace(reply.Caption)
+	}
+	if replyToID == "" && quotedText == "" {
+		return "", nil
+	}
+	info := make(map[string]any, 5)
+	if reply.MessageID > 0 {
+		info["message_id"] = reply.MessageID
+	}
+	if quotedText != "" {
+		info["text"] = truncateQuotedUTF8(quotedText, maxQuotedReplyBytes)
+	}
+	if reply.From != nil {
+		info["from_bot"] = reply.From.IsBot
+		if reply.From.ID != 0 {
+			info["from_user_id"] = reply.From.ID
+		}
+		if reply.From.Username != "" {
+			info["from_username"] = reply.From.Username
+		}
+	}
+	return replyToID, info
 }
 
 // Chat identifies the Telegram chat target for replies.
@@ -115,6 +177,13 @@ func (a *Adapter) Normalize(update Update) (contracts.Signal, error) {
 		"text":       text,
 		"edited":     edited,
 	}
+	replyToID, replyInfo := extractReplyTo(msg.ReplyToMessage)
+	if replyToID != "" {
+		payloadMap["reply_to_id"] = replyToID
+	}
+	if len(replyInfo) > 0 {
+		payloadMap["reply_to"] = replyInfo
+	}
 	if msg.Document != nil {
 		payloadMap["attachments"] = []map[string]string{
 			{
@@ -144,8 +213,9 @@ func (a *Adapter) Normalize(update Update) (contracts.Signal, error) {
 			Channel: "telegram",
 			Address: strconv.FormatInt(msg.Chat.ID, 10),
 		},
-		Kind:    "message",
-		Payload: rawPayload,
+		ReplyToID: replyToID,
+		Kind:      "message",
+		Payload:   rawPayload,
 	}, nil
 }
 

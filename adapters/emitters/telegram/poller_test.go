@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/phillui-37/personal-mesh/adapters/emitters/telegram"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
@@ -137,5 +139,108 @@ func TestSyncCommandsRegistersSetMyCommands(t *testing.T) {
 	}
 	if len(gotBody.Commands) != 2 || gotBody.Commands[0].Command != "status" || gotBody.Commands[1].Command != "help" {
 		t.Fatalf("commands = %+v", gotBody.Commands)
+	}
+}
+
+func TestPollerForwardsReplyToMessageContext(t *testing.T) {
+	longQuoted := "引用頭段：" + strings.Repeat("界", 500)
+	updatePayload, err := json.Marshal(map[string]any{
+		"ok": true,
+		"result": []map[string]any{
+			{
+				"update_id": 201,
+				"message": map[string]any{
+					"message_id": 88,
+					"date":       1796490010,
+					"from":       map[string]any{"id": 100001, "username": "owner"},
+					"chat":       map[string]any{"id": 100001, "type": "private"},
+					"text":       "<-",
+					"reply_to_message": map[string]any{
+						"message_id": 77,
+						"date":       1796490005,
+						"from":       map[string]any{"id": 555000, "is_bot": true, "username": "phil_bot"},
+						"chat":       map[string]any{"id": 100001, "type": "private"},
+						"text":       "要我做邊個：\n1) approve\n2) issue\n3) 查舊 task",
+						"reply_to_message": map[string]any{
+							"message_id": 70,
+							"text":       "nested should not recurse",
+						},
+					},
+				},
+			},
+			{
+				"update_id": 202,
+				"message": map[string]any{
+					"message_id": 89,
+					"date":       1796490012,
+					"from":       map[string]any{"id": 100001, "username": "owner"},
+					"chat":       map[string]any{"id": 100001, "type": "private"},
+					"text":       "呢條",
+					"reply_to_message": map[string]any{
+						"message_id": 78,
+						"date":       1796490011,
+						"from":       map[string]any{"id": 555000, "is_bot": true},
+						"chat":       map[string]any{"id": 100001, "type": "private"},
+						"caption":    longQuoted,
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(updatePayload)
+	}))
+	defer srv.Close()
+
+	var received []contracts.ChannelMessage
+	poller, err := telegram.NewPoller(telegram.PollerConfig{
+		APIBase:        srv.URL,
+		Token:          "secret-bot-token",
+		AccountID:      "phil-bot",
+		AllowedUserIDs: []int64{100001},
+		PollTimeout:    time.Second,
+	}, func(ctx context.Context, msg contracts.ChannelMessage) error {
+		received = append(received, msg)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := poller.PollOnce(context.Background())
+	if err != nil || n != 2 {
+		t.Fatalf("PollOnce = (%d, %v), want (2, nil)", n, err)
+	}
+	if received[0].ReplyToID != "77" {
+		t.Fatalf("received[0].ReplyToID = %q, want 77", received[0].ReplyToID)
+	}
+	replyInfo, ok := received[0].Metadata["reply_to"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected metadata.reply_to map, got %+v", received[0].Metadata)
+	}
+	if replyInfo["from_bot"] != true || replyInfo["from_username"] != "phil_bot" {
+		t.Fatalf("unexpected reply_to sender info: %+v", replyInfo)
+	}
+	if !strings.Contains(fmt.Sprint(replyInfo["text"]), "3) 查舊 task") {
+		t.Fatalf("expected quoted menu text, got %+v", replyInfo["text"])
+	}
+	if _, nested := replyInfo["reply_to"]; nested {
+		t.Fatalf("reply_to must not recursively include nested reply_to: %+v", replyInfo)
+	}
+
+	if received[1].ReplyToID != "78" {
+		t.Fatalf("received[1].ReplyToID = %q, want 78", received[1].ReplyToID)
+	}
+	replyInfo2, ok := received[1].Metadata["reply_to"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected metadata.reply_to map on caption reply, got %+v", received[1].Metadata)
+	}
+	quoted2 := fmt.Sprint(replyInfo2["text"])
+	if len(quoted2) > 1000 || !utf8.ValidString(quoted2) || !strings.HasSuffix(quoted2, "…[truncated]") {
+		t.Fatalf("expected bounded UTF-8 truncated quoted caption, len=%d val=%q", len(quoted2), quoted2)
 	}
 }

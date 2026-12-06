@@ -75,6 +75,41 @@ func TestTelegramEmitterAllowlistAndNormalization(t *testing.T) {
 	if sig.ReplyTarget == nil || sig.ReplyTarget.Channel != "telegram" || sig.ReplyTarget.Address != "4200" {
 		t.Fatalf("unexpected reply target: %+v", sig.ReplyTarget)
 	}
+
+	// 4. Quote-reply forwards reply_to_id and reply_to context in payload.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/telegram", strings.NewReader(`{
+		"update_id": 13,
+		"message": {
+			"message_id": 3,
+			"date": 1764000010,
+			"from": {"id": 42, "username": "alice"},
+			"chat": {"id": 4200, "type": "private"},
+			"text": "<-",
+			"reply_to_message": {
+				"message_id": 2,
+				"from": {"id": 999, "is_bot": true, "username": "assistant_bot"},
+				"chat": {"id": 4200, "type": "private"},
+				"text": "1) option A\n2) option B"
+			}
+		}
+	}`))
+	req.Header.Set("X-Telegram-Bot-Api-Secret-Token", "tg-hook-secret")
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for quote-reply, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(captured) != 2 || captured[1].ReplyToID != "2" {
+		t.Fatalf("expected reply_to_id=2 on captured signal, got %+v", captured)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(captured[1].Payload, &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	replyObj, ok := payload["reply_to"].(map[string]any)
+	if !ok || replyObj["text"] != "1) option A\n2) option B" || replyObj["from_bot"] != true {
+		t.Fatalf("unexpected reply_to payload: %+v", payload["reply_to"])
+	}
 }
 
 func TestCronEmitterDeterministicEventIDs(t *testing.T) {
