@@ -59,19 +59,21 @@ type DeviceStatusProvider func(ctx context.Context) (DeviceFleetSnapshot, error)
 
 // DeviceActivityTracker records authenticated device activity in memory for lightweight presence detection.
 type DeviceActivityTracker struct {
-	mu      sync.RWMutex
-	roles   map[string]string
-	owners  map[string]string
-	lastSee map[string]time.Time
+	mu          sync.RWMutex
+	roles       map[string]string
+	owners      map[string]string
+	codeWorkers map[string]bool
+	lastSee     map[string]time.Time
 }
 
 // NewDeviceActivityTracker initializes a tracker seeded with configured device token identities.
 // Synthetic internal roles (verifier, scheduler) are omitted from user-facing device listings.
 func NewDeviceActivityTracker(deviceTokens map[string]DeviceIdentity) *DeviceActivityTracker {
 	t := &DeviceActivityTracker{
-		roles:   make(map[string]string),
-		owners:  make(map[string]string),
-		lastSee: make(map[string]time.Time),
+		roles:       make(map[string]string),
+		owners:      make(map[string]string),
+		codeWorkers: make(map[string]bool),
+		lastSee:     make(map[string]time.Time),
 	}
 	for _, id := range deviceTokens {
 		devID := strings.TrimSpace(id.DeviceID)
@@ -87,6 +89,9 @@ func NewDeviceActivityTracker(deviceTokens map[string]DeviceIdentity) *DeviceAct
 		}
 		t.roles[devID] = role
 		t.owners[devID] = strings.TrimSpace(id.OwnerID)
+		if id.CodeWorker || role == "worker" {
+			t.codeWorkers[devID] = true
+		}
 	}
 	return t
 }
@@ -112,10 +117,11 @@ func (t *DeviceActivityTracker) RecordSeen(deviceID string, at time.Time) {
 }
 
 type trackedDevice struct {
-	ID       string
-	Role     string
-	OwnerID  string
-	LastSeen *time.Time
+	ID         string
+	Role       string
+	OwnerID    string
+	CodeWorker bool
+	LastSeen   *time.Time
 }
 
 func (t *DeviceActivityTracker) list(ownerFilter string) []trackedDevice {
@@ -131,7 +137,7 @@ func (t *DeviceActivityTracker) list(ownerFilter string) []trackedDevice {
 		if ownerFilter != "" && owner != "" && !strings.EqualFold(owner, ownerFilter) {
 			continue
 		}
-		entry := trackedDevice{ID: id, Role: role, OwnerID: owner}
+		entry := trackedDevice{ID: id, Role: role, OwnerID: owner, CodeWorker: t.codeWorkers[id]}
 		if ts, ok := t.lastSee[id]; ok {
 			cp := ts
 			entry.LastSeen = &cp
@@ -210,10 +216,11 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 	// 1. Seed configured devices scoped to OwnerID (when provided) and check heartbeat freshness.
 	for _, td := range cfg.Tracker.list(cfg.OwnerID) {
 		info := &DeviceInfo{
-			ID:       td.ID,
-			Role:     td.Role,
-			Status:   DeviceOffline,
-			LastSeen: td.LastSeen,
+			ID:         td.ID,
+			Role:       td.Role,
+			Status:     DeviceOffline,
+			LastSeen:   td.LastSeen,
+			CodeWorker: td.CodeWorker,
 		}
 		if td.LastSeen != nil && now.Sub(*td.LastSeen) <= staleAfter {
 			online[td.ID] = true

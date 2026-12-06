@@ -17,9 +17,10 @@ import (
 )
 
 type DeviceIdentity struct {
-	OwnerID  string `json:"owner_id"`
-	DeviceID string `json:"device_id"`
-	Role     string `json:"role,omitempty"`
+	OwnerID    string `json:"owner_id"`
+	DeviceID   string `json:"device_id"`
+	Role       string `json:"role,omitempty"`
+	CodeWorker bool   `json:"code_worker,omitempty"`
 }
 
 type authIdentityKey struct{}
