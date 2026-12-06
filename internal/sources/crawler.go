@@ -706,7 +706,7 @@ func fetchURL(ctx context.Context, client *http.Client, rawURL string, allowPriv
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", "", fmt.Errorf("HTTP %d fetching %s", resp.StatusCode, rawURL)
+		return nil, "", "", fmt.Errorf("HTTP %d fetching %s", resp.StatusCode, sanitizePublicURL(rawURL))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {

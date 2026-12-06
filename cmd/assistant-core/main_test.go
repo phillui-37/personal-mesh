@@ -1627,6 +1627,9 @@ func (m *mockInfoSourcesRunner) ListSources() ([]sources.Source, error) { return
 func (m *mockInfoSourcesRunner) SaveSources(list []sources.Source) ([]sources.Source, error) {
 	return list, nil
 }
+func (m *mockInfoSourcesRunner) MutateSources(fn func([]sources.Source) ([]sources.Source, error)) ([]sources.Source, error) {
+	return fn(nil)
+}
 func (m *mockInfoSourcesRunner) CrawlNow(_ context.Context) (sources.CrawlReport, error) {
 	m.calls++
 	return sources.CrawlReport{SourcesChecked: 1, Added: 1}, nil

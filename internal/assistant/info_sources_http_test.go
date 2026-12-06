@@ -28,6 +28,18 @@ func (r *stubInfoSourcesRunner) SaveSources(list []sources.Source) ([]sources.So
 	return sources.SaveSourcesFile(r.path, list)
 }
 
+func (r *stubInfoSourcesRunner) MutateSources(fn func([]sources.Source) ([]sources.Source, error)) ([]sources.Source, error) {
+	cur, err := sources.LoadSourcesFile(r.path)
+	if err != nil {
+		return nil, err
+	}
+	next, err := fn(cur)
+	if err != nil {
+		return nil, err
+	}
+	return sources.SaveSourcesFile(r.path, next)
+}
+
 func (r *stubInfoSourcesRunner) CrawlNow(ctx context.Context) (sources.CrawlReport, error) {
 	list, err := r.ListSources()
 	if err != nil {

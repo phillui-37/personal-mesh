@@ -46,6 +46,12 @@ func OwnerCommandCatalog() []OwnerCommandSpec {
 			Aliases:     []string{"skills", "capabilities"},
 		},
 		{
+			Command:     "sources",
+			Usage:       "/sources [list|add <blog|rss|x> ...|remove <id>|crawl]",
+			Description: "Manage daily personal info sources (blog/RSS/X) for shared memory",
+			Aliases:     []string{"source"},
+		},
+		{
 			Command:     "help",
 			Usage:       "/help",
 			Description: "List available assistant commands and usage",
@@ -115,6 +121,8 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 		return OwnerCommand{Kind: "start"}, true
 	case "tools", "skills", "capabilities":
 		return OwnerCommand{Kind: "tools"}, true
+	case "sources", "source":
+		return OwnerCommand{Kind: "sources", Note: strings.Join(fields[1:], " ")}, true
 	case "help":
 		return OwnerCommand{Kind: "help"}, true
 	case "status":
@@ -157,6 +165,8 @@ type ReceptionistOptions struct {
 	RequireSingleOwner bool
 	DefaultGitHubRepo  string
 	Capabilities       *CapabilityRegistry
+	InfoSources        InfoSourcesRunner
+	InfoSourcesOwnerID string
 }
 
 // DefaultReceptionist returns a Lane 1 ReceptionistFunc that:
@@ -549,6 +559,9 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		return TriageOutcome{
 			Reply: &ReplyPayload{Text: FormatOwnerCommandsHelp()},
 		}, nil
+
+	case "sources":
+		return handleSourcesOwnerCommand(ctx, sig, cmd, opts)
 
 	case "devices":
 		// Fail closed on multi-owner deployments or mismatched web principals.

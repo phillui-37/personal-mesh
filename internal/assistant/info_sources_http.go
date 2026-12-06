@@ -15,6 +15,7 @@ import (
 type InfoSourcesRunner interface {
 	ListSources() ([]sources.Source, error)
 	SaveSources(list []sources.Source) ([]sources.Source, error)
+	MutateSources(fn func(current []sources.Source) ([]sources.Source, error)) ([]sources.Source, error)
 	CrawlNow(ctx context.Context) (sources.CrawlReport, error)
 }
 
