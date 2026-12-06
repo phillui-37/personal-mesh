@@ -160,13 +160,14 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 
 // ReceptionistOptions configures optional deterministic providers for Lane 1 commands.
 type ReceptionistOptions struct {
-	DeviceStatus       DeviceStatusProvider
-	AuthorizedOwnerID  string
-	RequireSingleOwner bool
-	DefaultGitHubRepo  string
-	Capabilities       *CapabilityRegistry
-	InfoSources        InfoSourcesRunner
-	InfoSourcesOwnerID string
+	DeviceStatus           DeviceStatusProvider
+	AuthorizedOwnerID      string
+	RequireSingleOwner     bool
+	DefaultGitHubRepo      string
+	Capabilities           *CapabilityRegistry
+	InfoSources            InfoSourcesRunner
+	InfoSourcesOwnerID     string
+	AllowedTelegramActors  []string
 }
 
 // DefaultReceptionist returns a Lane 1 ReceptionistFunc that:

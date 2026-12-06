@@ -107,6 +107,21 @@ func (d *Daemon) UpdateLocalPersonaBase(ctx context.Context, content, expectedSH
 	return d.client.UpdatePersonaBase(ctx, content, expectedSHA256)
 }
 
+// GetLocalInfoSources proxies GET /v1/info-sources for the Cockpit Knowledge panel.
+func (d *Daemon) GetLocalInfoSources(ctx context.Context) (InfoSourcesDoc, error) {
+	return d.client.GetInfoSources(ctx)
+}
+
+// UpdateLocalInfoSources proxies PUT /v1/info-sources for the Cockpit Knowledge panel.
+func (d *Daemon) UpdateLocalInfoSources(ctx context.Context, rawSources json.RawMessage, expectedSHA256 string) (InfoSourcesDoc, error) {
+	return d.client.UpdateInfoSources(ctx, rawSources, expectedSHA256)
+}
+
+// CrawlLocalInfoSources proxies POST /v1/info-sources/crawl for the Cockpit Knowledge panel.
+func (d *Daemon) CrawlLocalInfoSources(ctx context.Context) (json.RawMessage, error) {
+	return d.client.CrawlInfoSources(ctx)
+}
+
 // GetLocalCockpitOverview proxies the owner-only Infra Cockpit service status overview.
 func (d *Daemon) GetLocalCockpitOverview(ctx context.Context) (CockpitOverview, error) {
 	return d.client.GetCockpitOverview(ctx)

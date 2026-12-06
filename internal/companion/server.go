@@ -46,6 +46,9 @@ func NewServer(daemon *Daemon) http.Handler {
 	mux.HandleFunc("GET /local/capabilities", server.requireLocalGuard(server.getCapabilities))
 	mux.HandleFunc("GET /local/persona/base", server.requireLocalGuard(server.getPersonaBase))
 	mux.HandleFunc("PUT /local/persona/base", server.requireLocalGuard(server.putPersonaBase))
+	mux.HandleFunc("GET /local/info-sources", server.requireLocalGuard(server.getInfoSources))
+	mux.HandleFunc("PUT /local/info-sources", server.requireLocalGuard(server.putInfoSources))
+	mux.HandleFunc("POST /local/info-sources/crawl", server.requireLocalGuard(server.crawlInfoSources))
 	mux.HandleFunc("GET /local/cockpit/overview", server.requireLocalGuard(server.getCockpitOverview))
 	mux.HandleFunc("GET /local/cockpit/logs", server.requireLocalGuard(server.getCockpitLogs))
 	mux.HandleFunc("GET /local/memories", server.memories)
@@ -786,4 +789,44 @@ func (s *Server) getCockpitLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	write(w, http.StatusOK, tail)
+}
+
+func (s *Server) getInfoSources(w http.ResponseWriter, r *http.Request) {
+	doc, err := s.d.GetLocalInfoSources(r.Context())
+	if err != nil {
+		writeUpstreamErr(w, err)
+		return
+	}
+	write(w, http.StatusOK, doc)
+}
+
+func (s *Server) putInfoSources(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Sources        json.RawMessage `json:"sources"`
+		ExpectedSHA256 string          `json:"expected_sha256,omitempty"`
+	}
+	if !decodeLocalJSON(w, r, &req) {
+		return
+	}
+	if len(req.Sources) == 0 || string(req.Sources) == "null" {
+		write(w, http.StatusBadRequest, map[string]string{"error": "sources array is required"})
+		return
+	}
+	doc, err := s.d.UpdateLocalInfoSources(r.Context(), req.Sources, req.ExpectedSHA256)
+	if err != nil {
+		writeUpstreamErr(w, err)
+		return
+	}
+	write(w, http.StatusOK, doc)
+}
+
+func (s *Server) crawlInfoSources(w http.ResponseWriter, r *http.Request) {
+	rep, err := s.d.CrawlLocalInfoSources(r.Context())
+	if err != nil {
+		writeUpstreamErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(rep)
 }

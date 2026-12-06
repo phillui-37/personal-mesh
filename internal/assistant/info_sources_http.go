@@ -2,13 +2,27 @@ package assistant
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 
 	"github.com/phillui-37/personal-mesh/internal/sources"
 )
+
+var errInfoSourcesConflict = errors.New("info sources modified concurrently; reload and retry")
+
+func hashInfoSources(list []sources.Source) string {
+	if list == nil {
+		list = []sources.Source{}
+	}
+	raw, _ := json.Marshal(list)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:12])
+}
 
 // InfoSourcesRunner manages private personal info source definitions and triggers
 // idempotent crawls into the shared memory ledger.
@@ -39,7 +53,7 @@ func (s *Server) handleGetInfoSources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if runner == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "sources": []sources.Source{}})
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "sources": []sources.Source{}, "sha256": hashInfoSources(nil)})
 		return
 	}
 	list, err := runner.ListSources()
@@ -48,7 +62,7 @@ func (s *Server) handleGetInfoSources(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load info sources"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "sources": list})
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "sources": list, "sha256": hashInfoSources(list)})
 }
 
 func (s *Server) handlePutInfoSources(w http.ResponseWriter, r *http.Request) {
@@ -65,7 +79,10 @@ func (s *Server) handlePutInfoSources(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
 		return
 	}
-	var req sources.RegistryFile
+	var req struct {
+		Sources        []sources.Source `json:"sources"`
+		ExpectedSHA256 string           `json:"expected_sha256,omitempty"`
+	}
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
@@ -76,12 +93,22 @@ func (s *Server) handlePutInfoSources(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sources array is required (use [] to clear)"})
 		return
 	}
-	saved, err := runner.SaveSources(req.Sources)
+	expected := strings.TrimSpace(req.ExpectedSHA256)
+	saved, err := runner.MutateSources(func(current []sources.Source) ([]sources.Source, error) {
+		if expected != "" && hashInfoSources(current) != expected {
+			return nil, errInfoSourcesConflict
+		}
+		return req.Sources, nil
+	})
 	if err != nil {
+		if errors.Is(err, errInfoSourcesConflict) {
+			writeJSON(w, http.StatusConflict, map[string]string{"code": "sources_conflict", "error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "sources": saved})
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "sources": saved, "sha256": hashInfoSources(saved)})
 }
 
 func (s *Server) handleCrawlInfoSources(w http.ResponseWriter, r *http.Request) {

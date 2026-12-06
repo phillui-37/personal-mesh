@@ -520,6 +520,61 @@ func (c *Client) UpdatePersonaBase(ctx context.Context, content, expectedSHA256 
 	return doc, nil
 }
 
+// InfoSourcesDoc mirrors assistant-core GET/PUT /v1/info-sources.
+type InfoSourcesDoc struct {
+	Enabled bool            `json:"enabled"`
+	Sources json.RawMessage `json:"sources"`
+	SHA256  string          `json:"sha256,omitempty"`
+}
+
+// GetInfoSources fetches the configured daily personal info sources from assistant-core.
+func (c *Client) GetInfoSources(ctx context.Context) (InfoSourcesDoc, error) {
+	var doc InfoSourcesDoc
+	code, rawBody, err := c.call(ctx, http.MethodGet, "/v1/info-sources", nil)
+	if err != nil {
+		return doc, err
+	}
+	if err := requireSuccess(rawBody, code, "get info sources"); err != nil {
+		return doc, err
+	}
+	if err := decodeResponse(rawBody, &doc); err != nil {
+		return doc, err
+	}
+	return doc, nil
+}
+
+// UpdateInfoSources replaces the configured daily personal info sources on assistant-core.
+func (c *Client) UpdateInfoSources(ctx context.Context, rawSources json.RawMessage, expectedSHA256 string) (InfoSourcesDoc, error) {
+	var doc InfoSourcesDoc
+	payload := map[string]any{"sources": rawSources}
+	if s := strings.TrimSpace(expectedSHA256); s != "" {
+		payload["expected_sha256"] = s
+	}
+	code, rawBody, err := c.call(ctx, http.MethodPut, "/v1/info-sources", payload)
+	if err != nil {
+		return doc, err
+	}
+	if err := requireSuccess(rawBody, code, "update info sources"); err != nil {
+		return doc, err
+	}
+	if err := decodeResponse(rawBody, &doc); err != nil {
+		return doc, err
+	}
+	return doc, nil
+}
+
+// CrawlInfoSources triggers an immediate crawl of personal info sources into shared memory.
+func (c *Client) CrawlInfoSources(ctx context.Context) (json.RawMessage, error) {
+	code, rawBody, err := c.call(ctx, http.MethodPost, "/v1/info-sources/crawl", nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireSuccess(rawBody, code, "crawl info sources"); err != nil {
+		return nil, err
+	}
+	return json.RawMessage(rawBody), nil
+}
+
 // CockpitOverview mirrors assistant-core GET /v1/cockpit/overview.
 type CockpitOverview struct {
 	Enabled      bool   `json:"enabled"`

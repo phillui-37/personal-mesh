@@ -42,9 +42,10 @@ func TestSourcesOwnerCommandIMLifecycleAndAuth(t *testing.T) {
 	}
 
 	rec := assistant.DefaultReceptionistWithOptions(store, nil, nil, func() time.Time { return now }, assistant.ReceptionistOptions{
-		AuthorizedOwnerID:  "owner-1",
-		RequireSingleOwner: true,
-		InfoSources:        runner,
+		AuthorizedOwnerID:     "owner-1",
+		RequireSingleOwner:    true,
+		InfoSources:           runner,
+		AllowedTelegramActors: []string{"6460"},
 	})
 
 	callIM := func(source, actor, text string) string {
@@ -80,6 +81,12 @@ func TestSourcesOwnerCommandIMLifecycleAndAuth(t *testing.T) {
 	}
 	if reply := callIM("telegram:6460", "", "/sources"); !strings.Contains(reply, "Unauthorized") {
 		t.Fatalf("expected Unauthorized for empty telegram actor, got: %s", reply)
+	}
+	if reply := callIM("telegram:9999", "9999", "/sources"); !strings.Contains(reply, "Unauthorized") {
+		t.Fatalf("expected Unauthorized for non-allowlisted telegram actor, got: %s", reply)
+	}
+	if reply := callIM("web:dev-1", "Owner-1", "/sources"); !strings.Contains(reply, "Unauthorized") {
+		t.Fatalf("expected exact case-sensitive owner check to reject Owner-1 for owner-1, got: %s", reply)
 	}
 
 	// 2. Telegram owner can add rss, blog, x sources, list (with query redacted), crawl, and remove.
@@ -120,7 +127,28 @@ func TestSourcesOwnerCommandIMLifecycleAndAuth(t *testing.T) {
 		t.Fatalf("expected sanitized 403 error without secret token, got: %s", rErrCrawl)
 	}
 
-	// 5. Explicit InfoSourcesOwnerID mismatch must deny even the fleet owner on web.
+	// 5. Invalid URL parse failure during redaction must not leak query token.
+	rInvalidURL := callIM("telegram:6460", "6460", "/sources add rss https://example.org/%zz?token=private-bad-url")
+	if strings.Contains(rInvalidURL, "private-bad-url") {
+		t.Fatalf("invalid URL error leaked query token: %s", rInvalidURL)
+	}
+
+	// 6. X URL add replay derives handle before dedup; case-sensitive RSS paths remain distinct.
+	rXURL1 := callIM("telegram:6460", "6460", "/sources add x https://x.com/urlhandle")
+	if !strings.Contains(rXURL1, "Added x source") {
+		t.Fatalf("add x by URL failed: %s", rXURL1)
+	}
+	rXURL2 := callIM("telegram:6460", "6460", "/sources add x https://x.com/urlhandle")
+	if !strings.Contains(rXURL2, "already configured") {
+		t.Fatalf("expected idempotent reply on x URL replay, got: %s", rXURL2)
+	}
+	rCase1 := callIM("telegram:6460", "6460", "/sources add rss "+feedSrv.URL+"/News.xml")
+	rCase2 := callIM("telegram:6460", "6460", "/sources add rss "+feedSrv.URL+"/news.xml")
+	if !strings.Contains(rCase1, "Added rss source") || !strings.Contains(rCase2, "Added rss source") {
+		t.Fatalf("case-distinct feed paths should both be added: %q | %q", rCase1, rCase2)
+	}
+
+	// 7. Explicit InfoSourcesOwnerID mismatch must deny even the fleet owner on web.
 	recSeparateOwner := assistant.DefaultReceptionistWithOptions(store, nil, nil, func() time.Time { return now }, assistant.ReceptionistOptions{
 		AuthorizedOwnerID:  "owner-a",
 		InfoSourcesOwnerID: "owner-b",
@@ -137,5 +165,24 @@ func TestSourcesOwnerCommandIMLifecycleAndAuth(t *testing.T) {
 	})
 	if err != nil || denied.Reply == nil || !strings.Contains(denied.Reply.Text, "Unauthorized") {
 		t.Fatalf("expected Unauthorized when InfoSourcesOwnerID != web actor, got %+v err=%v", denied.Reply, err)
+	}
+
+	// 8. Multi-owner fleet (AuthorizedOwnerID empty with RequireSingleOwner=true) must deny Telegram even when InfoSourcesOwnerID is set.
+	recMultiOwner := assistant.DefaultReceptionistWithOptions(store, nil, nil, func() time.Time { return now }, assistant.ReceptionistOptions{
+		AuthorizedOwnerID:     "",
+		InfoSourcesOwnerID:    "owner-b",
+		RequireSingleOwner:    true,
+		InfoSources:           runner,
+		AllowedTelegramActors: []string{"6460"},
+	})
+	deniedTG, err := recMultiOwner(ctx, assistant.StoredSignal{
+		Seq: 3,
+		Signal: contracts.Signal{
+			SchemaVersion: "1", Source: "telegram:6460", Actor: "6460", EventID: "ev-multi-tg",
+			Kind: "user.message", Lane: contracts.LaneInteractive, Payload: payload,
+		},
+	})
+	if err != nil || deniedTG.Reply == nil || !strings.Contains(deniedTG.Reply.Text, "Unauthorized") {
+		t.Fatalf("expected Unauthorized for Telegram in multi-owner fleet, got %+v err=%v", deniedTG.Reply, err)
 	}
 }
