@@ -339,6 +339,9 @@ func DefaultReceptionistWithOptions(
 				cp := *existing
 				cp.Summary = nonEmptyOr(decision.TaskSummary, replyText)
 				cp.UpdatedAt = now
+				if decision.Decision == DecisionFastReply && cp.Status == contracts.TaskWaitingUser && decision.CompleteTask != nil && !*decision.CompleteTask {
+					targetStatus = contracts.TaskWaitingUser
+				}
 				if cp.Status != targetStatus && cp.Status != contracts.TaskWaitingApproval {
 					if targetStatus == contracts.TaskCompleted && (cp.Status == contracts.TaskWaitingUser || cp.Status == contracts.TaskWaitingWorker) {
 						events = append(events, contracts.TaskEvent{

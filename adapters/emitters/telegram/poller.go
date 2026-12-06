@@ -376,6 +376,17 @@ func (p *Poller) toChannelMessage(upd PollUpdate) (contracts.ChannelMessage, boo
 	}
 	chatAddr := strconv.FormatInt(msg.Chat.ID, 10)
 	isDirect := msg.Chat.Type == "" || msg.Chat.Type == "private"
+	replyToID, replyInfo := extractReplyTo(msg.ReplyToMessage)
+	meta := map[string]any{
+		"message_id": msg.MessageID,
+		"chat_id":    msg.Chat.ID,
+		"chat_type":  msg.Chat.Type,
+		"user_id":    msg.From.ID,
+		"username":   msg.From.Username,
+	}
+	if len(replyInfo) > 0 {
+		meta["reply_to"] = replyInfo
+	}
 	return contracts.ChannelMessage{
 		Provider:       "telegram",
 		AccountID:      p.accountID,
@@ -383,18 +394,13 @@ func (p *Poller) toChannelMessage(upd PollUpdate) (contracts.ChannelMessage, boo
 		PrincipalID:    strconv.FormatInt(msg.From.ID, 10),
 		EventKind:      evKind,
 		ConversationID: fmt.Sprintf("telegram:%s:%s", p.accountID, chatAddr),
+		ReplyToID:      replyToID,
 		ReplyTarget:    &contracts.ReplyTarget{Channel: "telegram", Address: chatAddr},
 		Text:           text,
 		IsDirect:       isDirect,
 		Attachments:    attachments,
-		Metadata: map[string]any{
-			"message_id": msg.MessageID,
-			"chat_id":    msg.Chat.ID,
-			"chat_type":  msg.Chat.Type,
-			"user_id":    msg.From.ID,
-			"username":   msg.From.Username,
-		},
-		EmittedAt: emittedAt,
+		Metadata:       meta,
+		EmittedAt:      emittedAt,
 	}, true
 }
 
