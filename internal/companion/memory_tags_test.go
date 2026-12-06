@@ -25,7 +25,7 @@ func TestLocalMemoriesTagsAndQueryFilters(t *testing.T) {
 	postMem := func(body map[string]any) {
 		t.Helper()
 		raw, _ := json.Marshal(body)
-		req := httptest.NewRequest(http.MethodPost, "/local/memories", bytes.NewReader(raw))
+		req := httptest.NewRequest(http.MethodPost, "/local/memories?sync=true", bytes.NewReader(raw))
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusAccepted && rec.Code != http.StatusOK {

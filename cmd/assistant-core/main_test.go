@@ -685,7 +685,7 @@ func TestDeterministicConsumerResultMultiActionJoinAndReplyOrder(t *testing.T) {
 	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
 		SchemaVersion: "1", Source: "web:dev", EventID: "seed-multi", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
 	})
-	leased, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	leased, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now.Add(time.Second))
 	task := &contracts.Task{
 		ID:            "task-multi-1",
 		Title:         "Multi action task",
@@ -777,7 +777,7 @@ func TestDeterministicConsumerResultChildCompletesParentAndRepliesOnce(t *testin
 	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
 		SchemaVersion: "1", Source: "web:dev", EventID: "seed-parent", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
 	})
-	leased, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	leased, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now.Add(time.Second))
 	parent := &contracts.Task{
 		ID: "task-parent-1", Title: "Parent fan-out", Status: contracts.TaskWaitingConsumer,
 		OriginChannel: &contracts.ReplyTarget{Channel: "telegram", Address: "42"}, Revision: 1, CreatedAt: now, UpdatedAt: now,
@@ -847,7 +847,7 @@ func TestDeterministicConsumerResultDeferredSiblingAndSafeParentReply(t *testing
 	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
 		SchemaVersion: "1", Source: "web:dev", EventID: "seed-def", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
 	})
-	l1, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	l1, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now.Add(time.Second))
 	tDef := &contracts.Task{ID: "task-def-1", Title: "Deferred sibling", Status: contracts.TaskWaitingConsumer, Revision: 1, CreatedAt: now, UpdatedAt: now}
 	if _, err := store.CompleteLeasedSignal(ctx, l1.Seq, "w1", assistant.DecisionCommit{
 		SignalSource: l1.Signal.Source, SignalEventID: l1.Signal.EventID, Task: tDef, IsNewTask: true,
@@ -867,7 +867,7 @@ func TestDeterministicConsumerResultDeferredSiblingAndSafeParentReply(t *testing
 		t.Fatalf("defer act-a: task=%+v err=%v", outA.Task, err)
 	}
 	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{SchemaVersion: "1", Source: dagu.ConsumerName, EventID: "act-a:deferred", Kind: "consumer_result", Lane: contracts.LaneBackend, Payload: aPayload})
-	lDef, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	lDef, _ := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now.Add(time.Second))
 	if _, err := store.CompleteLeasedSignal(ctx, lDef.Seq, "w1", assistant.DecisionCommit{
 		SignalSource: lDef.Signal.Source, SignalEventID: lDef.Signal.EventID, Task: outA.Task, Events: outA.Events, CommittedAt: now,
 	}, nil); err != nil {

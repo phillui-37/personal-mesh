@@ -383,6 +383,60 @@ mock-upstream and restart proofs run in the Go `tests/` integration suite.
 
 ---
 
+## Autonomous Coding Worker Prerequisites & Container Sandbox
+
+When delegating GitHub issue implementation workflows (such as a `github-issue-fix` Dagu DAG) to a coding worker node, configure the worker host with the following prerequisites.
+
+### 1. Host Prerequisites
+
+| Component | Requirement | Notes |
+| --- | --- | --- |
+| Non-root worker user | Regular POSIX account (`id -u != 0`) | Worker DAGs fail closed if invoked as `root`. |
+| Git + DCO identity | `git` with `user.name` and `user.email` | Required for signed-off commits (`git commit -s`). |
+| Python 3 | `python3` (3.10+) | Drives GitHub REST calls, sandbox selection, and safe `GIT_ASKPASS` push. |
+| Coding CLI | e.g. `codex` (`codex exec --ephemeral -s workspace-write`) | Authenticated on the worker host for the configured coding model. |
+| Container runtime | Rootless `podman` (with `podman-compose`) or `docker` (with `docker compose`) | Eliminates the need to pre-install every language SDK on the host. |
+| Dagu worker labels | `coding: "true"`, `shell_posix: "true"` (plus node selector) | Ensures coding DAGs land only on provisioned coding workers. |
+
+### 2. Four-Tier Rootless Container Sandbox
+
+Verification runs automatically inside rootless containers with `--rm --cap-drop=ALL --security-opt=no-new-privileges` (and `--network=none` for hermetic offline checks), resolving the execution environment in strict priority order:
+
+1. **Repo-native Compose (Tier 1)** — if the repository provides `.personal-mesh/compose.y{a,}ml`, `compose.test.y{a,}ml`, `compose.dev.y{a,}ml`, or a root `compose.y{a,}ml` / `docker-compose.y{a,}ml`, the worker uses it directly (`build` + `run --rm` under an isolated project name, with guaranteed `down -v --remove-orphans` cleanup).
+2. **Repo-native Dockerfile (Tier 2)** — if no Compose file applies and the repository provides `.personal-mesh/sandbox.Dockerfile`, `.personal-mesh/Dockerfile`, `Dockerfile.test`, `Dockerfile.dev`, or a root `Dockerfile`, the worker builds and tests directly against it (targeting a `sandbox`/`test`/`dev` stage if present, or validating the full build and running unit tests in the `builder` stage for minimal `scratch`/`distroless` multi-stage images).
+3. **On-the-fly Ephemeral Dockerfile Overlay (Tier 3)** — if the repository has no Compose/Dockerfile but a task requires extra OS packages or tools (supplied via `SANDBOX_EXTRA_PKGS` or an ephemeral `.personal-mesh/.ephemeral.Dockerfile` generated during the run and removed before commit), the worker validates that every `FROM` instruction references an allowlisted official base image, builds and caches it locally by SHA-256 content tag, and runs verification inside that ephemeral container.
+4. **Direct Official Image Auto-Detection (Tier 4)** — for standard repositories with no custom container files, the worker automatically pulls and runs the matching official image:
+   - `go.mod` → `docker.io/library/golang:<ver>-bookworm` (with reusable module/build cache volumes)
+   - `package.json` / `behavior_test.cjs` → `docker.io/library/node:22-alpine`
+   - `pyproject.toml` / `requirements.txt` → `docker.io/library/python:3.12-slim`
+   - `Cargo.toml` → `docker.io/library/rust:1-slim`
+   - `*.sln` / `*.csproj` → `mcr.microsoft.com/dotnet/sdk:10.0`
+
+### 3. Scoped GitHub Credentials & Safety Boundaries
+
+- **Worker GitHub PAT (branch push & Draft PR creation)**: create a **fine-grained Personal Access Token** scoped strictly to the target repository with minimum permissions:
+  - `Contents`: **Read and write**
+  - `Pull requests`: **Read and write**
+  - `Issues`: **Read and write**
+  - Store it outside any repository checkout with strict permissions:
+    ```bash
+    mkdir -p ~/.config/personal-mesh && chmod 700 ~/.config/personal-mesh
+    umask 077 && printf '%s\n' '<FINE_GRAINED_PAT>' > ~/.config/personal-mesh/github_pat.txt
+    ```
+  - The worker reads the token via an ephemeral `GIT_ASKPASS` script (`chmod 0700`, deleted on exit) so credentials are never written to `.git/config`, remote URLs, or process arguments.
+  - If the token file is absent, the worker still validates its changes, exports a local `.patch` file (`chmod 0600`), and fails closed with `MISSING_GITHUB_PAT`.
+- **Control-plane GitHub Publisher Token (optional — auto-comment & close issue on PR merge)**: to have `assistant-core` automatically comment the merged PR number on referenced issues and close them after a trusted merge, mount a separate `0400` token file on the control plane and enable `github_publisher` in `assistant.json`.
+- **Draft-PR-only guardrail**: autonomous coding workers only open **Draft PRs** (`draft: true`) and never auto-merge or push directly to `main`. Human review and merge remain mandatory.
+
+### 4. Automated Sandbox Housekeeping (Idle Prune)
+
+Because Tier 2–4 builds and official images accumulate disk space over time, configure periodic housekeeping on each coding worker host (for example, a daily `systemd --user` timer or cron job) with a configurable idle retention window (default **7 days / `168h`**):
+
+- **Last-used tracking**: the coding DAG touches a lightweight timestamp stamp (`~/.cache/pm-sandbox-used/<sha256>.ref`) each time an official or ephemeral image is used so active base images are never evicted simply because their upstream build date is older than 7 days.
+- **Idle cleanup scope**: prune exited/stopped containers, unmounted volumes, build cache, dangling `<none>` layers, and unused sandbox/official images whose last-used timestamp exceeds the idle window (`PM_SANDBOX_IDLE_HOURS=168`), while skipping images attached to running containers or host-pinned service prefixes.
+
+---
+
 ## Testing, CI & Publish Hygiene
 
 Public CI runs `.github/workflows/ci.yml` on every push and pull request (`check-publish.sh`, `go vet ./...`, `go test -count=1 ./...`, and `node internal/companion/web/behavior_test.cjs`). All checks also run identically on any local workstation via native Go or automatic `podman` / `docker` fallback (`golang:1.24-alpine`):
