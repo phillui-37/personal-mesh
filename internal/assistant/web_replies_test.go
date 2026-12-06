@@ -3,6 +3,7 @@ package assistant
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"slices"
 	"testing"
@@ -69,11 +70,24 @@ func TestTaskAckCandidatesBeyondRecentList(t *testing.T) {
 		id := "older-" + string(status)
 		store.tasks[id] = &contracts.Task{ID: id, Status: status}
 	}
-	server := &Server{store: store, taskAcks: acks}
+	server := NewServerWithOptions(store, nil, "", map[string]DeviceIdentity{
+		"user-fixture":   {DeviceID: "device-a", Role: "user"},
+		"worker-fixture": {DeviceID: "device-b", Role: "worker"},
+	}, nil)
+	server.taskAcks = acks
+	request := func(after, credential string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/v1/tasks/ack/candidates?after="+after, nil)
+		req.Header.Set("Authorization", "Bearer "+credential)
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, req)
+		return rec
+	}
+	if got := request("done-099", "worker-fixture").Code; got != http.StatusForbidden {
+		t.Errorf("worker candidate page returned %d, want 403", got)
+	}
 	checkPage := func(after, wantNext string, wantIDs []string) {
 		t.Helper()
-		response := httptest.NewRecorder()
-		server.handleTaskAckCandidates(response, httptest.NewRequest("GET", "/v1/tasks/ack/candidates?after="+after, nil))
+		response := request(after, "user-fixture")
 		var page struct {
 			IDs  []string
 			Next string
@@ -87,4 +101,18 @@ func TestTaskAckCandidatesBeyondRecentList(t *testing.T) {
 	}
 	checkPage("", "done-099", nil)
 	checkPage("done-099", "", []string{"older-cancelled", "older-completed"})
+
+	// A task finishing between requests must be visible on the next bulk action.
+	ctx := t.Context()
+	signal := contracts.Signal{Source: "test", EventID: "finish"}
+	if _, err := store.IngestSignal(ctx, signal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitDecision(ctx, DecisionCommit{
+		SignalSource: signal.Source, SignalEventID: signal.EventID,
+		Task: &contracts.Task{ID: "active-099", Status: contracts.TaskCompleted},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkPage("", "done-098", []string{"active-099"})
 }

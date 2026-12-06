@@ -331,6 +331,25 @@ func (s *SQLStore) GetTask(ctx context.Context, taskID string) (*contracts.Task,
 	return &t, nil
 }
 
+func (s *SQLStore) ListTaskAckCandidateIDs(ctx context.Context, after string, limit int) ([]string, error) {
+	const query = `SELECT id FROM tasks WHERE status IN ('completed', 'cancelled') AND id > $1 ORDER BY id LIMIT $2`
+	rows, err := s.db.QueryContext(ctx, query, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (s *SQLStore) ListTasks(ctx context.Context, filter TaskFilter) ([]contracts.Task, error) {
 	q := "SELECT " + taskSelectColumns + " FROM tasks"
 	var predicates []string
@@ -347,17 +366,10 @@ func (s *SQLStore) ListTasks(ctx context.Context, filter TaskFilter) ([]contract
 		args = append(args, filter.ParentTaskID+childIDSeparator+"task-")
 		predicates = append(predicates, fmt.Sprintf("left(id, -16) = $%d", len(args)))
 	}
-	order := " ORDER BY updated_at DESC, id"
-	if filter.AckCandidates {
-		predicates = append(predicates, "status IN ('completed', 'cancelled')")
-		args = append(args, filter.AfterID)
-		predicates = append(predicates, fmt.Sprintf("id > $%d", len(args)))
-		order = " ORDER BY id"
-	}
 	if len(predicates) > 0 {
 		q += " WHERE " + strings.Join(predicates, " AND ")
 	}
-	q += order
+	q += " ORDER BY updated_at DESC, id"
 	if filter.Limit > 0 {
 		args = append(args, filter.Limit)
 		q += fmt.Sprintf(" LIMIT $%d", len(args))
