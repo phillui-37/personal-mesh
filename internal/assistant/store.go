@@ -87,6 +87,8 @@ func (c DecisionCommit) eventsFor(id string) []contracts.TaskEvent {
 
 // TaskFilter constrains ListTasks queries.
 type TaskFilter struct {
+	AckCandidates   bool // Completed or cancelled, ordered by ID for pagination.
+	AfterID         string
 	ParentTaskID    string
 	ExcludeTerminal bool
 	Status          contracts.TaskStatus

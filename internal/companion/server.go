@@ -38,6 +38,7 @@ func NewServer(daemon *Daemon) http.Handler {
 	mux.HandleFunc("POST /local/chat", server.requireLocalGuard(server.sendChat))
 	mux.HandleFunc("GET /local/chat/replies", server.requireLocalGuard(server.listWebReplies))
 	mux.HandleFunc("POST /local/chat/replies/{id}/ack", server.requireLocalGuard(server.ackWebReply))
+	mux.HandleFunc("GET /local/tasks/ack/candidates", server.requireLocalGuard(server.taskAckCandidates))
 	mux.HandleFunc("GET /local/tasks", server.requireLocalGuard(server.listTasks))
 	mux.HandleFunc("GET /local/tasks/{id}", server.requireLocalGuard(server.getTaskDetail))
 	mux.HandleFunc("POST /local/tasks/{id}/action", server.requireLocalGuard(server.taskAction))
@@ -677,6 +678,10 @@ func (s *Server) sendChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	write(w, http.StatusAccepted, receipt)
+}
+
+func (s *Server) taskAckCandidates(w http.ResponseWriter, r *http.Request) {
+	s.snapshotProxy(w, r, "/v1/tasks/ack/candidates?after="+url.QueryEscape(r.URL.Query().Get("after")), nil)
 }
 
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {

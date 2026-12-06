@@ -347,10 +347,17 @@ func (s *SQLStore) ListTasks(ctx context.Context, filter TaskFilter) ([]contract
 		args = append(args, filter.ParentTaskID+childIDSeparator+"task-")
 		predicates = append(predicates, fmt.Sprintf("left(id, -16) = $%d", len(args)))
 	}
+	order := " ORDER BY updated_at DESC, id"
+	if filter.AckCandidates {
+		predicates = append(predicates, "status IN ('completed', 'cancelled')")
+		args = append(args, filter.AfterID)
+		predicates = append(predicates, fmt.Sprintf("id > $%d", len(args)))
+		order = " ORDER BY id"
+	}
 	if len(predicates) > 0 {
 		q += " WHERE " + strings.Join(predicates, " AND ")
 	}
-	q += " ORDER BY updated_at DESC, id"
+	q += order
 	if filter.Limit > 0 {
 		args = append(args, filter.Limit)
 		q += fmt.Sprintf(" LIMIT $%d", len(args))

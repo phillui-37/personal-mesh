@@ -489,8 +489,9 @@ const run = async () => {
   assert.equal(get("message").textContent, "Dismissed replies: 51.");
   assert.equal(planned.length, 0);
 
-  const statuses = ["completed", "failed", "waiting_approval", "active", "cancelled"];
-  enqueue("GET", "/local/tasks", response(200, { tasks: statuses.map(status => ({ id: status, status })) }));
+  // A full candidate page may already be acknowledged. Follow its cursor even when it returns no IDs.
+  enqueue("GET", "/local/tasks/ack/candidates", response(200, { ids: [], next: "page/1" }));
+  enqueue("GET", "/local/tasks/ack/candidates?after=page%2F1", response(200, { ids: ["completed", "cancelled"] }));
   enqueue("POST", "/local/tasks/completed/ack", response(500, { error: "try again" }));
   enqueue("POST", "/local/tasks/cancelled/ack", response(200, {}));
   const beforeAck = calls.length;

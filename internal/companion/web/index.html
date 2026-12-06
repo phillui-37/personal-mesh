@@ -3478,8 +3478,15 @@
         }, "Dismissed replies:"));
       document.getElementById("tasks-ack-all").addEventListener("click", (event) =>
         bulkAck(event.currentTarget, "tasks", async () => {
-          const data = await request("/local/tasks");
-          return (data.tasks || []).filter((task) => ["completed", "cancelled"].includes(task.status)).map((task) => task.id);
+          const ids = [];
+          let after = "";
+          do {
+            const query = after ? "?after=" + encodeURIComponent(after) : "";
+            const page = await request("/local/tasks/ack/candidates" + query);
+            ids.push(...page.ids);
+            after = page.next;
+          } while (after);
+          return ids;
         }, "Acknowledged tasks:"));
       document.getElementById("chat-refresh-btn").addEventListener("click", () => refreshTasks());
       document.getElementById("tasks-refresh-btn").addEventListener("click", () => refreshTasks());

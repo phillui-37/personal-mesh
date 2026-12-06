@@ -100,6 +100,7 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("GET /v1/dlq", s.requireAuth(s.requireOperator(s.handleListDLQ)))
 	s.mux.HandleFunc("POST /v1/dlq/{seq}/replay", s.requireAuth(s.requireOperator(s.handleReplayDLQ)))
 	s.mux.HandleFunc("POST /v1/maintenance/housekeep", s.requireAuth(s.requireOperator(s.handleRunHousekeep)))
+	s.mux.HandleFunc("GET /v1/tasks/ack/candidates", s.requireAuth(s.handleTaskAckCandidates))
 	s.mux.HandleFunc("GET /v1/tasks", s.requireAuth(s.handleListTasks))
 	s.mux.HandleFunc("GET /v1/tasks/{id}", s.requireAuth(s.handleGetTask))
 	s.mux.HandleFunc("POST /v1/tasks/{id}/ack", s.requireAuth(s.requireUserRole(s.handleAckTask)))
@@ -1010,6 +1011,32 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		tasks = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+}
+
+func (s *Server) handleTaskAckCandidates(w http.ResponseWriter, r *http.Request) {
+	const pageSize = 100
+	tasks, err := s.store.ListTasks(r.Context(), TaskFilter{
+		AckCandidates: true, AfterID: r.URL.Query().Get("after"), Limit: pageSize,
+	})
+	if err != nil {
+		s.logger.Error("list task ack candidates failed", "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list tasks"})
+		return
+	}
+	s.personaMu.Lock()
+	acks := s.taskAcks
+	s.personaMu.Unlock()
+	ids := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		if acks == nil || !acks.IsAcked(task.ID) {
+			ids = append(ids, task.ID)
+		}
+	}
+	next := ""
+	if len(tasks) == pageSize {
+		next = tasks[len(tasks)-1].ID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ids": ids, "next": next})
 }
 
 func (s *Server) handleAckTask(w http.ResponseWriter, r *http.Request) {

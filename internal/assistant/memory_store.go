@@ -212,6 +212,9 @@ func (m *MemoryStore) ListTasks(_ context.Context, filter TaskFilter) ([]contrac
 
 	out := make([]contracts.Task, 0, len(m.tasks))
 	for _, t := range m.tasks {
+		if filter.AckCandidates && (t.ID <= filter.AfterID || (t.Status != contracts.TaskCompleted && t.Status != contracts.TaskCancelled)) {
+			continue
+		}
 		if filter.ParentTaskID != "" && t.ParentTaskID != filter.ParentTaskID {
 			continue
 		}
@@ -224,7 +227,7 @@ func (m *MemoryStore) ListTasks(_ context.Context, filter TaskFilter) ([]contrac
 		out = append(out, cloneTask(*t))
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+		if filter.AckCandidates || out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
 			return out[i].ID < out[j].ID
 		}
 		return out[i].UpdatedAt.After(out[j].UpdatedAt)
