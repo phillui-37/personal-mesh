@@ -428,6 +428,13 @@ Verification runs automatically inside rootless containers with `--rm --cap-drop
 - **Control-plane GitHub Publisher Token (optional — auto-comment & close issue on PR merge)**: to have `assistant-core` automatically comment the merged PR number on referenced issues and close them after a trusted merge, mount a separate `0400` token file on the control plane and enable `github_publisher` in `assistant.json`.
 - **Draft-PR-only guardrail**: autonomous coding workers only open **Draft PRs** (`draft: true`) and never auto-merge or push directly to `main`. Human review and merge remain mandatory.
 
+### 4. Automated Sandbox Housekeeping (Idle Prune)
+
+Because Tier 2–4 builds and official images accumulate disk space over time, configure periodic housekeeping on each coding worker host (for example, a daily `systemd --user` timer or cron job) with a configurable idle retention window (default **7 days / `168h`**):
+
+- **Last-used tracking**: the coding DAG touches a lightweight timestamp stamp (`~/.cache/pm-sandbox-used/<sha256>.ref`) each time an official or ephemeral image is used so active base images are never evicted simply because their upstream build date is older than 7 days.
+- **Idle cleanup scope**: prune exited/stopped containers, unmounted volumes, build cache, dangling `<none>` layers, and unused sandbox/official images whose last-used timestamp exceeds the idle window (`PM_SANDBOX_IDLE_HOURS=168`), while skipping images attached to running containers or host-pinned service prefixes.
+
 ---
 
 ## Testing, CI & Publish Hygiene
