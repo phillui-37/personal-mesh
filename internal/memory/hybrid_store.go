@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,11 +27,12 @@ var (
 )
 
 type persistedState struct {
-	SchemaVersion int                             `json:"schema_version"`
-	Watermark     time.Time                       `json:"watermark,omitempty"`
-	Entries       []contracts.MemoryEntry         `json:"entries"`
-	DreamRuns     []contracts.DreamRun            `json:"dream_runs,omitempty"`
-	Proposals     []contracts.ImprovementProposal `json:"proposals,omitempty"`
+	SchemaVersion    int                             `json:"schema_version"`
+	Watermark        time.Time                       `json:"watermark,omitempty"`
+	SourceWatermarks map[string]time.Time            `json:"source_watermarks,omitempty"`
+	Entries          []contracts.MemoryEntry         `json:"entries"`
+	DreamRuns        []contracts.DreamRun            `json:"dream_runs,omitempty"`
+	Proposals        []contracts.ImprovementProposal `json:"proposals,omitempty"`
 }
 
 // SwapFunc replaces live materialized files (INDEX.md and scopes/) from a validated staging directory.
@@ -45,10 +47,11 @@ type HybridStore struct {
 	nowFunc  func() time.Time
 	swapFunc SwapFunc
 
-	watermark time.Time
-	entries   map[string]contracts.MemoryEntry
-	dreamRuns map[string]contracts.DreamRun
-	proposals map[string]contracts.ImprovementProposal
+	watermark        time.Time
+	sourceWatermarks map[string]time.Time
+	entries          map[string]contracts.MemoryEntry
+	dreamRuns        map[string]contracts.DreamRun
+	proposals        map[string]contracts.ImprovementProposal
 }
 
 // Option configures a HybridStore.
@@ -133,6 +136,11 @@ func (s *HybridStore) lockPath() string {
 	return filepath.Join(s.rootDir, ".state", "store.lock")
 }
 
+// LockDreamWorkspace serializes consolidation and recovery across processes.
+func (s *HybridStore) LockDreamWorkspace(ctx context.Context) (func() error, error) {
+	return acquireFileLock(ctx, filepath.Join(s.rootDir, ".state", "dream.lock"))
+}
+
 func acquireFileLock(ctx context.Context, path string) (func() error, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -200,6 +208,7 @@ func (s *HybridStore) reloadStateLocked() error {
 	s.dreamRuns = make(map[string]contracts.DreamRun, len(st.DreamRuns))
 	s.proposals = make(map[string]contracts.ImprovementProposal, len(st.Proposals))
 	s.watermark = st.Watermark
+	s.sourceWatermarks = st.SourceWatermarks
 	for _, e := range st.Entries {
 		s.entries[e.ID] = cloneEntry(e)
 	}
@@ -236,11 +245,12 @@ func (s *HybridStore) persistStateLocked() error {
 	})
 
 	st := persistedState{
-		SchemaVersion: 1,
-		Watermark:     s.watermark,
-		Entries:       entries,
-		DreamRuns:     runs,
-		Proposals:     proposals,
+		SchemaVersion:    1,
+		Watermark:        s.watermark,
+		SourceWatermarks: s.sourceWatermarks,
+		Entries:          entries,
+		DreamRuns:        runs,
+		Proposals:        proposals,
 	}
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -578,10 +588,11 @@ func (s *HybridStore) Snapshot(ctx context.Context, dreamRunID string) (Snapshot
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
 	snap := Snapshot{
-		DreamRunID: dreamRunID,
-		CreatedAt:  s.nowFunc().UTC(),
-		Watermark:  s.watermark,
-		Entries:    entries,
+		DreamRunID:       dreamRunID,
+		CreatedAt:        s.nowFunc().UTC(),
+		Watermark:        s.watermark,
+		SourceWatermarks: maps.Clone(s.sourceWatermarks),
+		Entries:          entries,
 	}
 	raw, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
@@ -616,6 +627,7 @@ func (s *HybridStore) RestoreSnapshot(ctx context.Context, dreamRunID string) (S
 		s.dreamRuns = make(map[string]contracts.DreamRun)
 		s.proposals = make(map[string]contracts.ImprovementProposal)
 		s.watermark = time.Time{}
+		s.sourceWatermarks = nil
 	}
 
 	raw, err := os.ReadFile(snapPath)
@@ -632,6 +644,7 @@ func (s *HybridStore) RestoreSnapshot(ctx context.Context, dreamRunID string) (S
 
 	prevEntries := s.entries
 	prevWatermark := s.watermark
+	prevSourceWatermarks := s.sourceWatermarks
 
 	restored := make(map[string]contracts.MemoryEntry, len(snap.Entries))
 	for _, e := range snap.Entries {
@@ -639,10 +652,12 @@ func (s *HybridStore) RestoreSnapshot(ctx context.Context, dreamRunID string) (S
 	}
 	s.entries = restored
 	s.watermark = snap.Watermark
+	s.sourceWatermarks = snap.SourceWatermarks
 
 	if err := s.persistStateLocked(); err != nil {
 		s.entries = prevEntries
 		s.watermark = prevWatermark
+		s.sourceWatermarks = prevSourceWatermarks
 		return Snapshot{}, err
 	}
 	return snap, nil
@@ -650,6 +665,11 @@ func (s *HybridStore) RestoreSnapshot(ctx context.Context, dreamRunID string) (S
 
 // GetWatermark returns the last committed dreaming watermark.
 func (s *HybridStore) GetWatermark(ctx context.Context) (time.Time, error) {
+	return s.GetSourceWatermark(ctx, "")
+}
+
+// GetSourceWatermark reads a source-specific cursor. The empty source uses the default cursor.
+func (s *HybridStore) GetSourceWatermark(ctx context.Context, source string) (time.Time, error) {
 	if err := ctx.Err(); err != nil {
 		return time.Time{}, err
 	}
@@ -658,11 +678,19 @@ func (s *HybridStore) GetWatermark(ctx context.Context) (time.Time, error) {
 		return time.Time{}, err
 	}
 	defer unlock()
+	if source != "" {
+		return s.sourceWatermarks[source], nil
+	}
 	return s.watermark, nil
 }
 
 // SetWatermark updates and persists the dreaming watermark atomically.
 func (s *HybridStore) SetWatermark(ctx context.Context, ts time.Time) error {
+	return s.SetSourceWatermark(ctx, "", ts)
+}
+
+// SetSourceWatermark persists a source-specific cursor or the default cursor for an empty source.
+func (s *HybridStore) SetSourceWatermark(ctx context.Context, source string, ts time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -671,6 +699,19 @@ func (s *HybridStore) SetWatermark(ctx context.Context, ts time.Time) error {
 		return err
 	}
 	defer unlock()
+	if source != "" {
+		prev := s.sourceWatermarks
+		s.sourceWatermarks = maps.Clone(prev)
+		if s.sourceWatermarks == nil {
+			s.sourceWatermarks = make(map[string]time.Time)
+		}
+		s.sourceWatermarks[source] = ts.UTC()
+		if err := s.persistStateLocked(); err != nil {
+			s.sourceWatermarks = prev
+			return err
+		}
+		return nil
+	}
 	prev := s.watermark
 	s.watermark = ts.UTC()
 	if err := s.persistStateLocked(); err != nil {

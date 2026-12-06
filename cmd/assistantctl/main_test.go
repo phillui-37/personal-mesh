@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/phillui-37/personal-mesh/internal/dreaming"
+	"github.com/phillui-37/personal-mesh/internal/memory"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
@@ -189,6 +191,14 @@ func TestAssistantctlMemoryAndDreamLifecycle(t *testing.T) {
 		t.Fatalf("unexpected rollback output: %s", stdout)
 	}
 
+	reopened, err := memory.NewHybridStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor, err := reopened.GetSourceWatermark(context.Background(), "assistantctl"); err != nil || !cursor.IsZero() {
+		t.Fatalf("CLI cursor after rollback = %s (%v)", cursor, err)
+	}
+
 	code, stdout, stderr = execCLI("memory", "list", "--data-dir", dataDir, "--scope", "ops")
 	if code != 0 || !strings.Contains(stdout, "(no memory entries)") {
 		t.Fatalf("expected ops memory removed after rollback, code=%d out=%s err=%s", code, stdout, stderr)
@@ -304,5 +314,39 @@ func TestAssistantctlConfigValidateIngressModelAllowlist(t *testing.T) {
 				t.Fatalf("expected allowlist error containing %q, got code %d: %s", tc.wantError, code, &stderr)
 			}
 		})
+	}
+}
+
+func TestForcedCLIDreamPreservesDaemonCandidates(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := memory.NewHybridStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	initial := now.Add(-time.Hour)
+	if err := store.SetWatermark(ctx, initial); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"dream", "run", "--data-dir", dir, "--force"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("forced run: %d (%s)", code, stderr.String())
+	}
+	cliWatermark, err := store.GetSourceWatermark(ctx, "assistantctl")
+	if err != nil || cliWatermark.Before(now) {
+		t.Fatalf("CLI watermark = %s (%v)", cliWatermark, err)
+	}
+	source := dreaming.NewStaticEpisodicSource(dreaming.EpisodicEvent{
+		ID: "working-memory-pending", Scope: dreaming.WorkingMemoryScopePrefix + "-conversation",
+		Kind: dreaming.SignalWorkingMemoryCandidate, Text: "Layout uses a grid.", EmittedAt: now.Add(-time.Minute),
+	})
+	daemon, err := dreaming.NewEngine(store, source, dreaming.NewRuleConsolidator(), dreaming.EngineConfig{MinSignals: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := daemon.Run(ctx, dreaming.RunOptions{})
+	if err != nil || !result.Run.WatermarkFrom.Equal(initial) || result.Run.SignalsScanned != 1 || result.Run.EntriesUpdated != 1 {
+		t.Fatalf("daemon skipped pending candidate: %+v (%v)", result.Run, err)
 	}
 }

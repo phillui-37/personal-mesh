@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -160,14 +161,15 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 
 // ReceptionistOptions configures optional deterministic providers for Lane 1 commands.
 type ReceptionistOptions struct {
-	DeviceStatus           DeviceStatusProvider
-	AuthorizedOwnerID      string
-	RequireSingleOwner     bool
-	DefaultGitHubRepo      string
-	Capabilities           *CapabilityRegistry
-	InfoSources            InfoSourcesRunner
-	InfoSourcesOwnerID     string
-	AllowedTelegramActors  []string
+	WorkingMemory         *WorkingMemory
+	DeviceStatus          DeviceStatusProvider
+	AuthorizedOwnerID     string
+	RequireSingleOwner    bool
+	DefaultGitHubRepo     string
+	Capabilities          *CapabilityRegistry
+	InfoSources           InfoSourcesRunner
+	InfoSourcesOwnerID    string
+	AllowedTelegramActors []string
 }
 
 // DefaultReceptionist returns a Lane 1 ReceptionistFunc that:
@@ -194,7 +196,7 @@ func DefaultReceptionistWithOptions(
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	return func(ctx context.Context, stored StoredSignal) (TriageOutcome, error) {
+	return func(ctx context.Context, stored StoredSignal) (outcome TriageOutcome, outcomeErr error) {
 		sig := stored.Signal
 		now := nowFn()
 		var body struct {
@@ -247,7 +249,7 @@ func DefaultReceptionistWithOptions(
 				return TriageOutcome{}, fmt.Errorf("read recent conversation turns: %w", err)
 			}
 		}
-		decision, err := triageModel.Triage(ctx, TriageRequest{
+		decision, err := triageWithWorkingMemory(ctx, triageModel, opts.WorkingMemory, TriageRequest{
 			Signal:       sig,
 			RecentTurns:  turns,
 			ActiveTasks:  activeTasks,
@@ -258,6 +260,17 @@ func DefaultReceptionistWithOptions(
 		}
 		if !decision.Decision.Valid() {
 			return TriageOutcome{}, fmt.Errorf("invalid lane1 triage decision %q", decision.Decision)
+		}
+
+		if len(decision.WorkingMemoryOps) != 0 {
+			ops := slices.Clone(decision.WorkingMemoryOps)
+			defer func() {
+				if outcomeErr == nil {
+					outcome.afterCommit = func() {
+						_ = opts.WorkingMemory.apply(sig, ops)
+					}
+				}
+			}()
 		}
 
 		switch decision.Decision {

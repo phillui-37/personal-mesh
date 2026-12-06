@@ -31,7 +31,7 @@ func (m *MemoryStore) ListProcessedSignalsSince(ctx context.Context, since time.
 	return out, nil
 }
 func (s *SQLStore) ListProcessedSignalsSince(ctx context.Context, since time.Time, limit int) ([]StoredSignal, error) {
-	q := `SELECT id,schema_version,source,event_id,emitted_at,actor,reply_target,kind,payload,received_at,processed_at,decision_task_id FROM signals WHERE processed_at>$1 ORDER BY id`
+	q := `SELECT ` + signalHistoryColumns + ` FROM signals WHERE processed_at>$1 ORDER BY id`
 	args := []any{since.UTC()}
 	if limit > 0 {
 		q += " LIMIT $2"
@@ -44,18 +44,71 @@ func (s *SQLStore) ListProcessedSignalsSince(ctx context.Context, since time.Tim
 	return readSignalRows(rows)
 }
 
-type storeEpisodicSource struct{ store SignalHistoryStore }
+// listObservedSignals assigns the poll cutoff only to rows visible to this poll.
+// A writer can choose processed_at before the cutoff and commit after the poll.
+// Observation stamps survive failed/skipped runs so the same range can be retried.
+func (s *SQLStore) listObservedSignals(ctx context.Context, since, through time.Time) ([]StoredSignal, error) {
+	if !through.After(since) {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE signals SET dream_observed_ns = $1
+		WHERE dream_observed_ns IS NULL AND processed_at <= $2`, through.UnixNano(), through.UTC()); err != nil {
+		return nil, err
+	}
+	var lower int64
+	if !since.IsZero() {
+		lower = since.UnixNano()
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT `+signalHistoryColumns+`
+		FROM signals WHERE processed_at IS NOT NULL AND
+		((dream_observed_ns > $1 AND dream_observed_ns <= $2) OR
+		 (dream_observed_ns = 0 AND processed_at > $3 AND processed_at <= $4)) ORDER BY id`,
+		lower, through.UnixNano(), since.UTC(), through.UTC())
+	if err != nil {
+		return nil, err
+	}
+	signals, err := readSignalRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	return signals, tx.Commit()
+}
 
-func NewStoreEpisodicSource(store SignalHistoryStore) dreaming.EpisodicSource {
-	return storeEpisodicSource{store}
+type storeEpisodicSource struct {
+	store      SignalHistoryStore
+	additional []dreaming.EpisodicSource
+}
+
+func NewStoreEpisodicSource(store SignalHistoryStore, additional ...dreaming.EpisodicSource) dreaming.EpisodicSource {
+	return storeEpisodicSource{store: store, additional: additional}
 }
 func (s storeEpisodicSource) ListSignalsSince(ctx context.Context, since time.Time) ([]dreaming.EpisodicEvent, error) {
-	rows, err := s.store.ListProcessedSignalsSince(ctx, since, 0)
+	return s.ListSignalsThrough(ctx, since, time.Time{})
+}
+
+// ListSignalsThrough excludes arrivals newer than the dream run's cutoff
+// from both sources, so neither can advance the shared watermark on its own.
+func (s storeEpisodicSource) ListSignalsThrough(ctx context.Context, since, through time.Time) ([]dreaming.EpisodicEvent, error) {
+	var rows []StoredSignal
+	var err error
+	if db, ok := s.store.(*SQLStore); ok && !through.IsZero() {
+		rows, err = db.listObservedSignals(ctx, since, through)
+	} else {
+		rows, err = s.store.ListProcessedSignalsSince(ctx, since, 0)
+	}
 	if err != nil {
 		return nil, err
 	}
 	var events []dreaming.EpisodicEvent
 	for _, row := range rows {
+		if !through.IsZero() && row.ProcessedAt.After(through) {
+			continue
+		}
 		kind := dreaming.EpisodicSignalKind(row.Signal.Kind)
 		switch kind {
 		case "consumer_result":
@@ -88,6 +141,17 @@ func (s storeEpisodicSource) ListSignalsSince(ctx context.Context, since time.Ti
 			continue
 		}
 		events = append(events, dreaming.EpisodicEvent{ID: fmt.Sprintf("signal-%d", row.Seq), Kind: kind, Scope: payload.Scope, Text: payload.Statement, EmittedAt: *row.ProcessedAt})
+	}
+	for _, source := range s.additional {
+		delta, err := source.ListSignalsSince(ctx, since)
+		if err != nil {
+			return nil, err
+		}
+		for _, event := range delta {
+			if through.IsZero() || !event.EmittedAt.After(through) {
+				events = append(events, event)
+			}
+		}
 	}
 	return events, nil
 }

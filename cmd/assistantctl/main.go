@@ -352,11 +352,13 @@ func runDream(args []string, defaultDir string, stdout, stderr io.Writer) error 
 		}
 
 		logger := logging.NewJSONLogger(io.Discard, slog.LevelInfo, secrets...)
+		// The offline input has its own cursor, independent of daemon signal history.
 		engine, err := dreaming.NewEngine(store, episodic, consolidator, dreaming.EngineConfig{
-			MinInterval:   *minInterval,
-			MinSignals:    *minSignals,
-			MaxIndexLines: *maxIndexLines,
-			Logger:        logger,
+			MinInterval:     *minInterval,
+			MinSignals:      *minSignals,
+			MaxIndexLines:   *maxIndexLines,
+			WatermarkSource: "assistantctl",
+			Logger:          logger,
 		})
 		if err != nil {
 			return err

@@ -55,6 +55,17 @@ func EnsureSQLiteSchema(ctx context.Context, db *sql.DB) error {
 			}
 		}
 	}
+	var hasDreamObservation bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('signals') WHERE name = 'dream_observed_ns')`).Scan(&hasDreamObservation); err != nil {
+		return err
+	}
+	if !hasDreamObservation {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE signals ADD COLUMN dream_observed_ns INTEGER;
+			UPDATE signals SET dream_observed_ns = 0 WHERE processed_at IS NOT NULL;
+			CREATE INDEX idx_signals_dream_observed ON signals (dream_observed_ns) WHERE processed_at IS NOT NULL;`); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 

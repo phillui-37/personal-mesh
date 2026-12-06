@@ -48,6 +48,13 @@ type EpisodicSource interface {
 	ListSignalsSince(ctx context.Context, since time.Time) ([]EpisodicEvent, error)
 }
 
+// BoundedEpisodicSource accepts a common inclusive upper bound for a run's
+// reads, including when the source combines independently changing streams.
+type BoundedEpisodicSource interface {
+	EpisodicSource
+	ListSignalsThrough(ctx context.Context, since, through time.Time) ([]EpisodicEvent, error)
+}
+
 // StaticEpisodicSource is a thread-safe in-memory read-only EpisodicSource for tests and offline CLI runs.
 type StaticEpisodicSource struct {
 	mu     sync.RWMutex
