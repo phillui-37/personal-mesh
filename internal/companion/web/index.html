@@ -1578,6 +1578,45 @@
                 </form>
               </section>
 
+              <section id="info-sources-section">
+                <h2>
+                  <span>Daily Personal Info Sources (Public Blog / RSS / X → Memory)</span>
+                  <span id="info-sources-meta" class="badge">Loading sources…</span>
+                </h2>
+                <form id="info-sources-form">
+                  <div class="two-col-grid">
+                    <div>
+                      <label for="info-source-kind">Source Type</label>
+                      <select id="info-source-kind" name="kind">
+                        <option value="blog">Blog (auto-RSS + HTML fallback)</option>
+                        <option value="rss">Direct RSS / Atom Feed</option>
+                        <option value="x">X (Twitter) Account</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label for="info-source-target">Public URL or @handle</label>
+                      <input id="info-source-target" name="target" placeholder="https://example.com/blog or @handle" required>
+                    </div>
+                  </div>
+                  <div class="two-col-grid">
+                    <div>
+                      <label for="info-source-feed">Optional RSS/Bridge Feed URL (for X or custom feed)</label>
+                      <input id="info-source-feed" name="feed_url" placeholder="https://example.com/feed.xml (optional)">
+                    </div>
+                    <div>
+                      <label for="info-source-tags">Tags (comma-separated, optional)</label>
+                      <input id="info-source-tags" name="tags" placeholder="e.g. ai, engineering">
+                    </div>
+                  </div>
+                  <div class="toolbar">
+                    <button id="info-source-add-btn" type="submit">Add Source</button>
+                    <button id="info-sources-crawl-btn" class="secondary" type="button">Crawl Now into Memory</button>
+                    <button id="info-sources-reload-btn" class="ghost" type="button">Reload</button>
+                  </div>
+                </form>
+                <div id="info-sources-list" class="svc-list" style="margin-top: 12px;"></div>
+              </section>
+
               <section>
                 <h2>Memory Store</h2>
                 <div class="two-col-grid">
@@ -3405,6 +3444,183 @@
       document.getElementById("tasks-refresh-btn").addEventListener("click", () => refreshTasks());
       document.getElementById("persona-reload-btn").addEventListener("click", () => loadPersonaBase());
 
+      let cachedInfoSources = [];
+      let infoSourcesEnabled = false;
+
+      const sanitizeDisplayURL = (raw) => {
+        const s = String(raw || "").trim();
+        if (!s) return "";
+        try {
+          const u = new URL(s);
+          u.username = "";
+          u.password = "";
+          u.search = "";
+          u.hash = "";
+          return u.toString();
+        } catch {
+          return "[invalid-url]";
+        }
+      };
+
+      const makeInfoSourceSlug = (kind, target, existing) => {
+        const used = new Set(existing.map((s) => String(s.id || "").toLowerCase()));
+        let raw = "";
+        if (kind === "x") {
+          const h = target.replace(/^@/, "").replace(/^https?:\/\/(www\.)?(x|twitter)\.com\//i, "").split(/[/?#]/)[0];
+          raw = "x-" + (h || "account");
+        } else {
+          try {
+            const u = new URL(target);
+            const host = u.hostname.replace(/^www\./i, "");
+            const firstSeg = u.pathname.replace(/^\/+|\/+$/g, "").split("/")[0] || "";
+            raw = firstSeg && !["feed", "rss", "feed.xml", "atom.xml"].includes(firstSeg.toLowerCase()) ? `${host}-${firstSeg}` : host;
+          } catch {
+            raw = kind;
+          }
+        }
+        const base = raw.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || kind;
+        if (!used.has(base)) return base;
+        for (let i = 2; i < 100; i++) {
+          const cand = `${base}-${i}`;
+          if (!used.has(cand)) return cand;
+        }
+        return base;
+      };
+
+      const renderInfoSources = () => {
+        const listEl = document.getElementById("info-sources-list");
+        const metaEl = document.getElementById("info-sources-meta");
+        const addBtn = document.getElementById("info-source-add-btn");
+        const crawlBtn = document.getElementById("info-sources-crawl-btn");
+        if (!listEl) return;
+        if (!infoSourcesEnabled) {
+          if (metaEl) metaEl.textContent = "Disabled on assistant-core";
+          if (addBtn) addBtn.disabled = true;
+          if (crawlBtn) crawlBtn.disabled = true;
+          listEl.replaceChildren(emptyBox("Enable info_sources in assistant-core config to crawl daily Blog/RSS/X into Shared Memory."));
+          return;
+        }
+        if (addBtn) addBtn.disabled = false;
+        if (crawlBtn) crawlBtn.disabled = false;
+        if (metaEl) metaEl.textContent = `${cachedInfoSources.length} source${cachedInfoSources.length === 1 ? "" : "s"} · daily`;
+        if (!cachedInfoSources.length) {
+          listEl.replaceChildren(emptyBox("No sources configured yet. Add a public Blog, RSS/Atom feed, or X handle above."));
+          return;
+        }
+        const rows = cachedInfoSources.map((src) => {
+          const row = element("div", "", "svc-row");
+          const left = element("span", "", "svc-name");
+          const kindBadge = element("span", String(src.kind || "rss"), "badge ok");
+          const textWrap = element("span", "", "svc-name-text");
+          const title = element("div", `${String(src.name || src.id || "")} (${String(src.id || "")})`);
+          const targetText = src.handle ? `@${String(src.handle)}` : sanitizeDisplayURL(src.feed_url || src.url || "");
+          const tagsText = Array.isArray(src.tags) && src.tags.length ? ` · [${src.tags.join(", ")}]` : "";
+          const sub = element("div", `${targetText}${tagsText}`, "cmd-desc");
+          textWrap.replaceChildren(title, sub);
+          left.replaceChildren(kindBadge, textWrap);
+
+          const rmBtn = element("button", "Remove", "ghost");
+          rmBtn.type = "button";
+          rmBtn.addEventListener("click", async () => {
+            rmBtn.disabled = true;
+            try {
+              const next = cachedInfoSources.filter((item) => item.id !== src.id);
+              const doc = await request("/local/info-sources", {
+                method: "PUT",
+                body: JSON.stringify({ sources: next })
+              });
+              infoSourcesEnabled = Boolean(doc?.enabled);
+              cachedInfoSources = Array.isArray(doc?.sources) ? doc.sources : [];
+              renderInfoSources();
+              showMessage(`Removed source ${src.id}.`);
+            } catch (error) {
+              showMessage(error.message, true);
+              rmBtn.disabled = false;
+            }
+          });
+          row.replaceChildren(left, rmBtn);
+          return row;
+        });
+        listEl.replaceChildren(...rows);
+      };
+
+      const loadInfoSources = async () => {
+        try {
+          const doc = await request("/local/info-sources");
+          infoSourcesEnabled = Boolean(doc?.enabled);
+          cachedInfoSources = Array.isArray(doc?.sources) ? doc.sources : [];
+          renderInfoSources();
+        } catch (error) {
+          const metaEl = document.getElementById("info-sources-meta");
+          if (metaEl) metaEl.textContent = "Unavailable";
+          const listEl = document.getElementById("info-sources-list");
+          if (listEl) listEl.replaceChildren(emptyBox(error?.message || "Failed to load info sources."));
+        }
+      };
+
+      const infoSourcesReloadBtn = document.getElementById("info-sources-reload-btn");
+      if (infoSourcesReloadBtn) infoSourcesReloadBtn.addEventListener("click", () => loadInfoSources());
+
+      const infoSourcesCrawlBtn = document.getElementById("info-sources-crawl-btn");
+      if (infoSourcesCrawlBtn) {
+        infoSourcesCrawlBtn.addEventListener("click", async () => {
+          infoSourcesCrawlBtn.disabled = true;
+          try {
+            const rep = await request("/local/info-sources/crawl", { method: "POST" });
+            showMessage(`Crawled ${Number(rep?.sources_checked || 0)} source(s): ${Number(rep?.added || 0)} new memory claim(s), ${Number(rep?.deduplicated || 0)} deduplicated.`);
+            await refresh();
+          } catch (error) {
+            showMessage(error.message, true);
+          } finally {
+            infoSourcesCrawlBtn.disabled = !infoSourcesEnabled;
+          }
+        });
+      }
+
+      const infoSourcesForm = document.getElementById("info-sources-form");
+      if (infoSourcesForm) {
+        infoSourcesForm.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          const kind = String(document.getElementById("info-source-kind")?.value || "blog").trim().toLowerCase();
+          const target = String(document.getElementById("info-source-target")?.value || "").trim();
+          const feedURL = String(document.getElementById("info-source-feed")?.value || "").trim();
+          const tags = parseTagsInput(document.getElementById("info-source-tags")?.value || "");
+          if (!target) {
+            showMessage("Enter a public URL or @handle.", true);
+            return;
+          }
+          const id = makeInfoSourceSlug(kind, target, cachedInfoSources);
+          const entry = { id, kind, tags };
+          if (kind === "blog") {
+            entry.url = target;
+            if (feedURL) entry.feed_url = feedURL;
+          } else if (kind === "rss") {
+            entry.feed_url = target;
+          } else if (kind === "x") {
+            if (/^https?:\/\//i.test(target)) entry.url = target;
+            else entry.handle = target.replace(/^@/, "");
+            if (feedURL) entry.feed_url = feedURL;
+          }
+          const addBtn = document.getElementById("info-source-add-btn");
+          if (addBtn) addBtn.disabled = true;
+          try {
+            const doc = await request("/local/info-sources", {
+              method: "PUT",
+              body: JSON.stringify({ sources: [...cachedInfoSources, entry] })
+            });
+            infoSourcesEnabled = Boolean(doc?.enabled);
+            cachedInfoSources = Array.isArray(doc?.sources) ? doc.sources : [];
+            renderInfoSources();
+            infoSourcesForm.reset();
+            showMessage(`Added ${kind} source ${id}.`);
+          } catch (error) {
+            showMessage(error.message, true);
+          } finally {
+            if (addBtn) addBtn.disabled = !infoSourcesEnabled;
+          }
+        });
+      }
+
       document.getElementById("persona-form").addEventListener("submit", async (event) => {
         event.preventDefault();
         if (!personaLoaded || !personaSHA) {
@@ -3574,6 +3790,7 @@
           refreshTasks(),
           refreshDevices(),
           loadPersonaBase(),
+          loadInfoSources(),
           loadCockpitOverview()
         ]);
         renderStatus(status);

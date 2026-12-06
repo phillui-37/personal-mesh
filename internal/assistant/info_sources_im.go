@@ -39,16 +39,42 @@ func handleSourcesOwnerCommand(ctx context.Context, sig contracts.Signal, cmd Ow
 			Reply: &ReplyPayload{Text: "Unauthorized: /sources is only permitted from authenticated web or Telegram owner sessions."},
 		}, nil
 	}
-	if isWeb && expectedOwner != "" &&
-		!strings.EqualFold(strings.TrimSpace(sig.Actor), expectedOwner) {
+	if isWeb && expectedOwner != "" && strings.TrimSpace(sig.Actor) != expectedOwner {
 		return TriageOutcome{
 			Reply: &ReplyPayload{Text: "Unauthorized: /sources is restricted to the configured info_sources owner."},
 		}, nil
 	}
-	if isTelegram && strings.TrimSpace(sig.Actor) == "" {
-		return TriageOutcome{
-			Reply: &ReplyPayload{Text: "Unauthorized: /sources requires an authenticated actor."},
-		}, nil
+	if isTelegram {
+		actor := strings.TrimSpace(sig.Actor)
+		if actor == "" {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /sources requires an authenticated actor."},
+			}, nil
+		}
+		// If info_sources is scoped to a distinct owner than the single fleet owner, fail closed for unbound Telegram senders.
+		if opts.InfoSourcesOwnerID != "" && opts.AuthorizedOwnerID != "" && opts.InfoSourcesOwnerID != opts.AuthorizedOwnerID {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /sources Telegram access requires matching single owner binding."},
+			}, nil
+		}
+		// Require explicit Telegram owner actor allowlist binding (fail closed when absent or unmatched).
+		if len(opts.AllowedTelegramActors) == 0 {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /sources requires an allowlisted Telegram owner binding."},
+			}, nil
+		}
+		allowed := false
+		for _, a := range opts.AllowedTelegramActors {
+			if strings.TrimSpace(a) == actor {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: Telegram sender is not bound as the info_sources owner."},
+			}, nil
+		}
 	}
 	if opts.InfoSources == nil {
 		return TriageOutcome{
@@ -84,6 +110,12 @@ func handleSourcesOwnerCommand(ctx context.Context, sig contracts.Signal, cmd Ow
 				parseErr = pErr
 				return nil, fmt.Errorf("invalid args")
 			}
+			// Normalize candidate via ValidateSources (e.g., extract X handle from https://x.com/user) before duplicate check.
+			normalized, vErr := sources.ValidateSources([]sources.Source{candidate})
+			if vErr != nil {
+				return nil, vErr
+			}
+			candidate = normalized[0]
 			// Idempotency: if an equivalent source is already registered, do not allocate a duplicate on replay.
 			for _, cur := range existing {
 				if sameInfoSourceTarget(cur, candidate) {
@@ -256,7 +288,7 @@ func formatInfoSourcesList(list []sources.Source) string {
 func redactURLForDisplay(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
-		return raw
+		return "[redacted-url]"
 	}
 	u.User = nil
 	u.RawQuery = ""
@@ -277,6 +309,20 @@ func redactErrorURLs(msg string) string {
 	return strings.Join(words, " ")
 }
 
+func canonicalURLForCompare(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return s
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	return u.String()
+}
+
 func sameInfoSourceTarget(a, b sources.Source) bool {
 	if !strings.EqualFold(a.Kind, b.Kind) {
 		return false
@@ -286,12 +332,12 @@ func sameInfoSourceTarget(a, b sources.Source) bool {
 		if a.Handle != "" && b.Handle != "" && strings.EqualFold(a.Handle, b.Handle) {
 			return true
 		}
-		return a.FeedURL != "" && b.FeedURL != "" && strings.EqualFold(a.FeedURL, b.FeedURL)
+		return a.FeedURL != "" && b.FeedURL != "" && canonicalURLForCompare(a.FeedURL) == canonicalURLForCompare(b.FeedURL)
 	case sources.KindRSS:
-		return strings.EqualFold(strings.TrimSpace(a.FeedURL), strings.TrimSpace(b.FeedURL))
+		return canonicalURLForCompare(a.FeedURL) == canonicalURLForCompare(b.FeedURL)
 	case sources.KindBlog:
-		return strings.EqualFold(strings.TrimSpace(a.URL), strings.TrimSpace(b.URL)) &&
-			strings.EqualFold(strings.TrimSpace(a.FeedURL), strings.TrimSpace(b.FeedURL))
+		return canonicalURLForCompare(a.URL) == canonicalURLForCompare(b.URL) &&
+			canonicalURLForCompare(a.FeedURL) == canonicalURLForCompare(b.FeedURL)
 	default:
 		return false
 	}

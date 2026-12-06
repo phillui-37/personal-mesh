@@ -138,7 +138,8 @@ const defaults = new Map([
       { command: "help", usage: "/help", description: hostile }
     ],
     services: [{ name: "assistant-core", ok: true, latency_ms: 1 }]
-  }]
+  }],
+  ["/local/info-sources", { enabled: true, sources: [] }]
 ]);
 const response = (status, data) => ({
   ok: status >= 200 && status < 300,
@@ -569,6 +570,25 @@ const run = async () => {
   assert.ok(get("cockpit-log-output").textContent.includes(hostile));
   assert.ok(get("chat-commands-list").textContent.includes("/status"));
   assert.ok(get("chat-commands-list").textContent.includes(hostile));
+
+  // Verify Daily Personal Info Sources Cockpit panel (add, render XSS-safe, crawl, remove).
+  get("info-source-kind").value = "blog";
+  get("info-source-target").value = "https://example.com/blog";
+  get("info-source-feed").value = "";
+  get("info-source-tags").value = "ai, infra";
+  const savedSrc = { id: "example-com-blog", kind: "blog", name: "example.com", url: "https://example.com/blog", tags: ["ai", "infra"] };
+  enqueue("PUT", "/local/info-sources", response(200, { enabled: true, sources: [savedSrc] }));
+  await get("info-sources-form").dispatch("submit");
+  assert.ok(get("info-sources-list").textContent.includes("example-com-blog"));
+  assert.ok(get("info-sources-meta").textContent.includes("1 source"));
+  enqueue("POST", "/local/info-sources/crawl", response(200, { sources_checked: 1, added: 2, deduplicated: 0 }));
+  enqueue("GET", "/local/info-sources", response(200, { enabled: true, sources: [savedSrc] }));
+  await get("info-sources-crawl-btn").dispatch("click");
+  assert.match(message.textContent, /2 new memory claim/);
+  const removeBtn = get("info-sources-list").children[0].children[1];
+  enqueue("PUT", "/local/info-sources", response(200, { enabled: true, sources: [] }));
+  await removeBtn.dispatch("click");
+  assert.ok(get("info-sources-meta").textContent.includes("0 sources"));
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");

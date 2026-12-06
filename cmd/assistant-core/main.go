@@ -610,6 +610,12 @@ func runContext(ctx context.Context, args []string) error {
 				}
 			}()
 		}
+		var tgAllowedActors []string
+		for _, uid := range cfg.TelegramPoller.AllowedUserIDs {
+			if uid > 0 {
+				tgAllowedActors = append(tgAllowedActors, strconv.FormatInt(uid, 10))
+			}
+		}
 		twoLane, err = assistant.NewTwoLaneOrchestrator(
 			store,
 			assistant.TwoLaneConfig{
@@ -624,13 +630,14 @@ func runContext(ctx context.Context, args []string) error {
 				},
 			},
 			assistant.DefaultReceptionistWithOptions(store, triageClient, contextNotesFn, nil, assistant.ReceptionistOptions{
-				DeviceStatus:       deviceProvider,
-				AuthorizedOwnerID:  fleetOwner,
-				RequireSingleOwner: len(deviceTokens) > 0,
-				DefaultGitHubRepo:  defaultGHRepo,
-				Capabilities:       capabilityRegistry,
-				InfoSources:        infoSourcesRunner,
-				InfoSourcesOwnerID: infoSourcesOwner,
+				DeviceStatus:          deviceProvider,
+				AuthorizedOwnerID:     fleetOwner,
+				RequireSingleOwner:    len(deviceTokens) > 0,
+				DefaultGitHubRepo:     defaultGHRepo,
+				Capabilities:          capabilityRegistry,
+				InfoSources:           infoSourcesRunner,
+				InfoSourcesOwnerID:    infoSourcesOwner,
+				AllowedTelegramActors: tgAllowedActors,
 			}),
 			assistant.RuleFirstClassifier{},
 			pools,
