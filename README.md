@@ -43,6 +43,21 @@ Restart `assistant-core` and re-run the `GET /local/memories?tag=demo` command t
 
 ---
 
+## Lane 1 persona templates
+
+With `persona_file` configured, the assistant-core API uses the same access controls as `/v1/persona/base` for named templates. Under `/v1/persona/templates`, use these operations:
+
+| Method | Path relative to collection | Operation |
+| --- | --- | --- |
+| POST | collection | Create version 1 with `{"name":"brief","content":"Use short replies."}`. |
+| GET | collection or `/{name}` | Read the catalog or a single template with its version history. |
+| PUT | `/{name}` | Append a version with `{"content":"Updated instructions."}`. |
+| POST | `/{name}/versions/{version}/apply` | Activate this version with `{"expected_sha256":"<current base digest>"}`. |
+| DELETE | `/{name}/versions/{version}` | Remove this version. Other version numbers remain stable. |
+| DELETE | `/{name}` | Remove the template and its history. |
+
+To roll back, read the active digest from `GET /v1/persona/base` and apply an earlier version. Applying a version hot-reloads Lane 1. Deleting an applied version leaves the active persona in place.
+
 ## Architecture Overview
 
 ### Layer 1: Distributed Model Hub (Same-LAN Direct + VPS Discovery/Relay)

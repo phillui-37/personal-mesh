@@ -155,12 +155,9 @@ func SavePrivatePersona(path, content, expectedSHA256 string) (PersonaDocument, 
 	if exp == "" {
 		return PersonaDocument{}, fmt.Errorf("%w: expected_sha256 is required", ErrPersonaInvalid)
 	}
-	normalized := strings.ReplaceAll(content, "\r\n", "\n")
-	if !utf8.ValidString(normalized) {
-		return PersonaDocument{}, fmt.Errorf("%w: content must be valid UTF-8", ErrPersonaInvalid)
-	}
-	if len(normalized) > maxPersonaFileBytes {
-		return PersonaDocument{}, fmt.Errorf("%w: content exceeds %d byte limit", ErrPersonaInvalid, maxPersonaFileBytes)
+	normalized, err := normalizePersona(content)
+	if err != nil {
+		return PersonaDocument{}, err
 	}
 
 	root, resolvedDir, base, err := resolvePersonaRoot(path, true)
@@ -177,14 +174,33 @@ func SavePrivatePersona(path, content, expectedSHA256 string) (PersonaDocument, 
 		return PersonaDocument{}, ErrPersonaConflict
 	}
 
+	if err := writePrivatePersonaFile(root, resolvedDir, base, normalized); err != nil {
+		return PersonaDocument{}, err
+	}
+
+	return ReadPrivatePersonaDoc(filepath.Join(resolvedDir, base))
+}
+
+func normalizePersona(content string) (string, error) {
+	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	if !utf8.ValidString(normalized) {
+		return "", fmt.Errorf("%w: content must be valid UTF-8", ErrPersonaInvalid)
+	}
+	if len(normalized) > maxPersonaFileBytes {
+		return "", fmt.Errorf("%w: content exceeds %d byte limit", ErrPersonaInvalid, maxPersonaFileBytes)
+	}
+	return normalized, nil
+}
+
+func writePrivatePersonaFile(root *os.Root, resolvedDir, base, content string) error {
 	var rnd [8]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
-		return PersonaDocument{}, fmt.Errorf("generate temp persona name: %w", err)
+		return fmt.Errorf("generate temp persona name: %w", err)
 	}
 	tmpName := ".persona-" + hex.EncodeToString(rnd[:]) + ".tmp"
 	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return PersonaDocument{}, fmt.Errorf("create temp persona file: %w", err)
+		return fmt.Errorf("create temp persona file: %w", err)
 	}
 	cleanup := true
 	defer func() {
@@ -192,25 +208,24 @@ func SavePrivatePersona(path, content, expectedSHA256 string) (PersonaDocument, 
 			_ = root.Remove(tmpName)
 		}
 	}()
-	if _, err := tmp.WriteString(normalized); err != nil {
+	if _, err := tmp.WriteString(content); err != nil {
 		_ = tmp.Close()
-		return PersonaDocument{}, fmt.Errorf("write temp persona file: %w", err)
+		return fmt.Errorf("write temp persona file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return PersonaDocument{}, fmt.Errorf("sync temp persona file: %w", err)
+		return fmt.Errorf("sync temp persona file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return PersonaDocument{}, fmt.Errorf("close temp persona file: %w", err)
+		return fmt.Errorf("close temp persona file: %w", err)
 	}
 	// Verify target path is not a symlink right before atomic replace inside the verified directory.
 	if st, lerr := root.Lstat(base); lerr == nil && !st.Mode().IsRegular() {
-		return PersonaDocument{}, errors.New("persona_file target must be a regular file")
+		return errors.New("persona_file target must be a regular file")
 	}
 	if err := os.Rename(filepath.Join(resolvedDir, tmpName), filepath.Join(resolvedDir, base)); err != nil {
-		return PersonaDocument{}, fmt.Errorf("replace persona file: %w", err)
+		return fmt.Errorf("replace persona file: %w", err)
 	}
 	cleanup = false
-
-	return ReadPrivatePersonaDoc(filepath.Join(resolvedDir, base))
+	return nil
 }
