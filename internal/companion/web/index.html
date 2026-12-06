@@ -1299,6 +1299,7 @@
                   <span>Assistant Chat</span>
                   <div class="toolbar" style="margin: 0;">
                     <button id="chat-status-btn" class="secondary" type="button" style="margin: 0;">Quick /status</button>
+                    <button id="chat-dismiss-all" class="secondary" type="button" style="margin: 0;">Dismiss all replies</button>
                     <button id="chat-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh</button>
                   </div>
                 </h2>
@@ -1326,6 +1327,7 @@
                     <button id="tasks-filter-active" class="nav-tab" type="button" aria-current="page">Active &amp; Pending</button>
                     <button id="tasks-filter-all" class="nav-tab" type="button">All</button>
                     <button id="tasks-open-mesh-btn" class="ghost" type="button" style="margin: 0;">Mesh Flow</button>
+                    <button id="tasks-ack-all" class="secondary" type="button" style="margin: 0;">Ack all completed/cancelled</button>
                     <button id="tasks-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh</button>
                   </div>
                 </h2>
@@ -2722,12 +2724,14 @@
         }
       };
 
+      const postAck = (collection, id) => request(`/local/${collection}/${encodeURIComponent(id)}/ack`, {
+        method: "POST",
+        body: JSON.stringify({})
+      });
+
       const ackWebReply = async (actionID) => {
         try {
-          await request(`/local/chat/replies/${encodeURIComponent(actionID)}/ack`, {
-            method: "POST",
-            body: JSON.stringify({})
-          });
+          await postAck("chat/replies", actionID);
           showMessage(`Dismissed reply ${actionID}.`);
           await refreshTasks();
         } catch (error) {
@@ -2737,10 +2741,7 @@
 
       const ackTask = async (taskID) => {
         try {
-          await request(`/local/tasks/${encodeURIComponent(taskID)}/ack`, {
-            method: "POST",
-            body: JSON.stringify({})
-          });
+          await postAck("tasks", taskID);
           showMessage(`Acknowledged task ${taskID}.`);
           await refreshTasks();
         } catch (error) {
@@ -3440,6 +3441,46 @@
         }
       });
 
+      const bulkAck = async (button, collection, loadIDs, verb) => {
+        if (button.disabled) return;
+        button.disabled = true;
+        const attempted = new Set();
+        let failed = 0;
+        try {
+          while (true) {
+            const ids = await loadIDs();
+            const pending = ids.filter((id) => id && !attempted.has(id));
+            for (const id of new Set(pending)) {
+              attempted.add(id);
+              try {
+                await postAck(collection, id);
+              } catch {
+                failed++;
+              }
+            }
+            // Dismissing a full page can expose older unread replies.
+            if (collection !== "chat/replies" || ids.length < 50 || !pending.length) break;
+          }
+          const summary = `${verb} ${attempted.size - failed}.`;
+          showMessage(failed ? `${summary} ${failed} failed.` : summary, failed > 0);
+        } catch (error) {
+          showMessage(error.message, true);
+        } finally {
+          await refreshTasks();
+          button.disabled = false;
+        }
+      };
+
+      document.getElementById("chat-dismiss-all").addEventListener("click", (event) =>
+        bulkAck(event.currentTarget, "chat/replies", async () => {
+          const data = await request("/local/chat/replies");
+          return (data.replies || []).map((reply) => reply.action_id);
+        }, "Dismissed replies:"));
+      document.getElementById("tasks-ack-all").addEventListener("click", (event) =>
+        bulkAck(event.currentTarget, "tasks", async () => {
+          const data = await request("/local/tasks");
+          return (data.tasks || []).filter((task) => ["completed", "cancelled"].includes(task.status)).map((task) => task.id);
+        }, "Acknowledged tasks:"));
       document.getElementById("chat-refresh-btn").addEventListener("click", () => refreshTasks());
       document.getElementById("tasks-refresh-btn").addEventListener("click", () => refreshTasks());
       document.getElementById("persona-reload-btn").addEventListener("click", () => loadPersonaBase());
