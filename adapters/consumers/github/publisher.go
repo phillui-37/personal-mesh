@@ -22,7 +22,10 @@ import (
 // ConsumerName is the outbox consumer name for transactional approved GitHub actions.
 const ConsumerName = "consumer.github"
 
-var validRepoSlugRe = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
+var (
+	validRepoSlugRe     = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
+	validOwnerWildRe    = regexp.MustCompile(`^[A-Za-z0-9._-]+/\*$`)
+)
 
 // PublisherConfig configures the fail-closed, approval-bound GitHub REST action publisher.
 type PublisherConfig struct {
@@ -50,22 +53,34 @@ type PublishResult struct {
 
 // Publisher executes strictly owner-approved, cryptographically bound GitHub write actions.
 type Publisher struct {
-	apiBase      string
-	token        string
-	allowedRepos map[string]bool
-	client       *http.Client
+	apiBase       string
+	token         string
+	allowedRepos  map[string]bool
+	allowedOwners map[string]bool
+	client        *http.Client
 }
 
 // NewPublisher validates cfg fail-closed (requiring Token and non-empty AllowedRepos).
+// AllowedRepos entries accept exact "owner/repo" slugs or owner-scoped "owner/*" wildcards;
+// bare "*" or multi-wildcard patterns are rejected fail-closed.
 func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 	tok := strings.TrimSpace(cfg.Token)
 	if tok == "" {
 		return nil, errors.New("github publisher token is required (fail-closed)")
 	}
 	allowed := make(map[string]bool, len(cfg.AllowedRepos))
+	owners := make(map[string]bool)
 	for _, r := range cfg.AllowedRepos {
 		trimmed := strings.TrimSpace(r)
 		if trimmed == "" {
+			continue
+		}
+		if strings.Contains(trimmed, "..") {
+			return nil, fmt.Errorf("invalid allowed_repo slug %q", trimmed)
+		}
+		if validOwnerWildRe.MatchString(trimmed) {
+			owner, _, _ := strings.Cut(strings.ToLower(trimmed), "/")
+			owners[owner] = true
 			continue
 		}
 		if !validRepoSlugRe.MatchString(trimmed) {
@@ -73,7 +88,7 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 		}
 		allowed[strings.ToLower(trimmed)] = true
 	}
-	if len(allowed) == 0 {
+	if len(allowed) == 0 && len(owners) == 0 {
 		return nil, errors.New("github publisher requires at least one allowed_repo (fail-closed)")
 	}
 	base := strings.TrimRight(strings.TrimSpace(cfg.APIBase), "/")
@@ -85,11 +100,24 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 		client = &http.Client{Timeout: 20 * time.Second}
 	}
 	return &Publisher{
-		apiBase:      base,
-		token:        tok,
-		allowedRepos: allowed,
-		client:       client,
+		apiBase:       base,
+		token:         tok,
+		allowedRepos:  allowed,
+		allowedOwners: owners,
+		client:        client,
 	}, nil
+}
+
+func (p *Publisher) isRepoAllowed(repo string) bool {
+	if !validRepoSlugRe.MatchString(repo) || strings.Contains(repo, "..") {
+		return false
+	}
+	norm := strings.ToLower(repo)
+	if p.allowedRepos[norm] {
+		return true
+	}
+	owner, _, ok := strings.Cut(norm, "/")
+	return ok && p.allowedOwners[owner]
 }
 
 const (
@@ -117,7 +145,7 @@ func NormalizeIssueStatus(raw string) (string, bool) {
 // If the repository does not have planning statuses enabled (HTTP 422), it degrades gracefully without failing.
 func (p *Publisher) UpdateIssueStatus(ctx context.Context, repo string, issueNumber int, status string) (PublishResult, error) {
 	repo = strings.TrimSpace(repo)
-	if !validRepoSlugRe.MatchString(repo) || !p.allowedRepos[strings.ToLower(repo)] {
+	if !p.isRepoAllowed(repo) {
 		return PublishResult{}, fmt.Errorf("repository %q is not allowlisted for GitHub publisher", repo)
 	}
 	if issueNumber <= 0 {
@@ -154,7 +182,7 @@ func (p *Publisher) UpdateIssueStatus(ctx context.Context, repo string, issueNum
 func (p *Publisher) ExecuteApproved(ctx context.Context, req ApprovedActionRequest) (PublishResult, error) {
 	repo := strings.TrimSpace(req.Repo)
 	action := strings.ToLower(strings.TrimSpace(req.Action))
-	if !validRepoSlugRe.MatchString(repo) || !p.allowedRepos[strings.ToLower(repo)] {
+	if !p.isRepoAllowed(repo) {
 		return PublishResult{}, fmt.Errorf("repository %q is not allowlisted for GitHub publisher", repo)
 	}
 	if !strings.EqualFold(strings.TrimSpace(req.Binding.Repo), repo) {
@@ -385,7 +413,7 @@ type OpenIssueInfo struct {
 // ListOpenIssues lists open non-PR issues on an allowlisted repository.
 func (p *Publisher) ListOpenIssues(ctx context.Context, repo string, limit int) ([]OpenIssueInfo, error) {
 	repo = strings.TrimSpace(repo)
-	if !validRepoSlugRe.MatchString(repo) || !p.allowedRepos[strings.ToLower(repo)] {
+	if !p.isRepoAllowed(repo) {
 		return nil, fmt.Errorf("repository %q is not allowlisted for GitHub publisher", repo)
 	}
 	if limit <= 0 || limit > 100 {
@@ -455,7 +483,7 @@ func (p *Publisher) ListOpenIssues(ctx context.Context, repo string, limit int) 
 // and closes the linked issue (with best-effort native Issue Status sync to "Done").
 func (p *Publisher) ResolveIssueFromMergedPR(ctx context.Context, repo string, issueNumber, prNumber int, prURL string) error {
 	repo = strings.TrimSpace(repo)
-	if !validRepoSlugRe.MatchString(repo) || !p.allowedRepos[strings.ToLower(repo)] {
+	if !p.isRepoAllowed(repo) {
 		return fmt.Errorf("repository %q is not allowlisted for GitHub publisher", repo)
 	}
 	if issueNumber <= 0 || prNumber <= 0 {

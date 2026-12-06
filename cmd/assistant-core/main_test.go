@@ -1813,3 +1813,25 @@ func TestReconcileWaitingWorkerDaguTasks(t *testing.T) {
 		t.Fatalf("second sweep reconciled = %d, want 0", again)
 	}
 }
+
+func TestRepoMatchesAllowlistOwnerWildcard(t *testing.T) {
+	allow := []string{"example/*", "other/exact-repo"}
+	if !repoMatchesAllowlist(allow, "example/personal-mesh") {
+		t.Fatal("expected example/* to allow example/personal-mesh")
+	}
+	if !repoMatchesAllowlist(allow, "Example/Ebook-Reader") {
+		t.Fatal("expected case-insensitive owner/* match")
+	}
+	if !repoMatchesAllowlist(allow, "other/exact-repo") {
+		t.Fatal("expected exact match for other/exact-repo")
+	}
+	if repoMatchesAllowlist(allow, "other/different-repo") {
+		t.Fatal("must reject other/different-repo")
+	}
+	if repoMatchesAllowlist([]string{"*"}, "example/personal-mesh") {
+		t.Fatal("bare * must not match")
+	}
+	if repoMatchesAllowlist(allow, "example/*") {
+		t.Fatal("wildcard literal must not match as concrete repo")
+	}
+}

@@ -36,12 +36,43 @@ type WebhookConfig struct {
 type WebhookHandler struct {
 	secret        []byte
 	allowedRepos  map[string]bool
+	allowedOwners map[string]bool
 	allowedEvents map[string]bool
 	maxBodyBytes  int64
 	ingestor      ChannelIngestor
 }
 
+func isValidWebhookRepoPattern(s string) (ownerWild string, ok bool) {
+	if s == "" || strings.Contains(s, "..") {
+		return "", false
+	}
+	owner, repo, hasSlash := strings.Cut(s, "/")
+	if !hasSlash || owner == "" || repo == "" || strings.Contains(repo, "/") {
+		return "", false
+	}
+	validPart := func(p string) bool {
+		for _, r := range p {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-') {
+				return false
+			}
+		}
+		return true
+	}
+	if !validPart(owner) {
+		return "", false
+	}
+	if repo == "*" {
+		return strings.ToLower(owner), true
+	}
+	if !validPart(repo) {
+		return "", false
+	}
+	return "", true
+}
+
 // NewWebhookHandler validates cfg fail-closed (requiring non-empty Secret and AllowedRepos).
+// AllowedRepos accepts exact "owner/repo" slugs or owner-scoped "owner/*" wildcards;
+// bare "*" or malformed patterns are rejected fail-closed.
 func NewWebhookHandler(cfg WebhookConfig, ingestor ChannelIngestor) (*WebhookHandler, error) {
 	sec := strings.TrimSpace(cfg.Secret)
 	if sec == "" {
@@ -51,13 +82,23 @@ func NewWebhookHandler(cfg WebhookConfig, ingestor ChannelIngestor) (*WebhookHan
 		return nil, errors.New("github webhook ingestor is required")
 	}
 	repos := make(map[string]bool, len(cfg.AllowedRepos))
+	owners := make(map[string]bool)
 	for _, r := range cfg.AllowedRepos {
-		norm := strings.ToLower(strings.TrimSpace(r))
-		if norm != "" {
-			repos[norm] = true
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" {
+			continue
+		}
+		ownerWild, ok := isValidWebhookRepoPattern(trimmed)
+		if !ok {
+			return nil, fmt.Errorf("invalid allowed_repo pattern %q", trimmed)
+		}
+		if ownerWild != "" {
+			owners[ownerWild] = true
+		} else {
+			repos[strings.ToLower(trimmed)] = true
 		}
 	}
-	if len(repos) == 0 {
+	if len(repos) == 0 && len(owners) == 0 {
 		return nil, errors.New("github webhook requires at least one allowed_repo (fail-closed)")
 	}
 	events := cfg.AllowedEvents
@@ -78,10 +119,28 @@ func NewWebhookHandler(cfg WebhookConfig, ingestor ChannelIngestor) (*WebhookHan
 	return &WebhookHandler{
 		secret:        []byte(sec),
 		allowedRepos:  repos,
+		allowedOwners: owners,
 		allowedEvents: evMap,
 		maxBodyBytes:  maxBytes,
 		ingestor:      ingestor,
 	}, nil
+}
+
+func (h *WebhookHandler) isRepoAllowed(repo string) bool {
+	trimmed := strings.TrimSpace(repo)
+	if trimmed == "" || strings.Contains(trimmed, "*") {
+		return false
+	}
+	ownerWild, ok := isValidWebhookRepoPattern(trimmed)
+	if !ok || ownerWild != "" {
+		return false
+	}
+	norm := strings.ToLower(trimmed)
+	if h.allowedRepos[norm] {
+		return true
+	}
+	owner, _, hasSlash := strings.Cut(norm, "/")
+	return hasSlash && h.allowedOwners[owner]
 }
 
 // VerifySignature validates GitHub's X-Hub-Signature-256 header ("sha256=<hex>") in constant time.
@@ -190,14 +249,14 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	repo := strings.TrimSpace(env.Repository.FullName)
 	if eventName == "ping" {
-		if repo != "" && !h.allowedRepos[strings.ToLower(repo)] {
+		if repo != "" && !h.isRepoAllowed(repo) {
 			writeGHJSON(w, http.StatusForbidden, map[string]string{"error": "repository is not allowlisted"})
 			return
 		}
 		writeGHJSON(w, http.StatusOK, map[string]any{"ok": true, "event": "ping"})
 		return
 	}
-	if repo == "" || !h.allowedRepos[strings.ToLower(repo)] {
+	if repo == "" || !h.isRepoAllowed(repo) {
 		writeGHJSON(w, http.StatusForbidden, map[string]string{"error": "repository is not allowlisted"})
 		return
 	}

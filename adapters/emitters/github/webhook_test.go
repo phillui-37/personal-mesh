@@ -229,3 +229,46 @@ func TestGitHubWebhookReviewReworkAndLinkedIssues(t *testing.T) {
 		t.Fatalf("expected object status Todo captured, got len=%d", len(captured))
 	}
 }
+
+func TestGitHubWebhookOwnerWildcardAllowlist(t *testing.T) {
+	noop := func(context.Context, contracts.ChannelMessage) error { return nil }
+	for _, bad := range []string{"*", "*/*", "example/pre*", "example/*suf", "../repo", "example/a/b"} {
+		if _, err := gh.NewWebhookHandler(gh.WebhookConfig{
+			Secret:       "whsec-test-123",
+			AllowedRepos: []string{bad},
+		}, noop); err == nil {
+			t.Fatalf("expected NewWebhookHandler to reject invalid pattern %q", bad)
+		}
+	}
+
+	var captured []contracts.ChannelMessage
+	h, err := gh.NewWebhookHandler(gh.WebhookConfig{
+		Secret:       "whsec-test-123",
+		AllowedRepos: []string{"example/*"},
+	}, func(_ context.Context, msg contracts.ChannelMessage) error {
+		captured = append(captured, msg)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookHandler(owner/*) failed: %v", err)
+	}
+
+	send := func(body []byte) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/ingress/webhook/github", bytes.NewReader(body))
+		req.Header.Set("X-GitHub-Event", "issues")
+		req.Header.Set("X-GitHub-Delivery", "d-wild")
+		req.Header.Set("X-Hub-Signature-256", signBody("whsec-test-123", body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	allowedBody := []byte(`{"action":"opened","repository":{"full_name":"Example/another-repo"},"sender":{"login":"example"},"issue":{"number":7,"title":"Test","body":"Body"}}`)
+	if code := send(allowedBody); code != http.StatusAccepted || len(captured) != 1 {
+		t.Fatalf("expected owner/* to accept Example/another-repo, code=%d captured=%d", code, len(captured))
+	}
+	otherOwnerBody := []byte(`{"action":"opened","repository":{"full_name":"other/another-repo"},"sender":{"login":"other"},"issue":{"number":8,"title":"Test","body":"Body"}}`)
+	if code := send(otherOwnerBody); code != http.StatusForbidden || len(captured) != 1 {
+		t.Fatalf("expected owner/* to reject other/another-repo, code=%d captured=%d", code, len(captured))
+	}
+}

@@ -426,8 +426,12 @@ func runContext(ctx context.Context, args []string) error {
 		allowedRepos = append(allowedRepos, cfg.GitHubWebhook.AllowedRepos...)
 		allowedRepos = append(allowedRepos, cfg.GitHubPublisher.AllowedRepos...)
 		defaultGHRepo := ""
-		if len(allowedRepos) > 0 {
-			defaultGHRepo = strings.TrimSpace(allowedRepos[0])
+		for _, r := range allowedRepos {
+			cand := strings.TrimSpace(r)
+			if isSafeGitHubRepo(cand) {
+				defaultGHRepo = cand
+				break
+			}
 		}
 		var guardReviewer assistant.IssueGuardReviewer
 		if len(cfg.IssueGuardModels) > 0 {
@@ -576,7 +580,7 @@ func runContext(ctx context.Context, args []string) error {
 						seenRepo := make(map[string]bool)
 						for _, r := range reposCopy {
 							rNorm := strings.ToLower(strings.TrimSpace(r))
-							if rNorm == "" || seenRepo[rNorm] {
+							if rNorm == "" || strings.HasSuffix(rNorm, "/*") || seenRepo[rNorm] {
 								continue
 							}
 							seenRepo[rNorm] = true
@@ -1363,14 +1367,7 @@ func buildBackendPoolHandlerWithOptions(
 				}
 				repo := strings.TrimSpace(disp.Repo)
 				if len(opts.AllowedRepos) > 0 {
-					allowed := false
-					for _, r := range opts.AllowedRepos {
-						if strings.EqualFold(strings.TrimSpace(r), repo) {
-							allowed = true
-							break
-						}
-					}
-					if !allowed {
+					if !repoMatchesAllowlist(opts.AllowedRepos, repo) {
 						return assistant.BackendOutcome{}, fmt.Errorf("repository %q is not allowlisted for manual dispatch", repo)
 					}
 				}
@@ -1985,6 +1982,30 @@ func isSafeGitHubRepo(repo string) bool {
 		}
 	}
 	return true
+}
+
+func repoMatchesAllowlist(allowlist []string, repo string) bool {
+	repo = strings.TrimSpace(repo)
+	if !isSafeGitHubRepo(repo) {
+		return false
+	}
+	owner, _, _ := strings.Cut(strings.ToLower(repo), "/")
+	for _, raw := range allowlist {
+		pat := strings.ToLower(strings.TrimSpace(raw))
+		if pat == "" {
+			continue
+		}
+		if pat == strings.ToLower(repo) {
+			return true
+		}
+		if strings.HasSuffix(pat, "/*") {
+			patOwner := strings.TrimSuffix(pat, "/*")
+			if patOwner != "" && !strings.Contains(patOwner, "*") && !strings.Contains(patOwner, "/") && patOwner == owner {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isHex40(s string) bool {
