@@ -72,6 +72,19 @@ type GitHubPublisherConfig struct {
 	AllowedRepos []string `json:"allowed_repos,omitempty"`
 }
 
+// InfoSourcesConfig configures daily personal information source crawling (Blog/RSS + X)
+// into the shared memory ledger.
+type InfoSourcesConfig struct {
+	Enabled           bool   `json:"enabled,omitempty"`
+	SourcesFile       string `json:"sources_file,omitempty"`
+	XBearerTokenEnv   string `json:"x_bearer_token_env,omitempty"`
+	XFeedBaseURL      string `json:"x_feed_base_url,omitempty"`
+	XAPIBaseURL       string `json:"x_api_base_url,omitempty"`
+	OwnerID           string `json:"owner_id,omitempty"`
+	DefaultScope      string `json:"default_scope,omitempty"`
+	MaxItemsPerSource int    `json:"max_items_per_source,omitempty"`
+}
+
 // Config defines strict fail-fast configuration for assistant-core.
 type Config struct {
 	ListenAddr         string               `json:"listen_addr"`
@@ -91,6 +104,7 @@ type Config struct {
 	TelegramPoller     TelegramPollerConfig     `json:"telegram_poller,omitempty"`
 	GitHubWebhook      GitHubWebhookConfig      `json:"github_webhook,omitempty"`
 	GitHubPublisher    GitHubPublisherConfig    `json:"github_publisher,omitempty"`
+	InfoSources        InfoSourcesConfig        `json:"info_sources,omitempty"`
 	PersonaDigest      PersonaDreamDigestConfig `json:"persona_digest,omitempty"`
 	Notifications      NotificationsConfig      `json:"notifications,omitempty"`
 	Cockpit            CockpitConfig            `json:"cockpit,omitempty"`
