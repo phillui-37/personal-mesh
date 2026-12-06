@@ -239,7 +239,7 @@ func TestPriorityQueueOrderingLeaseRecoveryAndDLQReplay_RealSQLite(t *testing.T)
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	baseTime := time.Date(2026, 12, 6, 3, 0, 0, 0, time.UTC)
+	baseTime := time.Now().UTC().Add(time.Second).Truncate(time.Second)
 
 	// Ingest low-priority cron (P3), then GitHub event (P2), then explicit P0 offload into backend lane.
 	if _, err := agg.Ingest(ctx, contracts.ChannelMessage{Provider: "cron", AccountID: "vps", SourceEventID: "cron-1", EmittedAt: baseTime}); err != nil {
@@ -443,7 +443,7 @@ func TestCrashLoopExpiredLeaseMovesToDLQAtMaxAttempts_RealSQLite(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	t0 := time.Date(2026, 12, 6, 4, 0, 0, 0, time.UTC)
+	t0 := time.Now().UTC().Add(time.Second).Truncate(time.Second)
 	seq, _, err := store.IngestPrioritySignal(ctx, contracts.Signal{
 		Source: "github:org", EventID: "crash-1", Kind: "github.webhook",
 		Lane: contracts.LaneBackend, EmittedAt: t0, Payload: json.RawMessage(`{}`),
