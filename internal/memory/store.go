@@ -39,10 +39,11 @@ type QueryFilter struct {
 
 // Snapshot captures a restorable point-in-time copy of structured memory state keyed by DreamRunID.
 type Snapshot struct {
-	DreamRunID string                  `json:"dream_run_id"`
-	CreatedAt  time.Time               `json:"created_at"`
-	Watermark  time.Time               `json:"watermark,omitempty"`
-	Entries    []contracts.MemoryEntry `json:"entries"`
+	DreamRunID       string                  `json:"dream_run_id"`
+	CreatedAt        time.Time               `json:"created_at"`
+	Watermark        time.Time               `json:"watermark,omitempty"`
+	SourceWatermarks map[string]time.Time    `json:"source_watermarks,omitempty"`
+	Entries          []contracts.MemoryEntry `json:"entries"`
 }
 
 // SyncResult summarizes human edits imported from materialized Markdown files.

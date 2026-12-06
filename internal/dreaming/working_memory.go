@@ -14,7 +14,7 @@ const (
 )
 
 func IsWorkingMemoryScope(scope string) bool {
-	return strings.HasPrefix(scope, WorkingMemoryScopePrefix+"-")
+	return strings.HasPrefix(strings.TrimSpace(scope), WorkingMemoryScopePrefix+"-")
 }
 
 func IsWorkingMemoryEvidence(id string) bool {

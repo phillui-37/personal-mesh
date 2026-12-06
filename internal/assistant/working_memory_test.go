@@ -542,7 +542,7 @@ func TestWorkingMemoryDreamPrivateCorrection(t *testing.T) {
 	}
 	history := NewMemoryStore()
 	sig := contracts.Signal{Source: "web", EventID: "correction", Kind: string(dreaming.SignalUserCorrection)}
-	sig.Payload, err = json.Marshal(map[string]string{"scope": scope, "statement": "Theme is green."})
+	sig.Payload, err = json.Marshal(map[string]string{"scope": " \t" + scope + "\n", "statement": "Theme is green."})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -555,19 +555,28 @@ func TestWorkingMemoryDreamPrivateCorrection(t *testing.T) {
 		t.Fatalf("commit private correction: %v, %v", committed, err)
 	}
 
+	publicEvent := dreaming.EpisodicEvent{
+		ID: "public-outcome", Kind: dreaming.SignalTaskOutcome, Scope: "general",
+		Text: "Build passed.", EmittedAt: now,
+	}
+	publicCalls := 0
 	public := dreamConsolidatorFunc(func(_ context.Context, input dreaming.ConsolidationInput) (dreaming.ConsolidationPlan, error) {
-		if len(input.Signals) != 0 || len(input.ActiveEntries) != 0 {
+		publicCalls++
+		if len(input.Signals) != 1 || input.Signals[0].ID != publicEvent.ID || len(input.ActiveEntries) != 0 {
 			t.Fatal("private correction reached the public consolidator")
 		}
 		return dreaming.ConsolidationPlan{}, nil
 	})
-	engine, err := dreaming.NewEngine(store, NewStoreEpisodicSource(history), public, dreaming.EngineConfig{})
+	engine, err := dreaming.NewEngine(store, NewStoreEpisodicSource(history, dreaming.NewStaticEpisodicSource(publicEvent)), public, dreaming.EngineConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	result, err := engine.Run(ctx, dreaming.RunOptions{Force: true})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if publicCalls != 1 {
+		t.Fatalf("public consolidator called %d times", publicCalls)
 	}
 	if !slices.ContainsFunc(result.Proposals, func(p contracts.ImprovementProposal) bool {
 		return p.Target == "memory:"+entry.ID && p.Tier == contracts.TierHumanApproval && !p.Applied &&

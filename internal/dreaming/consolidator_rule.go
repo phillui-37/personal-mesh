@@ -374,7 +374,7 @@ func findConflictingEntry(
 	isCorrection bool,
 ) (contracts.MemoryEntry, bool) {
 	if supersedesID != "" {
-		if existing, ok := activeByID[supersedesID]; ok && existing.Status == contracts.MemoryActive {
+		if existing, ok := activeByID[supersedesID]; ok && existing.Status == contracts.MemoryActive && existing.Scope == scope {
 			return existing, true
 		}
 	}

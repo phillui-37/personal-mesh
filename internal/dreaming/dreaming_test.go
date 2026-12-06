@@ -861,9 +861,17 @@ func TestConcurrentEngineRunIsSerialized(t *testing.T) {
 	}()
 	<-blocker.started
 
+	secondStore, err := memory.NewHybridStore(store.RootDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondEngine, err := NewEngine(secondStore, src, NewRuleConsolidator(), EngineConfig{NowFunc: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
 	secondDone := make(chan outcome, 1)
 	go func() {
-		res, err := engine.Run(ctx, RunOptions{Force: true, DreamRunID: "conc-2"})
+		res, err := secondEngine.Run(ctx, RunOptions{Force: true, DreamRunID: "conc-2"})
 		secondDone <- outcome{res: res, err: err}
 	}()
 	time.Sleep(25 * time.Millisecond)
@@ -1034,4 +1042,40 @@ func swapDirsForTest(stagingDir, rootDir string) error {
 		return err
 	}
 	return os.Rename(stagingDir+"/INDEX.md", rootDir+"/INDEX.md")
+}
+
+func TestPrivateCorrectionCannotSupersedeAnotherScope(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	store, err := memory.NewHybridStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, err := store.Upsert(ctx, contracts.MemoryEntry{
+		Scope: WorkingMemoryScopePrefix + "-other", Kind: contracts.MemoryPreference,
+		Statement: "Theme is blue.", Source: contracts.MemorySourceDream,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := WorkingMemoryScopePrefix + "-current"
+	source := NewStaticEpisodicSource(EpisodicEvent{
+		ID: "correction", Scope: scope, Kind: SignalUserCorrection,
+		Text: "Theme is green.", EmittedAt: now, Metadata: map[string]string{"supersedes_id": previous.ID},
+	})
+	engine, err := NewEngine(store, source, NewRuleConsolidator(), EngineConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Run(ctx, RunOptions{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := store.Get(ctx, previous.ID)
+	if err != nil || current.Status != contracts.MemoryActive || current.Statement != previous.Statement {
+		t.Fatalf("other scope changed: %+v (%v)", current, err)
+	}
+	entries, err := store.ListActive(ctx, now)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected both scopes to retain their own entries: %+v (%v)", entries, err)
+	}
 }

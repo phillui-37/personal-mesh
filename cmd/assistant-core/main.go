@@ -296,19 +296,7 @@ func runContext(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		dreamHandler = func(ctx context.Context, _ contracts.Signal) (*assistant.DreamOutcome, error) {
-			result, err := dream.Run(ctx, dreaming.RunOptions{})
-			if err != nil {
-				return nil, err
-			}
-			out := &assistant.DreamOutcome{RunID: result.Run.ID, Status: string(result.Run.Status)}
-			for _, p := range result.Proposals {
-				if p.Tier == contracts.TierHumanApproval && !slices.ContainsFunc(p.Evidence, dreaming.IsWorkingMemoryEvidence) {
-					out.TierCProposals = append(out.TierCProposals, p)
-				}
-			}
-			return out, nil
-		}
+		dreamHandler = makeDreamHandler(dream)
 		engine.SetDreamHandler(dreamHandler)
 	}
 	dispatcher := assistant.NewDispatcher(store, cfg.MaxOutboxAttempts, logger)
@@ -1143,6 +1131,23 @@ func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredenti
 		reg.SetWorkflowDiscoverer(assistant.DaguWorkflowDiscoverer(cfg.Consumers.DaguBaseURL, daguCreds.consumerToken, nil), 60*time.Second)
 	}
 	return reg
+}
+
+func makeDreamHandler(dream *dreaming.Engine) assistant.DreamHandler {
+	return func(ctx context.Context, sig contracts.Signal) (*assistant.DreamOutcome, error) {
+		signalID := assistant.DeterministicEventID("dream-signal", sig.Source, sig.EventID)
+		result, err := dream.Run(ctx, dreaming.RunOptions{SourceSignalID: signalID})
+		if err != nil {
+			return nil, err
+		}
+		out := &assistant.DreamOutcome{RunID: result.Run.ID, Status: result.Run.Status}
+		for _, p := range result.Proposals {
+			if p.Tier == contracts.TierHumanApproval && !p.Applied && !slices.ContainsFunc(p.Evidence, dreaming.IsWorkingMemoryEvidence) {
+				out.TierCProposals = append(out.TierCProposals, p)
+			}
+		}
+		return out, nil
+	}
 }
 
 func buildBackendPoolHandler(

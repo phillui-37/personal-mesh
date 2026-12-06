@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/phillui-37/personal-mesh/internal/memory"
@@ -23,17 +23,19 @@ const (
 
 // EngineConfig configures the 4-phase Dreaming consolidation engine.
 type EngineConfig struct {
-	MinInterval   time.Duration
-	MinSignals    int
-	MaxIndexLines int
-	NowFunc       func() time.Time
-	Logger        *slog.Logger
+	MinInterval     time.Duration
+	MinSignals      int
+	MaxIndexLines   int
+	NowFunc         func() time.Time
+	Logger          *slog.Logger
+	WatermarkSource string // Empty uses the default episodic cursor.
 }
 
 // RunOptions controls a single Dreaming execution.
 type RunOptions struct {
-	Force      bool
-	DreamRunID string
+	Force          bool
+	DreamRunID     string
+	SourceSignalID string // Reuse a completed or skipped run for this signal.
 }
 
 // RunResult reports the dream run outcome, emitted proposals, and executed phase sequence.
@@ -49,7 +51,6 @@ type RunResult struct {
 //  3. Consolidate (with hard governance + human_edit invariants)
 //  4. Prune & Atomic Swap (with snapshot & automatic restore on any failure)
 type Engine struct {
-	mu           sync.Mutex
 	store        *memory.HybridStore
 	episodic     EpisodicSource
 	consolidator Consolidator
@@ -89,14 +90,7 @@ func NewEngine(store *memory.HybridStore, episodic EpisodicSource, consolidator 
 
 // recoverIncompleteRuns unwinds interrupted runs newest first. Keep each
 // reservation running until its structured and materialized state agree.
-func (e *Engine) recoverIncompleteRuns(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	runs, err := e.store.ListDreamRuns(ctx)
-	if err != nil {
-		return err
-	}
+func (e *Engine) recoverIncompleteRuns(ctx context.Context, runs []contracts.DreamRun) error {
 	for i := len(runs) - 1; i >= 0; i-- {
 		r := runs[i]
 		if r.Status != "running" {
@@ -130,8 +124,35 @@ func (e *Engine) recoverIncompleteRuns(ctx context.Context) error {
 
 // Run executes the 4 explicit dreaming phases.
 func (e *Engine) Run(ctx context.Context, opts RunOptions) (RunResult, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	unlock, err := e.store.LockDreamWorkspace(ctx)
+	if err != nil {
+		return RunResult{}, fmt.Errorf("lock dream workspace: %w", err)
+	}
+	defer unlock()
+
+	runs, err := e.store.ListDreamRuns(ctx)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if err := e.recoverIncompleteRuns(ctx, runs); err != nil {
+		return RunResult{}, fmt.Errorf("recover incomplete dream runs: %w", err)
+	}
+	if opts.SourceSignalID != "" {
+		for _, run := range slices.Backward(runs) {
+			if run.SourceSignalID != opts.SourceSignalID || (run.Status != "completed" && run.Status != "skipped") {
+				continue
+			}
+			if run.Status == "skipped" {
+				return RunResult{Run: run}, nil
+			}
+			proposals, err := e.store.ListProposals(ctx)
+			if err != nil {
+				return RunResult{}, err
+			}
+			proposals = slices.DeleteFunc(proposals, func(p contracts.ImprovementProposal) bool { return p.DreamRunID != run.ID })
+			return RunResult{Run: run, Proposals: proposals}, nil
+		}
+	}
 
 	now := e.cfg.NowFunc().UTC()
 	runID := strings.TrimSpace(opts.DreamRunID)
@@ -141,12 +162,10 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) (RunResult, error) {
 
 	res := RunResult{
 		Run: contracts.DreamRun{
-			ID:        runID,
-			StartedAt: now,
+			ID:             runID,
+			StartedAt:      now,
+			SourceSignalID: opts.SourceSignalID,
 		},
-	}
-	if err := e.recoverIncompleteRuns(ctx); err != nil {
-		return res, fmt.Errorf("recover incomplete dream runs: %w", err)
 	}
 	res.Run.Status = "running"
 	if err := e.store.ReserveDreamRun(ctx, res.Run); err != nil {
@@ -157,7 +176,7 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) (RunResult, error) {
 	// Phase 1: Orient — read compact INDEX.md, active metadata, and watermark.
 	// =========================================================================
 	res.Phases = append(res.Phases, "orient")
-	watermark, err := e.store.GetWatermark(ctx)
+	watermark, err := e.store.GetSourceWatermark(ctx, e.cfg.WatermarkSource)
 	if err != nil {
 		return e.failRun(ctx, res, fmt.Errorf("orient: get watermark: %w", err))
 	}
@@ -300,7 +319,7 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) (RunResult, error) {
 	}
 
 	newWatermark := computeNewWatermark(watermark, signals, now)
-	if err := e.store.SetWatermark(ctx, newWatermark); err != nil {
+	if err := e.store.SetSourceWatermark(ctx, e.cfg.WatermarkSource, newWatermark); err != nil {
 		return rollbackOnErr(fmt.Errorf("prune_and_swap: advance watermark: %w", err))
 	}
 
@@ -341,8 +360,11 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) (RunResult, error) {
 // Rollback restores the exact pre-dream memory state from the snapshot keyed by dreamRunID
 // and re-materializes INDEX.md and scopes/*.md.
 func (e *Engine) Rollback(ctx context.Context, dreamRunID string) (memory.Snapshot, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	unlock, err := e.store.LockDreamWorkspace(ctx)
+	if err != nil {
+		return memory.Snapshot{}, fmt.Errorf("lock dream workspace: %w", err)
+	}
+	defer unlock()
 
 	snap, err := e.store.RestoreSnapshot(ctx, dreamRunID)
 	if err != nil {

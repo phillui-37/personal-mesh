@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -24,6 +24,8 @@ import (
 	"github.com/phillui-37/personal-mesh/adapters/emitters"
 	"github.com/phillui-37/personal-mesh/adapters/emitters/cron"
 	"github.com/phillui-37/personal-mesh/internal/assistant"
+	"github.com/phillui-37/personal-mesh/internal/dreaming"
+	"github.com/phillui-37/personal-mesh/internal/memory"
 	"github.com/phillui-37/personal-mesh/internal/sources"
 	"github.com/phillui-37/personal-mesh/pkg/config"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
@@ -1322,7 +1324,7 @@ func TestLane2OffloadCompletesWaitingWorkerTaskWithoutDelegation(t *testing.T) {
 	parentTask := &contracts.Task{
 		ID: "task-ww-1", Title: "Offloaded chat query", Status: contracts.TaskWaitingWorker,
 		OriginChannel: &contracts.ReplyTarget{Channel: "telegram", Address: "12345"},
-		Revision: 1, CreatedAt: now, UpdatedAt: now,
+		Revision:      1, CreatedAt: now, UpdatedAt: now,
 	}
 	if _, err := store.CompleteLeasedSignal(ctx, leased.Seq, "w1", assistant.DecisionCommit{
 		SignalSource: leased.Signal.Source, SignalEventID: leased.Signal.EventID,
@@ -1545,7 +1547,7 @@ func TestLifecycleNotificationsForCodeWorkDoneAndPRMerged(t *testing.T) {
 		ConversationID: "github:example/personal-mesh#33",
 		Kind:           "github.webhook",
 		Lane:           contracts.LaneBackend,
-		Payload: json.RawMessage(`{"metadata":{"github_event":"pull_request","action":"closed","merged":true,"merged_by":"example","repo":"example/personal-mesh","number":33,"title":"Add notifications","html_url":"https://github.com/example/personal-mesh/pull/33"}}`),
+		Payload:        json.RawMessage(`{"metadata":{"github_event":"pull_request","action":"closed","merged":true,"merged_by":"example","repo":"example/personal-mesh","number":33,"title":"Add notifications","html_url":"https://github.com/example/personal-mesh/pull/33"}}`),
 	}
 	cls, err := (assistant.RuleFirstClassifier{}).Classify(ctx, assistant.StoredSignal{Seq: 802, Signal: prSig})
 	if err != nil || cls.Pool != contracts.PoolDeterministic {
@@ -1777,7 +1779,9 @@ func TestReconcileWaitingWorkerDaguTasks(t *testing.T) {
 	orch, err := assistant.NewTwoLaneOrchestrator(
 		store,
 		assistant.TwoLaneConfig{},
-		func(context.Context, assistant.StoredSignal) (assistant.TriageOutcome, error) { return assistant.TriageOutcome{}, nil },
+		func(context.Context, assistant.StoredSignal) (assistant.TriageOutcome, error) {
+			return assistant.TriageOutcome{}, nil
+		},
 		assistant.RuleFirstClassifier{},
 		map[string]assistant.PoolHandler{contracts.PoolDeterministic: detHandler},
 		logging.NewJSONLogger(io.Discard, 0),
@@ -1852,5 +1856,79 @@ func TestWorkingMemoryDreamCycleBackend(t *testing.T) {
 	outcome, err := handler(context.Background(), signal, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
 	if err != nil || !called || outcome.Task == nil || outcome.Task.Status != contracts.TaskWaitingApproval || len(outcome.Events) != 2 {
 		t.Fatalf("scheduled backend dreaming outcome = %+v (%v), called = %v", outcome, err, called)
+	}
+}
+
+func TestDreamApprovalRecoversAfterLostLease(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	dir := t.TempDir()
+	queue := assistant.NewMemoryStore()
+	source := dreaming.NewStaticEpisodicSource(
+		dreaming.EpisodicEvent{
+			ID: "public-policy", Kind: dreaming.SignalPolicyRequest,
+			Scope: "general", Text: "Require approval for external writes.", EmittedAt: now.Add(-time.Minute),
+		},
+		dreaming.EpisodicEvent{
+			ID: "private-policy", Kind: dreaming.SignalPolicyRequest,
+			Scope: dreaming.WorkingMemoryScopePrefix + "-conversation", Text: "Private policy wording.", EmittedAt: now.Add(-time.Minute),
+		},
+	)
+	newHandler := func() assistant.PoolHandler {
+		t.Helper()
+		curated, err := memory.NewHybridStore(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dream, err := dreaming.NewEngine(curated, source, dreaming.NewRuleConsolidator(), dreaming.EngineConfig{MinSignals: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return buildBackendPoolHandlerWithOptions(queue, nil, nil, nil, assistant.PersonaDreamDigestConfig{},
+			logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{Dream: makeDreamHandler(dream)})
+	}
+	sig := contracts.Signal{Source: "cron", Kind: "cron.dream_cycle", EventID: "cycle", Lane: contracts.LaneBackend}
+	if _, _, err := queue.IngestPrioritySignal(ctx, sig); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(owner string, at time.Time) assistant.StoredSignal {
+		t.Helper()
+		row, err := queue.ClaimNextSignal(ctx, contracts.LaneBackend, owner, time.Second, at)
+		if err != nil || row == nil {
+			t.Fatalf("claim %s: %+v (%v)", owner, row, err)
+		}
+		return *row
+	}
+	prepare := func(row assistant.StoredSignal) assistant.DecisionCommit {
+		t.Helper()
+		out, err := newHandler()(ctx, row, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
+		if err != nil || out.Task == nil || out.Task.Status != contracts.TaskWaitingApproval ||
+			!strings.Contains(out.Task.Summary, "Require approval for external writes.") ||
+			strings.Contains(out.Task.Summary, "Private policy wording.") {
+			t.Fatalf("approval outcome = %+v (%v)", out, err)
+		}
+		return assistant.DecisionCommit{
+			SignalSource: sig.Source, SignalEventID: sig.EventID, Task: out.Task,
+			IsNewTask: out.IsNewTask, Events: out.Events, CommittedAt: now,
+		}
+	}
+	firstClaimAt := time.Now().UTC()
+	first := claim("first", firstClaimAt)
+	firstCommit := prepare(first)
+	retry := claim("retry", firstClaimAt.Add(2*time.Second))
+	if committed, err := queue.CompleteLeasedSignal(ctx, first.Seq, "first", firstCommit, nil); committed || !errors.Is(err, assistant.ErrLeaseLost) {
+		t.Fatalf("expired worker commit = %v (%v)", committed, err)
+	}
+
+	retryCommit := prepare(retry)
+	if retryCommit.Task.ID != firstCommit.Task.ID || retryCommit.Task.Summary != firstCommit.Task.Summary {
+		t.Fatalf("retried approval differs: %+v vs %+v", firstCommit.Task, retryCommit.Task)
+	}
+	if committed, err := queue.CompleteLeasedSignal(ctx, retry.Seq, "retry", retryCommit, nil); !committed || err != nil {
+		t.Fatalf("retry commit = %v (%v)", committed, err)
+	}
+	task, err := queue.GetTask(ctx, firstCommit.Task.ID)
+	if err != nil || task.Status != contracts.TaskWaitingApproval {
+		t.Fatalf("approval task = %+v (%v)", task, err)
 	}
 }

@@ -221,6 +221,7 @@ type ImprovementProposal struct {
 }
 
 type DreamRun struct {
+	SourceSignalID string    `json:"source_signal_id,omitempty"`
 	ID             string    `json:"id"`
 	StartedAt      time.Time `json:"started_at"`
 	FinishedAt     time.Time `json:"finished_at,omitempty"`
