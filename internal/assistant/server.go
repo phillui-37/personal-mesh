@@ -88,6 +88,15 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("POST /v1/ingress/webhook/github", s.handleGitHubWebhook)
 	s.mux.HandleFunc("GET /v1/web/replies", s.requireAuth(s.requireUserRole(s.handleListWebReplies)))
 	s.mux.HandleFunc("POST /v1/web/replies/{id}/ack", s.requireAuth(s.requireUserRole(s.handleAckWebReply)))
+	for _, pattern := range []string{
+		"GET /v1/persona/templates", "POST /v1/persona/templates",
+		"GET /v1/persona/templates/{name}", "PUT /v1/persona/templates/{name}",
+		"DELETE /v1/persona/templates/{name}",
+		"DELETE /v1/persona/templates/{name}/versions/{version}",
+		"POST /v1/persona/templates/{name}/versions/{version}/apply",
+	} {
+		s.mux.HandleFunc(pattern, s.requireAuth(s.requireUserRole(s.handlePersonaTemplates)))
+	}
 	s.mux.HandleFunc("GET /v1/persona/base", s.requireAuth(s.requireUserRole(s.handleGetPersonaBase)))
 	s.mux.HandleFunc("PUT /v1/persona/base", s.requireAuth(s.requireUserRole(s.handlePutPersonaBase)))
 	s.mux.HandleFunc("GET /v1/cockpit/overview", s.requireAuth(s.requireUserRole(s.handleCockpitOverview)))
@@ -418,7 +427,12 @@ func (s *Server) handlePutPersonaBase(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "content field is required"})
 		return
 	}
-	doc, err := SavePrivatePersona(s.personaPath, *req.Content, req.ExpectedSHA256)
+	s.savePersonaBase(w, *req.Content, req.ExpectedSHA256)
+}
+
+// Caller holds personaMu across the write and live reload.
+func (s *Server) savePersonaBase(w http.ResponseWriter, content, expectedSHA256 string) {
+	doc, err := SavePrivatePersona(s.personaPath, content, expectedSHA256)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrPersonaConflict):
