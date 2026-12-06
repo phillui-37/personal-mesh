@@ -349,6 +349,9 @@ func runContext(ctx context.Context, args []string) error {
 		}
 	}
 	webReplyFeed := assistant.NewWebReplyFeed(cfg.StateDir)
+	if err := apiServer.ConfigureDeviceProfiles(cfg.StateDir, singleOwnerID(deviceTokens), cfg.DeviceTokens, cfg.RouteProbeURLs); err != nil {
+		return err
+	}
 	apiServer.SetWebReplyFeed(webReplyFeed)
 	apiServer.SetTaskAckStore(assistant.NewTaskAckStore(cfg.StateDir))
 	if cfg.Cockpit.Enabled {
@@ -764,13 +767,14 @@ func wireDagu(
 	comfyToken, tgToken, replyWebhookToken string,
 	creds daguCredentials, emailToken string,
 ) (*assistant.RoutineScheduler, assistant.DaguReconciler) {
-	registerConfiguredConsumers(dispatcher, cfg.Consumers, creds.consumerToken, comfyToken, tgToken, replyWebhookToken, emailToken)
+	registerConfiguredConsumers(dispatcher, apiServer.SelectAttachedWorker, cfg.Consumers, creds.consumerToken, comfyToken, tgToken, replyWebhookToken, emailToken)
 	if cfg.DaguBaseURL == "" {
 		return nil, nil
 	}
 	reconciler := dagu.NewHandoffReconciler(dagu.HandoffReconcilerConfig{
 		BaseURL: cfg.DaguBaseURL, Token: creds.reconcilerToken,
-		ProbeURLs: cfg.RouteProbeURLs, ProbeTokens: probeTokens,
+		RouteDetached: apiServer.RouteDetached,
+		ProbeURLs:     cfg.RouteProbeURLs, ProbeTokens: probeTokens,
 	})
 	adapter := assistant.NewDaguReconcilerAdapter(reconciler)
 	apiServer.SetHandoffReconciler(adapter)
@@ -800,15 +804,17 @@ func routineOwners(deviceTokens map[string]assistant.DeviceIdentity) func() []as
 
 func registerConfiguredConsumers(
 	dispatcher *assistant.Dispatcher,
+	selectWorker func(context.Context, map[string]string) (map[string]string, error),
 	ep assistant.ConsumerEndpoints,
 	daguToken, comfyToken, tgToken, replyWebhookToken, emailToken string,
 ) {
 	if strings.TrimSpace(ep.DaguBaseURL) != "" {
 		dispatcher.Register(dagu.NewConsumer(dagu.Config{
-			BaseURL:     ep.DaguBaseURL,
-			BearerToken: daguToken,
-			PollStatus:  ep.DaguPollSeconds > 0,
-			PollTimeout: time.Duration(ep.DaguPollSeconds) * time.Second,
+			SelectWorker: selectWorker,
+			BaseURL:      ep.DaguBaseURL,
+			BearerToken:  daguToken,
+			PollStatus:   ep.DaguPollSeconds > 0,
+			PollTimeout:  time.Duration(ep.DaguPollSeconds) * time.Second,
 		}))
 	}
 	if strings.TrimSpace(ep.ComfyUIBaseURL) != "" {

@@ -27,24 +27,25 @@ type authIdentityKey struct{}
 
 // Server exposes the authenticated HTTP ingress, task query, and shared-memory ledger API for assistant-core.
 type Server struct {
-	store           Store
-	ledger          SharedMemoryStore
-	authToken       string
-	deviceTokens    map[string]DeviceIdentity
-	logger          *slog.Logger
-	mux             *http.ServeMux
-	reconciler      DaguReconciler
-	clock           func() time.Time
-	personaMu       sync.Mutex
-	personaPath     string
-	personaOwnerID  string
-	personaOnUpdate func(string)
-	webReplies      *WebReplyFeed
-	taskAcks        *TaskAckStore
-	githubWebhook   http.Handler
-	cockpitCfg      CockpitConfig
-	cockpitOwnerID  string
+	store                Store
+	ledger               SharedMemoryStore
+	authToken            string
+	deviceTokens         map[string]DeviceIdentity
+	logger               *slog.Logger
+	mux                  *http.ServeMux
+	reconciler           DaguReconciler
+	clock                func() time.Time
+	personaMu            sync.Mutex
+	personaPath          string
+	personaOwnerID       string
+	personaOnUpdate      func(string)
+	webReplies           *WebReplyFeed
+	taskAcks             *TaskAckStore
+	githubWebhook        http.Handler
+	cockpitCfg           CockpitConfig
+	cockpitOwnerID       string
 	cockpitSecrets       []string
+	profiles             *deviceProfiles
 	deviceTracker        *DeviceActivityTracker
 	deviceStatusProvider DeviceStatusProvider
 	deviceStatusOwnerID  string
@@ -101,6 +102,9 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("PUT /v1/persona/base", s.requireAuth(s.requireUserRole(s.handlePutPersonaBase)))
 	s.mux.HandleFunc("GET /v1/cockpit/overview", s.requireAuth(s.requireUserRole(s.handleCockpitOverview)))
 	s.mux.HandleFunc("GET /v1/cockpit/logs", s.requireAuth(s.requireUserRole(s.handleCockpitLogs)))
+	for _, pattern := range []string{"POST /v1/devices/managed", "PUT /v1/devices/managed/{id}", "DELETE /v1/devices/managed/{id}", "POST /v1/devices/managed/{id}/attach", "POST /v1/devices/managed/{id}/detach"} {
+		s.mux.HandleFunc(pattern, s.requireAuth(s.requireUserRole(s.manageDevice)))
+	}
 	s.mux.HandleFunc("GET /v1/devices", s.requireAuth(s.requireUserRole(s.handleListDevices)))
 	s.mux.HandleFunc("GET /v1/capabilities", s.requireAuth(s.requireUserRole(s.handleListCapabilities)))
 	s.mux.HandleFunc("GET /v1/info-sources", s.requireAuth(s.requireUserRole(s.handleGetInfoSources)))
@@ -250,33 +254,35 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	s.personaMu.Lock()
 	provider := s.deviceStatusProvider
 	ownerID := s.deviceStatusOwnerID
+	if s.profiles != nil && s.profiles.owner != "" {
+		ownerID = s.profiles.owner
+	}
 	s.personaMu.Unlock()
+	if _, bound := r.Context().Value(authIdentityKey{}).(DeviceIdentity); !bound && len(s.deviceTokens) != 0 {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "device access requires owning principal"})
+		return
+	}
 	if !s.authorizePersonaOwner(w, r, ownerID) {
 		return
 	}
-	if provider == nil {
-		pqStore, _ := s.store.(PriorityQueueStore)
-		snap, err := BuildDeviceFleetSnapshot(r.Context(), pqStore, DeviceFleetConfig{
-			Tracker: s.deviceTracker,
-			OwnerID: ownerID,
-		}, s.clock().UTC())
-		if err != nil {
-			s.logger.Error("list devices failed", "error", err.Error())
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to build device fleet snapshot"})
-			return
-		}
-		writeJSON(w, http.StatusOK, snap)
-		return
-	}
-	dctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
-	defer cancel()
-	snap, err := provider(dctx)
+	snap, err := s.liveDeviceFleet(r.Context(), provider, ownerID)
 	if err != nil {
 		s.logger.Error("list devices failed", "error", err.Error())
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to load device fleet status"})
 		return
 	}
+	s.mergeDeviceProfiles(&snap)
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) liveDeviceFleet(ctx context.Context, provider DeviceStatusProvider, ownerID string) (DeviceFleetSnapshot, error) {
+	if provider == nil {
+		pqStore, _ := s.store.(PriorityQueueStore)
+		return BuildDeviceFleetSnapshot(ctx, pqStore, DeviceFleetConfig{Tracker: s.deviceTracker, OwnerID: ownerID}, s.clock().UTC())
+	}
+	dctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	return provider(dctx)
 }
 
 // SetCockpit binds the owner-only Infra Cockpit probe and allowlisted log tail configuration.

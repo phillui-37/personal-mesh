@@ -21,6 +21,7 @@ const ConsumerName = "consumer.dagu"
 
 // Config configures the Dagu v1 REST API consumer adapter.
 type Config struct {
+	SelectWorker func(context.Context, map[string]string) (map[string]string, error)
 	BaseURL      string
 	BearerToken  string
 	PollStatus   bool
@@ -31,6 +32,7 @@ type Config struct {
 
 // Consumer dispatches WorkIntents to Dagu v1 REST API using dagRunId = action.ActionID for idempotency.
 type Consumer struct {
+	selectWorker func(context.Context, map[string]string) (map[string]string, error)
 	baseURL      string
 	token        string
 	pollStatus   bool
@@ -54,6 +56,7 @@ func NewConsumer(cfg Config) *Consumer {
 		pollTimeout = 30 * time.Second
 	}
 	return &Consumer{
+		selectWorker: cfg.SelectWorker,
 		baseURL:      strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
 		token:        cfg.BearerToken,
 		pollStatus:   cfg.PollStatus,
@@ -126,6 +129,17 @@ func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) 
 		DataPolicy:     intent.Constraints.DataPolicy,
 		DeadlineAt:     deadlineAt,
 	}
+	if c.selectWorker != nil {
+		enqReq.WorkerSelector, err = c.selectWorker(ctx, enqReq.WorkerSelector)
+		if err != nil {
+			// A previous dispatch may have enqueued this run before the worker was detached.
+			existing, ok := c.findExistingRun(ctx, in.DAG, action.ActionID)
+			if !ok {
+				return nil, err
+			}
+			return c.dispatchResult(ctx, in.DAG, action, existing)
+		}
+	}
 	bodyBytes, err := json.Marshal(enqReq)
 	if err != nil {
 		return nil, fmt.Errorf("marshal dagu enqueue request: %w", err)
@@ -163,40 +177,33 @@ func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) 
 			Summary:       "dagu worker busy/unavailable",
 		}, nil
 	}
-	var existingStatus *dagRunStatusResponse
+	var enqResp enqueueResponse
 	if resp.StatusCode != http.StatusConflict && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		enqueueErr := fmt.Errorf("dagu enqueue returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
 		if resp.StatusCode >= 500 {
-			statusEndpoint := fmt.Sprintf(
-				"%s/api/v1/dag-runs/%s/%s",
-				c.baseURL,
-				url.PathEscape(in.DAG),
-				url.PathEscape(action.ActionID),
-			)
-			if probed, probeErr := c.fetchRunStatus(ctx, statusEndpoint); probeErr == nil &&
-				strings.TrimSpace(probed.DAGRunID) == action.ActionID &&
-				normalizeDaguStatus(decodeDaguStatusValue(probed.StatusLabel, probed.Status)) != "" {
-				existingStatus = &probed
-			} else {
-				return nil, enqueueErr
+			if existing, ok := c.findExistingRun(ctx, in.DAG, action.ActionID); ok {
+				return c.dispatchResult(ctx, in.DAG, action, existing)
 			}
-		} else {
-			return nil, enqueueErr
 		}
+		return nil, enqueueErr
 	}
+	_ = json.Unmarshal(respBody, &enqResp)
+	return c.dispatchResult(ctx, in.DAG, action, enqResp)
+}
 
-	var enqResp enqueueResponse
-	if existingStatus != nil {
-		enqResp.DAGRunID = existingStatus.DAGRunID
-		enqResp.WorkerID = existingStatus.WorkerID
-		enqResp.Status = decodeDaguStatusValue(existingStatus.StatusLabel, existingStatus.Status)
-		enqResp.Summary = existingStatus.Summary
-	} else {
-		_ = json.Unmarshal(respBody, &enqResp)
+func (c *Consumer) findExistingRun(ctx context.Context, dag, actionID string) (enqueueResponse, bool) {
+	endpoint := fmt.Sprintf("%s/api/v1/dag-runs/%s/%s", c.baseURL, url.PathEscape(dag), url.PathEscape(actionID))
+	run, err := c.fetchRunStatus(ctx, endpoint)
+	status := decodeDaguStatusValue(run.StatusLabel, run.Status)
+	if err != nil || strings.TrimSpace(run.DAGRunID) != actionID || normalizeDaguStatus(status) == "" {
+		return enqueueResponse{}, false
 	}
+	return enqueueResponse{DAGRunID: run.DAGRunID, WorkerID: run.WorkerID, Status: status, Summary: run.Summary}, true
+}
 
+func (c *Consumer) dispatchResult(ctx context.Context, dag string, action contracts.OutboxAction, enqResp enqueueResponse) (*contracts.ConsumerResult, error) {
 	if c.pollStatus {
-		result, err := c.pollUntilTerminal(ctx, in.DAG, action)
+		result, err := c.pollUntilTerminal(ctx, dag, action)
 		if result != nil && result.WorkerID == "" {
 			result.WorkerID = enqResp.WorkerID
 		}
@@ -211,7 +218,7 @@ func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) 
 	}
 	summary := enqResp.Summary
 	if summary == "" {
-		summary = fmt.Sprintf("Dagu DAG %s enqueued (dagRunId=%s)", in.DAG, action.ActionID)
+		summary = fmt.Sprintf("Dagu DAG %s enqueued (dagRunId=%s)", dag, action.ActionID)
 	}
 	return &contracts.ConsumerResult{
 		ActionID:      action.ActionID,

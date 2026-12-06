@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/phillui-37/personal-mesh/pkg/config"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 // CronJobConfig configures a scheduled signal emitted by assistant-core.
@@ -39,11 +40,13 @@ type ConsumerEndpoints struct {
 }
 
 type DeviceTokenConfig struct {
-	DeviceID   string `json:"device_id"`
-	OwnerID    string `json:"owner_id"`
-	TokenEnv   string `json:"token_env"`
-	Role       string `json:"role,omitempty"`
-	CodeWorker bool   `json:"code_worker,omitempty"`
+	contracts.DeviceProfile
+	DeviceID     string            `json:"device_id"`
+	OwnerID      string            `json:"owner_id"`
+	TokenEnv     string            `json:"token_env"`
+	Role         string            `json:"role,omitempty"`
+	CodeWorker   bool              `json:"code_worker,omitempty"`
+	WorkerLabels map[string]string `json:"worker_labels,omitempty"` // Dagu labels used to match selectors during detach.
 }
 
 // TelegramPollerConfig configures outbound-only Telegram Bot API long-polling.

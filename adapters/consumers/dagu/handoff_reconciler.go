@@ -22,11 +22,12 @@ type HandoffRunObservation struct {
 }
 
 type HandoffReconcilerConfig struct {
-	BaseURL    string
-	Token      string
-	ProbeURLs  map[string]string
-	ProbeTokens map[string]string
-	HTTPClient *http.Client
+	RouteDetached func(string) bool
+	BaseURL       string
+	Token         string
+	ProbeURLs     map[string]string
+	ProbeTokens   map[string]string
+	HTTPClient    *http.Client
 }
 
 type HandoffReconciler struct {
@@ -45,7 +46,14 @@ func NewHandoffReconciler(cfg HandoffReconcilerConfig) *HandoffReconciler {
 	return &HandoffReconciler{cfg: cfg, client: &copy}
 }
 
+func (r *HandoffReconciler) RouteDetached(route string) bool {
+	return r.cfg.RouteDetached != nil && r.cfg.RouteDetached(route)
+}
+
 func (r *HandoffReconciler) Available(ctx context.Context, route string) (bool, error) {
+	if r.RouteDetached(route) {
+		return false, nil
+	}
 	probeURL := strings.TrimSpace(r.cfg.ProbeURLs[route])
 	if probeURL == "" {
 		return false, nil

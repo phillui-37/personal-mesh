@@ -3,6 +3,7 @@ package dagu
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,12 @@ import (
 
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
+
+type runLookupTransport func(*http.Request) (*http.Response, error)
+
+func (f runLookupTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
 
 func TestDaguConsumerForwardsWorkerSelectorAndConstraints(t *testing.T) {
 	deadline := time.Date(2030, time.January, 2, 3, 4, 5, 0, time.UTC)
@@ -231,6 +238,57 @@ func TestDispatchHTTP500DoesNotRecoverOnEmptyOrMismatchedProbe(t *testing.T) {
 			res, err := consumer.Dispatch(context.Background(), action)
 			if err == nil {
 				t.Fatalf("expected enqueue error for %s probe, got result %+v", tc.name, res)
+			}
+		})
+	}
+}
+
+func TestDispatchRecoversExistingRunWhenWorkerSelectionFails(t *testing.T) {
+	action := daguTestAction(t, contracts.ConsumerConstraints{WorkerSelector: map[string]string{"node": "edge"}})
+	routingErr := errors.New("selected worker is detached")
+	for _, tc := range []struct {
+		name, runID, status string
+	}{
+		{name: "completed", runID: action.ActionID, status: "succeeded"},
+		{name: "pending", runID: action.ActionID, status: "queued"},
+		{name: "missing"},
+		{name: "mismatched", runID: "other-run", status: "succeeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := runLookupTransport(func(r *http.Request) (*http.Response, error) {
+				w := httptest.NewRecorder()
+				if r.Method != http.MethodGet || r.URL.Path != "/api/v1/dag-runs/build/"+action.ActionID {
+					t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+				}
+				if tc.runID == "" {
+					http.NotFound(w, r)
+					return w.Result(), nil
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"dagRunDetails": map[string]string{"dagRunId": tc.runID, "statusLabel": tc.status, "workerId": "edge-worker"},
+				})
+				return w.Result(), nil
+			})
+			consumer := NewConsumer(Config{
+				BaseURL:    "http://dagu.example",
+				HTTPClient: &http.Client{Transport: transport},
+				SelectWorker: func(context.Context, map[string]string) (map[string]string, error) {
+					return nil, routingErr
+				},
+			})
+			got, err := consumer.Dispatch(context.Background(), action)
+			if tc.runID != action.ActionID {
+				if !errors.Is(err, routingErr) || got != nil {
+					t.Fatalf("got %+v, error %v, want original routing error", got, err)
+				}
+				return
+			}
+			want := tc.status
+			if want == "queued" {
+				want = "deferred"
+			}
+			if err != nil || got == nil || got.Status != want || got.WorkerID != "edge-worker" || got.ExternalRunID != action.ActionID {
+				t.Fatalf("got %+v, error %v, want %s for existing run", got, err, want)
 			}
 		})
 	}

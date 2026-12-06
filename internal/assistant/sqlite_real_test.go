@@ -129,7 +129,7 @@ func TestSQLiteRealDatabaseFullPersistenceAcrossReopen(t *testing.T) {
 	}
 	occurrence, err := ledger.PrepareOccurrence(ctx, identity, routine.RoutineID, at, true, false, at)
 	must(err)
-	ticket, err := ledger.BeginDispatch(ctx, identity, *occurrence.HandoffID, at)
+	ticket, err := ledger.BeginDispatch(ctx, identity, *occurrence.HandoffID, at, nil)
 	if err != nil || !ticket.MayPost {
 		t.Fatalf("dispatch: %+v %v", ticket, err)
 	}

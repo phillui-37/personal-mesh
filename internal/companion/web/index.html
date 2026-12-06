@@ -1353,6 +1353,32 @@
                 </div>
               </section>
 
+              <section>
+                <h2>Manage Devices <button id="device-add" type="button">Add device</button></h2>
+                <div id="managed-device-list" class="svc-list"></div>
+                <form id="device-editor" hidden>
+                  <label id="device-field-id">Device ID<input id="device-id" required></label>
+                  <label id="device-field-name">Display name<input id="device-name"></label>
+                  <label id="device-field-ip">IP address or hostname<input id="device-ip"></label>
+                  <label id="device-field-os">Operating system<select id="device-os"><option value="">Unspecified</option><option>linux</option><option>macos</option><option>windows</option></select></label>
+                  <label id="device-field-linux_distro">Linux distribution<input id="device-linux_distro"></label>
+                  <fieldset><legend>Package managers</legend><div id="device-presets"></div></fieldset>
+                  <label id="device-field-package_managers">Additional package managers (comma-separated)<input id="device-package_managers"></label>
+                  <label id="device-field-aur_helpers">AUR helpers (comma-separated)<input id="device-aur_helpers"></label>
+                  <label id="device-field-model_providers">Model providers (comma-separated)<input id="device-model_providers"></label>
+                  <label id="device-field-headless_clients">Headless clients (comma-separated)<input id="device-headless_clients"></label>
+                  <label id="device-field-code_worker">Coding worker capability<input id="device-code_worker" type="checkbox"></label>
+                  <label id="device-field-sandbox_runtime">Sandbox runtime<select id="device-sandbox_runtime"><option value="">Unspecified</option><option>podman</option><option>docker</option><option>none</option></select></label>
+                  <label id="device-field-layerfs_available">LayerFS available<input id="device-layerfs_available" type="checkbox"></label>
+                  <label id="device-field-git_workspace_mode">Git workspace mode<select id="device-git_workspace_mode"><option value="">Unspecified</option><option>worktree</option><option>clone-branch-push-prune</option></select></label>
+                  <label id="device-field-max_active_runs">Maximum active runs<input id="device-max_active_runs" type="number" min="0" max="65535"></label>
+                  <label id="device-field-notes">Notes<input id="device-notes"></label>
+                  <button type="submit">Save device</button>
+                  <button id="device-cancel" type="button">Cancel</button>
+                </form>
+                <div id="device-error" role="alert"></div>
+              </section>
+
               <section id="code-workers-section">
                 <h2>
                   <span>Code Workers Status</span>
@@ -2632,12 +2658,106 @@
         return `${Math.floor(hr / 24)}d ago`;
       };
 
+      const deviceField = (key) => document.getElementById("device-" + key);
+      const devicePresets = { linux: ["apt", "dnf", "pacman", "zypper"], macos: ["brew", "macports"], windows: ["winget", "scoop", "chocolatey"] };
+      const deviceLists = ["aur_helpers", "model_providers", "headless_clients"];
+      const deviceValues = (key) => deviceField(key).value.split(",").map((s) => s.trim()).filter(Boolean);
+      let editingDevice = "";
+      let presetInputs = [];
+      const selectedPackageManagers = () => [
+        ...presetInputs.filter((box) => box.checked).map((box) => box.value),
+        ...deviceValues("package_managers")
+      ];
+      const showDistroFields = () => {
+        const linux = deviceField("os").value === "linux";
+        deviceField("field-linux_distro").hidden = !linux;
+        deviceField("field-aur_helpers").hidden = !linux || deviceField("linux_distro").value.trim().toLowerCase() !== "arch";
+      };
+      const showPackageChoices = (selected = []) => {
+        const presets = devicePresets[deviceField("os").value] || [];
+        presetInputs = [];
+        deviceField("presets").replaceChildren(...presets.map((name) => {
+          const box = element("input");
+          box.type = "checkbox";
+          box.checked = selected.includes(name);
+          box.value = name;
+          presetInputs.push(box);
+          const label = element("label");
+          label.replaceChildren(box, element("span", name));
+          return label;
+        }));
+        deviceField("package_managers").value = selected.filter((v) => !presets.includes(v)).join(", ");
+        showDistroFields();
+      };
+      const editDevice = (d = {}) => {
+        editingDevice = d.id || "";
+        deviceField("id").disabled = Boolean(editingDevice);
+        for (const key of ["id", "name", "ip", "os", "linux_distro", "notes"]) deviceField(key).value = d[key] || "";
+        for (const key of deviceLists) deviceField(key).value = (d[key] || []).join(", ");
+        const caps = d.worker_capabilities || {};
+        for (const key of ["sandbox_runtime","git_workspace_mode","max_active_runs"]) deviceField(key).value = caps[key] ?? "";
+        for (const key of ["code_worker","layerfs_available"]) deviceField(key).checked = Boolean(caps[key]);
+        showPackageChoices(d.package_managers || []);
+        deviceField("editor").hidden = false;
+        deviceField("error").textContent = "";
+      };
+      deviceField("add").addEventListener("click", () => editDevice());
+      deviceField("cancel").addEventListener("click", () => { deviceField("editor").hidden = true; });
+      deviceField("os").addEventListener("change", () => showPackageChoices(selectedPackageManagers()));
+      deviceField("linux_distro").addEventListener("input", showDistroFields);
+      const managedPath = (id) => "/local/devices/managed" + (id ? "/" + encodeURIComponent(id) : "");
+      deviceField("editor").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const profile = { device_id: deviceField("id").value.trim() };
+        for (const key of ["name","ip","os","notes"]) profile[key] = deviceField(key).value.trim();
+        if (profile.os === "linux") profile.linux_distro = deviceField("linux_distro").value.trim();
+        for (const key of deviceLists) {
+          if (key !== "aur_helpers" || !deviceField("field-aur_helpers").hidden) profile[key] = deviceValues(key);
+        }
+        profile.package_managers = selectedPackageManagers();
+        profile.worker_capabilities = {
+          code_worker: deviceField("code_worker").checked, layerfs_available: deviceField("layerfs_available").checked,
+          sandbox_runtime: deviceField("sandbox_runtime").value, git_workspace_mode: deviceField("git_workspace_mode").value,
+          max_active_runs: Number(deviceField("max_active_runs").value)
+        };
+        try {
+          await request(managedPath(editingDevice), { method: editingDevice ? "PUT" : "POST", body: JSON.stringify(profile) });
+          deviceField("editor").hidden = true;
+          deviceField("error").textContent = "";
+          await refreshDevices();
+        } catch (err) { deviceField("error").textContent = err.message; }
+      });
+      const renderManagedDevices = () => {
+        document.getElementById("managed-device-list").replaceChildren(...cachedDevicesSnapshot.devices.map((d) => {
+          const row = element("div", "", "svc-row");
+          const caps = d.worker_capabilities || {};
+          const edit = element("button", "Edit");
+          const toggle = element("button", d.detached ? "Re-attach" : "Detach");
+          edit.addEventListener("click", () => editDevice(d));
+          toggle.addEventListener("click", async () => {
+            toggle.disabled = true;
+            try {
+              await request(managedPath(d.id) + (d.detached ? "/attach" : "/detach"), { method: "POST" });
+              deviceField("error").textContent = "";
+              await refreshDevices();
+            } catch (err) { deviceField("error").textContent = err.message; }
+            finally { toggle.disabled = false; }
+          });
+          const badges = [d.role, d.detached && "Detached", d.os, d.linux_distro, ...(d.package_managers || []),
+            ...(d.aur_helpers || []).map((v) => "AUR: " + v), ...(d.model_providers || []), ...(d.headless_clients || []),
+            caps.code_worker && "Coding worker", caps.sandbox_runtime, caps.layerfs_available && "LayerFS", caps.git_workspace_mode];
+          row.replaceChildren(element("strong", d.name ? d.name + " (" + d.id + ")" : d.id),
+            ...badges.filter(Boolean).map((v) => element("span", v, "badge")), edit, toggle);
+          return row;
+        }));
+      };
+
       const renderCodeWorkers = () => {
         const container = document.getElementById("cockpit-code-workers");
         const summary = document.getElementById("code-workers-summary");
         if (!container) return;
         const devices = Array.isArray(cachedDevicesSnapshot?.devices) ? cachedDevicesSnapshot.devices : [];
-        const workers = devices.filter((d) => Boolean(d.code_worker) || String(d.role || "") === "worker");
+        const workers = devices.filter((d) => Boolean(d.code_worker || d.worker_capabilities?.code_worker) || String(d.role || "") === "worker");
         if (!workers.length) {
           if (summary) summary.textContent = devicesUnavailableReason ? "Unavailable" : "0 workers";
           container.replaceChildren(emptyBox(devicesUnavailableReason || "No code workers reported yet."));
@@ -2984,6 +3104,7 @@
       };
 
       const renderMeshFlow = () => {
+        renderManagedDevices();
         const canvas = document.getElementById("mesh-flow-canvas");
         const summaryBadge = document.getElementById("mesh-flow-summary");
         if (!canvas) return;

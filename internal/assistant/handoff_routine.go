@@ -79,7 +79,7 @@ type HandoffRoutineStore interface {
 	GetHandoff(context.Context, DeviceIdentity, string) (contracts.Handoff, error)
 	HandoffRoute(context.Context, DeviceIdentity, string) (string, error)
 	ListHandoffs(context.Context, DeviceIdentity) ([]contracts.Handoff, error)
-	BeginDispatch(context.Context, DeviceIdentity, string, time.Time) (DispatchTicket, error)
+	BeginDispatch(context.Context, DeviceIdentity, string, time.Time, func(string) bool) (DispatchTicket, error)
 	Observe(context.Context, DeviceIdentity, DispatchTicket, RunObservation, time.Time) (contracts.Handoff, error)
 	Claim(context.Context, DeviceIdentity, string, contracts.WorkerClaim, RunObservation, time.Time) (contracts.Handoff, error)
 	Verify(context.Context, DeviceIdentity, string, contracts.Verification, time.Time) (contracts.Handoff, error)

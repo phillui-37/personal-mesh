@@ -2,8 +2,10 @@ package companion
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -77,5 +79,48 @@ func TestLocalTaskDetailAndDevicesProxy(t *testing.T) {
 	}
 	if len(snap.Devices) != 1 || snap.Devices[0].ID != "worker-node-1" || snap.TotalWorking != 1 {
 		t.Fatalf("unexpected devices snap: %+v", snap)
+	}
+}
+
+type deviceProxyTransport func(*http.Request) (*http.Response, error)
+
+func (f deviceProxyTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestLocalManagedDevicesProxy(t *testing.T) {
+	for _, tc := range []struct{ method, suffix, body string }{
+		{"POST", "", "{\"device_id\":\"node\"}"}, {"PUT", "/node", "{\"name\":\"updated\"}"}, {"POST", "/node/detach", ""}, {"POST", "/node/attach", ""}, {"DELETE", "/node", ""},
+	} {
+		t.Run(tc.method+tc.suffix, func(t *testing.T) {
+			calls := 0
+			client := NewClient("http://example.org", "", time.Second)
+			client.http.Transport = deviceProxyTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method != tc.method || r.URL.Path != "/v1/devices/managed"+tc.suffix {
+					t.Fatalf("unexpected upstream request %s %s", r.Method, r.URL.Path)
+				}
+				if tc.body != "" {
+					raw, err := io.ReadAll(r.Body)
+					if err != nil || string(raw) != tc.body {
+						t.Fatalf("body %q, error %v", raw, err)
+					}
+				}
+				return &http.Response{StatusCode: 409, Body: io.NopCloser(strings.NewReader(`{"error":"conflict"}`))}, nil
+			})
+			srv := NewServer(&Daemon{client: client})
+			req := httptest.NewRequest(tc.method, "http://localhost/local/devices/managed"+tc.suffix, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "https://example.org")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != 403 || calls != 0 {
+				t.Fatal("cross-origin mutation reached upstream")
+			}
+			req.Header.Del("Origin")
+			rec = httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != 409 || calls != 1 || rec.Body.String() != `{"error":"conflict"}` {
+				t.Fatalf("upstream result lost: %d %s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
