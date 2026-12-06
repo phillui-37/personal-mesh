@@ -51,6 +51,8 @@ type Server struct {
 	capabilityRegistry   *CapabilityRegistry
 	capabilityOwnerID    string
 	housekeepRunner      func(ctx context.Context, dryRun bool) (HousekeepReport, error)
+	infoSourcesRunner    InfoSourcesRunner
+	infoSourcesOwnerID   string
 }
 
 // NewServer constructs an HTTP API handler backed by an embedded MemoryLedger for shared memory.
@@ -92,6 +94,9 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("GET /v1/cockpit/logs", s.requireAuth(s.requireUserRole(s.handleCockpitLogs)))
 	s.mux.HandleFunc("GET /v1/devices", s.requireAuth(s.requireUserRole(s.handleListDevices)))
 	s.mux.HandleFunc("GET /v1/capabilities", s.requireAuth(s.requireUserRole(s.handleListCapabilities)))
+	s.mux.HandleFunc("GET /v1/info-sources", s.requireAuth(s.requireUserRole(s.handleGetInfoSources)))
+	s.mux.HandleFunc("PUT /v1/info-sources", s.requireAuth(s.requireUserRole(s.handlePutInfoSources)))
+	s.mux.HandleFunc("POST /v1/info-sources/crawl", s.requireAuth(s.requireUserRole(s.handleCrawlInfoSources)))
 	s.mux.HandleFunc("GET /v1/dlq", s.requireAuth(s.requireOperator(s.handleListDLQ)))
 	s.mux.HandleFunc("POST /v1/dlq/{seq}/replay", s.requireAuth(s.requireOperator(s.handleReplayDLQ)))
 	s.mux.HandleFunc("POST /v1/maintenance/housekeep", s.requireAuth(s.requireOperator(s.handleRunHousekeep)))

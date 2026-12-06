@@ -37,6 +37,7 @@ import (
 	"github.com/phillui-37/personal-mesh/internal/assistant"
 	"github.com/phillui-37/personal-mesh/internal/dreaming"
 	"github.com/phillui-37/personal-mesh/internal/memory"
+	"github.com/phillui-37/personal-mesh/internal/sources"
 	"github.com/phillui-37/personal-mesh/pkg/config"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 	"github.com/phillui-37/personal-mesh/pkg/logging"
@@ -174,6 +175,16 @@ func runContext(ctx context.Context, args []string) error {
 			return err
 		}
 		secrets = append(secrets, ghPublisherToken)
+	}
+	var xBearerToken string
+	if cfg.InfoSources.Enabled && strings.TrimSpace(cfg.InfoSources.XBearerTokenEnv) != "" {
+		xBearerToken, err = config.ResolveSecret(cfg.InfoSources.XBearerTokenEnv, false)
+		if err != nil {
+			return err
+		}
+		if xBearerToken != "" {
+			secrets = append(secrets, xBearerToken)
+		}
 	}
 	var dsn string
 	if cfg.DatabaseURLEnv != "" {
@@ -425,6 +436,32 @@ func runContext(ctx context.Context, args []string) error {
 		capabilityRegistry := buildRuntimeCapabilityRegistry(cfg, daguCreds)
 		fleetOwner := singleOwnerID(deviceTokens)
 		apiServer.SetCapabilityRegistry(capabilityRegistry, fleetOwner)
+		var infoSourcesRunner assistant.InfoSourcesRunner
+		if cfg.InfoSources.Enabled {
+			infoOwner := strings.TrimSpace(cfg.InfoSources.OwnerID)
+			if infoOwner == "" {
+				infoOwner = fleetOwner
+			}
+			srcFile := strings.TrimSpace(cfg.InfoSources.SourcesFile)
+			if srcFile == "" && strings.TrimSpace(cfg.StateDir) != "" {
+				srcFile = filepath.Join(cfg.StateDir, "info-sources.json")
+			}
+			if srcFile != "" && infoOwner != "" {
+				infoSourcesRunner = &fileInfoSourcesRunner{
+					path:    srcFile,
+					ledger:  ledger,
+					ownerID: infoOwner,
+					opts: sources.CrawlOptions{
+						XBearerToken:      xBearerToken,
+						XFeedBaseURL:      strings.TrimSpace(cfg.InfoSources.XFeedBaseURL),
+						XAPIBaseURL:       strings.TrimSpace(cfg.InfoSources.XAPIBaseURL),
+						DefaultScope:      strings.TrimSpace(cfg.InfoSources.DefaultScope),
+						MaxItemsPerSource: cfg.InfoSources.MaxItemsPerSource,
+					},
+				}
+				apiServer.SetInfoSourcesRunner(infoSourcesRunner, infoOwner)
+			}
+		}
 		poolOpts := backendPoolOptions{
 			Breaker:          workerBreaker,
 			Affinity:         affinityStore,
@@ -433,6 +470,7 @@ func runContext(ctx context.Context, args []string) error {
 			AllowedRepos:     allowedRepos,
 			Capabilities:     capabilityRegistry,
 			Notifications:    cfg.Notifications,
+			InfoSources:      infoSourcesRunner,
 		}
 		pools := map[string]assistant.PoolHandler{
 			contracts.PoolDeterministic:  buildBackendPoolHandlerWithOptions(store, nil, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
@@ -958,6 +996,35 @@ type backendPoolOptions struct {
 	AllowedRepos     []string
 	Capabilities     *assistant.CapabilityRegistry
 	Notifications    assistant.NotificationsConfig
+	InfoSources      assistant.InfoSourcesRunner
+}
+
+type fileInfoSourcesRunner struct {
+	mu      sync.Mutex
+	path    string
+	ledger  sources.MemoryApplier
+	ownerID string
+	opts    sources.CrawlOptions
+}
+
+func (r *fileInfoSourcesRunner) ListSources() ([]sources.Source, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return sources.LoadSourcesFile(r.path)
+}
+
+func (r *fileInfoSourcesRunner) SaveSources(list []sources.Source) ([]sources.Source, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return sources.SaveSourcesFile(r.path, list)
+}
+
+func (r *fileInfoSourcesRunner) CrawlNow(ctx context.Context) (sources.CrawlReport, error) {
+	list, err := r.ListSources()
+	if err != nil {
+		return sources.CrawlReport{}, err
+	}
+	return sources.CrawlToMemory(ctx, r.ledger, r.ownerID, list, r.opts)
 }
 
 func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredentials) *assistant.CapabilityRegistry {
@@ -990,6 +1057,13 @@ func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredenti
 			Consumer:    "consumer.github",
 			Operations:  []string{"post_comment", "apply_label", "close_issue", "merge_pr", "update_issue_status"},
 			Description: "Execute approved GitHub repository actions on allowed repos",
+		})
+	}
+	if cfg.InfoSources.Enabled {
+		specs = append(specs, assistant.CapabilitySpec{
+			Name:        "info-sources-crawl",
+			Kind:        "builtin",
+			Description: "Crawl configured daily personal information sources (blog, RSS/Atom, X) into shared memory",
 		})
 	}
 	reg := assistant.NewCapabilityRegistry(specs)
@@ -1037,6 +1111,45 @@ func buildBackendPoolHandlerWithOptions(
 				Task:      res.Task,
 				IsNewTask: true,
 				Outbox:    []contracts.OutboxAction{*res.Outbox},
+			}, nil
+		}
+
+		// Daily cron.info_crawl -> crawl personal blog/RSS/X sources into Shared Memory Ledger.
+		// Strictly require trusted cron scheduler ingress so arbitrary POST /v1/signals callers cannot trigger it.
+		if strings.EqualFold(strings.TrimSpace(sig.Kind), "cron.info_crawl") {
+			isTrustedCron := strings.EqualFold(strings.TrimSpace(sig.Source), "cron") || sig.EventKind == contracts.EventCron
+			if !isTrustedCron || opts.InfoSources == nil {
+				if !isTrustedCron {
+					logger.Warn("rejected untrusted cron.info_crawl signal", "source", sig.Source, "event_kind", sig.EventKind)
+				}
+				return assistant.BackendOutcome{}, nil
+			}
+			rep, err := opts.InfoSources.CrawlNow(ctx)
+			if err != nil {
+				return assistant.BackendOutcome{}, err
+			}
+			logger.Info("daily info sources crawl completed",
+				"sources_checked", rep.SourcesChecked,
+				"items_fetched", rep.ItemsFetched,
+				"added", rep.Added,
+				"deduplicated", rep.Deduplicated,
+				"errors", len(rep.Errors),
+			)
+			summary := fmt.Sprintf("Crawled %d info source(s): %d new memory claim(s) stored, %d deduplicated, %d error(s).",
+				rep.SourcesChecked, rep.Added, rep.Deduplicated, len(rep.Errors))
+			task := &contracts.Task{
+				ID:        fmt.Sprintf("task-info-crawl-%d", stored.Seq),
+				Title:     "Daily personal info sources crawl",
+				Status:    contracts.TaskCompleted,
+				Pool:      cls.Pool,
+				Summary:   summary,
+				Revision:  1,
+				CreatedAt: now,
+				UpdatedAt: now,
+			}
+			return assistant.BackendOutcome{
+				Task:      task,
+				IsNewTask: true,
 			}, nil
 		}
 

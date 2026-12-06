@@ -435,6 +435,24 @@ Because Tier 2–4 builds and official images accumulate disk space over time, c
 - **Last-used tracking**: the coding DAG touches a lightweight timestamp stamp (`~/.cache/pm-sandbox-used/<sha256>.ref`) each time an official or ephemeral image is used so active base images are never evicted simply because their upstream build date is older than 7 days.
 - **Idle cleanup scope**: prune exited/stopped containers, unmounted volumes, build cache, dangling `<none>` layers, and unused sandbox/official images whose last-used timestamp exceeds the idle window (`PM_SANDBOX_IDLE_HOURS=168`), while skipping images attached to running containers or host-pinned service prefixes.
 
+### 5. Daily Personal Info Sources -> Shared Memory (`blog` / `rss` / `x`)
+
+`assistant-core` can crawl personal information sources daily and store new items idempotently into the Shared Memory Ledger (`record_type: "import"`, `data_class: "public"`, tagged `info-source`, `source:<kind>`, and `<source-id>`):
+
+- **Blog & RSS/Atom (`blog`, `rss`)**: supports direct RSS 2.0 / Atom 1.0 feeds, automatic `<link rel="alternate">` RSS/Atom discovery from blog homepages, and clean HTML fallback extraction for blogs without feeds.
+- **X (`x`)**: supports per-source `feed_url` (or `info_sources.x_feed_base_url` RSSHub/Nitter template) as well as official X API v2 via `info_sources.x_bearer_token_env` (`*_FILE` supported).
+- **SSRF & Deduplication**: blocks private/loopback/link-local targets by default and deduplicates every crawled item via deterministic `(device_id, client_mutation_id)` hashes so re-running never creates duplicate memory claims.
+- **Scheduling & API**: enable `info_sources` in `assistant.json`, schedule `{"name": "info_crawl", "interval_seconds": 86400}` under `cron_jobs`, and manage/trigger anytime via owner-authenticated `GET /v1/info-sources`, `PUT /v1/info-sources`, and `POST /v1/info-sources/crawl`:
+  ```json
+  {
+    "sources": [
+      { "id": "tech-blog", "kind": "blog", "name": "Example Blog", "url": "https://example.com/blog", "tags": ["ai"] },
+      { "id": "release-rss", "kind": "rss", "name": "Release Feed", "feed_url": "https://example.com/feed.xml" },
+      { "id": "builder-x", "kind": "x", "name": "@example_dev", "handle": "example_dev", "tags": ["ai"] }
+    ]
+  }
+  ```
+
 ---
 
 ## Testing, CI & Publish Hygiene
