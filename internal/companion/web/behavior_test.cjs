@@ -590,6 +590,51 @@ const run = async () => {
   assert.ok(get("mesh-flow-canvas").textContent.includes("Control Plane Hub"));
   assert.ok(get("mesh-flow-canvas").textContent.includes("worker-alpha"));
 
+  const pools = ["coding_standard", "deterministic", "mechanical", "deep_planner"];
+  const origin = { channel: "web", address: "windows-workstation" };
+  const nodeTasks = [
+    ...pools.map((pool) => ({ id: pool + "-job", status: "queued", pool })),
+    ...["waiting_worker", "waiting_consumer", "waiting_approval"].map((status) => ({
+      id: status + "-job", status, origin_channel: origin
+    })),
+    { id: "queued-web-job", status: "queued", pool: pools[0], origin_channel: origin },
+    { id: "linked-run", status: "waiting_consumer", pool: pools[0], origin_channel: origin },
+    { id: "assigned-job", status: "running", summary: "worker=xps-9520", pool: pools[0] },
+    { id: "client-job", status: "running", origin_channel: origin }
+  ];
+  vm.runInContext(`cachedDevicesSnapshot = { devices: [
+    { id: "xps-worker", status: "busy", working: 2, pending: 0 },
+    { id: "windows-workstation", status: "busy", working: 1, pending: 0 }
+  ], task_nodes: { "linked-run": "xps-worker" }, total_working: 3, total_pending: 8 };
+    renderTasks(${JSON.stringify(nodeTasks)}); renderMeshFlow();`, context);
+  const nodeFilter = get("tasks-node-filter");
+  assert.deepEqual(nodeFilter.children.map((option) => option.value),
+    ["", "control-plane", "windows-workstation", "xps-worker"]);
+  for (const [node, expected] of [
+    ["xps-worker", ["linked-run", "assigned-job"]],
+    ["windows-workstation", ["client-job"]],
+    ["control-plane", nodeTasks.slice(0, -3).map((task) => task.id)]
+  ]) {
+    nodeFilter.value = node;
+    await nodeFilter.dispatch("change");
+    for (const task of nodeTasks) {
+      assert.equal(get("tasks-list").textContent.includes("ID: " + task.id + " · Node: " + node),
+        expected.includes(task.id), task.id);
+    }
+  }
+  assert.ok(get("mesh-flow-canvas").textContent.includes("coding_standard-job"));
+
+  assert.ok(get("mesh-flow-canvas").textContent.includes("control-planeidle · unknown · w:0 p:8"));
+
+  assert.ok(get("mesh-flow-canvas").textContent.includes("windows-workstationbusy · w:1 p:0"));
+  assert.ok(get("mesh-flow-canvas").textContent.includes("xps-workerbusy · w:2 p:0"));
+
+  const workerTasks = ["active", "active", "waiting_worker", "completed"].map((status, i) => ({
+    id: "worker-job-" + i, status, summary: "worker=unlisted-worker"
+  }));
+  vm.runInContext(`renderTasks(${JSON.stringify(workerTasks)}); renderMeshFlow();`, context);
+  assert.ok(get("mesh-flow-canvas").textContent.includes("unlisted-workerbusy · unknown · w:2 p:1"));
+
   get("cockpit-log-service").value = "assistant-core";
   enqueue("GET", "/local/cockpit/logs?service=assistant-core&lines=80", response(200, {
     service: "assistant-core",

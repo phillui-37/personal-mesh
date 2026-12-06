@@ -18,9 +18,11 @@ func TestDevicesCommandIdleBusyOfflineAndTaskCounts(t *testing.T) {
 	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	store := assistant.NewMemoryStore()
 
-	// Seed 2 non-terminal tasks:
+	// Seed 4 non-terminal tasks:
 	// 1) task-run-1 waiting_consumer with an outbox action matching a live running Dagu run on edge-node1
-	// 2) task-pend-1 waiting_approval (pending)
+	// 2) task-pend-1 waiting_approval on the control plane
+	// 3) task-assigned-1 waiting_consumer on a worker identified by its hostname
+	// 4) a pooled task linked to a queued run without a worker
 	_, _, err := store.IngestPrioritySignal(ctx, contracts.Signal{
 		SchemaVersion: "1", Source: "web:workstation-a", EventID: "seed-1", Kind: "message", Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
 	})
@@ -40,20 +42,33 @@ func TestDevicesCommandIdleBusyOfflineAndTaskCounts(t *testing.T) {
 		Revision:      1, CreatedAt: now, UpdatedAt: now,
 	}
 	if _, err := store.CompleteLeasedSignal(ctx, l1.Seq, "w1", assistant.DecisionCommit{
-		SignalSource:    l1.Signal.Source,
-		SignalEventID:   l1.Signal.EventID,
-		Task:            t1,
-		IsNewTask:       true,
-		AdditionalTasks: []assistant.TaskCommitUpdate{{Task: t2, IsNewTask: true}},
+		SignalSource:  l1.Signal.Source,
+		SignalEventID: l1.Signal.EventID,
+		Task:          t1,
+		IsNewTask:     true,
+		AdditionalTasks: []assistant.TaskCommitUpdate{
+			{Task: t2, IsNewTask: true},
+			{Task: &contracts.Task{
+				ID: "task-assigned-1", Title: "Assigned job", Status: contracts.TaskWaitingConsumer,
+				Summary: "worker=edge-node1", OriginChannel: t2.OriginChannel,
+				Revision: 1, CreatedAt: now, UpdatedAt: now,
+			}, IsNewTask: true},
+			{Task: &contracts.Task{
+				ID: "task-queued", Title: "Queued job", Status: contracts.TaskWaitingConsumer,
+				Pool: contracts.PoolCodingStandard, OriginChannel: t2.OriginChannel,
+				Revision: 1, CreatedAt: now, UpdatedAt: now,
+			}, IsNewTask: true},
+		},
 		OutboxActions: []contracts.OutboxAction{
 			{ActionID: "act-run-1", TaskID: t1.ID, Consumer: "consumer.dagu", Operation: "enqueue_dag", Payload: json.RawMessage(`{}`), Status: contracts.OutboxPending, CreatedAt: now},
+			{ActionID: "act-queued", TaskID: "task-queued", Consumer: "consumer.dagu", Operation: "enqueue_dag", Payload: json.RawMessage(`{}`), Status: contracts.OutboxPending, CreatedAt: now},
 		},
 		CommittedAt: now,
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	// Mock edge health probe + Dagu runs endpoint (1 linked running run + 1 unlinked queued run).
+	// Mock edge health probe and Dagu runs endpoint.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/edge/healthz":
@@ -63,6 +78,7 @@ func TestDevicesCommandIdleBusyOfflineAndTaskCounts(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"dagRuns": []map[string]any{
 					{"dagRunId": "act-run-1", "statusLabel": "running", "workerId": "edge-node1"},
+					{"dagRunId": "act-queued", "statusLabel": "queued", "workerId": "none"},
 					{"dagRunId": "cron-queued-1", "statusLabel": "queued", "workerId": ""},
 					{"dagRunId": "old-done-1", "statusLabel": "succeeded", "workerId": "edge-node1"},
 				},
@@ -77,8 +93,10 @@ func TestDevicesCommandIdleBusyOfflineAndTaskCounts(t *testing.T) {
 		"tok-a":   {OwnerID: "owner-1", DeviceID: "workstation-a", Role: "user"},
 		"tok-b":   {OwnerID: "owner-1", DeviceID: "laptop-b", Role: "user"},
 		"tok-w":   {OwnerID: "owner-1", DeviceID: "edge-worker", Role: "worker"},
+		"tok-c":   {OwnerID: "owner-1", DeviceID: "control-plane", Role: "server"},
 		"tok-ver": {OwnerID: "owner-1", DeviceID: "test-verifier", Role: "verifier"},
 	})
+	tracker.RecordSeen("control-plane", now)
 	tracker.RecordSeen("workstation-a", now.Add(-15*time.Second))
 	tracker.RecordSeen("laptop-b", now.Add(-10*time.Minute)) // stale -> offline
 
@@ -147,9 +165,10 @@ func TestDevicesCommandIdleBusyOfflineAndTaskCounts(t *testing.T) {
 		t.Fatal("expected telegram reply for /devices")
 	}
 	for _, want := range []string{
-		"Devices: 3 (1 busy, 1 idle, 1 offline) | Tasks: 1 working, 2 pending",
-		"edge-worker [worker]: busy | working: 1, pending: 0",
-		"workstation-a [user]: idle | working: 0, pending: 1",
+		"Devices: 4 (1 busy, 2 idle, 1 offline) | Tasks: 1 working, 4 pending",
+		"edge-worker [worker]: busy | working: 1, pending: 1",
+		"control-plane [server]: idle | working: 0, pending: 2",
+		"workstation-a [user]: idle | working: 0, pending: 0",
 		"laptop-b [user]: offline | working: 0, pending: 0",
 	} {
 		if !strings.Contains(replyText, want) {
@@ -261,6 +280,9 @@ func TestDevicesOwnerIsolationMultiActionRedirectAndPartial(t *testing.T) {
 	}
 	if redirectFollowed {
 		t.Fatal("probe must not follow redirects even with injected HTTPClient")
+	}
+	if got := snap.TaskNodes[tm.ID]; got != "edge-worker" {
+		t.Fatalf("linked task node = %q, want edge-worker", got)
 	}
 	if snap.TotalWorking != 1 || snap.TotalPending != 1 {
 		t.Fatalf("totals = (%d working, %d pending), want (1, 1) with no double counting", snap.TotalWorking, snap.TotalPending)

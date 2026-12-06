@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -48,12 +49,13 @@ type DeviceInfo struct {
 
 // DeviceFleetSnapshot captures all known mesh devices and aggregate working/pending task counts.
 type DeviceFleetSnapshot struct {
-	daguDiscovery bool         // Dagu history is bounded and cannot disprove worker membership.
-	Devices       []DeviceInfo `json:"devices"`
-	TotalWorking  int          `json:"total_working"`
-	TotalPending  int          `json:"total_pending"`
-	Partial       bool         `json:"partial,omitempty"`
-	CheckedAt     time.Time    `json:"checked_at"`
+	daguDiscovery bool              // Dagu history is bounded and cannot disprove worker membership.
+	TaskNodes     map[string]string `json:"task_nodes,omitempty"`
+	Devices       []DeviceInfo      `json:"devices"`
+	TotalWorking  int               `json:"total_working"`
+	TotalPending  int               `json:"total_pending"`
+	Partial       bool              `json:"partial,omitempty"`
+	CheckedAt     time.Time         `json:"checked_at"`
 }
 
 // DeviceStatusProvider builds a live fleet snapshot for deterministic Lane 1 commands like /devices.
@@ -357,6 +359,7 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 	totalWorking := 0
 	totalPending := 0
 	partial := daguPartial
+	taskNodes := make(map[string]string)
 	consumedRuns := make(map[string]bool)
 
 	if store != nil {
@@ -375,8 +378,10 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 			}
 			isWorking := task.Status == contracts.TaskActive
 			matchedDev := ""
+			runningDev, queuedDev := "", ""
 			linkedRunningCount := 0
 			linkedQueuedCount := 0
+			workerlessRunning, workerlessQueued := 0, 0
 
 			// Scan ALL outbox actions so multi-action tasks never double-count sibling runs.
 			for _, act := range actions {
@@ -388,9 +393,11 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 						if byID[dev] != nil {
 							byID[dev].Working++
 						}
-						if matchedDev == "" {
-							matchedDev = dev
+						if runningDev == "" {
+							runningDev = dev
 						}
+					} else {
+						workerlessRunning++
 					}
 					continue
 				}
@@ -401,9 +408,11 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 						if byID[dev] != nil {
 							byID[dev].Pending++
 						}
-						if matchedDev == "" {
-							matchedDev = dev
+						if queuedDev == "" {
+							queuedDev = dev
 						}
+					} else {
+						workerlessQueued++
 					}
 					continue
 				}
@@ -418,14 +427,25 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 					}
 				}
 			}
-			if matchedDev == "" && task.OriginChannel != nil {
-				addr := strings.TrimSpace(task.OriginChannel.Address)
-				if addr != "" && byID[addr] != nil {
-					matchedDev = addr
-				}
+			// Prefer observed execution over queued runs and requested selectors.
+			if runningDev != "" {
+				matchedDev = runningDev
+			} else if queuedDev != "" {
+				matchedDev = queuedDev
+			}
+			if matchedDev != "" {
+				taskNodes[task.ID] = matchedDev
+			} else {
+				matchedDev = taskNodeFallback(byID, task)
 			}
 
 			if linkedRunningCount > 0 || linkedQueuedCount > 0 {
+				// Dagu can report a linked run before assigning a worker. Count
+				// those runs on the task's resolved node when it is in the fleet.
+				if node := byID[matchedDev]; node != nil {
+					node.Working += workerlessRunning
+					node.Pending += workerlessQueued
+				}
 				totalWorking += linkedRunningCount
 				totalPending += linkedQueuedCount
 				continue
@@ -510,6 +530,7 @@ func BuildDeviceFleetSnapshot(ctx context.Context, store PriorityQueueStore, cfg
 	return DeviceFleetSnapshot{
 		daguDiscovery: strings.TrimSpace(cfg.DaguBaseURL) != "",
 		Devices:       devices,
+		TaskNodes:     taskNodes,
 		TotalWorking:  totalWorking,
 		TotalPending:  totalPending,
 		Partial:       partial,
@@ -538,6 +559,28 @@ func matchRouteToDevice(byID map[string]*DeviceInfo, route string) string {
 		return prefixMatch
 	}
 	return key
+}
+
+var taskSummaryWorker = regexp.MustCompile(`\bworker=([A-Za-z0-9._-]+)`)
+
+// Keep task-only attribution aligned with Cockpit's inferTaskNode.
+func taskNodeFallback(byID map[string]*DeviceInfo, task contracts.Task) string {
+	if match := taskSummaryWorker.FindStringSubmatch(task.Summary); match != nil {
+		return matchWorkerToDevice(byID, match[1])
+	}
+	if task.OriginChannel != nil && task.OriginChannel.Channel == "web" && strings.TrimSpace(task.Pool) == "" {
+		switch task.Status {
+		case contracts.TaskWaitingWorker, contracts.TaskWaitingConsumer, contracts.TaskWaitingApproval:
+		default:
+			addr := strings.TrimSpace(task.OriginChannel.Address)
+			for id := range byID {
+				if strings.EqualFold(id, addr) {
+					return id
+				}
+			}
+		}
+	}
+	return "control-plane"
 }
 
 func matchWorkerToDevice(byID map[string]*DeviceInfo, workerID string) string {

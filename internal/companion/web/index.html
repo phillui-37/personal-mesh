@@ -2877,20 +2877,36 @@
       let traceRequestSeq = 0;
 
       const inferTaskNode = (task) => {
-        const sum = String(task?.summary || "");
-        const m = sum.match(/\bworker=([A-Za-z0-9._-]+)/);
-        if (m && m[1]) return m[1];
-        const addr = String(task?.origin_channel?.address || "").trim();
-        if (addr && task?.origin_channel?.channel === "web") return addr;
-        const pool = String(task?.pool || "").trim();
-        if (pool) return pool;
+        const resolvedNode = cachedDevicesSnapshot.task_nodes?.[task?.id];
+        if (typeof resolvedNode === "string" && resolvedNode) return resolvedNode;
+        const devices = cachedDevicesSnapshot.devices;
+        const worker = String(task?.summary || "").match(/\bworker=([A-Za-z0-9._-]+)/)?.[1];
+        if (worker) {
+          const key = worker.toLowerCase();
+          const exact = devices.find((d) => d.id?.toLowerCase() === key);
+          if (exact) return exact.id;
+          // Match the unique first hostname token, as in matchWorkerToDevice.
+          const dash = key.indexOf("-");
+          const token = dash > 0 ? key.slice(0, dash) : key;
+          const matches = devices.filter((d) => {
+            const id = d.id?.toLowerCase();
+            return id === token || id?.startsWith(token + "-");
+          });
+          return matches.length === 1 ? matches[0].id : worker;
+        }
+        if (task?.origin_channel?.channel === "web" && !String(task.pool || "").trim()
+            && !["waiting_worker", "waiting_consumer", "waiting_approval"].includes(task.status)) {
+          const addr = String(task.origin_channel.address || "").trim().toLowerCase();
+          const device = devices.find((d) => d.id?.toLowerCase() === addr);
+          if (device) return device.id;
+        }
         return "control-plane";
       };
 
       const syncTaskNodeFilterOptions = () => {
         const sel = document.getElementById("tasks-node-filter");
         if (!sel) return;
-        const names = new Set();
+        const names = new Set(["control-plane"]);
         for (const d of (cachedDevicesSnapshot?.devices || [])) {
           if (d?.id) names.add(String(d.id));
         }
@@ -3111,22 +3127,26 @@
 
         const terminalStates = ["completed", "failed", "cancelled"];
         const activeTasks = cachedTasks.filter((t) => !terminalStates.includes(String(t.status || "")));
-        let devices = Array.isArray(cachedDevicesSnapshot?.devices) ? [...cachedDevicesSnapshot.devices] : [];
+        const devices = [...cachedDevicesSnapshot.devices];
+        const tasksByNode = new Map();
+        const isWorkingTask = (task) => task.status === "active" || task.status === "running";
+        const registered = new Set(devices.map((device) => device.id.toLowerCase()));
 
-        // If /local/devices has not reported nodes yet, derive dynamic placeholder nodes from active tasks.
-        if (!devices.length && activeTasks.length) {
-          const seen = new Set();
-          for (const t of activeTasks) {
-            const n = inferTaskNode(t);
-            if (!seen.has(n)) {
-              seen.add(n);
-              devices.push({ id: n, role: "worker", status: "busy", health: "healthy", working: 1, pending: 0 });
+        for (const task of activeTasks) {
+          const node = inferTaskNode(task);
+          const key = node.toLowerCase();
+          if (!tasksByNode.has(key)) {
+            tasksByNode.set(key, []);
+            if (!registered.has(key)) {
+              devices.push({ id: node, role: key === "control-plane" ? "control-plane" : "worker", health: "unknown" });
             }
           }
+          tasksByNode.get(key).push(task);
         }
 
-        const totalWorking = Number(cachedDevicesSnapshot?.total_working || activeTasks.length);
-        const totalPending = Number(cachedDevicesSnapshot?.total_pending || 0);
+        const workingTasks = activeTasks.filter(isWorkingTask).length;
+        const totalWorking = Number(cachedDevicesSnapshot.total_working ?? workingTasks);
+        const totalPending = Number(cachedDevicesSnapshot.total_pending ?? (activeTasks.length - workingTasks));
         if (summaryBadge) {
           summaryBadge.textContent = devicesUnavailableReason
             ? "Mesh status unavailable"
@@ -3179,8 +3199,13 @@
           const cy = Math.round(20 + spacing * idx + spacing / 2);
           const devID = String(dev.id || "node-" + idx);
           const devNorm = devID.trim().toLowerCase();
-          const devTasks = activeTasks.filter((t) => inferTaskNode(t).trim().toLowerCase() === devNorm);
-          const isBusy = dev.status === "busy" || Number(dev.working || 0) > 0 || devTasks.length > 0;
+          const devTasks = tasksByNode.get(devNorm) || [];
+          if (!registered.has(devNorm)) {
+            dev.working = devTasks.filter(isWorkingTask).length;
+            dev.pending = devTasks.length - dev.working;
+            dev.status = dev.working ? "busy" : "idle";
+          }
+          const isBusy = dev.status === "busy" || Number(dev.working || 0) > 0;
           const isOffline = dev.status === "offline";
           const isUnhealthy = dev.health === "unhealthy";
           const isDegraded = dev.health === "degraded";
@@ -3199,7 +3224,7 @@
               ? "var(--accent)"
               : isDegraded
                 ? "var(--warn)"
-                : "var(--ok)";
+                : dev.health === "unknown" ? "var(--text-muted)" : "var(--ok)";
 
           const nodeGroup = svgEl("g", { class: "mesh-node-group" });
           const subLabel = `${String(dev.status || "idle")}${dev.health && dev.health !== "healthy" ? " · " + String(dev.health) : ""} · w:${Number(dev.working || 0)} p:${Number(dev.pending || 0)}`;

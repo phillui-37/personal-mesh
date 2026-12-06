@@ -22,7 +22,7 @@ func TestLocalTaskDetailAndDevicesProxy(t *testing.T) {
 			_, _ = w.Write([]byte(`{"task":{"id":"task-42","title":"Build mesh UI","status":"waiting_consumer","pool":"coding_standard"},"events":[{"id":"ev-1","task_id":"task-42","from_status":"new","to_status":"waiting_consumer","rationale":"delegated"}],"outbox":[{"action_id":"act-1","task_id":"task-42","consumer":"consumer.dagu","operation":"enqueue_dag","status":"delivered","attempts":1}]}`))
 		case "/v1/devices":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"devices":[{"id":"worker-node-1","role":"worker","status":"busy","health":"healthy","working":1,"pending":0}],"total_working":1,"total_pending":0}`))
+			_, _ = w.Write([]byte(`{"devices":[{"id":"worker-node-1","role":"worker","status":"busy","health":"healthy","working":1,"pending":0}],"task_nodes":{"task-42":"worker-node-1"},"total_working":1,"total_pending":0}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -77,7 +77,7 @@ func TestLocalTaskDetailAndDevicesProxy(t *testing.T) {
 	if err := json.Unmarshal(recDev.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if len(snap.Devices) != 1 || snap.Devices[0].ID != "worker-node-1" || snap.TotalWorking != 1 {
+	if len(snap.Devices) != 1 || snap.Devices[0].ID != "worker-node-1" || snap.TotalWorking != 1 || snap.TaskNodes["task-42"] != "worker-node-1" {
 		t.Fatalf("unexpected devices snap: %+v", snap)
 	}
 }
