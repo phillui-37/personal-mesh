@@ -139,7 +139,7 @@ const defaults = new Map([
     ],
     services: [{ name: "assistant-core", ok: true, latency_ms: 1 }]
   }],
-  ["/local/info-sources", { enabled: true, sources: [] }]
+  ["/local/info-sources", { enabled: true, sources: [], sha256: "sha-init" }]
 ]);
 const response = (status, data) => ({
   ok: status >= 200 && status < 300,
@@ -577,17 +577,27 @@ const run = async () => {
   get("info-source-feed").value = "";
   get("info-source-tags").value = "ai, infra";
   const savedSrc = { id: "example-com-blog", kind: "blog", name: "example.com", url: "https://example.com/blog", tags: ["ai", "infra"] };
-  enqueue("PUT", "/local/info-sources", response(200, { enabled: true, sources: [savedSrc] }));
+  enqueue("PUT", "/local/info-sources", response(200, { enabled: true, sources: [savedSrc], sha256: "sha-v1" }));
   await get("info-sources-form").dispatch("submit");
   assert.ok(get("info-sources-list").textContent.includes("example-com-blog"));
   assert.ok(get("info-sources-meta").textContent.includes("1 source"));
-  enqueue("POST", "/local/info-sources/crawl", response(200, { sources_checked: 1, added: 2, deduplicated: 0 }));
-  enqueue("GET", "/local/info-sources", response(200, { enabled: true, sources: [savedSrc] }));
+  enqueue("POST", "/local/info-sources/crawl", response(200, {
+    sources_checked: 1,
+    added: 0,
+    deduplicated: 0,
+    errors: [{ source_id: "example-com-blog", kind: "blog", error: "HTTP 503" }]
+  }));
+  enqueue("GET", "/local/info-sources", response(200, { enabled: true, sources: [savedSrc], sha256: "sha-v1" }));
   await get("info-sources-crawl-btn").dispatch("click");
-  assert.match(message.textContent, /2 new memory claim/);
+  assertError(/1 error\(s\): example-com-blog/);
   const removeBtn = get("info-sources-list").children[0].children[1];
-  enqueue("PUT", "/local/info-sources", response(200, { enabled: true, sources: [] }));
+  enqueue("PUT", "/local/info-sources", response(409, { error: "info sources modified concurrently" }));
+  enqueue("GET", "/local/info-sources", response(200, { enabled: true, sources: [savedSrc], sha256: "sha-v2" }));
   await removeBtn.dispatch("click");
+  assertError(/modified concurrently/);
+  const removeBtn2 = get("info-sources-list").children[0].children[1];
+  enqueue("PUT", "/local/info-sources", response(200, { enabled: true, sources: [], sha256: "sha-v3" }));
+  await removeBtn2.dispatch("click");
   assert.ok(get("info-sources-meta").textContent.includes("0 sources"));
 
   assert.deepEqual(planned, []);

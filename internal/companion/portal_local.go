@@ -113,8 +113,8 @@ func (d *Daemon) GetLocalInfoSources(ctx context.Context) (InfoSourcesDoc, error
 }
 
 // UpdateLocalInfoSources proxies PUT /v1/info-sources for the Cockpit Knowledge panel.
-func (d *Daemon) UpdateLocalInfoSources(ctx context.Context, rawSources json.RawMessage) (InfoSourcesDoc, error) {
-	return d.client.UpdateInfoSources(ctx, rawSources)
+func (d *Daemon) UpdateLocalInfoSources(ctx context.Context, rawSources json.RawMessage, expectedSHA256 string) (InfoSourcesDoc, error) {
+	return d.client.UpdateInfoSources(ctx, rawSources, expectedSHA256)
 }
 
 // CrawlLocalInfoSources proxies POST /v1/info-sources/crawl for the Cockpit Knowledge panel.

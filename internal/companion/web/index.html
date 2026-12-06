@@ -3446,6 +3446,7 @@
 
       let cachedInfoSources = [];
       let infoSourcesEnabled = false;
+      let infoSourcesSHA = "";
 
       const sanitizeDisplayURL = (raw) => {
         const s = String(raw || "").trim();
@@ -3527,14 +3528,16 @@
               const next = cachedInfoSources.filter((item) => item.id !== src.id);
               const doc = await request("/local/info-sources", {
                 method: "PUT",
-                body: JSON.stringify({ sources: next })
+                body: JSON.stringify({ sources: next, expected_sha256: infoSourcesSHA })
               });
               infoSourcesEnabled = Boolean(doc?.enabled);
               cachedInfoSources = Array.isArray(doc?.sources) ? doc.sources : [];
+              infoSourcesSHA = String(doc?.sha256 || "");
               renderInfoSources();
               showMessage(`Removed source ${src.id}.`);
             } catch (error) {
               showMessage(error.message, true);
+              if (error?.status === 409) await loadInfoSources();
               rmBtn.disabled = false;
             }
           });
@@ -3549,6 +3552,7 @@
           const doc = await request("/local/info-sources");
           infoSourcesEnabled = Boolean(doc?.enabled);
           cachedInfoSources = Array.isArray(doc?.sources) ? doc.sources : [];
+          infoSourcesSHA = String(doc?.sha256 || "");
           renderInfoSources();
         } catch (error) {
           const metaEl = document.getElementById("info-sources-meta");
@@ -3567,7 +3571,14 @@
           infoSourcesCrawlBtn.disabled = true;
           try {
             const rep = await request("/local/info-sources/crawl", { method: "POST" });
-            showMessage(`Crawled ${Number(rep?.sources_checked || 0)} source(s): ${Number(rep?.added || 0)} new memory claim(s), ${Number(rep?.deduplicated || 0)} deduplicated.`);
+            const errs = Array.isArray(rep?.errors) ? rep.errors : [];
+            const baseMsg = `Crawled ${Number(rep?.sources_checked || 0)} source(s): ${Number(rep?.added || 0)} new memory claim(s), ${Number(rep?.deduplicated || 0)} deduplicated.`;
+            if (errs.length > 0) {
+              const failedIDs = errs.map((e) => String(e?.source_id || "unknown")).slice(0, 5).join(", ");
+              showMessage(`${baseMsg} ${errs.length} error(s): ${failedIDs}`, true);
+            } else {
+              showMessage(baseMsg);
+            }
             await refresh();
           } catch (error) {
             showMessage(error.message, true);
@@ -3606,15 +3617,17 @@
           try {
             const doc = await request("/local/info-sources", {
               method: "PUT",
-              body: JSON.stringify({ sources: [...cachedInfoSources, entry] })
+              body: JSON.stringify({ sources: [...cachedInfoSources, entry], expected_sha256: infoSourcesSHA })
             });
             infoSourcesEnabled = Boolean(doc?.enabled);
             cachedInfoSources = Array.isArray(doc?.sources) ? doc.sources : [];
+            infoSourcesSHA = String(doc?.sha256 || "");
             renderInfoSources();
             infoSourcesForm.reset();
             showMessage(`Added ${kind} source ${id}.`);
           } catch (error) {
             showMessage(error.message, true);
+            if (error?.status === 409) await loadInfoSources();
           } finally {
             if (addBtn) addBtn.disabled = !infoSourcesEnabled;
           }

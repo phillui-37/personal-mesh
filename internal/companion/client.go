@@ -524,6 +524,7 @@ func (c *Client) UpdatePersonaBase(ctx context.Context, content, expectedSHA256 
 type InfoSourcesDoc struct {
 	Enabled bool            `json:"enabled"`
 	Sources json.RawMessage `json:"sources"`
+	SHA256  string          `json:"sha256,omitempty"`
 }
 
 // GetInfoSources fetches the configured daily personal info sources from assistant-core.
@@ -543,9 +544,12 @@ func (c *Client) GetInfoSources(ctx context.Context) (InfoSourcesDoc, error) {
 }
 
 // UpdateInfoSources replaces the configured daily personal info sources on assistant-core.
-func (c *Client) UpdateInfoSources(ctx context.Context, rawSources json.RawMessage) (InfoSourcesDoc, error) {
+func (c *Client) UpdateInfoSources(ctx context.Context, rawSources json.RawMessage, expectedSHA256 string) (InfoSourcesDoc, error) {
 	var doc InfoSourcesDoc
 	payload := map[string]any{"sources": rawSources}
+	if s := strings.TrimSpace(expectedSHA256); s != "" {
+		payload["expected_sha256"] = s
+	}
 	code, rawBody, err := c.call(ctx, http.MethodPut, "/v1/info-sources", payload)
 	if err != nil {
 		return doc, err

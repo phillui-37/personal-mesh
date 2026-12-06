@@ -802,7 +802,8 @@ func (s *Server) getInfoSources(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) putInfoSources(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Sources json.RawMessage `json:"sources"`
+		Sources        json.RawMessage `json:"sources"`
+		ExpectedSHA256 string          `json:"expected_sha256,omitempty"`
 	}
 	if !decodeLocalJSON(w, r, &req) {
 		return
@@ -811,7 +812,7 @@ func (s *Server) putInfoSources(w http.ResponseWriter, r *http.Request) {
 		write(w, http.StatusBadRequest, map[string]string{"error": "sources array is required"})
 		return
 	}
-	doc, err := s.d.UpdateLocalInfoSources(r.Context(), req.Sources)
+	doc, err := s.d.UpdateLocalInfoSources(r.Context(), req.Sources, req.ExpectedSHA256)
 	if err != nil {
 		writeUpstreamErr(w, err)
 		return

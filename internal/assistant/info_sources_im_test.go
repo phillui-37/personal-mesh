@@ -166,4 +166,23 @@ func TestSourcesOwnerCommandIMLifecycleAndAuth(t *testing.T) {
 	if err != nil || denied.Reply == nil || !strings.Contains(denied.Reply.Text, "Unauthorized") {
 		t.Fatalf("expected Unauthorized when InfoSourcesOwnerID != web actor, got %+v err=%v", denied.Reply, err)
 	}
+
+	// 8. Multi-owner fleet (AuthorizedOwnerID empty with RequireSingleOwner=true) must deny Telegram even when InfoSourcesOwnerID is set.
+	recMultiOwner := assistant.DefaultReceptionistWithOptions(store, nil, nil, func() time.Time { return now }, assistant.ReceptionistOptions{
+		AuthorizedOwnerID:     "",
+		InfoSourcesOwnerID:    "owner-b",
+		RequireSingleOwner:    true,
+		InfoSources:           runner,
+		AllowedTelegramActors: []string{"6460"},
+	})
+	deniedTG, err := recMultiOwner(ctx, assistant.StoredSignal{
+		Seq: 3,
+		Signal: contracts.Signal{
+			SchemaVersion: "1", Source: "telegram:6460", Actor: "6460", EventID: "ev-multi-tg",
+			Kind: "user.message", Lane: contracts.LaneInteractive, Payload: payload,
+		},
+	})
+	if err != nil || deniedTG.Reply == nil || !strings.Contains(deniedTG.Reply.Text, "Unauthorized") {
+		t.Fatalf("expected Unauthorized for Telegram in multi-owner fleet, got %+v err=%v", deniedTG.Reply, err)
+	}
 }

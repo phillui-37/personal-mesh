@@ -88,7 +88,7 @@ func TestInfoSourcesHTTPEndpointsAndOwnerAuthorization(t *testing.T) {
 		}
 	}
 
-	// Owner PUT saves sources.
+	// Owner PUT saves sources and returns sha256; stale expected_sha256 must fail with 409 Conflict.
 	payload := `{"sources":[{"id":"example-rss","kind":"rss","name":"Example RSS","feed_url":"` + feedSrv.URL + `/feed.xml"}]}`
 	reqPut := httptest.NewRequest(http.MethodPut, "/v1/info-sources", bytes.NewBufferString(payload))
 	reqPut.Header.Set("Authorization", "Bearer owner-tok")
@@ -96,6 +96,13 @@ func TestInfoSourcesHTTPEndpointsAndOwnerAuthorization(t *testing.T) {
 	srv.ServeHTTP(recPut, reqPut)
 	if recPut.Code != http.StatusOK {
 		t.Fatalf("PUT /v1/info-sources status=%d body=%s", recPut.Code, recPut.Body.String())
+	}
+	reqStale := httptest.NewRequest(http.MethodPut, "/v1/info-sources", bytes.NewBufferString(`{"sources":[],"expected_sha256":"stale-sha"}`))
+	reqStale.Header.Set("Authorization", "Bearer owner-tok")
+	recStale := httptest.NewRecorder()
+	srv.ServeHTTP(recStale, reqStale)
+	if recStale.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for stale expected_sha256, got %d body=%s", recStale.Code, recStale.Body.String())
 	}
 
 	// Owner POST triggers crawl into memory ledger.

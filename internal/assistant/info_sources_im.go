@@ -51,7 +51,12 @@ func handleSourcesOwnerCommand(ctx context.Context, sig contracts.Signal, cmd Ow
 				Reply: &ReplyPayload{Text: "Unauthorized: /sources requires an authenticated actor."},
 			}, nil
 		}
-		// If info_sources is scoped to a distinct owner than the single fleet owner, fail closed for unbound Telegram senders.
+		// Telegram senders are not bound per-owner in multi-owner fleets; require a single matching fleet owner.
+		if opts.RequireSingleOwner && strings.TrimSpace(opts.AuthorizedOwnerID) == "" {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /sources Telegram access requires a single fleet owner."},
+			}, nil
+		}
 		if opts.InfoSourcesOwnerID != "" && opts.AuthorizedOwnerID != "" && opts.InfoSourcesOwnerID != opts.AuthorizedOwnerID {
 			return TriageOutcome{
 				Reply: &ReplyPayload{Text: "Unauthorized: /sources Telegram access requires matching single owner binding."},
