@@ -176,3 +176,63 @@ func TestFleetReadKeepsOwnerWhenProfilesDisabled(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectAttachedWorkerUsesConfiguredNodeLabels(t *testing.T) {
+	srv := NewServerWithOptions(NewMemoryStore(), NewMemoryLedger(), "", nil, nil)
+	devices := []DeviceTokenConfig{
+		{DeviceID: "edge-worker", OwnerID: "owner", Role: "worker", WorkerLabels: map[string]string{"node": "edge"}},
+		{DeviceID: "reserve-worker", OwnerID: "owner", Role: "worker", WorkerLabels: map[string]string{"node": "reserve", "os": "linux"}},
+		{DeviceID: "shared-worker", OwnerID: "owner", Role: "worker", WorkerLabels: map[string]string{"node": "edge", "os": "linux"}},
+	}
+	if err := srv.ConfigureDeviceProfiles(t.TempDir(), "owner", devices, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv.profiles.entries["edge-worker"] = contracts.DeviceProfileInfo{Detached: true}
+	if !srv.RouteDetached("edge") {
+		t.Fatal("configured node label retained its route")
+	}
+	for _, node := range []string{"edge", "edge-worker"} {
+		if _, err := srv.SelectAttachedWorker(map[string]string{"node": node}); err == nil {
+			t.Errorf("accepted explicit selection for detached node %q", node)
+		}
+	}
+	want := map[string]string{"node": "reserve", "os": "linux"}
+	if got, err := srv.SelectAttachedWorker(map[string]string{"os": "linux"}); err != nil || !maps.Equal(got, want) {
+		t.Fatalf("selected %v, error %v, want %v", got, err, want)
+	}
+	// A second device sharing the detached node must also be skipped.
+	srv.profiles.entries["reserve-worker"] = contracts.DeviceProfileInfo{Detached: true}
+	if got, err := srv.SelectAttachedWorker(map[string]string{"os": "linux"}); err == nil {
+		t.Fatalf("selected a shared detached node: %v", got)
+	}
+}
+
+func TestManageDeviceRejectsDetachOfUnmappedDiscoveredWorker(t *testing.T) {
+	tokens := map[string]DeviceIdentity{"caller": {OwnerID: "owner", DeviceID: "console", Role: "user"}}
+	srv := NewServerWithOptions(NewMemoryStore(), NewMemoryLedger(), "", tokens, nil)
+	dir := t.TempDir()
+	if err := srv.ConfigureDeviceProfiles(dir, "owner", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv.SetDeviceStatusProvider(func(context.Context) (DeviceFleetSnapshot, error) {
+		return DeviceFleetSnapshot{Devices: []DeviceInfo{{ID: "discovered", Role: "worker"}}}, nil
+	}, "owner")
+	for _, tc := range []struct {
+		method, path string
+		status       int
+	}{
+		{http.MethodGet, "/v1/devices", http.StatusOK},
+		{http.MethodPost, "/v1/devices/managed/discovered/detach", http.StatusConflict},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("Authorization", "Bearer caller")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != tc.status {
+			t.Fatalf("%s %s: got %d, want %d: %s", tc.method, tc.path, rec.Code, tc.status, rec.Body.String())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "devices.json")); !os.IsNotExist(err) {
+		t.Fatalf("rejected detach wrote an overlay: %v", err)
+	}
+}

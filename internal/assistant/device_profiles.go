@@ -27,11 +27,15 @@ type deviceProfiles struct {
 	path, owner  string
 	base         map[string]contracts.DeviceProfile
 	reserved     map[string]bool
-	observed     map[string]bool // IDs in the most recent owner-scoped fleet snapshot
-	nodes        []string        // Route labels first, followed by configured worker device IDs.
+	observed     map[string]bool // Device ID to worker status in the most recent owner-scoped snapshot.
+	targets      []workerTarget  // Route-backed targets first, followed by configured workers.
 	workerLabels map[string]map[string]string
 	routes       map[string]string
 	entries      map[string]contracts.DeviceProfileInfo
+}
+
+type workerTarget struct {
+	node, deviceID string
 }
 
 type profileFile struct {
@@ -72,19 +76,24 @@ func (s *Server) ConfigureDeviceProfiles(dir, owner string, devices []DeviceToke
 		p.base[d.DeviceID] = d.DeviceProfile
 		p.workerLabels[d.DeviceID] = maps.Clone(d.WorkerLabels)
 		known[d.DeviceID] = &DeviceInfo{Role: d.Role}
-		if d.CodeWorker || d.Role == "worker" {
+		if d.CodeWorker || d.Role == "worker" || d.WorkerLabels["node"] != "" {
 			workers = append(workers, d.DeviceID)
 		}
 	}
-	for route := range routes {
+	for _, route := range slices.Sorted(maps.Keys(routes)) {
 		id := matchRouteToDevice(known, route)
 		p.routes[route] = id
+		p.targets = append(p.targets, p.workerTarget(id, route))
 		if !p.reserved[id] {
 			p.base[id] = contracts.DeviceProfile{}
 		}
 	}
 	slices.Sort(workers)
-	p.nodes = append(slices.Sorted(maps.Keys(p.routes)), workers...)
+	for _, id := range workers {
+		if !slices.ContainsFunc(p.targets, func(t workerTarget) bool { return t.deviceID == id }) {
+			p.targets = append(p.targets, p.workerTarget(id, id))
+		}
+	}
 	if dir != "" && owner != "" {
 		p.path = filepath.Join(dir, "devices.json")
 		raw, err := os.ReadFile(p.path)
@@ -109,6 +118,14 @@ func (s *Server) ConfigureDeviceProfiles(dir, owner string, devices []DeviceToke
 	}
 	s.profiles = p
 	return nil
+}
+
+func (p *deviceProfiles) workerTarget(id, defaultNode string) workerTarget {
+	node := p.workerLabels[id]["node"]
+	if node == "" {
+		node = defaultNode
+	}
+	return workerTarget{node: node, deviceID: id}
 }
 
 func validProfile(p *contracts.DeviceProfile) error {
@@ -169,7 +186,7 @@ func (s *Server) mergeDeviceProfiles(snap *DeviceFleetSnapshot) {
 	seen := map[string]bool{}
 	for i := range snap.Devices {
 		d := &snap.Devices[i]
-		seen[d.ID] = true
+		seen[d.ID] = d.CodeWorker || d.Role == "worker"
 		if entry, ok := p.entries[d.ID]; ok {
 			d.DeviceProfileInfo = entry
 		} else {
@@ -179,7 +196,7 @@ func (s *Server) mergeDeviceProfiles(snap *DeviceFleetSnapshot) {
 	p.observed = seen
 	var added []DeviceInfo
 	for id, entry := range p.entries {
-		if !seen[id] && !p.reserved[id] {
+		if _, observed := seen[id]; !observed && !p.reserved[id] {
 			added = append(added, DeviceInfo{ID: id, Status: DeviceOffline, Health: "offline", DeviceProfileInfo: entry})
 		}
 	}
@@ -257,12 +274,18 @@ func (s *Server) manageDevice(w http.ResponseWriter, r *http.Request) {
 	defer p.mu.Unlock()
 	entry, managed := p.entries[id]
 	base, static := p.base[id]
-	if create && (managed || static || p.observed[id] || p.reserved[id]) {
+	worker, observed := p.observed[id]
+	if create && (managed || static || observed || p.reserved[id]) {
 		fail(409, "device already exists")
 		return
 	}
-	if !create && !static && ((!managed && !p.observed[id]) || p.reserved[id]) {
+	if !create && !static && ((!managed && !observed) || p.reserved[id]) {
 		fail(404, "unknown device")
+		return
+	}
+	detaching := r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/detach")
+	if detaching && worker && !slices.ContainsFunc(p.targets, func(t workerTarget) bool { return t.deviceID == id }) {
+		fail(http.StatusConflict, "worker requires a configured scheduling node before it can be detached")
 		return
 	}
 	next := maps.Clone(p.entries)
@@ -275,7 +298,7 @@ func (s *Server) manageDevice(w http.ResponseWriter, r *http.Request) {
 		if edit {
 			entry.DeviceProfile = req.DeviceProfile
 		} else {
-			entry.Detached = strings.HasSuffix(r.URL.Path, "/detach")
+			entry.Detached = detaching
 		}
 		now := s.clock().UTC()
 		entry.UpdatedAt = &now
@@ -293,8 +316,17 @@ func (s *Server) manageDevice(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, code, map[string]string{"device_id": id})
 }
 
-func (p *deviceProfiles) detached(route string) bool {
-	return p.entries[route].Detached || p.entries[p.routes[route]].Detached
+func (p *deviceProfiles) detachedNodes() map[string]bool {
+	var nodes map[string]bool
+	for _, target := range p.targets {
+		if p.entries[target.deviceID].Detached {
+			if nodes == nil {
+				nodes = make(map[string]bool)
+			}
+			nodes[target.node] = true
+		}
+	}
+	return nodes
 }
 
 func (s *Server) RouteDetached(route string) bool {
@@ -304,7 +336,7 @@ func (s *Server) RouteDetached(route string) bool {
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.detached(route)
+	return p.entries[route].Detached || p.entries[p.routes[route]].Detached || p.detachedNodes()[route]
 }
 
 // SelectAttachedWorker preserves Dagu's default scheduling until a worker is detached.
@@ -315,29 +347,29 @@ func (s *Server) SelectAttachedWorker(selector map[string]string) (map[string]st
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	detached := p.detachedNodes()
 	if node := selector["node"]; node != "" {
-		if p.detached(node) {
+		if detached[node] || p.entries[p.routes[node]].Detached ||
+			slices.ContainsFunc(p.targets, func(t workerTarget) bool {
+				return t.deviceID == node && p.entries[node].Detached
+			}) {
 			return nil, errors.New("selected worker is detached")
 		}
 		return selector, nil
 	}
-	if !slices.ContainsFunc(p.nodes, p.detached) {
+	if len(detached) == 0 {
 		return selector, nil
 	}
-	for _, node := range p.nodes {
-		if p.detached(node) {
+	for _, target := range p.targets {
+		if detached[target.node] {
 			continue
-		}
-		id := node
-		if routeID, ok := p.routes[node]; ok {
-			id = routeID
 		}
 		matches := true
 		for key, value := range selector {
 			if key == "node" {
 				continue // An empty node selector is unpinned.
 			}
-			if label, ok := p.workerLabels[id][key]; !ok || label != value {
+			if label, ok := p.workerLabels[target.deviceID][key]; !ok || label != value {
 				matches = false
 				break
 			}
@@ -349,7 +381,7 @@ func (s *Server) SelectAttachedWorker(selector map[string]string) (map[string]st
 		if out == nil {
 			out = map[string]string{}
 		}
-		out["node"] = node
+		out["node"] = target.node
 		return out, nil
 	}
 	return nil, errors.New("no attached worker available")
