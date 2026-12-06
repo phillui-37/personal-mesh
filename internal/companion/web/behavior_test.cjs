@@ -38,7 +38,7 @@ class Element {
 
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
+    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
     assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
     this.textContent = "";
   }
@@ -129,6 +129,7 @@ const defaults = new Map([
   }],
   ["/local/chat/replies", { replies: [] }],
   ["/local/persona/base", { editable: true, content: "Initial base persona", sha256: "abc123def456", bytes: 20 }],
+  ["/local/persona/templates", {}],
   ["/local/cockpit/overview", {
     enabled: true,
     monitor_label: "Fleet Monitor",
@@ -766,6 +767,118 @@ const run = async () => {
   assertError(/Acknowledged 1\/2 unread event\(s\); 1 failed/);
   assert.equal(outboxAckAll.disabled, false);
   defaults.set("/local/outbox", {});
+
+  // Persona Templates & Version History UI (create, version, load, apply live, 409 reload, delete version/template, XSS-safe).
+  const tplList = get("persona-templates-list");
+  const tplMeta = get("persona-templates-meta");
+  const tplNameInput = get("persona-template-name");
+  const tplForm = get("persona-template-form");
+  const tplSaveBtn = get("persona-template-save-btn");
+  assert.equal(tplSaveBtn.disabled, false);
+  assert.equal(tplMeta.textContent, "No templates saved");
+
+  const tplName = "ops-" + hostile;
+  get("persona-content").value = "First version " + hostile;
+  tplNameInput.value = tplName;
+  const catalogV1 = {
+    [tplName]: {
+      last_version: 1,
+      versions: [{ version: 1, content: "First version " + hostile }]
+    }
+  };
+  enqueue("POST", "/local/persona/templates", response(201, catalogV1[tplName]));
+  defaults.set("/local/persona/templates", catalogV1);
+  await tplForm.dispatch("submit");
+  const createTplCall = calls.findLast((c) => c.method === "POST" && c.url === "/local/persona/templates");
+  assert.deepEqual(JSON.parse(createTplCall.body), { name: tplName, content: "First version " + hostile });
+  assert.equal(tplMeta.textContent, "1 template(s) · 1 version(s)");
+  assert.ok(tplList.textContent.includes(tplName));
+  assert.ok(tplList.textContent.includes("v1"));
+
+  // Saving with an existing name appends a new version via PUT.
+  get("persona-content").value = "Second version content";
+  const catalogV2 = {
+    [tplName]: {
+      last_version: 2,
+      versions: [
+        { version: 1, content: "First version " + hostile },
+        { version: 2, content: "Second version content" }
+      ]
+    }
+  };
+  const encodedTplPath = "/local/persona/templates/" + encodeURIComponent(tplName);
+  enqueue("PUT", encodedTplPath, response(200, catalogV2[tplName]));
+  defaults.set("/local/persona/templates", catalogV2);
+  await tplForm.dispatch("submit");
+  const updateTplCall = calls.findLast((c) => c.method === "PUT" && c.url === encodedTplPath);
+  assert.deepEqual(JSON.parse(updateTplCall.body), { content: "Second version content" });
+  assert.equal(tplMeta.textContent, "1 template(s) · 2 version(s)");
+
+  // Load v1 into editor without mutating server (rows are newest-first: v2 at index 0, v1 at index 1).
+  const findTplButtons = (label) => {
+    const out = [];
+    const visit = (node) => {
+      if (!node) return;
+      if (node.listeners && node.listeners.has("click") && node.ownText === label) out.push(node);
+      for (const child of node.children || []) visit(child);
+    };
+    visit(tplList);
+    return out;
+  };
+  const loadButtons = findTplButtons("Load in Editor");
+  assert.equal(loadButtons.length, 2);
+  await loadButtons[1].dispatch("click");
+  assert.equal(get("persona-content").value, "First version " + hostile);
+  assert.equal(get("persona-highlight").textContent, "First version " + hostile);
+
+  // Apply v2 live sends current personaSHA and updates live base persona state.
+  const applyButtons = findTplButtons("Apply Live");
+  assert.equal(applyButtons.length, 2);
+  enqueue("POST", encodedTplPath + "/versions/2/apply", response(200, {
+    editable: true,
+    content: "Second version content",
+    sha256: "facefeed9999",
+    bytes: 22
+  }));
+  await applyButtons[0].dispatch("click");
+  const applyCall = calls.findLast((c) => c.method === "POST" && c.url === encodedTplPath + "/versions/2/apply");
+  assert.deepEqual(JSON.parse(applyCall.body), { expected_sha256: "abc123def456" });
+  assert.equal(get("persona-content").value, "Second version content");
+  assert.ok(get("persona-meta").textContent.includes("facefeed9999"));
+
+  // Stale 409 on Apply Live reloads base persona automatically.
+  enqueue("POST", encodedTplPath + "/versions/1/apply", response(409, { error: "persona base file changed concurrently" }));
+  enqueue("GET", "/local/persona/base", response(200, {
+    editable: true,
+    content: "Server latest",
+    sha256: "reloadedsha77",
+    bytes: 13
+  }));
+  await applyButtons[1].dispatch("click");
+  assertError(/persona base file changed concurrently/);
+  assert.ok(get("persona-meta").textContent.includes("reloadedsha7"));
+
+  // Delete version (204 No Content must NOT fail JSON parsing).
+  const noContent204 = {
+    ok: true,
+    status: 204,
+    json: async () => { throw new Error("204 has empty body"); }
+  };
+  enqueue("DELETE", encodedTplPath + "/versions/2", noContent204);
+  defaults.set("/local/persona/templates", {
+    [tplName]: {
+      last_version: 2,
+      versions: [{ version: 1, content: "First version " + hostile }]
+    }
+  });
+  await findTplButtons("Delete v2")[0].dispatch("click");
+  assert.equal(tplMeta.textContent, "1 template(s) · 1 version(s)");
+
+  // Delete entire template (204 No Content).
+  enqueue("DELETE", encodedTplPath, noContent204);
+  defaults.set("/local/persona/templates", {});
+  await findTplButtons("Delete Template")[0].dispatch("click");
+  assert.equal(tplMeta.textContent, "No templates saved");
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");

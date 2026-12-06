@@ -50,6 +50,17 @@ func NewServer(daemon *Daemon) http.Handler {
 	mux.HandleFunc("GET /local/capabilities", server.requireLocalGuard(server.getCapabilities))
 	mux.HandleFunc("GET /local/persona/base", server.requireLocalGuard(server.getPersonaBase))
 	mux.HandleFunc("PUT /local/persona/base", server.requireLocalGuard(server.putPersonaBase))
+	for _, pattern := range []string{
+		"GET /local/persona/templates",
+		"POST /local/persona/templates",
+		"GET /local/persona/templates/{name}",
+		"PUT /local/persona/templates/{name}",
+		"DELETE /local/persona/templates/{name}",
+		"DELETE /local/persona/templates/{name}/versions/{version}",
+		"POST /local/persona/templates/{name}/versions/{version}/apply",
+	} {
+		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyPersonaTemplates))
+	}
 	mux.HandleFunc("GET /local/info-sources", server.requireLocalGuard(server.getInfoSources))
 	mux.HandleFunc("PUT /local/info-sources", server.requireLocalGuard(server.putInfoSources))
 	mux.HandleFunc("POST /local/info-sources/crawl", server.requireLocalGuard(server.crawlInfoSources))
@@ -777,6 +788,50 @@ func (s *Server) putPersonaBase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	write(w, http.StatusOK, doc)
+}
+
+func (s *Server) proxyPersonaTemplates(w http.ResponseWriter, r *http.Request) {
+	path := "/v1/persona/templates"
+	if name := r.PathValue("name"); name != "" {
+		if name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+			write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid template name"})
+			return
+		}
+		path += "/" + url.PathEscape(name)
+	}
+	if rawVersion := r.PathValue("version"); rawVersion != "" {
+		version, err := strconv.Atoi(rawVersion)
+		if err != nil || version <= 0 {
+			write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid template version"})
+			return
+		}
+		path += "/versions/" + strconv.Itoa(version)
+		if r.Method == http.MethodPost {
+			path += "/apply"
+		}
+	}
+	var body any
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		const maxTemplatePayload = 6*(32<<10) + 1024
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxTemplatePayload))
+		if err != nil || !json.Valid(raw) {
+			write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid template payload"})
+			return
+		}
+		body = json.RawMessage(raw)
+	}
+	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
+	if err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"code": "offline", "error": "persona templates unavailable"})
+		return
+	}
+	if code == http.StatusNoContent {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
 }
 
 func (s *Server) getCockpitOverview(w http.ResponseWriter, r *http.Request) {

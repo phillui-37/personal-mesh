@@ -828,6 +828,41 @@
         #persona-highlight { display: none; }
         #persona-content { color: CanvasText; }
       }
+      .persona-templates-panel {
+        margin-top: 18px;
+        padding-top: 14px;
+        border-top: 1px solid var(--border);
+      }
+      .persona-version-list {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 10px;
+      }
+      .persona-version-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 10px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--surface-alt, var(--input-bg));
+      }
+      .persona-version-info {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        flex: 1 1 240px;
+      }
+      .persona-version-preview {
+        font: 0.82rem/1.4 var(--font-mono);
+        color: var(--muted);
+        overflow-wrap: anywhere;
+      }
 
       button {
         margin: 6px 6px 0 0;
@@ -1607,6 +1642,21 @@
                     <button id="persona-reload-btn" class="secondary" type="button">Reload from server</button>
                   </div>
                 </form>
+                <div id="persona-templates-panel" class="persona-templates-panel">
+                  <div class="card-header">
+                    <h3 style="margin: 0;">Persona Templates &amp; Versions</h3>
+                    <span id="persona-templates-meta" class="badge">Loading templates…</span>
+                  </div>
+                  <form id="persona-template-form">
+                    <label for="persona-template-name">Snapshot current editor as a versioned template (creates v1 or appends a new version if name exists)</label>
+                    <div class="toolbar">
+                      <input id="persona-template-name" name="name" placeholder="Template name (e.g. concise-ops, formal-review)" maxlength="128" style="flex: 1 1 240px; margin: 0;">
+                      <button id="persona-template-save-btn" type="submit" style="margin: 0;" disabled="disabled">Save Template / Version</button>
+                      <button id="persona-templates-reload-btn" class="secondary" type="button" style="margin: 0;">Reload Templates</button>
+                    </div>
+                  </form>
+                  <div id="persona-templates-list"></div>
+                </div>
               </section>
 
               <section id="info-sources-section">
@@ -1875,6 +1925,9 @@
             ...(options.headers || {})
           }
         });
+        if (response.status === 204) {
+          return { status: 204, data: null };
+        }
         const data = await response.json().catch(() => {
           if (response.ok) throw new Error(`HTTP ${response.status}: Invalid JSON response.`);
         });
@@ -3581,29 +3634,203 @@
 
       let personaSHA = "";
       let personaLoaded = false;
-      const loadPersonaBase = async () => {
+      let personaTemplatesCatalog = {};
+      let personaTemplatesAvailable = false;
+
+      const applyPersonaDocState = (doc) => {
         const meta = document.getElementById("persona-meta");
         const area = document.getElementById("persona-content");
+        const saveBtn = document.getElementById("persona-save-btn");
+        personaSHA = String(doc?.sha256 || "");
+        area.value = String(doc?.content || "");
+        highlightPersona();
+        if (!doc?.editable || !personaSHA) {
+          personaLoaded = false;
+          meta.textContent = "Not configured on server (read-only)";
+          saveBtn.disabled = true;
+        } else {
+          personaLoaded = true;
+          saveBtn.disabled = false;
+          const shortSHA = personaSHA.slice(0, 12);
+          meta.textContent = `Editable · ${Number(doc?.bytes || 0)} bytes · sha256:${shortSHA}`;
+        }
+      };
+
+      const loadPersonaBase = async () => {
+        const meta = document.getElementById("persona-meta");
         const saveBtn = document.getElementById("persona-save-btn");
         saveBtn.disabled = true;
         personaLoaded = false;
         try {
           const doc = await request("/local/persona/base");
-          personaSHA = String(doc?.sha256 || "");
-          area.value = String(doc?.content || "");
-          highlightPersona();
-          if (!doc?.editable || !personaSHA) {
-            meta.textContent = "Not configured on server (read-only)";
-            saveBtn.disabled = true;
-          } else {
-            personaLoaded = true;
-            saveBtn.disabled = false;
-            const shortSHA = personaSHA.slice(0, 12);
-            meta.textContent = `Editable · ${Number(doc?.bytes || 0)} bytes · sha256:${shortSHA}`;
-          }
+          applyPersonaDocState(doc);
         } catch (error) {
           saveBtn.disabled = true;
           meta.textContent = "Persona unavailable: " + error.message;
+        }
+      };
+
+      const personaTemplatePath = (name, version, apply = false) => {
+        let path = "/local/persona/templates";
+        if (name !== undefined && name !== null && String(name) !== "") {
+          path += "/" + encodeURIComponent(String(name));
+        }
+        if (version !== undefined && version !== null && String(version) !== "") {
+          path += "/versions/" + encodeURIComponent(String(version));
+          if (apply) path += "/apply";
+        }
+        return path;
+      };
+
+      const renderPersonaTemplates = (catalog) => {
+        const list = document.getElementById("persona-templates-list");
+        const meta = document.getElementById("persona-templates-meta");
+        if (!list || !meta) return;
+        const safeCatalog = catalog && typeof catalog === "object" && !Array.isArray(catalog) ? catalog : {};
+        personaTemplatesCatalog = safeCatalog;
+        const names = Object.keys(safeCatalog).sort((a, b) => a.localeCompare(b));
+        const totalVersions = names.reduce((sum, name) => {
+          const versions = Array.isArray(safeCatalog[name]?.versions) ? safeCatalog[name].versions : [];
+          return sum + versions.length;
+        }, 0);
+        meta.textContent = names.length
+          ? `${names.length} template(s) · ${totalVersions} version(s)`
+          : "No templates saved";
+        if (!names.length) {
+          list.replaceChildren(emptyBox("No saved persona templates yet. Enter a name above to snapshot the current editor as v1."));
+          return;
+        }
+        const cards = names.map((name) => {
+          const tpl = safeCatalog[name] || {};
+          const versions = Array.isArray(tpl.versions)
+            ? [...tpl.versions].sort((a, b) => Number(b?.version || 0) - Number(a?.version || 0))
+            : [];
+          const latestVersion = Number(tpl.last_version || (versions[0]?.version || 0));
+          const card = element("article", "", "card");
+          const head = element("div", "", "card-header");
+          const titleWrap = element("div", "", "toolbar");
+          titleWrap.replaceChildren(
+            element("strong", name),
+            element("span", `${versions.length} version(s) · latest v${latestVersion}`, "badge")
+          );
+          const headActions = element("div", "", "toolbar");
+          const useNameBtn = element("button", "Use Name", "secondary");
+          useNameBtn.type = "button";
+          useNameBtn.addEventListener("click", () => {
+            const nameInput = document.getElementById("persona-template-name");
+            if (nameInput) nameInput.value = name;
+            showMessage(`Selected template "${name}" for saving a new version.`);
+          });
+          const deleteTplBtn = element("button", "Delete Template", "danger");
+          deleteTplBtn.type = "button";
+          deleteTplBtn.addEventListener("click", async () => {
+            deleteTplBtn.disabled = true;
+            try {
+              await request(personaTemplatePath(name), { method: "DELETE" });
+              showMessage(`Deleted persona template "${name}".`);
+              await loadPersonaTemplates();
+            } catch (error) {
+              showMessage(error.message, true);
+              deleteTplBtn.disabled = false;
+            }
+          });
+          headActions.replaceChildren(useNameBtn, deleteTplBtn);
+          head.replaceChildren(titleWrap, headActions);
+
+          const versionList = element("div", "", "persona-version-list");
+          if (!versions.length) {
+            versionList.replaceChildren(emptyBox("All versions of this template were deleted. Save a new version to add one."));
+          } else {
+            const rows = versions.map((ver) => {
+              const vNum = Number(ver?.version || 0);
+              const content = String(ver?.content || "");
+              const flat = content.replace(/\s+/g, " ").trim();
+              const preview = flat ? (flat.length > 110 ? flat.slice(0, 110) + "…" : flat) : "(empty)";
+              const row = element("div", "", "persona-version-row");
+              const info = element("div", "", "persona-version-info");
+              info.replaceChildren(
+                element("span", `v${vNum}`, "badge"),
+                element("span", `${content.length} chars`, "card-meta"),
+                element("span", preview, "persona-version-preview")
+              );
+              const actions = element("div", "", "toolbar");
+              const loadBtn = element("button", "Load in Editor", "secondary");
+              loadBtn.type = "button";
+              loadBtn.addEventListener("click", () => {
+                const area = document.getElementById("persona-content");
+                const nameInput = document.getElementById("persona-template-name");
+                if (area) {
+                  area.value = content;
+                  highlightPersona();
+                }
+                if (nameInput) nameInput.value = name;
+                showMessage(`Loaded "${name}" v${vNum} into the editor (not yet saved live).`);
+              });
+              const applyBtn = element("button", "Apply Live", "");
+              applyBtn.type = "button";
+              applyBtn.addEventListener("click", async () => {
+                if (!personaLoaded || !personaSHA) {
+                  showMessage("Reload base persona before applying a template version.", true);
+                  return;
+                }
+                applyBtn.disabled = true;
+                try {
+                  const doc = await request(personaTemplatePath(name, vNum, true), {
+                    method: "POST",
+                    body: JSON.stringify({ expected_sha256: personaSHA })
+                  });
+                  applyPersonaDocState(doc);
+                  showMessage(`Applied "${name}" v${vNum} and hot-reloaded Lane 1 base persona.`);
+                } catch (error) {
+                  showMessage(error.message, true);
+                  if (error?.status === 409) await loadPersonaBase();
+                } finally {
+                  applyBtn.disabled = false;
+                }
+              });
+              const deleteVerBtn = element("button", `Delete v${vNum}`, "ghost");
+              deleteVerBtn.type = "button";
+              deleteVerBtn.addEventListener("click", async () => {
+                deleteVerBtn.disabled = true;
+                try {
+                  await request(personaTemplatePath(name, vNum), { method: "DELETE" });
+                  showMessage(`Deleted "${name}" v${vNum}.`);
+                  await loadPersonaTemplates();
+                } catch (error) {
+                  showMessage(error.message, true);
+                  deleteVerBtn.disabled = false;
+                }
+              });
+              actions.replaceChildren(loadBtn, applyBtn, deleteVerBtn);
+              row.replaceChildren(info, actions);
+              return row;
+            });
+            versionList.replaceChildren(...rows);
+          }
+          card.replaceChildren(head, versionList);
+          return card;
+        });
+        list.replaceChildren(...cards);
+      };
+
+      const loadPersonaTemplates = async () => {
+        const meta = document.getElementById("persona-templates-meta");
+        const list = document.getElementById("persona-templates-list");
+        const saveBtn = document.getElementById("persona-template-save-btn");
+        if (!meta || !list || !saveBtn) return;
+        saveBtn.disabled = true;
+        personaTemplatesAvailable = false;
+        try {
+          const catalog = await request("/local/persona/templates");
+          personaTemplatesAvailable = true;
+          saveBtn.disabled = false;
+          renderPersonaTemplates(catalog);
+        } catch (error) {
+          personaTemplatesCatalog = {};
+          personaTemplatesAvailable = false;
+          saveBtn.disabled = true;
+          meta.textContent = "Templates unavailable: " + error.message;
+          list.replaceChildren(emptyBox("Persona templates unavailable: " + error.message));
         }
       };
 
@@ -3689,7 +3916,11 @@
         }, "Acknowledged tasks:"));
       document.getElementById("chat-refresh-btn").addEventListener("click", () => refreshTasks());
       document.getElementById("tasks-refresh-btn").addEventListener("click", () => refreshTasks());
-      document.getElementById("persona-reload-btn").addEventListener("click", () => loadPersonaBase());
+      document.getElementById("persona-reload-btn").addEventListener("click", () => Promise.all([loadPersonaBase(), loadPersonaTemplates()]));
+      const personaTemplatesReloadBtn = document.getElementById("persona-templates-reload-btn");
+      if (personaTemplatesReloadBtn) {
+        personaTemplatesReloadBtn.addEventListener("click", () => loadPersonaTemplates());
+      }
 
       let cachedInfoSources = [];
       let infoSourcesEnabled = false;
@@ -3898,11 +4129,7 @@
               expected_sha256: personaSHA
             })
           });
-          personaSHA = String(doc?.sha256 || "");
-          area.value = String(doc?.content || "");
-          highlightPersona();
-          const shortSHA = personaSHA ? personaSHA.slice(0, 12) : "empty";
-          document.getElementById("persona-meta").textContent = `Editable · ${Number(doc?.bytes || 0)} bytes · sha256:${shortSHA}`;
+          applyPersonaDocState(doc);
           showMessage("Base persona saved and hot-reloaded in Lane 1.");
         } catch (error) {
           showMessage(error.message, true);
@@ -3910,6 +4137,47 @@
           saveBtn.disabled = !(personaLoaded && personaSHA);
         }
       });
+
+      const personaTemplateForm = document.getElementById("persona-template-form");
+      if (personaTemplateForm) {
+        personaTemplateForm.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          if (!personaTemplatesAvailable) {
+            showMessage("Reload persona templates before saving.", true);
+            return;
+          }
+          const nameInput = document.getElementById("persona-template-name");
+          const area = document.getElementById("persona-content");
+          const saveBtn = document.getElementById("persona-template-save-btn");
+          const name = String(nameInput?.value || "").trim();
+          if (!name || name.length > 128 || name === "." || name === ".." || /[\\/]/.test(name)) {
+            showMessage("Enter a valid template name (1-128 chars, no slashes).", true);
+            return;
+          }
+          const content = String(area?.value || "");
+          const exists = Object.prototype.hasOwnProperty.call(personaTemplatesCatalog, name);
+          saveBtn.disabled = true;
+          try {
+            const saved = exists
+              ? await request(personaTemplatePath(name), {
+                  method: "PUT",
+                  body: JSON.stringify({ content })
+                })
+              : await request("/local/persona/templates", {
+                  method: "POST",
+                  body: JSON.stringify({ name, content })
+                });
+            const ver = Number(saved?.last_version || 1);
+            showMessage(exists ? `Saved "${name}" v${ver}.` : `Created template "${name}" v${ver}.`);
+            await loadPersonaTemplates();
+          } catch (error) {
+            showMessage(error.message, true);
+            if (error?.status === 409) await loadPersonaTemplates();
+          } finally {
+            saveBtn.disabled = !personaTemplatesAvailable;
+          }
+        });
+      }
 
       const defaultCommands = [
         { command: "status", usage: "/status", description: "Show active tasks and dead-letter signals" },
@@ -4050,6 +4318,7 @@
           refreshTasks(),
           refreshDevices(),
           loadPersonaBase(),
+          loadPersonaTemplates(),
           loadInfoSources(),
           loadCockpitOverview()
         ]);
