@@ -1687,3 +1687,129 @@ func TestCronInfoCrawlRejectsUntrustedSignalSource(t *testing.T) {
 		t.Fatalf("expected 1 crawl call and completed task, calls=%d out=%+v", mockRunner.calls, out)
 	}
 }
+
+func TestReconcileWaitingWorkerDaguTasks(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Now().UTC()
+
+	daguSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer dagu-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/dag-runs/github-issue-fix/act-1":
+			_, _ = w.Write([]byte(`{"dagRunDetails":{"name":"github-issue-fix","dagRunId":"act-1","statusLabel":"succeeded","workerId":"xps-9520"}}`))
+		case "/api/v1/dag-runs/github-issue-fix/act-2":
+			_, _ = w.Write([]byte(`{"dagRunDetails":{"name":"github-issue-fix","dagRunId":"act-2","statusLabel":"failed","workerId":"macbook-pro"}}`))
+		case "/api/v1/dag-runs/github-issue-fix/act-3":
+			_, _ = w.Write([]byte(`{"dagRunDetails":{"name":"github-issue-fix","dagRunId":"act-3","statusLabel":"running","workerId":"xps-9520"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer daguSrv.Close()
+
+	seedWaitingTask := func(taskID, actionID, convID string) {
+		t.Helper()
+		_, _, err := store.IngestPrioritySignal(ctx, contracts.Signal{
+			SchemaVersion: "1", Source: "seed", EventID: "seed-" + taskID, EmittedAt: now, Kind: "github.webhook",
+			Lane: contracts.LaneBackend, Payload: json.RawMessage(`{}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawIntent, _ := json.Marshal(contracts.WorkIntent{
+			SchemaVersion: "1",
+			ActionID:      actionID,
+			TaskID:        taskID,
+			Consumer:      dagu.ConsumerName,
+			Operation:     "enqueue_dag",
+			Input:         json.RawMessage(`{"dag":"github-issue-fix","params":"REPO=example/personal-mesh ISSUE_NUMBER=1"}`),
+		})
+		ok, err := store.CommitDecision(ctx, assistant.DecisionCommit{
+			SignalSource:  "seed",
+			SignalEventID: "seed-" + taskID,
+			Task: &contracts.Task{
+				ID:             taskID,
+				Title:          "Implement " + taskID,
+				Status:         contracts.TaskWaitingWorker,
+				ConversationID: convID,
+				Revision:       2,
+				CreatedAt:      now,
+				UpdatedAt:      now,
+			},
+			IsNewTask: true,
+			Events: []contracts.TaskEvent{
+				{ID: "ev-start-" + taskID, TaskID: taskID, SignalSource: "seed", SignalEventID: "seed-" + taskID, FromStatus: contracts.TaskNew, ToStatus: contracts.TaskActive, Rationale: "start", CreatedAt: now},
+				{ID: "ev-wait-" + taskID, TaskID: taskID, SignalSource: "seed", SignalEventID: "seed-" + taskID, FromStatus: contracts.TaskActive, ToStatus: contracts.TaskWaitingWorker, Rationale: "deferred", CreatedAt: now},
+			},
+			OutboxActions: []contracts.OutboxAction{{
+				ActionID:  actionID,
+				TaskID:    taskID,
+				Consumer:  dagu.ConsumerName,
+				Operation: "enqueue_dag",
+				Payload:   rawIntent,
+				Status:    contracts.OutboxDelivered,
+				CreatedAt: now,
+			}},
+			CommittedAt: now,
+		})
+		if err != nil || !ok {
+			t.Fatalf("seed %s failed: ok=%v err=%v", taskID, ok, err)
+		}
+	}
+
+	seedWaitingTask("task-1", "act-1", "github:example/personal-mesh#49")
+	seedWaitingTask("task-2", "act-2", "github:example/personal-mesh#50")
+	seedWaitingTask("task-3", "act-3", "github:example/personal-mesh#55")
+
+	lookup := dagu.NewHandoffReconciler(dagu.HandoffReconcilerConfig{BaseURL: daguSrv.URL, Token: "dagu-tok"})
+	reconciled := reconcileWaitingWorkerDaguTasks(ctx, store, lookup, now.Add(time.Minute), logging.NewJSONLogger(io.Discard, 0))
+	if reconciled != 2 {
+		t.Fatalf("reconciled = %d, want 2 (succeeded + failed; running stays waiting_worker)", reconciled)
+	}
+
+	// Process the reconciled consumer_result signals through the real TwoLaneOrchestrator deterministic handler.
+	detHandler := buildBackendPoolHandlerWithOptions(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{})
+	orch, err := assistant.NewTwoLaneOrchestrator(
+		store,
+		assistant.TwoLaneConfig{},
+		func(context.Context, assistant.StoredSignal) (assistant.TriageOutcome, error) { return assistant.TriageOutcome{}, nil },
+		assistant.RuleFirstClassifier{},
+		map[string]assistant.PoolHandler{contracts.PoolDeterministic: detHandler},
+		logging.NewJSONLogger(io.Discard, 0),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		claimed, err := orch.StepLane(ctx, contracts.LaneBackend, "b1")
+		if err != nil {
+			t.Fatalf("StepLane[%d] error: %v", i, err)
+		}
+		if !claimed {
+			break
+		}
+	}
+
+	t1, _ := store.GetTask(ctx, "task-1")
+	t2, _ := store.GetTask(ctx, "task-2")
+	t3, _ := store.GetTask(ctx, "task-3")
+	if t1.Status != contracts.TaskCompleted {
+		t.Fatalf("task-1 status = %s, want completed", t1.Status)
+	}
+	if t2.Status != contracts.TaskFailed {
+		t.Fatalf("task-2 status = %s, want failed", t2.Status)
+	}
+	if t3.Status != contracts.TaskWaitingWorker {
+		t.Fatalf("task-3 status = %s, want waiting_worker", t3.Status)
+	}
+
+	// Second sweep must be an idempotent no-op.
+	if again := reconcileWaitingWorkerDaguTasks(ctx, store, lookup, now.Add(2*time.Minute), logging.NewJSONLogger(io.Discard, 0)); again != 0 {
+		t.Fatalf("second sweep reconciled = %d, want 0", again)
+	}
+}
