@@ -228,6 +228,13 @@ const run = async () => {
   // Let the initial page refresh complete before arranging deferred responses.
   await new Promise(setImmediate);
   assert.equal(message.textContent, "");
+
+  get("nav-knowledge").dispatch("click");
+  assert.equal(get("view-operate").hidden, true);
+  assert.equal(get("view-knowledge").hidden, false);
+  get("cockpit-home").dispatch("click");
+  assert.equal(get("view-operate").hidden, false);
+  assert.equal(get("view-knowledge").hidden, true);
   assert.equal(requestID.value, "ui-1");
   assert.equal(retry.disabled, true);
 
