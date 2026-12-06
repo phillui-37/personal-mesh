@@ -1739,47 +1739,14 @@ func buildBackendPoolHandlerWithOptions(
 				constraints := decision.Delegate.Constraints
 				if decision.Delegate.Consumer == dagu.ConsumerName && strings.EqualFold(strings.TrimSpace(sig.Provider), "github") {
 					// Never let untrusted LLM output override a trusted GitHub DAG's worker_selector.
+					// Keep PR reviews and PR rework unpinned so any idle healthy coding worker can pick them up.
 					constraints.WorkerSelector = nil
-					// Apply control-plane-verified sticky worker affinity for PR review/rework if worker is healthy.
-					if ghMeta, ok := parseGitHubSignalMeta(sig); ok {
-						if aff, found := lookupGitHubWorkerAffinity(opts.Affinity, sig.ConversationID, ghMeta); found &&
-							(ghMeta.Event == "pull_request" || ghMeta.Event == "pull_request_review") {
-							if opts.Breaker == nil || opts.Breaker.Allow(aff.WorkerID, now) {
-								constraints.WorkerSelector = map[string]string{
-									"node":   aff.NodeName,
-									"coding": "true",
-								}
-								delegateInput = appendDaguParam(delegateInput, "REUSE_WORKSPACE_KEY", aff.WorkspaceKey)
-								extraEvents = append(extraEvents, contracts.TaskEvent{
-									ID:            fmt.Sprintf("ev-bg-%d-affinity", stored.Seq),
-									TaskID:        taskID,
-									SignalSource:  sig.Source,
-									SignalEventID: sig.EventID,
-									FromStatus:    contracts.TaskActive,
-									ToStatus:      contracts.TaskWaitingConsumer,
-									Rationale:     fmt.Sprintf("sticky worker affinity applied: node=%s worker=%s", aff.NodeName, aff.WorkerID),
-									CreatedAt:     now,
-								})
-							} else {
-								if openWorkers := opts.Breaker.OpenWorkers(now); len(openWorkers) > 0 {
-									delegateInput = appendDaguParam(delegateInput, "EXCLUDE_WORKERS", strings.Join(openWorkers, ","))
-								}
-								extraEvents = append(extraEvents, contracts.TaskEvent{
-									ID:            fmt.Sprintf("ev-bg-%d-affinity-fallback", stored.Seq),
-									TaskID:        taskID,
-									SignalSource:  sig.Source,
-									SignalEventID: sig.EventID,
-									FromStatus:    contracts.TaskActive,
-									ToStatus:      contracts.TaskWaitingConsumer,
-									Rationale:     fmt.Sprintf("sticky worker %s circuit-open; falling back to coding=true pool", aff.WorkerID),
-									CreatedAt:     now,
-								})
-							}
-						} else if opts.Breaker != nil {
-							if openWorkers := opts.Breaker.OpenWorkers(now); len(openWorkers) > 0 {
-								delegateInput = appendDaguParam(delegateInput, "EXCLUDE_WORKERS", strings.Join(openWorkers, ","))
-							}
+					if opts.Breaker != nil {
+						if openWorkers := opts.Breaker.OpenWorkers(now); len(openWorkers) > 0 {
+							delegateInput = appendDaguParam(delegateInput, "EXCLUDE_WORKERS", strings.Join(openWorkers, ","))
 						}
+					}
+					if ghMeta, ok := parseGitHubSignalMeta(sig); ok {
 						// Best-effort GitHub native Issue Status sync (restricted to trusted PR authors and bounded to 3 issues).
 						if publisher != nil {
 							switch ghMeta.Event {
@@ -2581,22 +2548,6 @@ func parseGitHubConversationRef(convID string) (string, int, bool) {
 		return "", 0, false
 	}
 	return repo, num, true
-}
-
-func lookupGitHubWorkerAffinity(store *assistant.WorkerAffinityStore, convID string, meta githubSignalMeta) (assistant.WorkerAffinity, bool) {
-	if store == nil {
-		return assistant.WorkerAffinity{}, false
-	}
-	if aff, ok := store.Get(convID); ok {
-		return aff, true
-	}
-	repoLower := strings.ToLower(strings.TrimSpace(meta.Repo))
-	for _, issueNum := range meta.LinkedIssues {
-		if aff, ok := store.Get(fmt.Sprintf("github:%s#%d", repoLower, issueNum)); ok {
-			return aff, true
-		}
-	}
-	return assistant.WorkerAffinity{}, false
 }
 
 func appendDaguParam(raw json.RawMessage, key, val string) json.RawMessage {
