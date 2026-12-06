@@ -160,14 +160,15 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 
 // ReceptionistOptions configures optional deterministic providers for Lane 1 commands.
 type ReceptionistOptions struct {
-	DeviceStatus           DeviceStatusProvider
-	AuthorizedOwnerID      string
-	RequireSingleOwner     bool
-	DefaultGitHubRepo      string
-	Capabilities           *CapabilityRegistry
-	InfoSources            InfoSourcesRunner
-	InfoSourcesOwnerID     string
-	AllowedTelegramActors  []string
+	WorkingMemory         *WorkingMemory
+	DeviceStatus          DeviceStatusProvider
+	AuthorizedOwnerID     string
+	RequireSingleOwner    bool
+	DefaultGitHubRepo     string
+	Capabilities          *CapabilityRegistry
+	InfoSources           InfoSourcesRunner
+	InfoSourcesOwnerID    string
+	AllowedTelegramActors []string
 }
 
 // DefaultReceptionist returns a Lane 1 ReceptionistFunc that:
@@ -247,7 +248,7 @@ func DefaultReceptionistWithOptions(
 				return TriageOutcome{}, fmt.Errorf("read recent conversation turns: %w", err)
 			}
 		}
-		decision, err := triageModel.Triage(ctx, TriageRequest{
+		decision, err := triageWithWorkingMemory(ctx, triageModel, opts.WorkingMemory, TriageRequest{
 			Signal:       sig,
 			RecentTurns:  turns,
 			ActiveTasks:  activeTasks,

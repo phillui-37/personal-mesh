@@ -54,6 +54,10 @@ func signalInsertArgs(sig contracts.Signal) ([]any, error) {
 }
 
 func (s *SQLStore) IngestSignal(ctx context.Context, sig contracts.Signal) (bool, error) {
+	if sig.ConversationID != "" {
+		_, inserted, err := s.IngestPrioritySignal(ctx, sig)
+		return inserted, err
+	}
 	if err := normalizeSignal(&sig); err != nil {
 		return false, err
 	}
@@ -77,7 +81,8 @@ func (s *SQLStore) ListUnprocessedSignals(ctx context.Context, limit int) ([]Sto
 		limit = 100
 	}
 	const q = `
-SELECT id, schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload, received_at, processed_at, decision_task_id
+SELECT id, schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload, received_at, processed_at, decision_task_id,
+       provider, account_id, conversation_id
 FROM signals
 WHERE processed_at IS NULL
 ORDER BY id ASC
@@ -114,6 +119,9 @@ func readSignalRows(rows *sql.Rows) ([]StoredSignal, error) {
 			&st.ReceivedAt,
 			&processedAt,
 			&st.DecisionTaskID,
+			&st.Signal.Provider,
+			&st.Signal.AccountID,
+			&st.Signal.ConversationID,
 		); err != nil {
 			return nil, fmt.Errorf("scan signal: %w", err)
 		}

@@ -112,6 +112,17 @@ func (c *RuleConsolidator) Consolidate(ctx context.Context, input ConsolidationI
 		if sig.Metadata != nil {
 			target = sig.Metadata["proposal_target"]
 		}
+		if sig.Kind == SignalWorkingMemoryCandidate {
+			// A model-generated candidate is evidence only. Route governance
+			// language to review even without proposal metadata.
+			candidateTarget := strings.ReplaceAll(strings.Join(strings.Fields(strings.ToLower(normalizedText)), "_"), "-", "_")
+			switch ClassifyTier(candidateTarget, contracts.TierAutoApply) {
+			case contracts.TierHumanApproval:
+				target = inferPolicyTarget(normalizedText)
+			case contracts.TierShadowMeasured:
+				target = "triage_hint"
+			}
+		}
 		if sig.Kind == SignalPolicyRequest || IsRestrictedTierCTarget(target) {
 			if target == "" {
 				target = inferPolicyTarget(normalizedText)

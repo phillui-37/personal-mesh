@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -249,8 +250,14 @@ func runContext(ctx context.Context, args []string) error {
 		ledger.SetRouteResolver(assistant.RouteEnvelopeResolver{Routes: routes})
 	}
 	var contextNotesFn assistant.ContextNotesProvider
+	var dreamHandler assistant.DreamHandler
 	modelClient := assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.DefaultModel)
 	engine := assistant.NewEngine(store, modelClient, logger)
+	working, workingErr := assistant.NewWorkingMemory(cfg.StateDir, logging.NewRedactor(secrets...))
+	if workingErr != nil {
+		logger.Warn("working memory snapshot could not be loaded")
+	}
+	engine.SetWorkingMemory(working)
 	if cfg.StateDir != "" {
 		curated, err := memory.NewHybridStore(filepath.Join(cfg.StateDir, "memory"))
 		if err != nil {
@@ -265,7 +272,11 @@ func runContext(ctx context.Context, args []string) error {
 				return nil, err
 			}
 			var notes []string
+			scope := assistant.WorkingMemoryScope(sig)
 			for _, e := range entries {
+				if dreaming.IsWorkingMemoryScope(e.Scope) && e.Scope != scope {
+					continue
+				}
 				notes = append(notes, fmt.Sprintf("[%s/%s] %s (id=%s source=%s rev=%d)", e.Scope, e.Kind, e.Statement, e.ID, e.Source, e.Revision))
 				if len(notes) >= 50 {
 					break
@@ -281,23 +292,24 @@ func runContext(ctx context.Context, args []string) error {
 				return err
 			}
 		}
-		dream, err := dreaming.NewEngine(curated, assistant.NewStoreEpisodicSource(store), consolidator, dreaming.EngineConfig{MinInterval: time.Duration(cfg.DreamMinIntervalSeconds) * time.Second, MinSignals: cfg.DreamMinSignals, Logger: logger})
+		dream, err := dreaming.NewEngine(curated, assistant.NewStoreEpisodicSource(store, working), consolidator, dreaming.EngineConfig{MinInterval: time.Duration(cfg.DreamMinIntervalSeconds) * time.Second, MinSignals: cfg.DreamMinSignals, Logger: logger})
 		if err != nil {
 			return err
 		}
-		engine.SetDreamHandler(func(ctx context.Context, sig contracts.Signal) (*assistant.DreamOutcome, error) {
+		dreamHandler = func(ctx context.Context, _ contracts.Signal) (*assistant.DreamOutcome, error) {
 			result, err := dream.Run(ctx, dreaming.RunOptions{})
 			if err != nil {
 				return nil, err
 			}
 			out := &assistant.DreamOutcome{RunID: result.Run.ID, Status: string(result.Run.Status)}
 			for _, p := range result.Proposals {
-				if p.Tier == contracts.TierHumanApproval {
+				if p.Tier == contracts.TierHumanApproval && !slices.ContainsFunc(p.Evidence, dreaming.IsWorkingMemoryEvidence) {
 					out.TierCProposals = append(out.TierCProposals, p)
 				}
 			}
 			return out, nil
-		})
+		}
+		engine.SetDreamHandler(dreamHandler)
 	}
 	dispatcher := assistant.NewDispatcher(store, cfg.MaxOutboxAttempts, logger)
 
@@ -472,6 +484,7 @@ func runContext(ctx context.Context, args []string) error {
 			}
 		}
 		poolOpts := backendPoolOptions{
+			Dream:            dreamHandler,
 			Breaker:          workerBreaker,
 			Affinity:         affinityStore,
 			IssueGuardModels: cfg.IssueGuardModels,
@@ -659,6 +672,7 @@ func runContext(ctx context.Context, args []string) error {
 				},
 			},
 			assistant.DefaultReceptionistWithOptions(store, triageClient, contextNotesFn, nil, assistant.ReceptionistOptions{
+				WorkingMemory:         working,
 				DeviceStatus:          deviceProvider,
 				AuthorizedOwnerID:     fleetOwner,
 				RequireSingleOwner:    len(deviceTokens) > 0,
@@ -1032,6 +1046,7 @@ func serveDaemonFull(
 }
 
 type backendPoolOptions struct {
+	Dream            assistant.DreamHandler
 	Breaker          *assistant.WorkerCircuitBreaker
 	Affinity         *assistant.WorkerAffinityStore
 	IssueGuardModels []string
@@ -1154,21 +1169,29 @@ func buildBackendPoolHandlerWithOptions(
 		sig := stored.Signal
 		now := time.Now().UTC()
 
-		// Nightly cron.dream_cycle -> M5 persona evolution diff digest (never edits base.md).
+		// Nightly consolidation and persona evolution use the same scheduled signal.
 		if strings.EqualFold(strings.TrimSpace(sig.Kind), "cron.dream_cycle") {
 			res, emitted, err := assistant.RunPersonaDreamDigest(ctx, store, snapshotStore, digestCfg, now)
 			if err != nil {
 				return assistant.BackendOutcome{}, err
 			}
-			if !emitted || res == nil || res.Outbox == nil || res.Task == nil {
-				return assistant.BackendOutcome{}, nil
+			var outcome assistant.BackendOutcome
+			if opts.Dream != nil && sig.Source == "cron" {
+				outcome, err = opts.Dream.BackendOutcome(ctx, sig, now)
+				if err != nil {
+					return assistant.BackendOutcome{}, err
+				}
 			}
-			res.Task.Pool = cls.Pool
-			return assistant.BackendOutcome{
-				Task:      res.Task,
-				IsNewTask: true,
-				Outbox:    []contracts.OutboxAction{*res.Outbox},
-			}, nil
+			if emitted && res != nil && res.Outbox != nil && res.Task != nil {
+				res.Task.Pool = cls.Pool
+				if outcome.Task == nil {
+					outcome.Task, outcome.IsNewTask = res.Task, true
+				} else {
+					outcome.AdditionalTasks = append(outcome.AdditionalTasks, assistant.TaskCommitUpdate{Task: res.Task, IsNewTask: true})
+				}
+				outcome.Outbox = append(outcome.Outbox, *res.Outbox)
+			}
+			return outcome, nil
 		}
 
 		// Daily cron.info_crawl -> crawl personal blog/RSS/X sources into Shared Memory Ledger.

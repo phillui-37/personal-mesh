@@ -204,7 +204,7 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) (RunResult, error) {
 	// Phase 3: Consolidate — transform signals & enforce hard safety invariants.
 	// =========================================================================
 	res.Phases = append(res.Phases, "consolidate")
-	plan, err := e.consolidator.Consolidate(ctx, ConsolidationInput{
+	plan, err := e.consolidate(ctx, ConsolidationInput{
 		DreamRunID:     runID,
 		IndexSummary:   indexSummary,
 		ActiveEntries:  activeEntries,

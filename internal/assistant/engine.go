@@ -40,6 +40,36 @@ type DreamOutcome struct {
 }
 type DreamHandler func(context.Context, contracts.Signal) (*DreamOutcome, error)
 
+// BackendOutcome runs dreaming and prepares the existing human-approval task.
+func (handler DreamHandler) BackendOutcome(ctx context.Context, sig contracts.Signal, now time.Time) (BackendOutcome, error) {
+	outcome, err := handler(ctx, sig)
+	if err != nil {
+		return BackendOutcome{}, err
+	}
+	if outcome == nil {
+		return BackendOutcome{}, errors.New("dream handler returned no outcome")
+	}
+	var result BackendOutcome
+	if len(outcome.TierCProposals) > 0 {
+		var lines []string
+		for _, p := range outcome.TierCProposals {
+			lines = append(lines, fmt.Sprintf("%s (%s): %s", p.ID, p.Target, p.Diff))
+		}
+		task := &contracts.Task{ID: deterministicID("task", sig.Source, sig.EventID), Title: "Approve Tier C dreaming proposals", OriginChannel: cloneReplyTarget(sig.ReplyTarget), Summary: strings.Join(lines, "\n"), Status: contracts.TaskNew, CreatedAt: now, UpdatedAt: now}
+		result.Task = task
+		result.IsNewTask = true
+		result.Events = append(result.Events, taskStep(sig, task, contracts.TaskActive, "dream cycle "+outcome.RunID, 0, now), taskStep(sig, task, contracts.TaskWaitingApproval, task.Title, 1, now))
+		if sig.ReplyTarget != nil && sig.ReplyTarget.Channel != "" {
+			reply, err := buildReplyAction(sig.Source, sig.EventID, task.ID, 0, sig.ReplyTarget, task.Title+"\n"+task.Summary, "normal", now)
+			if err != nil {
+				return BackendOutcome{}, err
+			}
+			result.Outbox = append(result.Outbox, reply)
+		}
+	}
+	return result, nil
+}
+
 func (e *Engine) SetContextNotesProvider(provider ContextNotesProvider) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -51,15 +81,22 @@ func (e *Engine) SetDreamHandler(handler DreamHandler) {
 	e.dream = handler
 }
 
+func (e *Engine) SetWorkingMemory(working *WorkingMemory) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.workingMemory = working
+}
+
 // Engine implements the Single Logical Decision Loop for assistant-core.
 type Engine struct {
-	contextNotes ContextNotesProvider
-	dream        DreamHandler
-	store        Store
-	model        ModelClient
-	logger       *slog.Logger
-	nowFn        func() time.Time
-	mu           sync.Mutex
+	workingMemory *WorkingMemory
+	contextNotes  ContextNotesProvider
+	dream         DreamHandler
+	store         Store
+	model         ModelClient
+	logger        *slog.Logger
+	nowFn         func() time.Time
+	mu            sync.Mutex
 }
 
 // NewEngine constructs an Engine wired to store and model.
@@ -141,33 +178,15 @@ func (e *Engine) ValidateTransition(from, to contracts.TaskStatus) error {
 
 func (e *Engine) processOne(ctx context.Context, sig contracts.Signal) (bool, error) {
 	if sig.Kind == "cron.dream_cycle" && e.dream != nil {
-		outcome, err := e.dream(ctx, sig)
+		now := e.nowFn()
+		outcome, err := e.dream.BackendOutcome(ctx, sig, now)
 		if err != nil {
 			return false, err
 		}
-		if outcome == nil {
-			return false, errors.New("dream handler returned no outcome")
-		}
-		now := e.nowFn()
-		commit := DecisionCommit{SignalSource: sig.Source, SignalEventID: sig.EventID, CommittedAt: now}
-		if len(outcome.TierCProposals) > 0 {
-			var lines []string
-			for _, p := range outcome.TierCProposals {
-				lines = append(lines, fmt.Sprintf("%s (%s): %s", p.ID, p.Target, p.Diff))
-			}
-			task := &contracts.Task{ID: deterministicID("task", sig.Source, sig.EventID), Title: "Approve Tier C dreaming proposals", OriginChannel: cloneReplyTarget(sig.ReplyTarget), Summary: strings.Join(lines, "\n"), Status: contracts.TaskNew, CreatedAt: now, UpdatedAt: now}
-			commit.Task = task
-			commit.IsNewTask = true
-			commit.Events = append(commit.Events, taskStep(sig, task, contracts.TaskActive, "dream cycle "+outcome.RunID, 0, now), taskStep(sig, task, contracts.TaskWaitingApproval, task.Title, 1, now))
-			if sig.ReplyTarget != nil && sig.ReplyTarget.Channel != "" {
-				reply, err := buildReplyAction(sig.Source, sig.EventID, task.ID, 0, sig.ReplyTarget, task.Title+"\n"+task.Summary, "normal", now)
-				if err != nil {
-					return false, err
-				}
-				commit.OutboxActions = append(commit.OutboxActions, reply)
-			}
-		}
-		return e.store.CommitDecision(ctx, commit)
+		return e.store.CommitDecision(ctx, DecisionCommit{
+			SignalSource: sig.Source, SignalEventID: sig.EventID, CommittedAt: now,
+			Task: outcome.Task, IsNewTask: outcome.IsNewTask, Events: outcome.Events, OutboxActions: outcome.Outbox,
+		})
 	}
 	switch sig.Kind {
 	case "consumer_result":
@@ -557,7 +576,7 @@ func (e *Engine) handleTriageSignal(ctx context.Context, sig contracts.Signal) (
 			return false, fmt.Errorf("load context notes: %w", err)
 		}
 	}
-	decision, err := e.model.Triage(ctx, TriageRequest{
+	decision, err := triageWithWorkingMemory(ctx, e.model, e.workingMemory, TriageRequest{
 		Signal:      sig,
 		ActiveTasks: activeTasks, ContextNotes: notes,
 	})

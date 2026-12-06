@@ -1835,3 +1835,22 @@ func TestRepoMatchesAllowlistOwnerWildcard(t *testing.T) {
 		t.Fatal("wildcard literal must not match as concrete repo")
 	}
 }
+
+func TestWorkingMemoryDreamCycleBackend(t *testing.T) {
+	store := assistant.NewMemoryStore()
+	var called bool
+	handler := buildBackendPoolHandlerWithOptions(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{},
+		logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{
+			Dream: func(_ context.Context, sig contracts.Signal) (*assistant.DreamOutcome, error) {
+				called = sig.Kind == "cron.dream_cycle"
+				return &assistant.DreamOutcome{
+					RunID: "run", TierCProposals: []contracts.ImprovementProposal{{ID: "proposal", Target: "policy"}},
+				}, nil
+			},
+		})
+	signal := assistant.StoredSignal{Signal: contracts.Signal{Source: "cron", Kind: "cron.dream_cycle", EventID: "cycle"}}
+	outcome, err := handler(context.Background(), signal, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
+	if err != nil || !called || outcome.Task == nil || outcome.Task.Status != contracts.TaskWaitingApproval || len(outcome.Events) != 2 {
+		t.Fatalf("scheduled backend dreaming outcome = %+v (%v), called = %v", outcome, err, called)
+	}
+}

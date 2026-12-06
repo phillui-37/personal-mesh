@@ -31,7 +31,7 @@ func (m *MemoryStore) ListProcessedSignalsSince(ctx context.Context, since time.
 	return out, nil
 }
 func (s *SQLStore) ListProcessedSignalsSince(ctx context.Context, since time.Time, limit int) ([]StoredSignal, error) {
-	q := `SELECT id,schema_version,source,event_id,emitted_at,actor,reply_target,kind,payload,received_at,processed_at,decision_task_id FROM signals WHERE processed_at>$1 ORDER BY id`
+	q := `SELECT id,schema_version,source,event_id,emitted_at,actor,reply_target,kind,payload,received_at,processed_at,decision_task_id,provider,account_id,conversation_id FROM signals WHERE processed_at>$1 ORDER BY id`
 	args := []any{since.UTC()}
 	if limit > 0 {
 		q += " LIMIT $2"
@@ -44,10 +44,13 @@ func (s *SQLStore) ListProcessedSignalsSince(ctx context.Context, since time.Tim
 	return readSignalRows(rows)
 }
 
-type storeEpisodicSource struct{ store SignalHistoryStore }
+type storeEpisodicSource struct {
+	store      SignalHistoryStore
+	additional []dreaming.EpisodicSource
+}
 
-func NewStoreEpisodicSource(store SignalHistoryStore) dreaming.EpisodicSource {
-	return storeEpisodicSource{store}
+func NewStoreEpisodicSource(store SignalHistoryStore, additional ...dreaming.EpisodicSource) dreaming.EpisodicSource {
+	return storeEpisodicSource{store: store, additional: additional}
 }
 func (s storeEpisodicSource) ListSignalsSince(ctx context.Context, since time.Time) ([]dreaming.EpisodicEvent, error) {
 	rows, err := s.store.ListProcessedSignalsSince(ctx, since, 0)
@@ -88,6 +91,15 @@ func (s storeEpisodicSource) ListSignalsSince(ctx context.Context, since time.Ti
 			continue
 		}
 		events = append(events, dreaming.EpisodicEvent{ID: fmt.Sprintf("signal-%d", row.Seq), Kind: kind, Scope: payload.Scope, Text: payload.Statement, EmittedAt: *row.ProcessedAt})
+	}
+	// Read working memory after the persistent signal history so its events
+	// cannot be overtaken by a later processed signal in this run's watermark.
+	for _, source := range s.additional {
+		delta, err := source.ListSignalsSince(ctx, since)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, delta...)
 	}
 	return events, nil
 }
