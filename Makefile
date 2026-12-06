@@ -35,7 +35,7 @@ build:
 	@mkdir -p "$(BIN_DIR)"
 	@if command -v go >/dev/null 2>&1; then \
 		set -e; \
-		for cmd in model-hub model-edge assistant-core assistantctl companiond; do \
+		for cmd in model-hub model-edge assistant-core assistantctl companiond x-bridge; do \
 			if [ -d "./cmd/$$cmd" ]; then \
 				echo "Building $$cmd (native go)..."; \
 				CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$(BIN_DIR)/$$cmd" "./cmd/$$cmd"; \
@@ -45,7 +45,7 @@ build:
 		echo "Building binaries via $(CONTAINER_RUNTIME) ($(GO_IMAGE))..."; \
 		"$(CONTAINER_RUNTIME)" run --rm -v "$$(pwd):/src:Z" -w /src "$(GO_IMAGE)" sh -c '\
 			set -e; mkdir -p /src/$(BIN_DIR); \
-			for cmd in model-hub model-edge assistant-core assistantctl companiond; do \
+			for cmd in model-hub model-edge assistant-core assistantctl companiond x-bridge; do \
 				if [ -d "/src/cmd/$$cmd" ]; then \
 					echo "Building $$cmd..."; \
 					CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "/src/$(BIN_DIR)/$$cmd" "./cmd/$$cmd"; \
