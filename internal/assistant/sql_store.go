@@ -26,11 +26,6 @@ func NewSQLStore(db *sql.DB) (*SQLStore, error) {
 	return &SQLStore{db: db}, nil
 }
 
-const insertSignalSQL = `
-INSERT INTO signals (schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-ON CONFLICT (source, event_id) DO NOTHING`
-
 func signalInsertArgs(sig contracts.Signal) ([]any, error) {
 	var replyJSON any
 	if sig.ReplyTarget != nil {
@@ -54,19 +49,15 @@ func signalInsertArgs(sig contracts.Signal) ([]any, error) {
 }
 
 func (s *SQLStore) IngestSignal(ctx context.Context, sig contracts.Signal) (bool, error) {
-	if sig.ConversationID != "" {
-		_, inserted, err := s.IngestPrioritySignal(ctx, sig)
-		return inserted, err
-	}
 	if err := normalizeSignal(&sig); err != nil {
 		return false, err
 	}
-	args, err := signalInsertArgs(sig)
+	args, err := prioritySignalInsertArgs(sig)
 	if err != nil {
 		return false, err
 	}
 	var seq int64
-	err = s.db.QueryRowContext(ctx, insertSignalSQL+"\nRETURNING id", args...).Scan(&seq)
+	err = s.db.QueryRowContext(ctx, insertPrioritySignalSQL, args...).Scan(&seq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -76,13 +67,15 @@ func (s *SQLStore) IngestSignal(ctx context.Context, sig contracts.Signal) (bool
 	return true, nil
 }
 
+const signalHistoryColumns = `id, schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload,
+       received_at, processed_at, decision_task_id, provider, account_id, conversation_id, lane, event_kind`
+
 func (s *SQLStore) ListUnprocessedSignals(ctx context.Context, limit int) ([]StoredSignal, error) {
 	if limit <= 0 {
 		limit = 100
 	}
 	const q = `
-SELECT id, schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload, received_at, processed_at, decision_task_id,
-       provider, account_id, conversation_id
+SELECT ` + signalHistoryColumns + `
 FROM signals
 WHERE processed_at IS NULL
 ORDER BY id ASC
@@ -122,6 +115,8 @@ func readSignalRows(rows *sql.Rows) ([]StoredSignal, error) {
 			&st.Signal.Provider,
 			&st.Signal.AccountID,
 			&st.Signal.ConversationID,
+			&st.Signal.Lane,
+			&st.Signal.EventKind,
 		); err != nil {
 			return nil, fmt.Errorf("scan signal: %w", err)
 		}

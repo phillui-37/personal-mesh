@@ -31,7 +31,7 @@ func (m *MemoryStore) ListProcessedSignalsSince(ctx context.Context, since time.
 	return out, nil
 }
 func (s *SQLStore) ListProcessedSignalsSince(ctx context.Context, since time.Time, limit int) ([]StoredSignal, error) {
-	q := `SELECT id,schema_version,source,event_id,emitted_at,actor,reply_target,kind,payload,received_at,processed_at,decision_task_id,provider,account_id,conversation_id FROM signals WHERE processed_at>$1 ORDER BY id`
+	q := `SELECT ` + signalHistoryColumns + ` FROM signals WHERE processed_at>$1 ORDER BY id`
 	args := []any{since.UTC()}
 	if limit > 0 {
 		q += " LIMIT $2"
@@ -64,7 +64,7 @@ func (s *SQLStore) listObservedSignals(ctx context.Context, since, through time.
 	if !since.IsZero() {
 		lower = since.UnixNano()
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id,schema_version,source,event_id,emitted_at,actor,reply_target,kind,payload,received_at,processed_at,decision_task_id,provider,account_id,conversation_id
+	rows, err := tx.QueryContext(ctx, `SELECT `+signalHistoryColumns+`
 		FROM signals WHERE processed_at IS NOT NULL AND
 		((dream_observed_ns > $1 AND dream_observed_ns <= $2) OR
 		 (dream_observed_ns = 0 AND processed_at > $3 AND processed_at <= $4)) ORDER BY id`,

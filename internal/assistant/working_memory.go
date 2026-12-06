@@ -288,7 +288,7 @@ func (w *WorkingMemory) load() error {
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > workingSnapshotLimit {
+	if !info.Mode().IsRegular() || info.Size() > workingSnapshotLimit {
 		return errors.New("unsafe working memory snapshot")
 	}
 	file, err := os.Open(w.path)
@@ -297,7 +297,7 @@ func (w *WorkingMemory) load() error {
 	}
 	defer file.Close()
 	opened, err := file.Stat()
-	if err != nil || !os.SameFile(info, opened) || opened.Mode().Perm() != 0600 {
+	if err != nil || !os.SameFile(info, opened) || !privateWorkingSnapshot(file, opened) {
 		return errors.New("unsafe working memory snapshot")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, workingSnapshotLimit+1))
@@ -340,7 +340,7 @@ func (w *WorkingMemory) save() error {
 	if err := os.MkdirAll(filepath.Dir(w.path), 0700); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(filepath.Dir(w.path), ".working-memory-*")
+	file, err := createWorkingSnapshot(filepath.Dir(w.path))
 	if err != nil {
 		return err
 	}

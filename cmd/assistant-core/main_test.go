@@ -1933,24 +1933,80 @@ func TestDreamApprovalRecoversAfterLostLease(t *testing.T) {
 	}
 }
 
-type failingDigestStore struct{ assistant.SnapshotStore }
+var errDigestUnavailable = errors.New("digest unavailable")
 
-func (failingDigestStore) ListDigests(context.Context, contracts.DigestQuery) (contracts.DigestList, error) {
-	return contracts.DigestList{}, errors.New("digest unavailable")
+type retryDigestStore struct {
+	assistant.SnapshotStore
+	calls int
 }
 
-func TestScheduledDreamPreservesApprovalOnDigestFailure(t *testing.T) {
-	handler := buildBackendPoolHandlerWithOptions(assistant.NewMemoryStore(), nil, nil, failingDigestStore{},
-		assistant.PersonaDreamDigestConfig{Enabled: true, OwnerID: "owner", TelegramChatID: "chat"},
-		logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{
-			Dream: func(context.Context, contracts.Signal) (*assistant.DreamOutcome, error) {
-				return &assistant.DreamOutcome{RunID: "run", TierCProposals: []contracts.ImprovementProposal{{ID: "proposal"}}}, nil
-			},
+func (s *retryDigestStore) ListDigests(context.Context, contracts.DigestQuery) (contracts.DigestList, error) {
+	s.calls++
+	if s.calls == 1 {
+		return contracts.DigestList{}, errDigestUnavailable
+	}
+	return contracts.DigestList{}, nil
+}
+
+func TestScheduledDreamRetriesDigestAfterConsolidation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		kind         dreaming.EpisodicSignalKind
+		scope        string
+		wantApproval bool
+	}{
+		{"working memory", dreaming.SignalWorkingMemoryCandidate, dreaming.WorkingMemoryScopePrefix + "-conversation", false},
+		{"policy approval", dreaming.SignalPolicyRequest, "general", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			digestStore := &retryDigestStore{}
+			queue := assistant.NewMemoryStore()
+			source := dreaming.NewStaticEpisodicSource(dreaming.EpisodicEvent{
+				ID: "episodic-event", Kind: tc.kind, Scope: tc.scope,
+				Text: "Review the layout before publication.", EmittedAt: time.Now().Add(-time.Minute),
+			})
+			newHandler := func() (*memory.HybridStore, assistant.PoolHandler) {
+				t.Helper()
+				curated, err := memory.NewHybridStore(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				engine, err := dreaming.NewEngine(curated, source, dreaming.NewRuleConsolidator(), dreaming.EngineConfig{MinSignals: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				handler := buildBackendPoolHandlerWithOptions(queue, nil, nil, digestStore,
+					assistant.PersonaDreamDigestConfig{Enabled: true, OwnerID: "owner", TelegramChatID: "chat"},
+					logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{Dream: makeDreamHandler(engine)})
+				return curated, handler
+			}
+			signal := assistant.StoredSignal{Signal: contracts.Signal{
+				Source: "cron", Kind: "cron.dream_cycle", EventID: "cycle",
+			}}
+			classification := assistant.ClassificationResult{Pool: contracts.PoolMechanical}
+			curated, handler := newHandler()
+			if _, err := handler(ctx, signal, classification); !errors.Is(err, errDigestUnavailable) {
+				t.Fatalf("first attempt error = %v, want retryable digest error", err)
+			}
+			runs, err := curated.ListDreamRuns(ctx)
+			if err != nil || len(runs) != 1 || runs[0].Status != "completed" {
+				t.Fatalf("consolidation before digest failure: %+v (%v)", runs, err)
+			}
+
+			reopened, retry := newHandler()
+			outcome, err := retry(ctx, signal, classification)
+			if err != nil || digestStore.calls != 2 || (outcome.Task != nil) != tc.wantApproval {
+				t.Fatalf("retry outcome = %+v (%v), digest attempts = %d", outcome, err, digestStore.calls)
+			}
+			if tc.wantApproval && outcome.Task.Status != contracts.TaskWaitingApproval {
+				t.Fatalf("recovered task status = %s", outcome.Task.Status)
+			}
+			recovered, err := reopened.ListDreamRuns(ctx)
+			if err != nil || len(recovered) != 1 || recovered[0].ID != runs[0].ID {
+				t.Fatalf("retry did not reuse completed dream: %+v (%v)", recovered, err)
+			}
 		})
-	outcome, err := handler(context.Background(), assistant.StoredSignal{Signal: contracts.Signal{
-		Source: "cron", Kind: "cron.dream_cycle", EventID: "cycle",
-	}}, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
-	if err != nil || outcome.Task == nil || outcome.Task.Status != contracts.TaskWaitingApproval {
-		t.Fatalf("scheduled approval with unavailable digest = %+v (%v)", outcome, err)
 	}
 }

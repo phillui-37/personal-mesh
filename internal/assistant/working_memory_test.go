@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -83,13 +82,6 @@ func TestWorkingMemoryTTLAndSnapshot(t *testing.T) {
 	sig := workingSignal("thread")
 	setWorking(t, w, sig, WorkingMemoryOp{Key: "expired_slot", Value: "Layout uses a grid.", TTLSeconds: 1, PromoteCandidate: true})
 	setWorking(t, w, sig, WorkingMemoryOp{Key: "pending_followup", Value: "Check draft"})
-	info, err := os.Stat(filepath.Join(dir, "working-memory.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0600 {
-		t.Fatalf("snapshot permissions = %o", info.Mode().Perm())
-	}
 	w = newTestWorkingMemory(t, dir)
 	if note := w.notes(sig); strings.Contains(note, "expired_slot") || !strings.Contains(note, "pending_followup") {
 		t.Fatalf("unexpected reloaded slots: %q", note)
@@ -454,12 +446,32 @@ func TestWorkingMemoryLegacySQLSignalIdentity(t *testing.T) {
 	sig.Kind = "user.message"
 	sig.Provider = "web"
 	sig.AccountID = "local"
+	sig.Lane = contracts.LaneBackend
+	sig.EventKind = contracts.EventMessage
 	if _, err := store.IngestSignal(ctx, sig); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := store.ListUnprocessedSignals(ctx, 1)
-	if err != nil || len(rows) != 1 || WorkingMemoryScope(rows[0].Signal) != WorkingMemoryScope(sig) {
-		t.Fatalf("legacy signal lost its conversation scope: %+v (%v)", rows, err)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("list legacy signals: %+v (%v)", rows, err)
+	}
+	got := rows[0].Signal
+	if WorkingMemoryScope(got) != WorkingMemoryScope(sig) || got.Lane != sig.Lane || got.EventKind != sig.EventKind {
+		t.Fatalf("legacy signal lost its conversation or routing metadata: %+v", got)
+	}
+	w := newTestWorkingMemory(t, "")
+	setWorking(t, w, sig, WorkingMemoryOp{Key: "followup", Value: "Review the draft"})
+	model := workingModel(func(_ context.Context, req TriageRequest) (TriageDecision, error) {
+		if req.workingMemoryEnabled || len(req.ContextNotes) != 0 {
+			t.Fatalf("backend signal accessed working memory: %+v", req)
+		}
+		return TriageDecision{Decision: DecisionIgnore, WorkingMemoryOps: []WorkingMemoryOp{
+			{Op: "delete", Key: "followup"},
+		}}, nil
+	})
+	decision, err := triageWithWorkingMemory(ctx, model, w, TriageRequest{Signal: got})
+	if err != nil || len(decision.WorkingMemoryOps) != 0 {
+		t.Fatalf("backend signal set working-memory operations: %+v (%v)", decision, err)
 	}
 }
 
