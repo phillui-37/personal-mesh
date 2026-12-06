@@ -9,6 +9,15 @@ const script = process.argv.includes("--stdin")
   : html.match(/<script>([\s\S]+?)<\/script>/)[1];
 const hostile = "<img src=x onerror=alert(1)>";
 
+class DocumentFragment {
+  children = [];
+
+  appendChild(child) {
+    this.children.push(child);
+    return child;
+  }
+}
+
 class Element {
   children = [];
   dataset = {};
@@ -35,7 +44,9 @@ class Element {
 
   replaceChildren(...children) {
     this.ownText = "";
-    this.children = children;
+    this.children = children.length === 1 && children[0] instanceof DocumentFragment
+      ? children[0].children.splice(0)
+      : children;
   }
 
   addEventListener(type, listener) {
@@ -148,11 +159,16 @@ const fetch = async (url, options) => {
   return response(200, defaults.get(url));
 };
 
+let createdElements = 0;
 let nextID = 0;
 const context = vm.createContext({
   document: {
     getElementById: get,
-    createElement: () => new Element(),
+    createDocumentFragment: () => new DocumentFragment(),
+    createElement: () => {
+      createdElements++;
+      return new Element();
+    },
     querySelectorAll: () => []
   },
   fetch,
@@ -457,7 +473,37 @@ const run = async () => {
   assert.ok(get("tasks-list").textContent.includes("waiting_approval"));
   assert.ok(get("chat-feed").textContent.includes("Reply: " + hostile));
 
-  get("persona-content").value = "Updated private base persona";
+  const highlight = get("persona-highlight");
+  assert.equal(highlight.textContent, "Initial base persona");
+  const brackets = "[".repeat(100_000);
+  get("persona-content").value = brackets + "\n[label](target)";
+  vm.runInContext('document.getElementById("persona-content").dispatch("input")', context, { timeout: 2000 });
+  assert.equal(highlight.textContent, get("persona-content").value);
+  assert.equal(highlight.children.length, 2);
+  assert.equal(highlight.children[1].className, "persona-markdown");
+  assert.equal(highlight.children[1].textContent, "[label](target)");
+
+  const nested = "An [unfinished label and [docs](url)\nA [balanced [inner] label](target)";
+  get("persona-content").value = nested;
+  await get("persona-content").dispatch("input");
+  assert.equal(highlight.textContent, nested);
+  assert.deepEqual(Array.from(highlight.children).filter(node => node.className === "persona-markdown")
+    .map(node => node.textContent), ["[docs](url)", "[balanced [inner] label](target)"]);
+
+  const dense = "`x` ".repeat(70_000);
+  const beforeDense = createdElements;
+  get("persona-content").value = dense;
+  await get("persona-content").dispatch("input");
+  assert.ok(createdElements - beforeDense <= 1024, "dense input exceeded the highlight node budget");
+  assert.equal(highlight.children.length, 0);
+  assert.equal(highlight.textContent, dense);
+
+  const markdown = "# Heading\nPlain **bold** and `code` " + hostile + "\n";
+  get("persona-content").value = markdown;
+  await get("persona-content").dispatch("input");
+  assert.equal(highlight.textContent, markdown);
+  assert.deepEqual(Array.from(highlight.children).filter(node => node.className === "persona-markdown")
+    .map(node => node.textContent), ["# Heading", "**bold**", "`code`"]);
   enqueue("PUT", "/local/persona/base", response(200, {
     editable: true,
     content: "Updated private base persona",
@@ -468,9 +514,10 @@ const run = async () => {
   const lastPut = calls.findLast(({ method }) => method === "PUT");
   assert.equal(lastPut.url, "/local/persona/base");
   assert.deepEqual(JSON.parse(lastPut.body), {
-    content: "Updated private base persona",
+    content: markdown,
     expected_sha256: "abc123def456"
   });
+  assert.equal(highlight.textContent, "Updated private base persona");
   assert.ok(get("persona-meta").textContent.includes("deadbeef1234"));
 
   // Verify Infra Cockpit overview, live SVG mesh diagram, click-to-inspect trace drawer & allowlisted log tail viewer (XSS-safe).
