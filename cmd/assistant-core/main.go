@@ -493,6 +493,28 @@ func runContext(ctx context.Context, args []string) error {
 			}, time.Now().UTC())
 		}
 		apiServer.SetDeviceStatusProvider(deviceProvider, fleetOwner)
+		if daguURL != "" {
+			daguWorkerReconciler := dagu.NewHandoffReconciler(dagu.HandoffReconcilerConfig{
+				BaseURL: daguURL,
+				Token:   daguTok,
+			})
+			go func() {
+				initTimer := time.NewTimer(5 * time.Second)
+				ticker := time.NewTicker(20 * time.Second)
+				defer initTimer.Stop()
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case nowTick := <-initTimer.C:
+						reconcileWaitingWorkerDaguTasks(ctx, store, daguWorkerReconciler, nowTick.UTC(), logger)
+					case nowTick := <-ticker.C:
+						reconcileWaitingWorkerDaguTasks(ctx, store, daguWorkerReconciler, nowTick.UTC(), logger)
+					}
+				}
+			}()
+		}
 		stallWatchdog := &assistant.StallWatchdog{Breaker: workerBreaker}
 		go func() {
 			ticker := time.NewTicker(2 * time.Minute)
@@ -2591,4 +2613,147 @@ func syncGitHubIssueStatusBestEffort(ctx context.Context, publisher *ghpub.Publi
 	if logger != nil {
 		logger.Info("github issue status synced", "repo", repo, "issue", issueNum, "status", status, "http_status", res.HTTPStatus, "summary", res.Summary)
 	}
+}
+
+type daguRunLookup interface {
+	Lookup(ctx context.Context, dag, runID string) (dagu.HandoffRunObservation, error)
+}
+
+func extractDaguDAGName(rawPayload json.RawMessage) string {
+	var intent contracts.WorkIntent
+	if err := json.Unmarshal(rawPayload, &intent); err == nil && len(intent.Input) > 0 {
+		var in struct {
+			DAG string `json:"dag"`
+		}
+		if err := json.Unmarshal(intent.Input, &in); err == nil && strings.TrimSpace(in.DAG) != "" {
+			return strings.TrimSpace(in.DAG)
+		}
+	}
+	var bare struct {
+		DAG string `json:"dag"`
+	}
+	if err := json.Unmarshal(rawPayload, &bare); err == nil {
+		return strings.TrimSpace(bare.DAG)
+	}
+	return ""
+}
+
+func normalizeReconciledDaguStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "succeeded", "success", "completed", "done":
+		return "succeeded"
+	case "failed", "error", "rejected", "partially_succeeded":
+		return "failed"
+	case "cancelled", "canceled", "aborted":
+		return "cancelled"
+	default:
+		return ""
+	}
+}
+
+func reconcileWaitingWorkerDaguTasks(
+	ctx context.Context,
+	store assistant.PriorityQueueStore,
+	lookup daguRunLookup,
+	now time.Time,
+	logger *slog.Logger,
+) int {
+	if store == nil || lookup == nil {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	tasks, err := store.ListTasks(ctx, assistant.TaskFilter{Status: contracts.TaskWaitingWorker, Limit: 50})
+	if err != nil {
+		if logger != nil {
+			logger.Warn("waiting_worker dagu reconciler list tasks failed", "error", err.Error())
+		}
+		return 0
+	}
+	reconciled := 0
+	for _, task := range tasks {
+		if ctx.Err() != nil {
+			return reconciled
+		}
+		actions, err := store.ListOutboxByTask(ctx, task.ID)
+		if err != nil {
+			continue
+		}
+		completedEvents := make(map[string]bool)
+		if events, err := store.ListTaskEvents(ctx, task.ID); err == nil {
+			for _, ev := range events {
+				completedEvents[ev.ID] = true
+			}
+		}
+		for _, act := range actions {
+			if act.Consumer != dagu.ConsumerName || act.Status != contracts.OutboxDelivered {
+				continue
+			}
+			if completedEvents["ev-cr-res-"+act.ActionID] {
+				continue
+			}
+			dagName := extractDaguDAGName(act.Payload)
+			if dagName == "" || strings.TrimSpace(act.ActionID) == "" {
+				continue
+			}
+			lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			obs, lerr := lookup.Lookup(lctx, dagName, act.ActionID)
+			cancel()
+			if lerr != nil {
+				if logger != nil {
+					logger.Warn("waiting_worker dagu lookup failed", "task_id", task.ID, "dag", dagName, "run_id", act.ActionID, "error", lerr.Error())
+				}
+				continue
+			}
+			if !obs.Found {
+				continue
+			}
+			termStatus := normalizeReconciledDaguStatus(obs.Status)
+			if termStatus == "" {
+				continue
+			}
+			resPayload, merr := json.Marshal(contracts.ConsumerResult{
+				ActionID:      act.ActionID,
+				TaskID:        task.ID,
+				Status:        termStatus,
+				ExternalRunID: act.ActionID,
+				WorkerID:      strings.TrimSpace(obs.WorkerID),
+				Summary:       fmt.Sprintf("Reconciled Dagu DAG %s run %s (%s)", dagName, act.ActionID, termStatus),
+			})
+			if merr != nil {
+				continue
+			}
+			p2 := contracts.PriorityEvent
+			_, inserted, ierr := store.IngestPrioritySignal(ctx, contracts.Signal{
+				SchemaVersion:  "1",
+				Source:         dagu.ConsumerName,
+				EventID:        fmt.Sprintf("%s:%s", act.ActionID, termStatus),
+				EmittedAt:      now.UTC(),
+				Actor:          "dagu-reconciler",
+				Kind:           "consumer_result",
+				Payload:        resPayload,
+				Priority:       &p2,
+				Lane:           contracts.LaneBackend,
+				Provider:       dagu.ConsumerName,
+				AccountID:      "reconciler",
+				ConversationID: task.ConversationID,
+				EventKind:      contracts.EventMessage,
+			})
+			if ierr != nil {
+				if logger != nil {
+					logger.Warn("waiting_worker dagu reconciler ingest failed", "task_id", task.ID, "action_id", act.ActionID, "error", ierr.Error())
+				}
+				continue
+			}
+			if inserted {
+				reconciled++
+				if logger != nil {
+					logger.Info("reconciled waiting_worker dagu run",
+						"task_id", task.ID, "dag", dagName, "run_id", act.ActionID, "status", termStatus, "worker", strings.TrimSpace(obs.WorkerID))
+				}
+			}
+		}
+	}
+	return reconciled
 }
