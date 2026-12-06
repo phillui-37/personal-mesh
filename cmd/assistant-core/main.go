@@ -1176,16 +1176,21 @@ func buildBackendPoolHandlerWithOptions(
 
 		// Nightly consolidation and persona evolution use the same scheduled signal.
 		if strings.EqualFold(strings.TrimSpace(sig.Kind), "cron.dream_cycle") {
-			res, emitted, err := assistant.RunPersonaDreamDigest(ctx, store, snapshotStore, digestCfg, now)
-			if err != nil {
-				return assistant.BackendOutcome{}, err
-			}
 			var outcome assistant.BackendOutcome
 			if opts.Dream != nil && sig.Source == "cron" {
+				var err error
 				outcome, err = opts.Dream.BackendOutcome(ctx, sig, now)
 				if err != nil {
 					return assistant.BackendOutcome{}, err
 				}
+			}
+			res, emitted, err := assistant.RunPersonaDreamDigest(ctx, store, snapshotStore, digestCfg, now)
+			if err != nil {
+				if opts.Dream == nil || sig.Source != "cron" {
+					return assistant.BackendOutcome{}, err
+				}
+				logger.Warn("persona digest failed during scheduled consolidation", "error", err)
+				return outcome, nil
 			}
 			if emitted && res != nil && res.Outbox != nil && res.Task != nil {
 				res.Task.Pool = cls.Pool

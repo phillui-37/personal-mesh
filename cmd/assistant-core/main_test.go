@@ -1932,3 +1932,25 @@ func TestDreamApprovalRecoversAfterLostLease(t *testing.T) {
 		t.Fatalf("approval task = %+v (%v)", task, err)
 	}
 }
+
+type failingDigestStore struct{ assistant.SnapshotStore }
+
+func (failingDigestStore) ListDigests(context.Context, contracts.DigestQuery) (contracts.DigestList, error) {
+	return contracts.DigestList{}, errors.New("digest unavailable")
+}
+
+func TestScheduledDreamPreservesApprovalOnDigestFailure(t *testing.T) {
+	handler := buildBackendPoolHandlerWithOptions(assistant.NewMemoryStore(), nil, nil, failingDigestStore{},
+		assistant.PersonaDreamDigestConfig{Enabled: true, OwnerID: "owner", TelegramChatID: "chat"},
+		logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{
+			Dream: func(context.Context, contracts.Signal) (*assistant.DreamOutcome, error) {
+				return &assistant.DreamOutcome{RunID: "run", TierCProposals: []contracts.ImprovementProposal{{ID: "proposal"}}}, nil
+			},
+		})
+	outcome, err := handler(context.Background(), assistant.StoredSignal{Signal: contracts.Signal{
+		Source: "cron", Kind: "cron.dream_cycle", EventID: "cycle",
+	}}, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
+	if err != nil || outcome.Task == nil || outcome.Task.Status != contracts.TaskWaitingApproval {
+		t.Fatalf("scheduled approval with unavailable digest = %+v (%v)", outcome, err)
+	}
+}

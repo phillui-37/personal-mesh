@@ -589,3 +589,52 @@ func TestWorkingMemoryDreamPrivateCorrection(t *testing.T) {
 		t.Fatalf("private human edit changed: %+v (%v)", entries, err)
 	}
 }
+
+func TestSQLDreamPollIncludesTransactionCommittedAfterCutoff(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "queue.db")
+	reader, _, err := OpenDatabase(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	writer, _, err := OpenDatabase(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	store, err := NewSQLStore(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signal := contracts.Signal{Source: "test", EventID: "late", Kind: "policy_request", Payload: json.RawMessage(`{"statement":"Require approval."}`)}
+	if _, err := store.IngestSignal(ctx, signal); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := writer.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	processedAt := time.Now().UTC()
+	cutoff := processedAt.Add(time.Second)
+	source := NewStoreEpisodicSource(store).(dreaming.BoundedEpisodicSource)
+	poll := func(from, through time.Time, want int) {
+		t.Helper()
+		events, err := source.ListSignalsThrough(ctx, from, through)
+		if err != nil || len(events) != want || (want > 0 && events[0].Kind != dreaming.SignalPolicyRequest) {
+			t.Fatalf("poll returned %+v (%v), want %d policy requests", events, err, want)
+		}
+	}
+	poll(time.Time{}, cutoff, 0)
+	if _, err := tx.ExecContext(ctx, `UPDATE signals SET processed_at = $1 WHERE event_id = $2`, processedAt, signal.EventID); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	next := cutoff.Add(time.Minute)
+	poll(cutoff, next, 1)
+	poll(cutoff, next, 1) // Retry before watermark commit.
+	poll(next, next.Add(time.Minute), 0)
+}
