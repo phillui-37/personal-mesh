@@ -799,6 +799,36 @@
         resize: vertical;
       }
 
+      .persona-editor { position: relative; background: var(--input-bg); border-radius: var(--radius-sm); }
+      #persona-highlight, #persona-content {
+        display: block;
+        margin: 0;
+        padding: 8px 11px;
+        font: 1rem/1.5 var(--font-mono);
+        white-space: pre-wrap;
+        overflow-wrap: break-word;
+        overflow-y: scroll;
+      }
+      #persona-highlight {
+        position: absolute;
+        inset: 0;
+        border: 1px solid transparent;
+        pointer-events: none;
+      }
+      #persona-highlight::after { content: "\200b"; }
+      .persona-markdown { color: var(--accent); }
+      #persona-content {
+        position: relative;
+        min-height: 220px;
+        background: transparent;
+        color: transparent;
+        caret-color: var(--text);
+      }
+      @media (forced-colors: active) {
+        #persona-highlight { display: none; }
+        #persona-content { color: CanvasText; }
+      }
+
       button {
         margin: 6px 6px 0 0;
         padding: 7px 13px;
@@ -1537,7 +1567,10 @@
                 </h2>
                 <form id="persona-form">
                   <label for="persona-content">Base Persona Markdown (hot-reloads Lane 1 replies; never enters Lane 2 workers or Git)</label>
-                  <textarea id="persona-content" name="content" style="min-height: 220px; font-family: var(--font-mono);"></textarea>
+                  <div class="persona-editor">
+                    <pre id="persona-highlight" aria-hidden="true"></pre>
+                    <textarea id="persona-content" name="content"></textarea>
+                  </div>
                   <div class="toolbar">
                     <button id="persona-save-btn" type="submit" disabled="disabled">Save &amp; Hot-Reload</button>
                     <button id="persona-reload-btn" class="secondary" type="button">Reload from server</button>
@@ -3252,6 +3285,29 @@
         target.replaceChildren(...nodes);
       };
 
+      const personaInput = document.getElementById("persona-content");
+      const personaHighlight = document.getElementById("persona-highlight");
+      const syncPersonaScroll = () => {
+        personaHighlight.scrollTop = personaInput.scrollTop;
+        personaHighlight.scrollLeft = personaInput.scrollLeft;
+      };
+      const highlightPersona = () => {
+        const source = personaInput.value;
+        const tokens = /^ {0,3}(?:#{1,6}(?=\s|$).*|>|[-+*](?=[ \t])|\d+\.(?=[ \t])|`{3,}.*|~{3,}.*)|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\([^()\n]+\)/gm;
+        const nodes = [];
+        let offset = 0;
+        for (const match of source.matchAll(tokens)) {
+          if (offset < match.index) nodes.push(element("span", source.slice(offset, match.index)));
+          nodes.push(element("span", match[0], "persona-markdown"));
+          offset = match.index + match[0].length;
+        }
+        if (offset < source.length) nodes.push(element("span", source.slice(offset)));
+        personaHighlight.replaceChildren(...nodes);
+        syncPersonaScroll();
+      };
+      personaInput.addEventListener("input", highlightPersona);
+      personaInput.addEventListener("scroll", syncPersonaScroll);
+
       let personaSHA = "";
       let personaLoaded = false;
       const loadPersonaBase = async () => {
@@ -3264,6 +3320,7 @@
           const doc = await request("/local/persona/base");
           personaSHA = String(doc?.sha256 || "");
           area.value = String(doc?.content || "");
+          highlightPersona();
           if (!doc?.editable || !personaSHA) {
             meta.textContent = "Not configured on server (read-only)";
             saveBtn.disabled = true;
@@ -3335,6 +3392,7 @@
           });
           personaSHA = String(doc?.sha256 || "");
           area.value = String(doc?.content || "");
+          highlightPersona();
           const shortSHA = personaSHA ? personaSHA.slice(0, 12) : "empty";
           document.getElementById("persona-meta").textContent = `Editable · ${Number(doc?.bytes || 0)} bytes · sha256:${shortSHA}`;
           showMessage("Base persona saved and hot-reloaded in Lane 1.");

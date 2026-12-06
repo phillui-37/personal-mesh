@@ -457,7 +457,14 @@ const run = async () => {
   assert.ok(get("tasks-list").textContent.includes("waiting_approval"));
   assert.ok(get("chat-feed").textContent.includes("Reply: " + hostile));
 
-  get("persona-content").value = "Updated private base persona";
+  const highlight = get("persona-highlight");
+  assert.equal(highlight.textContent, "Initial base persona");
+  const markdown = "# Heading\nPlain **bold** and `code` " + hostile + "\n";
+  get("persona-content").value = markdown;
+  await get("persona-content").dispatch("input");
+  assert.equal(highlight.textContent, markdown);
+  assert.deepEqual(Array.from(highlight.children).filter(node => node.className === "persona-markdown")
+    .map(node => node.textContent), ["# Heading", "**bold**", "`code`"]);
   enqueue("PUT", "/local/persona/base", response(200, {
     editable: true,
     content: "Updated private base persona",
@@ -468,9 +475,10 @@ const run = async () => {
   const lastPut = calls.findLast(({ method }) => method === "PUT");
   assert.equal(lastPut.url, "/local/persona/base");
   assert.deepEqual(JSON.parse(lastPut.body), {
-    content: "Updated private base persona",
+    content: markdown,
     expected_sha256: "abc123def456"
   });
+  assert.equal(highlight.textContent, "Updated private base persona");
   assert.ok(get("persona-meta").textContent.includes("deadbeef1234"));
 
   // Verify Infra Cockpit overview, live SVG mesh diagram, click-to-inspect trace drawer & allowlisted log tail viewer (XSS-safe).
