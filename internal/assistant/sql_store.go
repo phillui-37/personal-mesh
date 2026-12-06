@@ -200,39 +200,8 @@ func (s *SQLStore) CommitDecision(ctx context.Context, commit DecisionCommit) (b
 		}
 	}
 	for _, u := range updates {
-		var originJSON any
-		if u.Task.OriginChannel != nil {
-			b, err := json.Marshal(u.Task.OriginChannel)
-			if err != nil {
-				return false, fmt.Errorf("marshal origin_channel: %w", err)
-			}
-			originJSON = string(b)
-		}
-
-		if u.IsNewTask {
-
-			createdAt := u.Task.CreatedAt
-			if createdAt.IsZero() {
-				createdAt = now
-			}
-			_, err := tx.ExecContext(
-				ctx,
-				`INSERT INTO tasks (id, title, status, origin_channel, summary, created_at, updated_at)
-				 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-				u.Task.ID, u.Task.Title, string(u.Task.Status), originJSON, u.Task.Summary, createdAt.UTC(), now.UTC(),
-			)
-			if err != nil {
-				return false, fmt.Errorf("insert task %q: %w", u.Task.ID, err)
-			}
-		} else {
-			_, err = tx.ExecContext(
-				ctx,
-				`UPDATE tasks SET title = $1, status = $2, origin_channel = $3, summary = $4, updated_at = $5 WHERE id = $6`,
-				u.Task.Title, string(u.Task.Status), originJSON, u.Task.Summary, now.UTC(), u.Task.ID,
-			)
-			if err != nil {
-				return false, fmt.Errorf("update task %q: %w", u.Task.ID, err)
-			}
+		if err := upsertTaskWithMetadataTx(ctx, tx, u.Task, u.IsNewTask, commit.eventsFor(u.Task.ID), now); err != nil {
+			return false, err
 		}
 	}
 
@@ -295,21 +264,27 @@ func (s *SQLStore) CommitDecision(ctx context.Context, commit DecisionCommit) (b
 	return true, nil
 }
 
-func (s *SQLStore) GetTask(ctx context.Context, taskID string) (*contracts.Task, error) {
-	const q = `SELECT id, title, status, origin_channel, summary, created_at, updated_at FROM tasks WHERE id = $1`
+const taskSelectColumns = `id, title, status, origin_channel, summary, conversation_id, turn_id, revision, superseded_by, cancel_requested_at, pool, approval_binding, created_at, updated_at`
+
+func scanTaskRow(scan func(dest ...any) error) (contracts.Task, error) {
 	var (
-		t         contracts.Task
-		status    string
-		originRaw sql.NullString
+		t          contracts.Task
+		status     string
+		originRaw  sql.NullString
+		convID     sql.NullString
+		turnID     sql.NullInt64
+		revision   sql.NullInt64
+		superseded sql.NullString
+		cancelAt   sql.NullTime
+		pool       sql.NullString
+		bindingRaw sql.NullString
 	)
-	err := s.db.QueryRowContext(ctx, q, taskID).Scan(
-		&t.ID, &t.Title, &status, &originRaw, &t.Summary, &t.CreatedAt, &t.UpdatedAt,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get task %q: %w", taskID, err)
+	if err := scan(
+		&t.ID, &t.Title, &status, &originRaw, &t.Summary,
+		&convID, &turnID, &revision, &superseded, &cancelAt, &pool, &bindingRaw,
+		&t.CreatedAt, &t.UpdatedAt,
+	); err != nil {
+		return contracts.Task{}, err
 	}
 	t.Status = contracts.TaskStatus(status)
 	// Engine-generated child IDs retain ancestry with the original tasks schema.
@@ -319,15 +294,45 @@ func (s *SQLStore) GetTask(ctx context.Context, taskID string) (*contracts.Task,
 	if originRaw.Valid && originRaw.String != "" {
 		var rt contracts.ReplyTarget
 		if err := json.Unmarshal([]byte(originRaw.String), &rt); err != nil {
-			return nil, fmt.Errorf("unmarshal origin_channel: %w", err)
+			return contracts.Task{}, fmt.Errorf("unmarshal origin_channel: %w", err)
 		}
 		t.OriginChannel = &rt
+	}
+	t.ConversationID = convID.String
+	t.TurnID = turnID.Int64
+	if revision.Valid {
+		t.Revision = int(revision.Int64)
+	}
+	t.SupersededBy = superseded.String
+	if cancelAt.Valid {
+		ts := cancelAt.Time
+		t.CancelRequestedAt = &ts
+	}
+	t.Pool = pool.String
+	if bindingRaw.Valid && strings.TrimSpace(bindingRaw.String) != "" {
+		var ab contracts.ApprovalBinding
+		if err := json.Unmarshal([]byte(bindingRaw.String), &ab); err != nil {
+			return contracts.Task{}, fmt.Errorf("unmarshal approval_binding: %w", err)
+		}
+		t.ApprovalBinding = &ab
+	}
+	return t, nil
+}
+
+func (s *SQLStore) GetTask(ctx context.Context, taskID string) (*contracts.Task, error) {
+	const q = `SELECT ` + taskSelectColumns + ` FROM tasks WHERE id = $1`
+	t, err := scanTaskRow(s.db.QueryRowContext(ctx, q, taskID).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get task %q: %w", taskID, err)
 	}
 	return &t, nil
 }
 
 func (s *SQLStore) ListTasks(ctx context.Context, filter TaskFilter) ([]contracts.Task, error) {
-	q := "SELECT id, title, status, origin_channel, summary, created_at, updated_at FROM tasks"
+	q := "SELECT " + taskSelectColumns + " FROM tasks"
 	var predicates []string
 	var args []any
 	if filter.Status != "" {
@@ -358,25 +363,9 @@ func (s *SQLStore) ListTasks(ctx context.Context, filter TaskFilter) ([]contract
 
 	out := make([]contracts.Task, 0)
 	for rows.Next() {
-		var (
-			t         contracts.Task
-			status    string
-			originRaw sql.NullString
-		)
-		if err := rows.Scan(&t.ID, &t.Title, &status, &originRaw, &t.Summary, &t.CreatedAt, &t.UpdatedAt); err != nil {
+		t, err := scanTaskRow(rows.Scan)
+		if err != nil {
 			return nil, fmt.Errorf("scan task: %w", err)
-		}
-		t.Status = contracts.TaskStatus(status)
-		// Engine-generated child IDs retain ancestry with the original tasks schema.
-		if i := strings.LastIndex(t.ID, childIDSeparator+"task-"); i >= 0 {
-			t.ParentTaskID = t.ID[:i]
-		}
-		if originRaw.Valid && originRaw.String != "" {
-			var rt contracts.ReplyTarget
-			if err := json.Unmarshal([]byte(originRaw.String), &rt); err != nil {
-				return nil, fmt.Errorf("unmarshal origin_channel: %w", err)
-			}
-			t.OriginChannel = &rt
 		}
 		out = append(out, t)
 	}
