@@ -3296,24 +3296,31 @@
         const source = personaInput.value;
         const tokens = /^ {0,3}(?:#{1,6}(?=\s|$).*|>|[-+*](?=[ \t])|\d+\.(?=[ \t])|`{3,}.*|~{3,}.*)|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[/gm;
         const nodes = document.createDocumentFragment();
-        const linkEnd = /[\]\n]/g;
         const destination = /\]\([^()\n]+\)/y;
+        const openings = [];
+        const linkEnds = new Map();
+        // Pair brackets once per line so an unfinished label cannot consume a later link.
+        for (const bracket of source.matchAll(/[\[\]\n]/g)) {
+          if (bracket[0] === "[") {
+            openings.push(bracket.index);
+          } else if (bracket[0] === "\n") {
+            openings.length = 0;
+          } else if (openings.length) {
+            const start = openings.pop();
+            destination.lastIndex = bracket.index;
+            if (start + 1 < bracket.index && destination.test(source)) {
+              linkEnds.set(start, destination.lastIndex);
+            }
+          }
+        }
         let nodeCount = 0;
-        let labelEnd = -1;
-        let linkLength = 0;
         let offset = 0;
         let match;
         while ((match = tokens.exec(source))) {
           if (match[0] === "[") {
-            // Open brackets before the same label terminator share one destination scan.
-            if (match.index >= labelEnd) {
-              linkEnd.lastIndex = tokens.lastIndex;
-              labelEnd = linkEnd.exec(source)?.index ?? source.length;
-              destination.lastIndex = labelEnd;
-              linkLength = destination.exec(source)?.[0].length ?? 0;
-            }
-            if (!linkLength || tokens.lastIndex === labelEnd) continue;
-            tokens.lastIndex = labelEnd + linkLength;
+            const end = linkEnds.get(match.index);
+            if (end === undefined) continue;
+            tokens.lastIndex = end;
           }
           nodeCount += offset < match.index ? 2 : 1;
           // Reserve a span for any remaining text.

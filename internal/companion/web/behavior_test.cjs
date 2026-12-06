@@ -483,6 +483,13 @@ const run = async () => {
   assert.equal(highlight.children[1].className, "persona-markdown");
   assert.equal(highlight.children[1].textContent, "[label](target)");
 
+  const nested = "An [unfinished label and [docs](url)\nA [balanced [inner] label](target)";
+  get("persona-content").value = nested;
+  await get("persona-content").dispatch("input");
+  assert.equal(highlight.textContent, nested);
+  assert.deepEqual(Array.from(highlight.children).filter(node => node.className === "persona-markdown")
+    .map(node => node.textContent), ["[docs](url)", "[balanced [inner] label](target)"]);
+
   const dense = "`x` ".repeat(70_000);
   const beforeDense = createdElements;
   get("persona-content").value = dense;
