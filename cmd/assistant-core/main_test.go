@@ -1451,7 +1451,16 @@ func TestBuildRuntimeCapabilityRegistryAlignment(t *testing.T) {
 	reconcilerOnly := buildRuntimeCapabilityRegistry(assistant.Config{
 		DaguBaseURL:     "http://127.0.0.1:8090",
 		GitHubPublisher: assistant.GitHubPublisherConfig{Enabled: true},
-	}, daguCredentials{})
+	}, daguCredentials{}, nil)
+	if len(reconcilerOnly.Snapshot(context.Background()).Skills) != 0 {
+		t.Fatal("expected no skills when skill registry is nil")
+	}
+	withSkill := buildRuntimeCapabilityRegistry(assistant.Config{}, daguCredentials{}, assistant.NewSkillRegistry(
+		assistant.NewMagpieWebSearchSkill(assistant.WebSearchConfig{Enabled: true}, "http://127.0.0.1:3425"),
+	))
+	if snap := withSkill.Snapshot(context.Background()); len(snap.Skills) != 1 || snap.Skills[0].Name != "web_search" {
+		t.Fatalf("expected web_search skill in capability snapshot, got %+v", snap.Skills)
+	}
 	if ok, _ := reconcilerOnly.ValidateDelegate(&assistant.DelegateSpec{
 		Consumer:  dagu.ConsumerName,
 		Operation: "enqueue_dag",

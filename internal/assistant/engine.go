@@ -583,7 +583,7 @@ func (e *Engine) handleTriageSignal(ctx context.Context, sig contracts.Signal) (
 	if err != nil {
 		return false, fmt.Errorf("triage model call: %w", err)
 	}
-	if !decision.Decision.Valid() {
+	if !decision.Decision.Valid() || decision.Decision == DecisionToolCall {
 		return false, fmt.Errorf("invalid triage decision %q", decision.Decision)
 	}
 

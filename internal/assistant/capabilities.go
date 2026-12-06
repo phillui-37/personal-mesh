@@ -26,7 +26,7 @@ type WorkflowDiscoverer func(ctx context.Context) ([]WorkflowTool, error)
 // know exactly what is available and decline unsupported requests cleanly).
 type CapabilitySpec struct {
 	Name          string         `json:"name"`
-	Kind          string         `json:"kind"` // builtin | command | consumer
+	Kind          string         `json:"kind"` // builtin | skill | command | consumer
 	Consumer      string         `json:"consumer,omitempty"`
 	Operations    []string       `json:"operations,omitempty"`
 	Workflows     []string       `json:"workflows,omitempty"`      // Allowed DAG/workflow names for consumer.dagu
@@ -39,6 +39,7 @@ type CapabilitySpec struct {
 type CapabilityCatalog struct {
 	GeneratedAt time.Time          `json:"generated_at"`
 	Builtins    []CapabilitySpec   `json:"builtins"`
+	Skills      []CapabilitySpec   `json:"skills,omitempty"`
 	Commands    []OwnerCommandSpec `json:"commands"`
 	Consumers   []CapabilitySpec   `json:"consumers"`
 	Policy      string             `json:"policy"`
@@ -279,6 +280,10 @@ func (r *CapabilityRegistry) Snapshot(ctx context.Context) CapabilityCatalog {
 	}
 	liveTools, _ := r.resolvedDaguWorkflows(ctx)
 	for _, s := range r.Specs {
+		if s.Kind == "skill" && strings.TrimSpace(s.Name) != "" {
+			catalog.Skills = append(catalog.Skills, s)
+			continue
+		}
 		if s.Kind != "consumer" || strings.TrimSpace(s.Consumer) == "" {
 			continue
 		}
@@ -312,6 +317,12 @@ func (r *CapabilityRegistry) FormatForPromptContext(ctx context.Context) string 
 	var b strings.Builder
 	b.WriteString("CAPABILITY MANIFEST (authoritative list of what this assistant supports right now):\n")
 	b.WriteString("- Direct Lane 1 built-ins (ALWAYS answer directly with decision=\"fast_reply\" and complete_task=true; NEVER delegate to workers): conversation, greetings/pings, Q&A, brainstorming, summaries, live fleet/worker/device status, capability listing, and active task status.\n")
+	if len(cat.Skills) > 0 {
+		b.WriteString("- Read-only Lane 1 skills (invoke via decision=\"tool_call\" with tool_call.name and tool_call.input when live external info is needed; NEVER delegate these to workers):\n")
+		for _, sk := range cat.Skills {
+			b.WriteString(fmt.Sprintf("  * %s — %s\n", sk.Name, strings.TrimSpace(sk.Description)))
+		}
+	}
 	var cmdNames []string
 	for _, c := range cat.Commands {
 		cmdNames = append(cmdNames, c.Usage)
@@ -348,6 +359,12 @@ func (r *CapabilityRegistry) FormatUserFacing(ctx context.Context) string {
 	b.WriteString("\nDirect built-ins (no worker needed):")
 	for _, bi := range cat.Builtins {
 		fmt.Fprintf(&b, "\n- %s — %s", bi.Name, bi.Description)
+	}
+	if len(cat.Skills) > 0 {
+		b.WriteString("\n\nRead-only skills (Lane 1 direct):")
+		for _, sk := range cat.Skills {
+			fmt.Fprintf(&b, "\n- %s — %s", sk.Name, sk.Description)
+		}
 	}
 	b.WriteString("\n\nCommands (deterministic, $0):")
 	for _, cmd := range cat.Commands {
@@ -438,6 +455,12 @@ func (r *CapabilityRegistry) SupportedSummary() string {
 		return "/tools, /status, /devices, /dispatch, /help"
 	}
 	cat := r.Snapshot(context.Background())
+	var skillNames []string
+	for _, sk := range cat.Skills {
+		if n := strings.TrimSpace(sk.Name); n != "" {
+			skillNames = append(skillNames, n)
+		}
+	}
 	var parts []string
 	for _, s := range cat.Consumers {
 		if len(s.Workflows) > 0 {
@@ -446,10 +469,14 @@ func (r *CapabilityRegistry) SupportedSummary() string {
 			parts = append(parts, s.Consumer)
 		}
 	}
-	if len(parts) == 0 {
-		return "commands: /tools, /status, /devices, /dispatch, /help (no background workflows registered)"
+	summary := "commands: /tools, /status, /devices, /dispatch, /help"
+	if len(skillNames) > 0 {
+		summary += "; skills: " + strings.Join(skillNames, ", ")
 	}
-	return "commands: /tools, /status, /devices, /dispatch, /help; workflows: " + strings.Join(parts, "; ")
+	if len(parts) == 0 {
+		return summary + " (no background workflows registered)"
+	}
+	return summary + "; workflows: " + strings.Join(parts, "; ")
 }
 
 // IsCapabilityQuery reports whether a user message asks what tools, skills,
