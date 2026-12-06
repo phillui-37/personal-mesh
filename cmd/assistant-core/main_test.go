@@ -1076,7 +1076,7 @@ func TestDevicesFailsClosedWithMultipleOwners(t *testing.T) {
 	}
 }
 
-func TestGitHubStickyWorkerAffinityAndCircuitBreakerFallback(t *testing.T) {
+func TestGitHubPRReviewAndReworkDoNotPinWorkerAndRespectCircuitBreaker(t *testing.T) {
 	ctx := context.Background()
 	store := assistant.NewMemoryStore()
 	now := time.Now().UTC()
@@ -1100,6 +1100,16 @@ func TestGitHubStickyWorkerAffinityAndCircuitBreakerFallback(t *testing.T) {
 		backendPoolOptions{Breaker: breaker, Affinity: affinity},
 	)
 
+	prReviewSig := contracts.Signal{
+		SchemaVersion:  "1",
+		Source:         "github:example/personal-mesh",
+		EventID:        "gh-pr-1",
+		Provider:       "github",
+		ConversationID: "github:example/personal-mesh#24",
+		Kind:           "github.webhook",
+		Lane:           contracts.LaneBackend,
+		Payload:        json.RawMessage(`{"metadata":{"github_event":"pull_request","action":"opened","repo":"example/personal-mesh","number":24,"base_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}`),
+	}
 	reworkSig := contracts.Signal{
 		SchemaVersion:  "1",
 		Source:         "github:example/personal-mesh",
@@ -1111,40 +1121,50 @@ func TestGitHubStickyWorkerAffinityAndCircuitBreakerFallback(t *testing.T) {
 		Payload:        json.RawMessage(`{"metadata":{"github_event":"pull_request_review","review_state":"changes_requested","repo":"example/personal-mesh","number":24,"head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}`),
 	}
 
-	// 1. Healthy sticky worker -> routes to node=mac, coding=true with REUSE_WORKSPACE_KEY.
-	out1, err := handler(ctx, assistant.StoredSignal{Seq: 501, Signal: reworkSig}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
-	if err != nil {
-		t.Fatalf("healthy affinity error: %v", err)
-	}
-	if len(out1.Outbox) != 1 {
-		t.Fatalf("expected 1 outbox action, got %d", len(out1.Outbox))
-	}
-	var intent1 contracts.WorkIntent
-	if err := json.Unmarshal(out1.Outbox[0].Payload, &intent1); err != nil {
-		t.Fatal(err)
-	}
-	if intent1.Constraints.WorkerSelector["node"] != "mac" || intent1.Constraints.WorkerSelector["coding"] != "true" {
-		t.Fatalf("expected sticky selector node=mac coding=true, got %+v", intent1.Constraints.WorkerSelector)
-	}
-	if !strings.Contains(string(intent1.Input), "REUSE_WORKSPACE_KEY=github-example-personal-mesh-24") {
-		t.Fatalf("expected REUSE_WORKSPACE_KEY in dagu input, got %s", string(intent1.Input))
+	// 1. Even when sticky affinity is recorded for a healthy worker, both PR review and PR rework
+	// stay unpinned (empty WorkerSelector) so any idle coding worker can pick them up immediately.
+	for _, tc := range []struct {
+		name string
+		seq  int64
+		sig  contracts.Signal
+	}{
+		{"pr_review", 500, prReviewSig},
+		{"pr_rework", 501, reworkSig},
+	} {
+		out, err := handler(ctx, assistant.StoredSignal{Seq: tc.seq, Signal: tc.sig}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+		if err != nil {
+			t.Fatalf("%s error: %v", tc.name, err)
+		}
+		if len(out.Outbox) != 1 {
+			t.Fatalf("%s expected 1 outbox action, got %d", tc.name, len(out.Outbox))
+		}
+		var intent contracts.WorkIntent
+		if err := json.Unmarshal(out.Outbox[0].Payload, &intent); err != nil {
+			t.Fatal(err)
+		}
+		if len(intent.Constraints.WorkerSelector) != 0 {
+			t.Fatalf("%s expected unpinned empty WorkerSelector, got %+v", tc.name, intent.Constraints.WorkerSelector)
+		}
+		if strings.Contains(string(intent.Input), "REUSE_WORKSPACE_KEY=") {
+			t.Fatalf("%s must not force REUSE_WORKSPACE_KEY when unpinned, got %s", tc.name, string(intent.Input))
+		}
 	}
 
-	// 2. Trip meltdown on macbook-pro -> falls back cleanly to general coding=true pool (no pinned node).
+	// 2. Trip meltdown on macbook-pro -> still unpinned and passes EXCLUDE_WORKERS=macbook-pro.
 	breaker.TripMeltdown("macbook-pro", "overheating", time.Now().UTC())
 	out2, err := handler(ctx, assistant.StoredSignal{Seq: 502, Signal: reworkSig}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
 	if err != nil {
-		t.Fatalf("fallback affinity error: %v", err)
+		t.Fatalf("circuit-open rework error: %v", err)
 	}
 	var intent2 contracts.WorkIntent
 	if err := json.Unmarshal(out2.Outbox[0].Payload, &intent2); err != nil {
 		t.Fatal(err)
 	}
 	if len(intent2.Constraints.WorkerSelector) != 0 {
-		t.Fatalf("expected empty selector override on circuit-open fallback, got %+v", intent2.Constraints.WorkerSelector)
+		t.Fatalf("expected empty selector on circuit-open worker, got %+v", intent2.Constraints.WorkerSelector)
 	}
 	if !strings.Contains(string(intent2.Input), "EXCLUDE_WORKERS=macbook-pro") {
-		t.Fatalf("expected EXCLUDE_WORKERS=macbook-pro on circuit-open fallback, got %s", string(intent2.Input))
+		t.Fatalf("expected EXCLUDE_WORKERS=macbook-pro, got %s", string(intent2.Input))
 	}
 }
 
