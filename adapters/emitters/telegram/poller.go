@@ -357,7 +357,11 @@ func (p *Poller) toChannelMessage(upd PollUpdate) (contracts.ChannelMessage, boo
 	if text == "" {
 		text = strings.TrimSpace(msg.Caption)
 	}
-	if text == "" && msg.Document == nil {
+	attachments, mediaMeta, fallbackText := extractMedia(msg)
+	if text == "" && fallbackText != "" {
+		text = fallbackText
+	}
+	if text == "" && len(attachments) == 0 {
 		return contracts.ChannelMessage{}, false
 	}
 
@@ -366,14 +370,6 @@ func (p *Poller) toChannelMessage(upd PollUpdate) (contracts.ChannelMessage, boo
 		emittedAt = time.Unix(msg.Date, 0).UTC()
 	}
 
-	var attachments []contracts.AttachmentRef
-	if msg.Document != nil {
-		attachments = []contracts.AttachmentRef{{
-			ID:       msg.Document.FileID,
-			Filename: msg.Document.FileName,
-			MimeType: msg.Document.MimeType,
-		}}
-	}
 	chatAddr := strconv.FormatInt(msg.Chat.ID, 10)
 	isDirect := msg.Chat.Type == "" || msg.Chat.Type == "private"
 	replyToID, replyInfo := extractReplyTo(msg.ReplyToMessage)
@@ -386,6 +382,9 @@ func (p *Poller) toChannelMessage(upd PollUpdate) (contracts.ChannelMessage, boo
 	}
 	if len(replyInfo) > 0 {
 		meta["reply_to"] = replyInfo
+	}
+	if len(mediaMeta) > 0 {
+		meta["media"] = mediaMeta
 	}
 	return contracts.ChannelMessage{
 		Provider:       "telegram",

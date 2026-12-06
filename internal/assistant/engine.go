@@ -18,10 +18,14 @@ import (
 
 // ReplyPayload is the normalized input payload emitted for reply.<channel> outbox actions.
 type ReplyPayload struct {
-	Channel string `json:"channel"`
-	Address string `json:"address"`
-	Text    string `json:"text"`
-	Urgency string `json:"urgency,omitempty"`
+	Channel       string `json:"channel"`
+	Address       string `json:"address"`
+	Text          string `json:"text"`
+	Urgency       string `json:"urgency,omitempty"`
+	PhotoPath     string `json:"photo_path,omitempty"`
+	PhotoBase64   string `json:"photo_base64,omitempty"`
+	PhotoFilename string `json:"photo_filename,omitempty"`
+	PhotoURL      string `json:"photo_url,omitempty"`
 }
 
 // NodeReadyPayload is expected for signals with kind == "node.ready".

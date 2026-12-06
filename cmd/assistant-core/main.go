@@ -125,6 +125,14 @@ func runContext(ctx context.Context, args []string) error {
 		}
 		secrets = append(secrets, comfyToken)
 	}
+	var imgGenComfyToken string
+	if cfg.ImageGen.Enabled && strings.TrimSpace(cfg.ImageGen.ComfyUITokenEnv) != "" {
+		imgGenComfyToken, err = config.ResolveSecret(cfg.ImageGen.ComfyUITokenEnv, false)
+		if err != nil {
+			return err
+		}
+		secrets = append(secrets, imgGenComfyToken)
+	}
 	if cfg.Consumers.TelegramTokenEnv != "" {
 		tgToken, err = config.ResolveSecret(cfg.Consumers.TelegramTokenEnv, false)
 		if err != nil {
@@ -446,6 +454,23 @@ func runContext(ctx context.Context, args []string) error {
 				assistant.NewMagpieWebSearchSkill(cfg.WebSearch, cfg.ModelHubURL),
 			)
 		}
+		var visionAnalyzer assistant.VisionAnalyzer
+		if cfg.Vision.Enabled {
+			tgAPIBase := strings.TrimSpace(cfg.TelegramPoller.APIBase)
+			if tgAPIBase == "" {
+				tgAPIBase = strings.TrimSpace(cfg.Consumers.TelegramAPIBase)
+			}
+			fetcher := assistant.NewTelegramMediaFetcher(tgAPIBase, pollerToken, nil)
+			visionAnalyzer = assistant.NewOpenAIVisionAnalyzer(cfg.ModelHubURL, hubToken, cfg.Vision, fetcher)
+		}
+		var imageGen assistant.ImageGenerator
+		if cfg.ImageGen.Enabled {
+			mediaDir := filepath.Join(cfg.StateDir, "media")
+			if strings.TrimSpace(cfg.StateDir) == "" {
+				mediaDir = filepath.Join(os.TempDir(), "assistant-media")
+			}
+			imageGen = assistant.NewChainedImageGenerator(cfg.ImageGen, imgGenComfyToken, mediaDir, cfg.ModelHubURL)
+		}
 		capabilityRegistry := buildRuntimeCapabilityRegistry(cfg, daguCreds, skillRegistry)
 		fleetOwner := singleOwnerID(deviceTokens)
 		apiServer.SetCapabilityRegistry(capabilityRegistry, fleetOwner)
@@ -487,6 +512,7 @@ func runContext(ctx context.Context, args []string) error {
 			Capabilities:     capabilityRegistry,
 			Notifications:    cfg.Notifications,
 			InfoSources:      infoSourcesRunner,
+			ImageGen:         imageGen,
 		}
 		pools := map[string]assistant.PoolHandler{
 			contracts.PoolDeterministic:  buildBackendPoolHandlerWithOptions(store, nil, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
@@ -653,7 +679,7 @@ func runContext(ctx context.Context, args []string) error {
 			}
 		}
 		interactiveTimeout := 20 * time.Second
-		if skillRegistry != nil && skillRegistry.Len() > 0 {
+		if (skillRegistry != nil && skillRegistry.Len() > 0) || visionAnalyzer != nil {
 			interactiveTimeout = 45 * time.Second
 		}
 		twoLane, err = assistant.NewTwoLaneOrchestrator(
@@ -677,6 +703,7 @@ func runContext(ctx context.Context, args []string) error {
 				DefaultGitHubRepo:     defaultGHRepo,
 				Capabilities:          capabilityRegistry,
 				Skills:                skillRegistry,
+				Vision:                visionAnalyzer,
 				InfoSources:           infoSourcesRunner,
 				InfoSourcesOwnerID:    infoSourcesOwner,
 				AllowedTelegramActors: tgAllowedActors,
@@ -780,7 +807,11 @@ func wireDagu(
 	comfyToken, tgToken, replyWebhookToken string,
 	creds daguCredentials, emailToken string,
 ) (*assistant.RoutineScheduler, assistant.DaguReconciler) {
-	registerConfiguredConsumers(dispatcher, apiServer.SelectAttachedWorker, cfg.Consumers, creds.consumerToken, comfyToken, tgToken, replyWebhookToken, emailToken)
+	mediaDir := ""
+	if strings.TrimSpace(cfg.StateDir) != "" {
+		mediaDir = filepath.Join(cfg.StateDir, "media")
+	}
+	registerConfiguredConsumers(dispatcher, apiServer.SelectAttachedWorker, cfg.Consumers, creds.consumerToken, comfyToken, tgToken, replyWebhookToken, emailToken, mediaDir)
 	if cfg.DaguBaseURL == "" {
 		return nil, nil
 	}
@@ -819,7 +850,7 @@ func registerConfiguredConsumers(
 	dispatcher *assistant.Dispatcher,
 	selectWorker func(context.Context, map[string]string) (map[string]string, error),
 	ep assistant.ConsumerEndpoints,
-	daguToken, comfyToken, tgToken, replyWebhookToken, emailToken string,
+	daguToken, comfyToken, tgToken, replyWebhookToken, emailToken, mediaDir string,
 ) {
 	if strings.TrimSpace(ep.DaguBaseURL) != "" {
 		dispatcher.Register(dagu.NewConsumer(dagu.Config{
@@ -847,6 +878,7 @@ func registerConfiguredConsumers(
 			ConsumerName:    reply.TelegramConsumerName,
 			TelegramAPIBase: ep.TelegramAPIBase,
 			TelegramToken:   tgToken,
+			AllowedMediaDir: mediaDir,
 			QuietHours:      quiet,
 		}))
 	}
@@ -1054,6 +1086,7 @@ type backendPoolOptions struct {
 	Capabilities     *assistant.CapabilityRegistry
 	Notifications    assistant.NotificationsConfig
 	InfoSources      assistant.InfoSourcesRunner
+	ImageGen         assistant.ImageGenerator
 }
 
 type fileInfoSourcesRunner struct {
@@ -1102,6 +1135,22 @@ func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredenti
 	var specs []assistant.CapabilitySpec
 	if skills != nil {
 		specs = append(specs, skills.Specs()...)
+	}
+	if cfg.Vision.Enabled {
+		specs = append(specs, assistant.CapabilitySpec{
+			Name:        "image_vision",
+			Kind:        "skill",
+			Description: "Automatically analyze inbound user photos, stickers, and animation thumbnails via configured vision models with fallback",
+		})
+	}
+	if cfg.ImageGen.Enabled {
+		specs = append(specs, assistant.CapabilitySpec{
+			Name:        "image-generation",
+			Kind:        "consumer",
+			Consumer:    assistant.ImageGenConsumerName,
+			Operations:  []string{"generate_image"},
+			Description: `Generate images asynchronously (Windows ComfyUI primary with gaming guard, automatic Magpie fallback) and send photo back to chat. Input JSON: {"prompt":"detailed image description","size":"1024x1024"}`,
+		})
 	}
 	// Match dispatcher registration strictly: only advertise consumer.dagu when
 	// cfg.Consumers.DaguBaseURL is configured (not reconciler-only cfg.DaguBaseURL).
@@ -1173,6 +1222,153 @@ func buildBackendPoolHandler(
 	logger *slog.Logger,
 ) assistant.PoolHandler {
 	return buildBackendPoolHandlerWithOptions(store, model, publisher, snapshotStore, digestCfg, logger, backendPoolOptions{})
+}
+
+func handleLane2ImageGen(
+	ctx context.Context,
+	sig contracts.Signal,
+	parent *contracts.Task,
+	prompt, size string,
+	gen assistant.ImageGenerator,
+	now time.Time,
+) (assistant.BackendOutcome, error) {
+	taskID := assistant.DeterministicEventID("task-img", sig.Source, sig.EventID)
+	isNew := true
+	var task contracts.Task
+	var replyTarget *contracts.ReplyTarget
+	if parent != nil {
+		isNew = false
+		task = *parent
+		taskID = parent.ID
+		replyTarget = parent.OriginChannel
+	} else {
+		task = contracts.Task{
+			ID:             taskID,
+			Title:          "Generate image",
+			Status:         contracts.TaskNew,
+			OriginChannel:  sig.ReplyTarget,
+			ConversationID: sig.ConversationID,
+			Revision:       1,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+	}
+	if replyTarget == nil {
+		replyTarget = sig.ReplyTarget
+	}
+
+	var replyPayload assistant.ReplyPayload
+	targetStatus := contracts.TaskCompleted
+	var summary string
+	if gen == nil {
+		targetStatus = contracts.TaskFailed
+		summary = "image generator is not configured"
+		replyPayload = assistant.ReplyPayload{
+			Text:    "生圖功能未啟用（未設定 ComfyUI 或 Magpie fallback）。",
+			Urgency: "normal",
+		}
+	} else {
+		res, err := gen.Generate(ctx, assistant.ImageGenRequest{
+			TaskID: taskID,
+			Prompt: prompt,
+			Size:   size,
+		})
+		if err != nil {
+			targetStatus = contracts.TaskFailed
+			summary = "image generation failed: " + err.Error()
+			replyPayload = assistant.ReplyPayload{
+				Text:    fmt.Sprintf("生圖失敗（%s）。", err.Error()),
+				Urgency: "normal",
+			}
+		} else {
+			summary = fmt.Sprintf("Generated image via %s", res.Backend)
+			caption := fmt.Sprintf("畫好啦！（backend: %s）", res.Backend)
+			if res.FallbackReason != "" {
+				summary += " (fallback: " + res.FallbackReason + ")"
+				caption = fmt.Sprintf("畫好啦！（Windows ComfyUI 暫不可用：%s，已自動 fallback 去 %s）", res.FallbackReason, res.Backend)
+			}
+			replyPayload = assistant.ReplyPayload{
+				Text:          caption,
+				Urgency:       "normal",
+				PhotoPath:     res.PhotoPath,
+				PhotoFilename: res.PhotoFilename,
+			}
+		}
+	}
+
+	var events []contracts.TaskEvent
+	cur := task.Status
+	if cur != contracts.TaskActive && (targetStatus == contracts.TaskCompleted || cur == contracts.TaskNew) {
+		if contracts.ValidTaskTransition(cur, contracts.TaskActive) {
+			events = append(events, contracts.TaskEvent{
+				ID:            assistant.DeterministicEventID("ev", taskID, sig.Source, sig.EventID, "active"),
+				TaskID:        taskID,
+				SignalSource:  sig.Source,
+				SignalEventID: sig.EventID,
+				FromStatus:    cur,
+				ToStatus:      contracts.TaskActive,
+				Rationale:     "lane2 image generation started",
+				CreatedAt:     now,
+			})
+			cur = contracts.TaskActive
+		}
+	}
+	if cur != targetStatus && contracts.ValidTaskTransition(cur, targetStatus) {
+		events = append(events, contracts.TaskEvent{
+			ID:            assistant.DeterministicEventID("ev", taskID, sig.Source, sig.EventID, string(targetStatus)),
+			TaskID:        taskID,
+			SignalSource:  sig.Source,
+			SignalEventID: sig.EventID,
+			FromStatus:    cur,
+			ToStatus:      targetStatus,
+			Rationale:     summary,
+			CreatedAt:     now,
+		})
+		cur = targetStatus
+	}
+	task.Status = cur
+	task.Summary = summary
+	task.Revision++
+	task.UpdatedAt = now
+
+	var outbox []contracts.OutboxAction
+	if replyTarget != nil && strings.TrimSpace(replyTarget.Channel) != "" && strings.TrimSpace(replyTarget.Address) != "" {
+		replyPayload.Channel = strings.TrimSpace(replyTarget.Channel)
+		replyPayload.Address = strings.TrimSpace(replyTarget.Address)
+		inputBytes, err := json.Marshal(replyPayload)
+		if err != nil {
+			return assistant.BackendOutcome{}, fmt.Errorf("marshal image reply payload: %w", err)
+		}
+		actionID := assistant.DeterministicEventID("act-img-reply", taskID, sig.Source, sig.EventID)
+		consumer := "reply." + replyPayload.Channel
+		intentBytes, err := json.Marshal(contracts.WorkIntent{
+			SchemaVersion: "1",
+			ActionID:      actionID,
+			TaskID:        taskID,
+			Consumer:      consumer,
+			Operation:     "send",
+			Input:         inputBytes,
+		})
+		if err != nil {
+			return assistant.BackendOutcome{}, fmt.Errorf("marshal image reply work intent: %w", err)
+		}
+		outbox = append(outbox, contracts.OutboxAction{
+			ActionID:  actionID,
+			TaskID:    taskID,
+			Consumer:  consumer,
+			Operation: "send",
+			Payload:   intentBytes,
+			Status:    contracts.OutboxPending,
+			CreatedAt: now,
+		})
+	}
+
+	return assistant.BackendOutcome{
+		Task:      &task,
+		IsNewTask: isNew,
+		Events:    events,
+		Outbox:    outbox,
+	}, nil
 }
 
 func buildBackendPoolHandlerWithOptions(
@@ -1256,6 +1452,8 @@ func buildBackendPoolHandlerWithOptions(
 		var trustedPayload struct {
 			TaskID           string                     `json:"task_id"`
 			Action           string                     `json:"action"`
+			Prompt           string                     `json:"prompt"`
+			Size             string                     `json:"size"`
 			Approved         bool                       `json:"approved"`
 			ExpectedRevision int                        `json:"expected_revision"`
 			ApprovalBinding  *contracts.ApprovalBinding `json:"approval_binding"`
@@ -1282,6 +1480,10 @@ func buildBackendPoolHandlerWithOptions(
 		}
 
 		if model == nil {
+			// Deterministic async image generation (Windows ComfyUI primary -> Magpie fallback).
+			if sig.Source == "assistant:offload" && strings.EqualFold(strings.TrimSpace(trustedPayload.Action), "generate_image") {
+				return handleLane2ImageGen(ctx, sig, parent, trustedPayload.Prompt, trustedPayload.Size, opts.ImageGen, now)
+			}
 			// Fail closed for approved privileged actions: revalidate cryptographic binding and
 			// execute via the allowlisted GitHub REST publisher.
 			if sig.Source == "assistant:approval" || sig.EventKind == contracts.EventApproval || trustedPayload.Approved {

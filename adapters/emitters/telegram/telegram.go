@@ -32,14 +32,47 @@ type Update struct {
 
 // Message models an inbound Telegram message (free-form natural language, no slash-command lock-in).
 type Message struct {
-	MessageID      int64     `json:"message_id"`
-	Date           int64     `json:"date"`
-	From           *User     `json:"from,omitempty"`
-	Chat           Chat      `json:"chat"`
-	Text           string    `json:"text,omitempty"`
-	Caption        string    `json:"caption,omitempty"`
-	Document       *Document `json:"document,omitempty"`
-	ReplyToMessage *Message  `json:"reply_to_message,omitempty"`
+	MessageID      int64       `json:"message_id"`
+	Date           int64       `json:"date"`
+	From           *User       `json:"from,omitempty"`
+	Chat           Chat        `json:"chat"`
+	Text           string      `json:"text,omitempty"`
+	Caption        string      `json:"caption,omitempty"`
+	Document       *Document   `json:"document,omitempty"`
+	Photo          []PhotoSize `json:"photo,omitempty"`
+	Sticker        *Sticker    `json:"sticker,omitempty"`
+	Animation      *Animation  `json:"animation,omitempty"`
+	ReplyToMessage *Message    `json:"reply_to_message,omitempty"`
+}
+
+// PhotoSize represents one resolution variant of a Telegram photo or thumbnail.
+type PhotoSize struct {
+	FileID   string `json:"file_id"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
+	FileSize int64  `json:"file_size,omitempty"`
+}
+
+// Sticker represents a Telegram sticker attachment.
+type Sticker struct {
+	FileID     string     `json:"file_id"`
+	Emoji      string     `json:"emoji,omitempty"`
+	SetName    string     `json:"set_name,omitempty"`
+	IsAnimated bool       `json:"is_animated,omitempty"`
+	IsVideo    bool       `json:"is_video,omitempty"`
+	Width      int        `json:"width,omitempty"`
+	Height     int        `json:"height,omitempty"`
+	Thumbnail  *PhotoSize `json:"thumbnail,omitempty"`
+}
+
+// Animation represents a Telegram GIF / animation attachment.
+type Animation struct {
+	FileID    string     `json:"file_id"`
+	FileName  string     `json:"file_name,omitempty"`
+	MimeType  string     `json:"mime_type,omitempty"`
+	Width     int        `json:"width,omitempty"`
+	Height    int        `json:"height,omitempty"`
+	Thumbnail *PhotoSize `json:"thumbnail,omitempty"`
 }
 
 // User identifies the Telegram sender.
@@ -108,6 +141,123 @@ func extractReplyTo(reply *Message) (string, map[string]any) {
 	return replyToID, info
 }
 
+func largestPhoto(photos []PhotoSize) *PhotoSize {
+	if len(photos) == 0 {
+		return nil
+	}
+	best := &photos[0]
+	bestScore := int64(best.Width) * int64(best.Height)
+	for i := 1; i < len(photos); i++ {
+		p := &photos[i]
+		score := int64(p.Width) * int64(p.Height)
+		if score > bestScore || (score == bestScore && p.FileSize > best.FileSize) {
+			best = p
+			bestScore = score
+		}
+	}
+	if strings.TrimSpace(best.FileID) == "" {
+		return nil
+	}
+	return best
+}
+
+// extractMedia extracts normalized attachment refs, media metadata, and a fallback text
+// placeholder when an inbound Telegram message carries a sticker, photo, animation, or document.
+func extractMedia(msg *Message) (attachments []contracts.AttachmentRef, mediaMeta map[string]any, fallbackText string) {
+	if msg == nil {
+		return nil, nil, ""
+	}
+	if msg.Document != nil && strings.TrimSpace(msg.Document.FileID) != "" {
+		attachments = append(attachments, contracts.AttachmentRef{
+			ID:       msg.Document.FileID,
+			Filename: msg.Document.FileName,
+			MimeType: msg.Document.MimeType,
+		})
+	}
+	if best := largestPhoto(msg.Photo); best != nil {
+		attachments = append(attachments, contracts.AttachmentRef{
+			ID:        best.FileID,
+			Filename:  "photo.jpg",
+			MimeType: "image/jpeg",
+			Size:     best.FileSize,
+		})
+		mediaMeta = map[string]any{
+			"kind":    "photo",
+			"file_id": best.FileID,
+			"width":   best.Width,
+			"height":  best.Height,
+		}
+		fallbackText = "[photo]"
+		return attachments, mediaMeta, fallbackText
+	}
+	if msg.Sticker != nil && strings.TrimSpace(msg.Sticker.FileID) != "" {
+		st := msg.Sticker
+		mime := "image/webp"
+		fname := "sticker.webp"
+		if st.IsAnimated {
+			mime = "application/x-tgsticker"
+			fname = "sticker.tgs"
+		} else if st.IsVideo {
+			mime = "video/webm"
+			fname = "sticker.webm"
+		}
+		attachments = append(attachments, contracts.AttachmentRef{
+			ID:       st.FileID,
+			Filename: fname,
+			MimeType: mime,
+		})
+		mediaMeta = map[string]any{
+			"kind":        "sticker",
+			"file_id":     st.FileID,
+			"emoji":       st.Emoji,
+			"set_name":    st.SetName,
+			"is_animated": st.IsAnimated,
+			"is_video":    st.IsVideo,
+			"width":       st.Width,
+			"height":      st.Height,
+		}
+		if st.Thumbnail != nil && strings.TrimSpace(st.Thumbnail.FileID) != "" {
+			mediaMeta["thumbnail_file_id"] = st.Thumbnail.FileID
+		}
+		switch {
+		case strings.TrimSpace(st.Emoji) != "" && strings.TrimSpace(st.SetName) != "":
+			fallbackText = fmt.Sprintf("[sticker: %s (pack: %s)]", strings.TrimSpace(st.Emoji), strings.TrimSpace(st.SetName))
+		case strings.TrimSpace(st.Emoji) != "":
+			fallbackText = fmt.Sprintf("[sticker: %s]", strings.TrimSpace(st.Emoji))
+		case strings.TrimSpace(st.SetName) != "":
+			fallbackText = fmt.Sprintf("[sticker (pack: %s)]", strings.TrimSpace(st.SetName))
+		default:
+			fallbackText = "[sticker]"
+		}
+		return attachments, mediaMeta, fallbackText
+	}
+	if msg.Animation != nil && strings.TrimSpace(msg.Animation.FileID) != "" {
+		anim := msg.Animation
+		mime := strings.TrimSpace(anim.MimeType)
+		if mime == "" {
+			mime = "video/mp4"
+		}
+		attachments = append(attachments, contracts.AttachmentRef{
+			ID:       anim.FileID,
+			Filename: anim.FileName,
+			MimeType: mime,
+		})
+		mediaMeta = map[string]any{
+			"kind":      "animation",
+			"file_id":   anim.FileID,
+			"mime_type": mime,
+			"width":     anim.Width,
+			"height":    anim.Height,
+		}
+		if anim.Thumbnail != nil && strings.TrimSpace(anim.Thumbnail.FileID) != "" {
+			mediaMeta["thumbnail_file_id"] = anim.Thumbnail.FileID
+		}
+		fallbackText = "[animation]"
+		return attachments, mediaMeta, fallbackText
+	}
+	return attachments, nil, ""
+}
+
 // Chat identifies the Telegram chat target for replies.
 type Chat struct {
 	ID   int64  `json:"id"`
@@ -164,6 +314,10 @@ func (a *Adapter) Normalize(update Update) (contracts.Signal, error) {
 	if text == "" {
 		text = strings.TrimSpace(msg.Caption)
 	}
+	attachments, mediaMeta, fallbackText := extractMedia(msg)
+	if text == "" && fallbackText != "" {
+		text = fallbackText
+	}
 
 	emittedAt := time.Now().UTC()
 	if msg.Date > 0 {
@@ -184,14 +338,19 @@ func (a *Adapter) Normalize(update Update) (contracts.Signal, error) {
 	if len(replyInfo) > 0 {
 		payloadMap["reply_to"] = replyInfo
 	}
-	if msg.Document != nil {
-		payloadMap["attachments"] = []map[string]string{
-			{
-				"name":      msg.Document.FileName,
-				"file_id":   msg.Document.FileID,
-				"mime_type": msg.Document.MimeType,
-			},
+	if len(mediaMeta) > 0 {
+		payloadMap["media"] = mediaMeta
+	}
+	if len(attachments) > 0 {
+		attList := make([]map[string]string, 0, len(attachments))
+		for _, att := range attachments {
+			attList = append(attList, map[string]string{
+				"name":      att.Filename,
+				"file_id":   att.ID,
+				"mime_type": att.MimeType,
+			})
 		}
+		payloadMap["attachments"] = attList
 	}
 	rawPayload, err := json.Marshal(payloadMap)
 	if err != nil {
