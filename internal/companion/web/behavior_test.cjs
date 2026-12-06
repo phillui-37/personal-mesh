@@ -159,12 +159,16 @@ const fetch = async (url, options) => {
   return response(200, defaults.get(url));
 };
 
+let createdElements = 0;
 let nextID = 0;
 const context = vm.createContext({
   document: {
     getElementById: get,
     createDocumentFragment: () => new DocumentFragment(),
-    createElement: () => new Element(),
+    createElement: () => {
+      createdElements++;
+      return new Element();
+    },
     querySelectorAll: () => []
   },
   fetch,
@@ -480,9 +484,11 @@ const run = async () => {
   assert.equal(highlight.children[1].textContent, "[label](target)");
 
   const dense = "`x` ".repeat(70_000);
+  const beforeDense = createdElements;
   get("persona-content").value = dense;
   await get("persona-content").dispatch("input");
-  assert.equal(highlight.children.length, 140_000);
+  assert.ok(createdElements - beforeDense <= 1024, "dense input exceeded the highlight node budget");
+  assert.equal(highlight.children.length, 0);
   assert.equal(highlight.textContent, dense);
 
   const markdown = "# Heading\nPlain **bold** and `code` " + hostile + "\n";

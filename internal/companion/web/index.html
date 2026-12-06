@@ -3291,12 +3291,14 @@
         personaHighlight.scrollTop = personaInput.scrollTop;
         personaHighlight.scrollLeft = personaInput.scrollLeft;
       };
+      const maxPersonaHighlightNodes = 1024;
       const highlightPersona = () => {
         const source = personaInput.value;
         const tokens = /^ {0,3}(?:#{1,6}(?=\s|$).*|>|[-+*](?=[ \t])|\d+\.(?=[ \t])|`{3,}.*|~{3,}.*)|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[/gm;
         const nodes = document.createDocumentFragment();
         const linkEnd = /[\]\n]/g;
         const destination = /\]\([^()\n]+\)/y;
+        let nodeCount = 0;
         let labelEnd = -1;
         let linkLength = 0;
         let offset = 0;
@@ -3312,6 +3314,13 @@
             }
             if (!linkLength || tokens.lastIndex === labelEnd) continue;
             tokens.lastIndex = labelEnd + linkLength;
+          }
+          nodeCount += offset < match.index ? 2 : 1;
+          // Reserve a span for any remaining text.
+          if (nodeCount + Number(tokens.lastIndex < source.length) > maxPersonaHighlightNodes) {
+            personaHighlight.textContent = source;
+            syncPersonaScroll();
+            return;
           }
           if (offset < match.index) nodes.appendChild(element("span", source.slice(offset, match.index)));
           nodes.appendChild(element("span", source.slice(match.index, tokens.lastIndex), "persona-markdown"));
