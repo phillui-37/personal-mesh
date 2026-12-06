@@ -30,10 +30,11 @@ const (
 	DefaultScope      = "info-sources"
 	DefaultMaxItems   = 5
 	MaxItemsHardCap   = 20
-	maxBodyBytes      = 2 << 20 // 2 MiB bounded fetch
-	maxSummaryRunes   = 1200
-	defaultFetchDelay = 15 * time.Second
-	crawlerDeviceID   = "info-crawler"
+	maxBodyBytes         = 2 << 20 // 2 MiB bounded fetch
+	maxSummaryRunes      = 1200
+	defaultFetchDelay    = 15 * time.Second
+	defaultBridgeTimeout = 45 * time.Second
+	crawlerDeviceID      = "info-crawler"
 )
 
 // MemoryApplier is the minimal ledger interface required to store crawled items idempotently.
@@ -383,6 +384,9 @@ func fetchSourceItems(ctx context.Context, client *http.Client, src Source, limi
 			if !strings.Contains(tmpl, "{handle}") {
 				bridgeURL = strings.TrimRight(tmpl, "/") + "/" + url.PathEscape(src.Handle)
 			}
+			if isLoopbackURL(bridgeURL) {
+				return fetchLoopbackBridgeFeed(ctx, opts.HTTPClient, bridgeURL)
+			}
 			return fetchFeedItems(ctx, client, bridgeURL, opts.AllowPrivateHosts)
 		}
 		if tok := strings.TrimSpace(opts.XBearerToken); tok != "" && src.Handle != "" {
@@ -396,6 +400,40 @@ func fetchSourceItems(ctx context.Context, client *http.Client, src Source, limi
 
 func fetchFeedItems(ctx context.Context, client *http.Client, feedURL string, allowPrivate bool) ([]CrawledItem, error) {
 	raw, _, finalURL, err := fetchURL(ctx, client, feedURL, allowPrivate, "")
+	if err != nil {
+		return nil, err
+	}
+	return ParseFeed(raw, finalURL)
+}
+
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	ip := net.ParseIP(strings.TrimSpace(u.Hostname()))
+	return ip != nil && ip.IsLoopback()
+}
+
+func fetchLoopbackBridgeFeed(ctx context.Context, base *http.Client, bridgeURL string) ([]CrawledItem, error) {
+	if !isLoopbackURL(bridgeURL) {
+		return nil, fmt.Errorf("loopback x bridge requires literal loopback IP, got %s", sanitizePublicURL(bridgeURL))
+	}
+	cp := http.Client{Timeout: defaultBridgeTimeout}
+	if base != nil {
+		cp = *base
+		if cp.Timeout <= 0 || cp.Timeout < defaultBridgeTimeout {
+			cp.Timeout = defaultBridgeTimeout
+		}
+	}
+	cp.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return errors.New("loopback x bridge refused redirect")
+	}
+	raw, _, finalURL, err := fetchURL(ctx, &cp, bridgeURL, true, "")
 	if err != nil {
 		return nil, err
 	}

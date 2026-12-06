@@ -565,7 +565,15 @@ func (c *Client) UpdateInfoSources(ctx context.Context, rawSources json.RawMessa
 
 // CrawlInfoSources triggers an immediate crawl of personal info sources into shared memory.
 func (c *Client) CrawlInfoSources(ctx context.Context) (json.RawMessage, error) {
-	code, rawBody, err := c.call(ctx, http.MethodPost, "/v1/info-sources/crawl", nil)
+	crawlClient := c
+	if c.http != nil && c.http.Timeout > 0 && c.http.Timeout < 90*time.Second {
+		httpCopy := *c.http
+		httpCopy.Timeout = 90 * time.Second
+		clientCopy := *c
+		clientCopy.http = &httpCopy
+		crawlClient = &clientCopy
+	}
+	code, rawBody, err := crawlClient.call(ctx, http.MethodPost, "/v1/info-sources/crawl", nil)
 	if err != nil {
 		return nil, err
 	}
