@@ -113,16 +113,17 @@ type VisionConfig struct {
 // ImageGenConfig configures async Lane 2 image generation with ComfyUI primary (B)
 // and Magpie CLI fallback (A) when the primary GPU worker is offline or gaming-guarded.
 type ImageGenConfig struct {
-	Enabled          bool   `json:"enabled,omitempty"`
-	ComfyUIURL       string `json:"comfyui_url,omitempty"`
-	ComfyUIGuardURL  string `json:"comfyui_guard_url,omitempty"`
-	ComfyUITokenEnv  string `json:"comfyui_token_env,omitempty"`
-	ComfyUIWorkflow  string `json:"comfyui_workflow_file,omitempty"`
-	MagpieFallback   bool   `json:"magpie_fallback,omitempty"`
-	MagpieBin        string `json:"magpie_bin,omitempty"`
-	MagpieGatewayURL string `json:"magpie_gateway_url,omitempty"`
-	MagpieModel      string `json:"magpie_model,omitempty"`
-	TimeoutSeconds   int    `json:"timeout_seconds,omitempty"`
+	Enabled           bool   `json:"enabled,omitempty"`
+	ComfyUIGatewayURL string `json:"comfyui_gateway_url,omitempty"`
+	ComfyUIURL        string `json:"comfyui_url,omitempty"`
+	ComfyUIGuardURL   string `json:"comfyui_guard_url,omitempty"`
+	ComfyUITokenEnv   string `json:"comfyui_token_env,omitempty"`
+	ComfyUIWorkflow   string `json:"comfyui_workflow_file,omitempty"`
+	MagpieFallback    bool   `json:"magpie_fallback,omitempty"`
+	MagpieBin         string `json:"magpie_bin,omitempty"`
+	MagpieGatewayURL  string `json:"magpie_gateway_url,omitempty"`
+	MagpieModel       string `json:"magpie_model,omitempty"`
+	TimeoutSeconds    int    `json:"timeout_seconds,omitempty"`
 }
 
 // Config defines strict fail-fast configuration for assistant-core.
@@ -405,14 +406,15 @@ func (c Config) Validate() error {
 		}
 	}
 	if c.ImageGen.Enabled {
-		hasComfy := strings.TrimSpace(c.ImageGen.ComfyUIURL) != ""
+		hasComfy := strings.TrimSpace(c.ImageGen.ComfyUIGatewayURL) != "" || strings.TrimSpace(c.ImageGen.ComfyUIURL) != ""
 		if !hasComfy && !c.ImageGen.MagpieFallback {
-			return errors.New("image_gen requires comfyui_url or magpie_fallback=true")
+			return errors.New("image_gen requires comfyui_gateway_url, comfyui_url, or magpie_fallback=true")
 		}
 		for label, rawURL := range map[string]string{
-			"image_gen.comfyui_url":        c.ImageGen.ComfyUIURL,
-			"image_gen.comfyui_guard_url":  c.ImageGen.ComfyUIGuardURL,
-			"image_gen.magpie_gateway_url": c.ImageGen.MagpieGatewayURL,
+			"image_gen.comfyui_gateway_url": c.ImageGen.ComfyUIGatewayURL,
+			"image_gen.comfyui_url":         c.ImageGen.ComfyUIURL,
+			"image_gen.comfyui_guard_url":   c.ImageGen.ComfyUIGuardURL,
+			"image_gen.magpie_gateway_url":  c.ImageGen.MagpieGatewayURL,
 		} {
 			if trimmed := strings.TrimSpace(rawURL); trimmed != "" {
 				parsed, err := url.Parse(trimmed)
