@@ -92,9 +92,10 @@ func runContext(ctx context.Context, args []string) error {
 			return fmt.Errorf("device_tokens contain duplicate resolved token values")
 		}
 		deviceTokens[token] = assistant.DeviceIdentity{
-			OwnerID:  strings.TrimSpace(deviceToken.OwnerID),
-			DeviceID: strings.TrimSpace(deviceToken.DeviceID),
-			Role:     strings.TrimSpace(deviceToken.Role),
+			OwnerID:    strings.TrimSpace(deviceToken.OwnerID),
+			DeviceID:   strings.TrimSpace(deviceToken.DeviceID),
+			Role:       strings.TrimSpace(deviceToken.Role),
+			CodeWorker: deviceToken.CodeWorker,
 		}
 		secrets = append(secrets, token)
 	}

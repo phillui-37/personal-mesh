@@ -39,10 +39,11 @@ type ConsumerEndpoints struct {
 }
 
 type DeviceTokenConfig struct {
-	DeviceID string `json:"device_id"`
-	OwnerID  string `json:"owner_id"`
-	TokenEnv string `json:"token_env"`
-	Role     string `json:"role,omitempty"`
+	DeviceID   string `json:"device_id"`
+	OwnerID    string `json:"owner_id"`
+	TokenEnv   string `json:"token_env"`
+	Role       string `json:"role,omitempty"`
+	CodeWorker bool   `json:"code_worker,omitempty"`
 }
 
 // TelegramPollerConfig configures outbound-only Telegram Bot API long-polling.

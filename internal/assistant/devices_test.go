@@ -274,3 +274,33 @@ func TestDevicesOwnerIsolationMultiActionRedirectAndPartial(t *testing.T) {
 		}
 	}
 }
+
+func TestConfiguredCodeWorkerAlwaysPersistsWithoutRecentRuns(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	tracker := assistant.NewDeviceActivityTracker(map[string]assistant.DeviceIdentity{
+		"t-win": {OwnerID: "owner-1", DeviceID: "workstation-a", Role: "user", CodeWorker: true},
+		"t-mac": {OwnerID: "owner-1", DeviceID: "laptop-b", Role: "user", CodeWorker: true},
+		"t-xps": {OwnerID: "owner-1", DeviceID: "edge-worker", Role: "worker"},
+		"t-ph":  {OwnerID: "owner-1", DeviceID: "phone-c", Role: "user"},
+	})
+	tracker.RecordSeen("workstation-a", now.Add(-10*time.Second))
+
+	snap, err := assistant.BuildDeviceFleetSnapshot(ctx, assistant.NewMemoryStore(), assistant.DeviceFleetConfig{
+		Tracker: tracker,
+		OwnerID: "owner-1",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]bool, len(snap.Devices))
+	for _, d := range snap.Devices {
+		got[d.ID] = d.CodeWorker
+	}
+	if !got["workstation-a"] || !got["laptop-b"] || !got["edge-worker"] {
+		t.Fatalf("expected all configured workers to persist CodeWorker=true without recent Dagu runs, got=%+v", got)
+	}
+	if got["phone-c"] {
+		t.Fatalf("expected non-worker device phone-c to have CodeWorker=false, got=%+v", got)
+	}
+}
