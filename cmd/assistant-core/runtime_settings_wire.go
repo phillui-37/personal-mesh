@@ -118,11 +118,14 @@ type runtimeHotReloadRefs struct {
 	daguCreds     daguCredentials
 	skillRegistry *assistant.SkillRegistry
 	fleetOwner    string
-	hkMu          *sync.RWMutex
-	hkCfg         *assistant.HousekeepConfig
+	hkMu             *sync.RWMutex
+	hkCfg            *assistant.HousekeepConfig
+	diaryLocalOnlyMu *sync.RWMutex
+	diaryLocalOnly   *bool
+	settingsStore    *assistant.RuntimeSettingsStore
 }
 
-func (r *runtimeHotReloadRefs) apply(_ context.Context, eff assistant.Config, changedKeys []string) (hotReloaded []string, restartRequired []string) {
+func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, changedKeys []string) (hotReloaded []string, restartRequired []string) {
 	hasKey := func(k string) bool {
 		for _, ck := range changedKeys {
 			if ck == "*" || ck == k {
@@ -191,6 +194,18 @@ func (r *runtimeHotReloadRefs) apply(_ context.Context, eff assistant.Config, ch
 			r.hkMu.Unlock()
 		}
 		hotReloaded = append(hotReloaded, "housekeep")
+	}
+	if hasKey("diary_local_only") {
+		if r.diaryLocalOnlyMu != nil && r.diaryLocalOnly != nil && r.settingsStore != nil {
+			localOnly := false
+			if rec, err := r.settingsStore.Load(ctx); err == nil && rec.Overrides.DiaryLocalOnly != nil {
+				localOnly = *rec.Overrides.DiaryLocalOnly
+			}
+			r.diaryLocalOnlyMu.Lock()
+			*r.diaryLocalOnly = localOnly
+			r.diaryLocalOnlyMu.Unlock()
+		}
+		hotReloaded = append(hotReloaded, "diary_local_only")
 	}
 
 	restartKeys := []string{

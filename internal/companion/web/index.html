@@ -2060,9 +2060,8 @@
                   <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
                     <label style="flex: 1 1 120px;">Quiet Hours Start (HH:MM)<input id="cfg-quiet-start" name="quiet_start" placeholder="23:00"></label>
                     <label style="flex: 1 1 120px;">Quiet Hours End (HH:MM)<input id="cfg-quiet-end" name="quiet_end" placeholder="08:00"></label>
-                    <label style="flex: 2 1 200px;">Reply Webhook URL<input id="cfg-reply-webhook" name="reply_webhook"></label>
-                    <label style="flex: 2 1 200px;">Reply Email Webhook URL<input id="cfg-reply-email-webhook" name="reply_email_webhook"></label>
                   </div>
+                  <p class="muted" style="margin: 4px 0 8px;">Capability-bearing reply webhook URLs (<code>reply_webhook_url</code>, <code>reply_email_webhook_url</code>) are managed below in Write-Only Integration Secrets so they are never returned in plaintext.</p>
 
                   <h4>Nightly Persona Digest</h4>
                   <label><input id="cfg-pdigest-enabled" name="pdigest_enabled" type="checkbox"> Enable Persona Digest</label>
@@ -2138,6 +2137,7 @@
                   <textarea id="cfg-route-probes" name="route_probe_urls" rows="2"></textarea>
 
                   <h4>Runtime Tuning</h4>
+                  <label><input id="cfg-diary-local-only" name="diary_local_only" type="checkbox"> Restrict Self-Evolve diary context &amp; queries to local model routes only (hot-reload)</label>
                   <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
                     <label style="flex: 1 1 120px;">Log Level (hot-reload)
                       <select id="cfg-log-level" name="log_level">
@@ -4975,8 +4975,6 @@
         settingsSetVal("cfg-notif-targets", JSON.stringify(eff.notifications?.targets || [], null, 2));
         settingsSetVal("cfg-quiet-start", eff.consumers?.quiet_hours_start || "");
         settingsSetVal("cfg-quiet-end", eff.consumers?.quiet_hours_end || "");
-        settingsSetVal("cfg-reply-webhook", eff.consumers?.reply_webhook_url || "");
-        settingsSetVal("cfg-reply-email-webhook", eff.consumers?.reply_email_webhook_url || "");
         settingsSetCheck("cfg-pdigest-enabled", eff.persona_digest?.enabled);
         settingsSetVal("cfg-pdigest-owner", eff.persona_digest?.owner_id || "");
         settingsSetVal("cfg-pdigest-chat", eff.persona_digest?.telegram_chat_id || "");
@@ -5009,6 +5007,7 @@
         settingsSetVal("cfg-cockpit-log-files", JSON.stringify(eff.cockpit?.log_files || {}, null, 2));
         settingsSetVal("cfg-handoff-routes", JSON.stringify(eff.handoff_routes || [], null, 2));
         settingsSetVal("cfg-route-probes", JSON.stringify(eff.route_probe_urls || {}, null, 2));
+        settingsSetCheck("cfg-diary-local-only", eff.diary_local_only);
         settingsSetVal("cfg-log-level", eff.log_level || "info");
         settingsSetVal("cfg-poll-ms", eff.poll_interval_ms || 500);
         settingsSetVal("cfg-dispatch-ms", eff.dispatch_interval_ms || 500);
@@ -5140,9 +5139,7 @@
             },
             consumers: {
               quiet_hours_start: String(document.getElementById("cfg-quiet-start")?.value || "").trim(),
-              quiet_hours_end: String(document.getElementById("cfg-quiet-end")?.value || "").trim(),
-              reply_webhook_url: String(document.getElementById("cfg-reply-webhook")?.value || "").trim(),
-              reply_email_webhook_url: String(document.getElementById("cfg-reply-email-webhook")?.value || "").trim()
+              quiet_hours_end: String(document.getElementById("cfg-quiet-end")?.value || "").trim()
             },
             persona_digest: {
               enabled: Boolean(document.getElementById("cfg-pdigest-enabled")?.checked),
@@ -5198,6 +5195,7 @@
             },
             handoff_routes: settingsParseJSON("cfg-handoff-routes", []),
             route_probe_urls: settingsParseJSON("cfg-route-probes", {}),
+            diary_local_only: Boolean(document.getElementById("cfg-diary-local-only")?.checked),
             log_level: String(document.getElementById("cfg-log-level")?.value || "info").trim(),
             poll_interval_ms: settingsNum("cfg-poll-ms", 500),
             dispatch_interval_ms: settingsNum("cfg-dispatch-ms", 500),

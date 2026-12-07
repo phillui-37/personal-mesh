@@ -185,6 +185,7 @@ type ReceptionistOptions struct {
 	MemoryQuery           *MemoryQuerySkill
 	SelfEvolve            *SelfEvolveEngine
 	SelfEvolveOwnerID     string
+	DiaryRouteAllowed     func(route string) bool
 	AllowedTelegramActors []string
 }
 
@@ -232,13 +233,22 @@ func DefaultReceptionistWithOptions(
 			}, nil
 		}
 
-		activeTasks, err := store.ListTasks(ctx, TaskFilter{ExcludeTerminal: true, Limit: 25})
+		// Capture one immutable model route for this entire turn so hot-reloading triage_model
+		// cannot authorize memory/snapshot/diary under one route and transmit under another.
+		turnRoute := ""
+		if mc, ok := triageModel.(interface{ CurrentModel() string }); ok {
+			turnRoute = strings.TrimSpace(mc.CurrentModel())
+		}
+		turnCtx := WithTurnModelRoute(ctx, turnRoute)
+		diaryAllowedForTurn := opts.DiaryRouteAllowed == nil || opts.DiaryRouteAllowed(turnRoute)
+
+		activeTasks, err := store.ListTasks(turnCtx, TaskFilter{ExcludeTerminal: true, Limit: 25})
 		if err != nil {
 			return TriageOutcome{}, fmt.Errorf("list active tasks for lane1: %w", err)
 		}
 		var notes []string
 		if contextNotes != nil {
-			if n, nerr := contextNotes(ctx, sig); nerr == nil {
+			if n, nerr := contextNotes(turnCtx, sig); nerr == nil {
 				notes = append(notes, n...)
 			}
 		}
@@ -248,7 +258,7 @@ func DefaultReceptionistWithOptions(
 			}
 		}
 		if opts.MemoryQuery != nil && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
-			mctx, mcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			mctx, mcancel := context.WithTimeout(turnCtx, 1500*time.Millisecond)
 			memNotes, merr := opts.MemoryQuery.ContextNotes(mctx)
 			mcancel()
 			if merr == nil && len(memNotes) > 0 {
@@ -299,8 +309,8 @@ func DefaultReceptionistWithOptions(
 		if selfEvolveOwner == "" {
 			selfEvolveOwner = strings.TrimSpace(opts.AuthorizedOwnerID)
 		}
-		if opts.SelfEvolve != nil && selfEvolveOwner != "" && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
-			sctx, scancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		if opts.SelfEvolve != nil && selfEvolveOwner != "" && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) && diaryAllowedForTurn {
+			sctx, scancel := context.WithTimeout(turnCtx, 1500*time.Millisecond)
 			seNotes, enabled, serr := opts.SelfEvolve.ContextNotes(sctx, selfEvolveOwner, "")
 			scancel()
 			if serr == nil {
@@ -312,17 +322,18 @@ func DefaultReceptionistWithOptions(
 		}
 		var turns []ConversationTurn
 		if isInteractiveOwnerSignal(sig) && strings.TrimSpace(sig.ConversationID) != "" {
-			turns, err = store.RecentConversationTurns(ctx, stored)
+			turns, err = store.RecentConversationTurns(turnCtx, stored)
 			if err != nil {
 				return TriageOutcome{}, fmt.Errorf("read recent conversation turns: %w", err)
 			}
 		}
-		decision, err := triageWithWorkingMemory(ctx, triageModel, opts.WorkingMemory, TriageRequest{
-			Signal:       sig,
-			RecentTurns:  turns,
-			ActiveTasks:  activeTasks,
-			ContextNotes: notes,
-			diaryEnabled: diaryEnabled,
+		decision, err := triageWithWorkingMemory(turnCtx, triageModel, opts.WorkingMemory, TriageRequest{
+			Signal:        sig,
+			RecentTurns:   turns,
+			ActiveTasks:   activeTasks,
+			ContextNotes:  notes,
+			ModelOverride: turnRoute,
+			diaryEnabled:  diaryEnabled,
 		})
 		if err != nil {
 			return TriageOutcome{}, fmt.Errorf("lane1 triage model: %w", err)
@@ -366,8 +377,11 @@ func DefaultReceptionistWithOptions(
 					"declined unregistered lane1 skill: "+skillName,
 				), nil
 			}
+			if strings.EqualFold(skillName, "diary_query") && !diaryAllowedForTurn {
+				return directCompletedOutcome(sig, now, "Diary restricted", "Diary access is restricted to local model routes by policy.", "declined diary_query on external route"), nil
+			}
 			synthNotes := slices.Clone(notes)
-			toolOut, toolErr := skill.Execute(ctx, skillInput)
+			toolOut, toolErr := skill.Execute(turnCtx, skillInput)
 			if toolErr != nil {
 				synthNotes = append(synthNotes, fmt.Sprintf(
 					"TOOL ERROR (skill: %s): %s\nInform the user plainly that the live lookup failed; do not fabricate live facts and do not call tools again. Reply directly with decision=\"fast_reply\" and complete_task=true.",
@@ -381,11 +395,12 @@ func DefaultReceptionistWithOptions(
 					toolOut,
 				))
 			}
-			decision, err = triageWithWorkingMemory(ctx, triageModel, opts.WorkingMemory, TriageRequest{
-				Signal:       sig,
-				RecentTurns:  turns,
-				ActiveTasks:  activeTasks,
-				ContextNotes: synthNotes,
+			decision, err = triageWithWorkingMemory(turnCtx, triageModel, opts.WorkingMemory, TriageRequest{
+				Signal:        sig,
+				RecentTurns:   turns,
+				ActiveTasks:   activeTasks,
+				ContextNotes:  synthNotes,
+				ModelOverride: turnRoute,
 			})
 			if err != nil {
 				return TriageOutcome{}, fmt.Errorf("lane1 synthesis triage model: %w", err)

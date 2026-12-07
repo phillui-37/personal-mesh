@@ -301,9 +301,10 @@ func TestGitHubCockpitBulkArchivedAndDedup(t *testing.T) {
 		t.Fatalf("expected sample/old-archived to have archived=true: %+v", listed)
 	}
 
-	// PUT /repos/bulk updates multiple repos in one request and reports per-repo errors without aborting.
+	// PUT /repos/bulk deduplicates repeated entries, updates multiple repos in one request, and reports per-repo errors without aborting.
 	bulkRec := doReq("PUT", "repos/bulk", `{"items":[
 		{"repo":"sample/active-a","enabled":true,"events":["issues","issue_comment"]},
+		{"repo":"SAMPLE/ACTIVE-A","enabled":true,"events":["issues","issue_comment"]},
 		{"repo":"sample/active-b","enabled":true,"events":["issues","issue_comment","release"]},
 		{"repo":"../bad","enabled":true,"events":["issues"]}
 	]}`)
@@ -320,6 +321,11 @@ func TestGitHubCockpitBulkArchivedAndDedup(t *testing.T) {
 	}
 	if bulkResp.Updated != 2 || bulkResp.Failed != 1 || len(bulkResp.Results) != 3 {
 		t.Fatalf("unexpected bulk result: %+v", bulkResp)
+	}
+	// Empty baseline & watches must fail closed for manual dispatch.
+	emptyGH := &githubIntegration{watches: map[string]githubWatch{}}
+	if emptyGH.dispatchAllowed("sample/any-repo") {
+		t.Fatal("expected dispatchAllowed to fail closed when watches and baseline are empty")
 	}
 	if allow, ok := g.override("sample/active-a", "issue_comment"); !ok || !allow {
 		t.Fatal("expected sample/active-a to be enabled for issue_comment")

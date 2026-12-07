@@ -126,8 +126,20 @@ func (s *Server) handleSelfEvolveRunSleep(w http.ResponseWriter, r *http.Request
 		PersonaID string `json:"persona_id,omitempty"`
 		ForceIdle bool   `json:"force_idle,omitempty"`
 	}
-	if body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096)); err == nil && len(strings.TrimSpace(string(body))) > 0 {
-		if jerr := json.Unmarshal(body, &req); jerr != nil {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"code": "payload_too_large", "error": "sleep trigger payload exceeds size limit"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "failed to read sleep trigger payload"})
+		return
+	}
+	if len(strings.TrimSpace(string(body))) > 0 {
+		dec := json.NewDecoder(strings.NewReader(string(body)))
+		dec.DisallowUnknownFields()
+		if jerr := dec.Decode(&req); jerr != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid sleep trigger payload"})
 			return
 		}

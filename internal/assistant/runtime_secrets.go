@@ -17,6 +17,8 @@ const (
 	SecretTelegramBotToken       = "telegram_bot_token"
 	SecretReplyWebhookToken      = "reply_webhook_token"
 	SecretReplyEmailWebhookToken = "reply_email_webhook_token"
+	SecretReplyWebhookURL        = "reply_webhook_url"
+	SecretReplyEmailWebhookURL   = "reply_email_webhook_url"
 	SecretXBearerToken           = "x_bearer_token"
 	SecretGitHubWebhookSecret    = "github_webhook_secret"
 	SecretComfyUIToken           = "comfyui_token"
@@ -26,6 +28,8 @@ var allowedRuntimeSecretKeys = []string{
 	SecretTelegramBotToken,
 	SecretReplyWebhookToken,
 	SecretReplyEmailWebhookToken,
+	SecretReplyWebhookURL,
+	SecretReplyEmailWebhookURL,
 	SecretXBearerToken,
 	SecretGitHubWebhookSecret,
 	SecretComfyUIToken,
@@ -147,6 +151,11 @@ func (s *RuntimeSecretStore) Set(key, value string) error {
 	}
 	if len(value) > 4096 || strings.ContainsAny(value, "\x00\r\n") {
 		return fmt.Errorf("%w: secret value is invalid", ErrInvalidMutation)
+	}
+	if key == SecretReplyWebhookURL || key == SecretReplyEmailWebhookURL {
+		if err := validateCockpitURL(key, value, true); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
