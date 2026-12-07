@@ -24,7 +24,7 @@ const (
 	DefaultCacheTTL   = 60 * time.Second
 	DefaultTimeout    = 35 * time.Second
 	DefaultLimit      = 10
-	MaxLimit          = 20
+	MaxLimit          = 100
 )
 
 var reValidHandle = regexp.MustCompile(`^[A-Za-z0-9_]{1,32}$`)

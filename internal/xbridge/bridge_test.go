@@ -101,4 +101,22 @@ func TestBridgeUserFeedRSSCacheAndAuthError(t *testing.T) {
 	if rrAuth.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for AUTH_REQUIRED, got %d %s", rrAuth.Code, rrAuth.Body.String())
 	}
+
+	// 5. Higher user-configured limit (e.g. 50) is forwarded up to MaxLimit (100).
+	var gotArgs []string
+	bHigh := New(Options{
+		Runner: fakeRunner{fn: func(_ context.Context, args ...string) ([]byte, error) {
+			gotArgs = append([]string(nil), args...)
+			return []byte(`{"ok":true,"data":[]}`), nil
+		}},
+		CacheTTL: 0,
+	})
+	rrHigh := httptest.NewRecorder()
+	bHigh.ServeHTTP(rrHigh, httptest.NewRequest(http.MethodGet, "/twitter/user/sampledev?limit=50", nil))
+	if rrHigh.Code != http.StatusOK {
+		t.Fatalf("expected 200 for limit=50, got %d", rrHigh.Code)
+	}
+	if len(gotArgs) < 5 || gotArgs[3] != "--limit" || gotArgs[4] != "50" {
+		t.Fatalf("expected --limit 50 passed to opencli, got %v", gotArgs)
+	}
 }
