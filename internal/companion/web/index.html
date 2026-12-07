@@ -1422,6 +1422,17 @@
                 <div id="cockpit-code-workers" class="svc-list">Loading code workers…</div>
               </section>
 
+              <section>
+                <h2>GitHub integration</h2>
+                <label>Personal access token<input id="github-pat" type="password" autocomplete="off"></label>
+                <button id="github-save" type="button">Save token</button>
+                <button id="github-clear" type="button">Clear token</button>
+                <button id="github-refresh" type="button">Load repositories</button>
+                <div id="github-status" role="status"></div>
+                <label>Owner allowlist (optional)<input id="github-owner" placeholder="owner/*"></label>
+                <button id="github-owner-save" type="button">Allow owner pattern</button>
+                <div id="github-repos"></div>
+              </section>
               <section id="cockpit-section">
                 <h2>
                   <span>Service Telemetry &amp; Probes</span>
@@ -4215,6 +4226,73 @@
         });
         list.replaceChildren(...buttons);
       };
+
+      const githubPath = "/local/cockpit/github/";
+      const githubStatus = document.getElementById("github-status");
+      const githubList = document.getElementById("github-repos");
+      const refreshGitHub = async (method = "GET", token) => {
+        githubList.replaceChildren();
+        try {
+          const meta = await request(githubPath + "token", { method, body: token ? JSON.stringify({ token }) : undefined });
+          githubStatus.textContent = meta.configured ? [meta.login, "…" + meta.masked_suffix, ...meta.scopes].join(" · ") : "No token configured";
+
+          const rows = await request(githubPath + "repos");
+          for (const row of rows) {
+            const section = document.createElement("fieldset");
+            const name = document.createElement("legend");
+            name.textContent = row.repo;
+            section.appendChild(name);
+            const checkbox = (text, checked) => {
+              const label = document.createElement("label");
+              label.textContent = text;
+              const input = document.createElement("input");
+              input.type = "checkbox";
+              input.checked = checked;
+              label.appendChild(input);
+              section.appendChild(label);
+              return input;
+            };
+            const watched = checkbox(row.repo.endsWith("/*") ? "Authorize matching repositories" : "Watch repository", row.enabled);
+            const filters = ["issues", "issue_comment", "pull_request", "check_suite", "release"].map(event => [event, checkbox(event, row.events?.includes(event))]);
+            const status = document.createElement("span");
+            const describe = mode => mode === "polling" ? "Issue polling · webhook unavailable" : mode;
+            status.textContent = row.allowlisted && !row.enabled ? "Allowlisted · monitoring disabled" : describe(row.mode);
+            const save = document.createElement("button");
+            save.textContent = "Apply";
+            save.addEventListener("click", async () => {
+              save.disabled = true;
+              try {
+                const events = filters.filter(([, input]) => input.checked).map(([event]) => event);
+                const updated = await request(githubPath + "repos", { method: "PUT", body: JSON.stringify({ repo: row.repo, enabled: watched.checked, events }) });
+                status.textContent = describe(updated.mode);
+              } catch (err) { status.textContent = err.message; }
+              finally { save.disabled = false; }
+            });
+            section.appendChild(status);
+            section.appendChild(save);
+            githubList.appendChild(section);
+          }
+        } catch (err) { githubStatus.textContent = err.message; }
+      };
+      document.getElementById("github-owner-save").addEventListener("click", async () => {
+        const repo = document.getElementById("github-owner").value.trim();
+        if (!/^[a-z0-9_-]+\/\*$/i.test(repo)) {
+          githubStatus.textContent = "Enter an owner/* pattern.";
+          return;
+        }
+        try {
+          await request(githubPath + "repos", { method: "PUT", body: JSON.stringify({repo, enabled: true, events: ["issues", "issue_comment", "pull_request", "check_suite", "release"]}) });
+          await refreshGitHub();
+        } catch (err) { githubStatus.textContent = err.message; }
+      });
+      document.getElementById("github-refresh").addEventListener("click", () => refreshGitHub());
+      document.getElementById("github-clear").addEventListener("click", () => refreshGitHub("DELETE"));
+      document.getElementById("github-save").addEventListener("click", () => {
+        const input = document.getElementById("github-pat");
+        const token = input.value;
+        input.value = "";
+        return refreshGitHub("PUT", token);
+      });
 
       const loadCockpitOverview = async () => {
         const container = document.getElementById("cockpit-services");

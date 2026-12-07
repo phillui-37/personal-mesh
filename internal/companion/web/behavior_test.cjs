@@ -36,6 +36,11 @@ class Element {
     this.children = [];
   }
 
+  appendChild(child) {
+    this.children.push(child);
+    return child;
+  }
+
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
     assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
@@ -879,6 +884,22 @@ const run = async () => {
   defaults.set("/local/persona/templates", {});
   await findTplButtons("Delete Template")[0].dispatch("click");
   assert.equal(tplMeta.textContent, "No templates saved");
+
+  const githubTokenPath = "/local/cockpit/github/token";
+  const githubReposPath = "/local/cockpit/github/repos";
+  const credential = "synthetic-picker-input";
+  get("github-pat").value = credential;
+  enqueue("PUT", githubTokenPath, response(200, { configured: true, login: "fixture", masked_suffix: "nput", scopes: [] }));
+  enqueue("GET", githubReposPath, response(200, [{repo: hostile, enabled: true, mode: "polling", events: ["issues"]}]));
+  await get("github-save").dispatch("click");
+  assert.equal(get("github-pat").value, "");
+  assert.ok(!get("github-status").textContent.includes(credential));
+  assert.ok(get("github-repos").textContent.includes(hostile));
+  const pickerRow = get("github-repos").children[0];
+  enqueue("PUT", githubReposPath, response(200, { mode: "webhook" }));
+  await pickerRow.children.at(-1).dispatch("click");
+  assert.deepEqual(JSON.parse(calls.at(-1).body), { repo: hostile, enabled: true, events: ["issues"] });
+  assert.ok(pickerRow.textContent.includes("webhook"));
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");

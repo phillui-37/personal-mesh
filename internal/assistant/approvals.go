@@ -174,6 +174,9 @@ type ReceptionistOptions struct {
 	AuthorizedOwnerID     string
 	RequireSingleOwner    bool
 	DefaultGitHubRepo     string
+	CurrentGitHubRepo     func() string
+	GitHubDispatchAllowed func(string) bool
+	GitHubMonitoring      func() string
 	Capabilities          *CapabilityRegistry
 	Skills                *SkillRegistry
 	Vision                VisionAnalyzer
@@ -235,6 +238,11 @@ func DefaultReceptionistWithOptions(
 		if contextNotes != nil {
 			if n, nerr := contextNotes(ctx, sig); nerr == nil {
 				notes = append(notes, n...)
+			}
+		}
+		if opts.GitHubMonitoring != nil && canReadFleetStatus(sig, opts) {
+			if ghNote := strings.TrimSpace(opts.GitHubMonitoring()); ghNote != "" {
+				notes = append(notes, ghNote)
 			}
 		}
 		if opts.MemoryQuery != nil && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
@@ -855,9 +863,15 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		repo := strings.TrimSpace(cmd.Note)
 		if repo == "" {
 			repo = strings.TrimSpace(opts.DefaultGitHubRepo)
+			if opts.CurrentGitHubRepo != nil {
+				repo = opts.CurrentGitHubRepo()
+			}
 		}
 		if repo == "" || strings.Count(repo, "/") != 1 {
 			return TriageOutcome{Reply: &ReplyPayload{Text: "請指定目標 repo：/dispatch <issue_number> <owner/repo>"}}, nil
+		}
+		if opts.GitHubDispatchAllowed != nil && !opts.GitHubDispatchAllowed(repo) {
+			return TriageOutcome{Reply: &ReplyPayload{Text: "Repository is not allowlisted for dispatch."}}, nil
 		}
 		convID := fmt.Sprintf("github:%s#%d", strings.ToLower(repo), issueNum)
 		payload, _ := json.Marshal(map[string]any{
