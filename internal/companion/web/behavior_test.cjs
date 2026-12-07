@@ -1125,6 +1125,22 @@ const run = async () => {
   await get("settings-reset-btn").dispatch("click");
   assert.equal(get("cfg-log-level").value, "info");
 
+  // Info Sources configurable per-source max_items (1-100)
+  get("info-source-kind").value = "x";
+  get("info-source-target").value = "@sample_dev";
+  get("info-source-feed").value = "";
+  get("info-source-tags").value = "ai";
+  get("info-source-max-items").value = "35";
+  enqueue("PUT", "/local/info-sources", response(200, {
+    enabled: true,
+    sha256: "sha-max-1",
+    sources: [{ id: "x-sample-dev", kind: "x", handle: "sample_dev", tags: ["ai"], max_items: 35 }]
+  }));
+  await get("info-sources-form").dispatch("submit");
+  const infoPut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/info-sources");
+  assert.equal(JSON.parse(infoPut.body).sources[0].max_items, 35);
+  assert.ok(get("info-sources-list").textContent.includes("max 35"));
+
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");
 };

@@ -29,7 +29,7 @@ const (
 
 	DefaultScope      = "info-sources"
 	DefaultMaxItems   = 5
-	MaxItemsHardCap   = 20
+	MaxItemsHardCap   = 100
 	maxBodyBytes         = 2 << 20 // 2 MiB bounded fetch
 	maxSummaryRunes      = 1200
 	defaultFetchDelay    = 15 * time.Second
@@ -384,6 +384,7 @@ func fetchSourceItems(ctx context.Context, client *http.Client, src Source, limi
 			if !strings.Contains(tmpl, "{handle}") {
 				bridgeURL = strings.TrimRight(tmpl, "/") + "/" + url.PathEscape(src.Handle)
 			}
+			bridgeURL = appendLimitQueryParam(bridgeURL, limit)
 			if isLoopbackURL(bridgeURL) {
 				return fetchLoopbackBridgeFeed(ctx, opts.HTTPClient, bridgeURL)
 			}
@@ -404,6 +405,22 @@ func fetchFeedItems(ctx context.Context, client *http.Client, feedURL string, al
 		return nil, err
 	}
 	return ParseFeed(raw, finalURL)
+}
+
+func appendLimitQueryParam(rawURL string, limit int) string {
+	if limit <= 0 {
+		return rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	q := u.Query()
+	if strings.TrimSpace(q.Get("limit")) == "" {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
 }
 
 func isLoopbackURL(raw string) bool {

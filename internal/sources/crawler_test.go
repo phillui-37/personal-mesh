@@ -274,3 +274,27 @@ func TestLoopbackXFeedBridgeAllowsAdminTemplateAndBlocksRedirectsAndUserSSRF(t *
 		t.Fatalf("expected redirect refusal and user SSRF block, got errors=%+v", rep.Errors)
 	}
 }
+
+func TestXBridgeForwardsConfiguredMaxItemsLimit(t *testing.T) {
+	ctx := context.Background()
+	var gotLimit string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotLimit = r.URL.Query().Get("limit")
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>X</title><item><title>Post</title><link>https://x.com/u/status/1</link><guid>1</guid></item></channel></rss>`))
+	}))
+	defer srv.Close()
+
+	ledger := assistant.NewMemoryLedger()
+	rep, err := sources.CrawlToMemory(ctx, ledger, "owner-1", []sources.Source{
+		{ID: "x-custom-limit", Kind: sources.KindX, Handle: "sample_user", MaxItems: 35},
+	}, sources.CrawlOptions{
+		XFeedBaseURL: srv.URL + "/twitter/user/{handle}",
+	})
+	if err != nil {
+		t.Fatalf("CrawlToMemory: %v", err)
+	}
+	if rep.Added != 1 || gotLimit != "35" {
+		t.Fatalf("expected limit=35 forwarded to bridge, got limit=%q rep=%+v", gotLimit, rep)
+	}
+}
