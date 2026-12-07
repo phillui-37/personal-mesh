@@ -1802,6 +1802,32 @@
                   </form>
                   <div id="self-evolve-diary-list" style="margin-top: 8px;"></div>
                 </div>
+
+                <div id="affect-engine-panel" class="persona-templates-panel" style="margin-top: 16px;">
+                  <div class="card-header">
+                    <h3 style="margin: 0;">Persona Affect Engine (Decaying Mood State)</h3>
+                    <span id="affect-meta" class="badge">Loading affect…</span>
+                  </div>
+                  <p class="muted" style="margin: 4px 0 8px;">Server-settled decaying mood state for Lane 1 replies (zero extra LLM calls, opt-in; never affects Lane 2 or code workers).</p>
+                  <form id="affect-settings-form">
+                    <div class="toolbar" style="flex-wrap: wrap; gap: 12px;">
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <input id="affect-enabled" name="enabled" type="checkbox">
+                        <span>Enable Affect Engine</span>
+                      </label>
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <span>Mode</span>
+                        <select id="affect-mode" name="mode" style="width: auto; margin: 0;">
+                          <option value="companion">companion (everyday moods)</option>
+                          <option value="full">full (20 moods + desire/afterglow)</option>
+                        </select>
+                      </label>
+                      <button id="affect-save-btn" type="submit" style="margin: 0;">Save Affect Settings</button>
+                      <button id="affect-reset-btn" class="secondary" type="button" style="margin: 0;">Reset to Calm</button>
+                    </div>
+                  </form>
+                  <div id="affect-state-view" style="margin-top: 8px;"></div>
+                </div>
               </section>
 
               <section id="info-sources-section">
@@ -4817,6 +4843,59 @@
         });
       }
 
+      const loadAffectEngine = async () => {
+        const meta = document.getElementById("affect-meta");
+        const view = document.getElementById("affect-state-view");
+        if (!meta || !view) return;
+        try {
+          const data = await request("/local/persona/affect");
+          const settings = data?.settings || {};
+          const st = data?.state || {};
+          const enabledEl = document.getElementById("affect-enabled");
+          const modeEl = document.getElementById("affect-mode");
+          if (enabledEl) enabledEl.checked = Boolean(settings.enabled);
+          if (modeEl) modeEl.value = String(settings.mode || "companion");
+          const statusLabel = settings.enabled ? `${String(st.mood || "calm")} (${String(st.mood_intensity ?? 40)}/100 · ${String(data?.expression_tier || "fresh")})` : "disabled";
+          meta.textContent = statusLabel;
+          const lines = [
+            element("div", `Mood: ${String(st.mood || "calm")} · Intensity: ${String(st.mood_intensity ?? 40)} · Desire: ${String(st.desire ?? 35)} · Restraint: ${String(st.restraint ?? 55)} · Focus: ${String(st.desire_focus || "none")} · Turns since shift: ${String(st.turns_since_event ?? 0)}`, "muted")
+          ];
+          if (st.want) lines.push(element("div", `Want: ${String(st.want)}`));
+          if (st.open_thread) lines.push(element("div", `Open thread: ${String(st.open_thread)}`));
+          view.replaceChildren(...lines);
+        } catch (error) {
+          meta.textContent = "Affect engine unavailable";
+          view.replaceChildren();
+        }
+      };
+
+      document.getElementById("affect-settings-form")?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        try {
+          await request("/local/persona/affect/settings", {
+            method: "PUT",
+            body: JSON.stringify({
+              enabled: Boolean(document.getElementById("affect-enabled")?.checked),
+              mode: String(document.getElementById("affect-mode")?.value || "companion")
+            })
+          });
+          showMessage("Affect engine settings saved.");
+          await loadAffectEngine();
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("affect-reset-btn")?.addEventListener("click", async () => {
+        try {
+          await request("/local/persona/affect/reset", { method: "POST" });
+          showMessage("Affect state reset to calm baseline.");
+          await loadAffectEngine();
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
       // Runtime Settings Control Plane (Issue #76)
       let settingsDiscoveredDAGs = [];
       const settingsParseCSV = (raw) => String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -5647,6 +5726,7 @@
           loadPersonaBase(),
           loadPersonaTemplates(),
           loadSelfEvolve(),
+          loadAffectEngine(),
           loadRuntimeSettings(),
           loadInfoSources(),
           loadCockpitOverview()

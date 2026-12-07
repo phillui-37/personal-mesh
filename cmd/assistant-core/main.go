@@ -605,6 +605,11 @@ func runContext(ctx context.Context, args []string) error {
 				diarySkill = assistant.NewDiaryQuerySkill(selfEvolveEngine, memoryOwner, "")
 			}
 		}
+		var affectStore *assistant.AffectStore
+		if memoryOwner != "" {
+			affectStore = assistant.NewAffectStore(sqlDB)
+			apiServer.SetAffectStore(affectStore, memoryOwner)
+		}
 		var lane1Skills []assistant.ReadOnlySkill
 		if cfg.WebSearch.Enabled {
 			lane1Skills = append(lane1Skills, assistant.NewMagpieWebSearchSkill(cfg.WebSearch, cfg.ModelHubURL))
@@ -888,6 +893,10 @@ func runContext(ctx context.Context, args []string) error {
 				MemoryQuery:           memorySkill,
 				SelfEvolve:        selfEvolveEngine,
 				SelfEvolveOwnerID: memoryOwner,
+				AffectStore:       affectStore,
+				AffectOwnerID:     memoryOwner,
+				MemoryLedger:      ledger,
+				MemoryOwnerID:     memoryOwner,
 				DiaryRouteAllowed: func(route string) bool {
 					diaryLocalOnlyMu.RLock()
 					localOnly := diaryLocalOnly

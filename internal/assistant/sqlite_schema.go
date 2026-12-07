@@ -759,4 +759,29 @@ CREATE TABLE IF NOT EXISTS runtime_settings_audit (
 
 CREATE INDEX IF NOT EXISTS idx_runtime_settings_audit_scope_created
     ON runtime_settings_audit (scope, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS persona_affect_settings (
+    owner_id   TEXT PRIMARY KEY,
+    enabled    BOOLEAN NOT NULL DEFAULT FALSE,
+    mode       TEXT NOT NULL DEFAULT 'companion' CHECK (mode IN ('companion', 'full')),
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS persona_affect_state (
+    owner_id          TEXT NOT NULL,
+    persona_id        TEXT NOT NULL DEFAULT 'default',
+    mood              TEXT NOT NULL DEFAULT 'calm',
+    mood_intensity    INTEGER NOT NULL DEFAULT 40 CHECK (mood_intensity BETWEEN 0 AND 100),
+    desire            INTEGER NOT NULL DEFAULT 35 CHECK (desire BETWEEN 0 AND 100),
+    restraint         INTEGER NOT NULL DEFAULT 55 CHECK (restraint BETWEEN 0 AND 100),
+    desire_focus      TEXT NOT NULL DEFAULT 'none',
+    want              TEXT NOT NULL DEFAULT '',
+    open_thread       TEXT NOT NULL DEFAULT '',
+    afterglow_until   TIMESTAMP,
+    turns_since_event INTEGER NOT NULL DEFAULT 0 CHECK (turns_since_event >= 0),
+    want_updated_at   TIMESTAMP,
+    last_event_at     TIMESTAMP,
+    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (owner_id, persona_id)
+);
 `
