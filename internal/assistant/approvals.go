@@ -59,6 +59,12 @@ func OwnerCommandCatalog() []OwnerCommandSpec {
 			Aliases:     []string{"mem"},
 		},
 		{
+			Command:     "sticker",
+			Usage:       "/sticker save [pack] [tags...]",
+			Description: "Save an attached or replied Telegram sticker/image into the sticker library",
+			Aliases:     []string{"stickers"},
+		},
+		{
 			Command:     "help",
 			Usage:       "/help",
 			Description: "List available assistant commands and usage",
@@ -132,6 +138,8 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 		return OwnerCommand{Kind: "sources", Note: strings.Join(fields[1:], " ")}, true
 	case "memory", "mem":
 		return OwnerCommand{Kind: "memory", Note: strings.Join(fields[1:], " ")}, true
+	case "sticker", "stickers":
+		return OwnerCommand{Kind: "sticker", Note: strings.Join(fields[1:], " ")}, true
 	case "help":
 		return OwnerCommand{Kind: "help"}, true
 	case "status":
@@ -187,6 +195,9 @@ type ReceptionistOptions struct {
 	SelfEvolveOwnerID     string
 	AffectStore           *AffectStore
 	AffectOwnerID         string
+	StickerStore          *StickerStore
+	StickerOwnerID        string
+	StickerMediaFetcher   MediaFetcher
 	MemoryLedger          SharedMemoryStore
 	MemoryOwnerID         string
 	DiaryRouteAllowed     func(route string) bool
@@ -870,6 +881,9 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 			return TriageOutcome{}, err
 		}
 		return TriageOutcome{Reply: &ReplyPayload{Text: text}}, nil
+
+	case "sticker":
+		return handleStickerOwnerCommand(ctx, sig, cmd.Note, opts), nil
 
 	case "devices":
 		// Fail closed on multi-owner deployments or mismatched web principals.

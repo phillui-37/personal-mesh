@@ -119,15 +119,19 @@ func extractReplyTo(reply *Message) (string, map[string]any) {
 	if quotedText == "" {
 		quotedText = strings.TrimSpace(reply.Caption)
 	}
-	if replyToID == "" && quotedText == "" {
+	_, replyMedia, _ := extractMedia(reply)
+	if replyToID == "" && quotedText == "" && len(replyMedia) == 0 {
 		return "", nil
 	}
-	info := make(map[string]any, 5)
+	info := make(map[string]any, 6)
 	if reply.MessageID > 0 {
 		info["message_id"] = reply.MessageID
 	}
 	if quotedText != "" {
 		info["text"] = truncateQuotedUTF8(quotedText, maxQuotedReplyBytes)
+	}
+	if len(replyMedia) > 0 {
+		info["media"] = replyMedia
 	}
 	if reply.From != nil {
 		info["from_bot"] = reply.From.IsBot
