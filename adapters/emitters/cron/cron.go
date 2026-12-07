@@ -49,6 +49,16 @@ func (e *Emitter) SetClock(fn func() time.Time) {
 	}
 }
 
+// CanonicalKind accepts the legacy short names for scheduled memory jobs.
+func CanonicalKind(name string) string {
+	switch name {
+	case "dream_cycle", "info_crawl":
+		return "cron." + name
+	default:
+		return name
+	}
+}
+
 // BuildSignal creates a deterministic idempotent contracts.Signal for job at timestamp t.
 // Any two ticks falling within the same interval bucket yield the identical (source, event_id).
 func BuildSignal(job Job, t time.Time) (contracts.Signal, error) {
@@ -76,7 +86,7 @@ func BuildSignal(job Job, t time.Time) (contracts.Signal, error) {
 		EventID:       fmt.Sprintf("%s:%d", job.Name, bucket.Unix()),
 		EmittedAt:     utc,
 		Actor:         "system:cron",
-		Kind:          job.Name,
+		Kind:          CanonicalKind(job.Name),
 		Payload:       payload,
 	}, nil
 }

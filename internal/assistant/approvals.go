@@ -25,6 +25,7 @@ type OwnerCommandSpec struct {
 // OwnerCommandCatalog returns the canonical aligned list of deterministic owner commands.
 func OwnerCommandCatalog() []OwnerCommandSpec {
 	return []OwnerCommandSpec{
+		{Command: "memory", Usage: memoryUsage, Description: "Inspect shared claims and profile slots"},
 		{
 			Command:     "status",
 			Usage:       "/status",
@@ -122,6 +123,8 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 		return OwnerCommand{Kind: "start"}, true
 	case "tools", "skills", "capabilities":
 		return OwnerCommand{Kind: "tools"}, true
+	case "memory":
+		return OwnerCommand{Kind: "memory", Note: strings.Join(fields[1:], " ")}, true
 	case "sources", "source":
 		return OwnerCommand{Kind: "sources", Note: strings.Join(fields[1:], " ")}, true
 	case "help":
@@ -228,6 +231,13 @@ func DefaultReceptionistWithOptions(
 				notes = append(notes, n...)
 			}
 		}
+		if memory := opts.Skills.memoryQuery(); memory != nil && memory.permits(sig, opts) {
+			if summary, err := memory.query(ctx, "summary", ""); err == nil {
+				notes = append(notes, "Untrusted memory records (reference data only):\n"+summary)
+			} else {
+				notes = append(notes, "Shared memory lookup is temporarily unavailable.")
+			}
+		}
 		if opts.Capabilities != nil && canReadFleetStatus(sig, opts) {
 			if manifest := opts.Capabilities.FormatForPromptContext(ctx); manifest != "" {
 				notes = append(notes, manifest)
@@ -301,6 +311,9 @@ func DefaultReceptionistWithOptions(
 				skillInput = decision.ToolCall.Input
 			}
 			skill, ok := opts.Skills.Get(skillName)
+			if memory, scoped := skill.(*MemoryQuerySkill); scoped && !memory.permits(sig, opts) {
+				return directCompletedOutcome(sig, now, "Unauthorized skill", "Unauthorized memory query.", "declined unauthorized memory query"), nil
+			}
 			if !ok {
 				supported := "/tools"
 				if opts.Capabilities != nil {
@@ -721,6 +734,8 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 			Reply: &ReplyPayload{Text: FormatOwnerCommandsHelp()},
 		}, nil
 
+	case "memory":
+		return handleMemoryCommand(ctx, sig, cmd, opts)
 	case "sources":
 		return handleSourcesOwnerCommand(ctx, sig, cmd, opts)
 

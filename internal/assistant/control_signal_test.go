@@ -56,6 +56,25 @@ func TestMalformedControlSignalIngress(t *testing.T) {
 	}
 }
 
+func TestRawDeviceSignalCannotClaimOwnerOrCronSource(t *testing.T) {
+	server := assistant.NewServerWithOptions(assistant.NewMemoryStore(), assistant.NewMemoryLedger(), "", map[string]assistant.DeviceIdentity{
+		"device": {OwnerID: "owner", DeviceID: "device"},
+	}, nil)
+	for _, source := range []string{"web:device", "telegram:bot", "cron"} {
+		body, err := json.Marshal(contracts.Signal{Source: source, EventID: "event", Kind: "message"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer device")
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s: got %d", source, rec.Code)
+		}
+	}
+}
+
 func TestOversizedControlSignalIngress(t *testing.T) {
 	store := assistant.NewMemoryStore()
 	server := assistant.NewServer(store, "test-token", nil)

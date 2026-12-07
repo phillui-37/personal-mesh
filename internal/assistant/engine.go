@@ -181,7 +181,7 @@ func (e *Engine) ValidateTransition(from, to contracts.TaskStatus) error {
 }
 
 func (e *Engine) processOne(ctx context.Context, sig contracts.Signal) (bool, error) {
-	if sig.Kind == "cron.dream_cycle" && e.dream != nil {
+	if sig.Source == "cron" && sig.Kind == "cron.dream_cycle" && e.dream != nil {
 		now := e.nowFn()
 		outcome, err := e.dream.BackendOutcome(ctx, sig, now)
 		if err != nil {

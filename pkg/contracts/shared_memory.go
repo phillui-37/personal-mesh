@@ -329,6 +329,7 @@ type MemorySyncResponse struct {
 
 // MemoryRetrieveRequest defines bounded, purpose- and route-scoped retrieval parameters.
 type MemoryRetrieveRequest struct {
+	CountScopes       bool              `json:"-"`
 	RequestID         string            `json:"request_id"`
 	OwnerID           string            `json:"owner_id"`
 	Actor             string            `json:"actor,omitempty"`
@@ -373,6 +374,7 @@ type MemoryRetrieveItem struct {
 
 // MemoryRetrieveResponse returns bounded items plus an audit ID recording supplied revisions.
 type MemoryRetrieveResponse struct {
+	ScopeCounts       map[string]int        `json:"-"`
 	AuditID           string                `json:"audit_id"`
 	RequestID         string                `json:"request_id"`
 	ModelRoute        string                `json:"model_route"`

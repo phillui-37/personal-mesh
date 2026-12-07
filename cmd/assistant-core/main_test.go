@@ -1741,7 +1741,7 @@ func TestCronInfoCrawlRejectsUntrustedSignalSource(t *testing.T) {
 
 	// Arbitrary POST /v1/signals caller supplying kind="cron.info_crawl" must be rejected.
 	untrusted := contracts.Signal{
-		SchemaVersion: "1", Source: "web:other-user", EventID: "sig-spoof-1", Kind: "cron.info_crawl", Lane: contracts.LaneBackend,
+		SchemaVersion: "1", Source: "web:other-user", EventID: "sig-spoof-1", EventKind: contracts.EventCron, Kind: "cron.info_crawl", Lane: contracts.LaneBackend,
 	}
 	if _, err := handler(ctx, assistant.StoredSignal{Seq: 901, Signal: untrusted}, assistant.ClassificationResult{Pool: contracts.PoolMechanical}); err != nil {
 		t.Fatalf("unexpected error on untrusted signal: %v", err)
@@ -1752,7 +1752,7 @@ func TestCronInfoCrawlRejectsUntrustedSignalSource(t *testing.T) {
 
 	// Trusted cron scheduler ingress triggers crawl.
 	trusted := contracts.Signal{
-		SchemaVersion: "1", Source: "cron", EventID: "cron-info-1", Kind: "cron.info_crawl", EventKind: contracts.EventCron, Lane: contracts.LaneBackend,
+		SchemaVersion: "1", Source: "cron", EventID: "cron-info-1", Kind: "info_crawl", EventKind: contracts.EventCron, Lane: contracts.LaneBackend,
 	}
 	out, err := handler(ctx, assistant.StoredSignal{Seq: 902, Signal: trusted}, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
 	if err != nil {
@@ -1925,7 +1925,7 @@ func TestWorkingMemoryDreamCycleBackend(t *testing.T) {
 				}, nil
 			},
 		})
-	signal := assistant.StoredSignal{Signal: contracts.Signal{Source: "cron", Kind: "cron.dream_cycle", EventID: "cycle"}}
+	signal := assistant.StoredSignal{Signal: contracts.Signal{Source: "cron", Kind: "dream_cycle", EventID: "cycle"}}
 	outcome, err := handler(context.Background(), signal, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
 	if err != nil || !called || outcome.Task == nil || outcome.Task.Status != contracts.TaskWaitingApproval || len(outcome.Events) != 2 {
 		t.Fatalf("scheduled backend dreaming outcome = %+v (%v), called = %v", outcome, err, called)

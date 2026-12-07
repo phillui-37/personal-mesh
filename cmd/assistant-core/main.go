@@ -448,12 +448,21 @@ func runContext(ctx context.Context, args []string) error {
 		if len(cfg.IssueGuardModels) > 0 {
 			guardReviewer = assistant.NewOpenAIIssueGuardReviewer(cfg.ModelHubURL, hubToken)
 		}
-		var skillRegistry *assistant.SkillRegistry
+		fleetOwner := singleOwnerID(deviceTokens)
+		memoryOwner := fleetOwner
+		if cfg.InfoSources.Enabled && strings.TrimSpace(cfg.InfoSources.OwnerID) != "" {
+			memoryOwner = strings.TrimSpace(cfg.InfoSources.OwnerID)
+		}
+		var skills []assistant.ReadOnlySkill
+		if memoryOwner != "" {
+			skills = append(skills, assistant.NewMemoryQuerySkill(ledger, snapshotStore, memoryOwner, triageClient.Model))
+		}
 		if cfg.WebSearch.Enabled {
-			skillRegistry = assistant.NewSkillRegistry(
+			skills = append(skills,
 				assistant.NewMagpieWebSearchSkill(cfg.WebSearch, cfg.ModelHubURL),
 			)
 		}
+		skillRegistry := assistant.NewSkillRegistry(skills...)
 		var visionAnalyzer assistant.VisionAnalyzer
 		if cfg.Vision.Enabled {
 			tgAPIBase := strings.TrimSpace(cfg.TelegramPoller.APIBase)
@@ -472,25 +481,20 @@ func runContext(ctx context.Context, args []string) error {
 			imageGen = assistant.NewChainedImageGenerator(cfg.ImageGen, imgGenComfyToken, mediaDir, cfg.ModelHubURL)
 		}
 		capabilityRegistry := buildRuntimeCapabilityRegistry(cfg, daguCreds, skillRegistry)
-		fleetOwner := singleOwnerID(deviceTokens)
 		apiServer.SetCapabilityRegistry(capabilityRegistry, fleetOwner)
 		var infoSourcesRunner assistant.InfoSourcesRunner
 		var infoSourcesOwner string
 		if cfg.InfoSources.Enabled {
-			infoOwner := strings.TrimSpace(cfg.InfoSources.OwnerID)
-			if infoOwner == "" {
-				infoOwner = fleetOwner
-			}
 			srcFile := strings.TrimSpace(cfg.InfoSources.SourcesFile)
 			if srcFile == "" && strings.TrimSpace(cfg.StateDir) != "" {
 				srcFile = filepath.Join(cfg.StateDir, "info-sources.json")
 			}
-			if srcFile != "" && infoOwner != "" {
-				infoSourcesOwner = infoOwner
+			if srcFile != "" && memoryOwner != "" {
+				infoSourcesOwner = memoryOwner
 				infoSourcesRunner = &fileInfoSourcesRunner{
 					path:    srcFile,
 					ledger:  ledger,
-					ownerID: infoOwner,
+					ownerID: memoryOwner,
 					opts: sources.CrawlOptions{
 						XBearerToken:      xBearerToken,
 						XFeedBaseURL:      strings.TrimSpace(cfg.InfoSources.XFeedBaseURL),
@@ -499,7 +503,7 @@ func runContext(ctx context.Context, args []string) error {
 						MaxItemsPerSource: cfg.InfoSources.MaxItemsPerSource,
 					},
 				}
-				apiServer.SetInfoSourcesRunner(infoSourcesRunner, infoOwner)
+				apiServer.SetInfoSourcesRunner(infoSourcesRunner, memoryOwner)
 			}
 		}
 		poolOpts := backendPoolOptions{
@@ -1390,10 +1394,18 @@ func buildBackendPoolHandlerWithOptions(
 		sig := stored.Signal
 		now := time.Now().UTC()
 
+		// Handle queued signals from schedulers that emitted short job names.
+		if sig.Source == "cron" {
+			sig.Kind = cron.CanonicalKind(sig.Kind)
+		}
+
 		// Nightly consolidation and persona evolution use the same scheduled signal.
 		if strings.EqualFold(strings.TrimSpace(sig.Kind), "cron.dream_cycle") {
+			if sig.Source != "cron" {
+				return assistant.BackendOutcome{}, nil
+			}
 			var outcome assistant.BackendOutcome
-			if opts.Dream != nil && sig.Source == "cron" {
+			if opts.Dream != nil {
 				var err error
 				outcome, err = opts.Dream.BackendOutcome(ctx, sig, now)
 				if err != nil {
@@ -1419,11 +1431,11 @@ func buildBackendPoolHandlerWithOptions(
 		// Daily cron.info_crawl -> crawl personal blog/RSS/X sources into Shared Memory Ledger.
 		// Strictly require trusted cron scheduler ingress so arbitrary POST /v1/signals callers cannot trigger it.
 		if strings.EqualFold(strings.TrimSpace(sig.Kind), "cron.info_crawl") {
-			isTrustedCron := strings.EqualFold(strings.TrimSpace(sig.Source), "cron") || sig.EventKind == contracts.EventCron
-			if !isTrustedCron || opts.InfoSources == nil {
-				if !isTrustedCron {
-					logger.Warn("rejected untrusted cron.info_crawl signal", "source", sig.Source, "event_kind", sig.EventKind)
-				}
+			if sig.Source != "cron" {
+				logger.Warn("rejected untrusted cron.info_crawl signal", "source", sig.Source, "event_kind", sig.EventKind)
+				return assistant.BackendOutcome{}, nil
+			}
+			if opts.InfoSources == nil {
 				return assistant.BackendOutcome{}, nil
 			}
 			rep, err := opts.InfoSources.CrawlNow(ctx)

@@ -1067,6 +1067,10 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 	items := make([]contracts.MemoryRetrieveItem, 0, maxItems)
 	supplied := make([]contracts.SuppliedRevisionRef, 0, maxItems)
 	excluded := 0
+	var scopeCounts map[string]int
+	if req.CountScopes {
+		scopeCounts = make(map[string]int)
+	}
 	usedChars := 0
 
 	for rows.Next() {
@@ -1090,6 +1094,9 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 			!contracts.RoutePermitsClaim(req.ModelRoute, c.PermittedRoutes, c.DataClass) {
 			excluded++
 			continue
+		}
+		if scopeCounts != nil {
+			scopeCounts[c.Scope]++
 		}
 		if len(items) >= maxItems {
 			excluded++
@@ -1143,6 +1150,7 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 		RequestID:         req.RequestID,
 		ModelRoute:        req.ModelRoute,
 		Items:             items,
+		ScopeCounts:       scopeCounts,
 		SuppliedRevisions: supplied,
 		ExcludedCount:     excluded,
 	}, nil

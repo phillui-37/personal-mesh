@@ -797,9 +797,16 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 
 	items := make([]contracts.MemoryRetrieveItem, 0, min(len(candidates), maxItems))
 	supplied := make([]contracts.SuppliedRevisionRef, 0, min(len(candidates), maxItems))
+	var scopeCounts map[string]int
+	if req.CountScopes {
+		scopeCounts = make(map[string]int)
+	}
 	usedChars := 0
 
 	for _, c := range candidates {
+		if scopeCounts != nil {
+			scopeCounts[c.Scope]++
+		}
 		if len(items) >= maxItems {
 			excluded++
 			continue
@@ -848,6 +855,7 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 		RequestID:         req.RequestID,
 		ModelRoute:        req.ModelRoute,
 		Items:             items,
+		ScopeCounts:       scopeCounts,
 		SuppliedRevisions: supplied,
 		ExcludedCount:     excluded,
 	}, nil

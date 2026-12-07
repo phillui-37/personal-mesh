@@ -956,6 +956,14 @@ func (s *Server) handlePostSignal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "source, event_id, and kind are required"})
 		return
 	}
+	// Device-authenticated owner messages must pass through identity-bound channel ingress.
+	if _, device := r.Context().Value(authIdentityKey{}).(DeviceIdentity); device {
+		source := strings.ToLower(strings.TrimSpace(sig.Source))
+		if source == "cron" || strings.HasPrefix(source, "web:") || strings.HasPrefix(source, "telegram:") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "reserved signal source"})
+			return
+		}
+	}
 	switch sig.Kind {
 	case "consumer_result":
 		_, err = decodeConsumerResult(sig.Payload)

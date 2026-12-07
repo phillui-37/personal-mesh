@@ -318,7 +318,7 @@ func (r *CapabilityRegistry) FormatForPromptContext(ctx context.Context) string 
 	b.WriteString("CAPABILITY MANIFEST (authoritative list of what this assistant supports right now):\n")
 	b.WriteString("- Direct Lane 1 built-ins (ALWAYS answer directly with decision=\"fast_reply\" and complete_task=true; NEVER delegate to workers): conversation, greetings/pings, Q&A, brainstorming, summaries, live fleet/worker/device status, capability listing, and active task status.\n")
 	if len(cat.Skills) > 0 {
-		b.WriteString("- Read-only Lane 1 skills (invoke via decision=\"tool_call\" with tool_call.name and tool_call.input when live external info is needed; NEVER delegate these to workers):\n")
+		b.WriteString("- Read-only Lane 1 skills (invoke via decision=\"tool_call\" with tool_call.name and tool_call.input when external facts or stored memories are needed; NEVER delegate these to workers):\n")
 		for _, sk := range cat.Skills {
 			b.WriteString(fmt.Sprintf("  * %s — %s\n", sk.Name, strings.TrimSpace(sk.Description)))
 		}
