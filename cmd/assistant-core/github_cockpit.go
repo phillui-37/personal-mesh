@@ -25,6 +25,7 @@ type githubWatch struct {
 	Events      []string `json:"events"`
 	Mode        string   `json:"mode"`
 	Allowlisted bool     `json:"allowlisted,omitempty"`
+	Archived    bool     `json:"archived,omitempty"`
 	Warning     string   `json:"warning,omitempty"`
 }
 
@@ -369,6 +370,10 @@ func (g *githubIntegration) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.credentialHTTP(w, r)
 		return
 	}
+	if strings.HasSuffix(r.URL.Path, "/repos/bulk") {
+		g.saveWatchBulk(w, r)
+		return
+	}
 	if r.Method == http.MethodGet {
 		g.listRepos(w, r)
 		return
@@ -437,6 +442,7 @@ func (g *githubIntegration) listRepos(w http.ResponseWriter, r *http.Request) {
 	for page := 1; token != ""; page++ {
 		var repos []struct {
 			FullName string `json:"full_name"`
+			Archived bool   `json:"archived"`
 		}
 		_, err := g.api(ctx, token, "GET", fmt.Sprintf("/user/repos?per_page=100&page=%d", page), nil, &repos)
 		if err != nil {
@@ -445,7 +451,7 @@ func (g *githubIntegration) listRepos(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, repo := range repos {
 			r := strings.ToLower(repo.FullName)
-			if !isSafeGitHubRepo(r) {
+			if !isSafeGitHubRepo(r) || seen[r] {
 				continue
 			}
 			g.mu.RLock()
@@ -465,6 +471,7 @@ func (g *githubIntegration) listRepos(w http.ResponseWriter, r *http.Request) {
 					entry.Allowlisted = allowed
 				}
 			}
+			entry.Archived = repo.Archived
 			seen[r] = true
 			out = append(out, g.effective(entry, token))
 		}
@@ -488,28 +495,18 @@ func (g *githubIntegration) listRepos(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(out)
 }
 
-func (g *githubIntegration) saveWatch(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	token := g.currentToken()
-	var entry githubWatch
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&entry) != nil {
-		githubFailure(w, 400, "invalid repository selection")
-		return
-	}
+func (g *githubIntegration) applyWatch(ctx context.Context, entry githubWatch, token string) (githubWatch, int, string) {
 	owner, wild := strings.CutSuffix(entry.Repo, "/*")
 	if !(isSafeGitHubRepo(entry.Repo) || wild && isSafeGitHubRepo(owner+"/repo")) || strings.Contains("/"+entry.Repo+"/", "/./") {
-		githubFailure(w, 400, "invalid repository")
-		return
+		return githubWatch{}, 400, "invalid repository"
 	}
 	entry.Repo = strings.ToLower(entry.Repo)
 	if entry.Enabled && len(entry.Events) == 0 {
-		githubFailure(w, 400, "choose at least one event")
-		return
+		return githubWatch{}, 400, "choose at least one event"
 	}
 	for _, e := range entry.Events {
 		if !slices.Contains(pickerEvents, e) {
-			githubFailure(w, 400, "invalid event")
-			return
+			return githubWatch{}, 400, "invalid event"
 		}
 	}
 	g.mu.RLock()
@@ -523,8 +520,7 @@ func (g *githubIntegration) saveWatch(w http.ResponseWriter, r *http.Request) {
 		entry.Mode = "allowlist only"
 	} else if entry.Enabled {
 		if _, err := g.api(ctx, token, "GET", "/repos/"+entry.Repo, nil, nil); err != nil {
-			githubFailure(w, 400, "repository inaccessible")
-			return
+			return githubWatch{}, 400, "repository inaccessible"
 		}
 		entry.Mode = g.provision(ctx, entry)
 	} else if !wild {
@@ -533,15 +529,77 @@ func (g *githubIntegration) saveWatch(w http.ResponseWriter, r *http.Request) {
 	events, _ := json.Marshal(entry.Events)
 	_, err := g.db.ExecContext(ctx, `INSERT INTO github_watches(repo,enabled,events,mode) VALUES($1,$2,$3,$4) ON CONFLICT(repo) DO UPDATE SET enabled=excluded.enabled,events=excluded.events,mode=excluded.mode`, entry.Repo, entry.Enabled, string(events), entry.Mode)
 	if err != nil {
-		githubFailure(w, 500, "repository storage failed")
-		return
+		return githubWatch{}, 500, "repository storage failed"
 	}
 	g.mu.Lock()
 	g.watches[entry.Repo] = entry
 	g.mu.Unlock()
 	resp := g.effective(entry, token)
 	resp.Warning = disableWarning
+	return resp, 200, ""
+}
+
+func (g *githubIntegration) saveWatch(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	token := g.currentToken()
+	var entry githubWatch
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&entry) != nil {
+		githubFailure(w, 400, "invalid repository selection")
+		return
+	}
+	resp, code, errMsg := g.applyWatch(ctx, entry, token)
+	if errMsg != "" {
+		githubFailure(w, code, errMsg)
+		return
+	}
 	json.NewEncoder(w).Encode(resp)
+}
+
+type githubBulkWatchResult struct {
+	Repo    string   `json:"repo"`
+	Enabled bool     `json:"enabled"`
+	Events  []string `json:"events,omitempty"`
+	Mode    string   `json:"mode,omitempty"`
+	Warning string   `json:"warning,omitempty"`
+	Error   string   `json:"error,omitempty"`
+}
+
+func (g *githubIntegration) saveWatchBulk(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	token := g.currentToken()
+	var req struct {
+		Items []githubWatch `json:"items"`
+	}
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req) != nil || len(req.Items) == 0 || len(req.Items) > 200 {
+		githubFailure(w, 400, "provide between 1 and 200 repository selections")
+		return
+	}
+	results := make([]githubBulkWatchResult, 0, len(req.Items))
+	updated, failed := 0, 0
+	for _, item := range req.Items {
+		resp, _, errMsg := g.applyWatch(ctx, item, token)
+		if errMsg != "" {
+			failed++
+			results = append(results, githubBulkWatchResult{
+				Repo:  strings.ToLower(strings.TrimSpace(item.Repo)),
+				Error: errMsg,
+			})
+			continue
+		}
+		updated++
+		results = append(results, githubBulkWatchResult{
+			Repo:    resp.Repo,
+			Enabled: resp.Enabled,
+			Events:  resp.Events,
+			Mode:    resp.Mode,
+			Warning: resp.Warning,
+		})
+	}
+	json.NewEncoder(w).Encode(map[string]any{
+		"results": results,
+		"updated": updated,
+		"failed":  failed,
+	})
 }
 
 func (g *githubIntegration) monitoringNote() string {
