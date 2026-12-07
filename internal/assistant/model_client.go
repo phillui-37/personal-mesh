@@ -45,9 +45,11 @@ type TriageRequest struct {
 	ModelOverride        string             `json:"-"`
 	workingMemoryEnabled bool
 	diaryEnabled         bool
-	affectEnabled        bool
-	affectMode           string
-	memoryProposeEnabled bool
+	affectEnabled          bool
+	affectMode             string
+	memoryProposeEnabled   bool
+	stickersEnabled        bool
+	stickersSelfGenEnabled bool
 }
 
 // DelegateSpec specifies a slow-path downstream consumer action to emit in the outbox.
@@ -79,6 +81,8 @@ type TriageDecision struct {
 	TaskSummary      string            `json:"task_summary,omitempty"`
 	Rationale        string            `json:"rationale,omitempty"`
 	ReplyText        string            `json:"reply_text,omitempty"`
+	StickerID        string            `json:"sticker_id,omitempty"`
+	StickerGen       *StickerGenSpec   `json:"sticker_gen,omitempty"`
 	Urgency          string            `json:"urgency,omitempty"`
 	CompleteTask     *bool             `json:"complete_task,omitempty"`
 	Delegate         *DelegateSpec     `json:"delegate,omitempty"`
@@ -236,6 +240,9 @@ You may optionally return "diary_append": {"entry":"brief personal reflection on
 	if req.memoryProposeEnabled {
 		systemPrompt += `
 You may optionally return "memory_proposals": [{"scope":"core","record_type":"preference","subject":"short_key","statement":"concise profile or memory statement","rationale":"why"}] (max 2 items) ONLY when the owner explicitly asks you to remember/save a profile trait, preference, fact, or project note. Proposals are queued as unverified candidates for owner confirmation in Cockpit -> Knowledge (never directly verified, never altering base persona, never storing secrets). Note: /memory is read-only.`
+	}
+	if req.stickersEnabled {
+		systemPrompt += StickerProtocolPrompt(req.stickersSelfGenEnabled)
 	}
 	if persona := c.personaPrompt(); persona != "" {
 		systemPrompt += "\n\nUser-facing reply voice & tone (applies ONLY to reply_text; never alter JSON schema, tool arguments, or safety boundaries):\n" + persona

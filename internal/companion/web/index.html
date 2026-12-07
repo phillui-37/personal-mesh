@@ -1828,6 +1828,99 @@
                   </form>
                   <div id="affect-state-view" style="margin-top: 8px;"></div>
                 </div>
+
+                <div id="stickers-panel" class="persona-templates-panel" style="margin-top: 16px;">
+                  <div class="card-header">
+                    <h3 style="margin: 0;">Sticker Library (Import &amp; Self-Generate)</h3>
+                    <span id="stickers-meta" class="badge">Loading stickers…</span>
+                  </div>
+                  <p class="muted" style="margin: 4px 0 8px;">Fixed-size PNG sticker library searchable on demand via Lane 1 <code>sticker_search</code> (zero idle prompt overhead). Supports single image upload, ZIP pack import, Telegram <code>/sticker save</code>, and optional Lane 2 self-generation.</p>
+                  <form id="stickers-settings-form">
+                    <div class="toolbar" style="flex-wrap: wrap; gap: 12px;">
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <input id="stickers-enabled" name="enabled" type="checkbox">
+                        <span>Enable Stickers</span>
+                      </label>
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <input id="stickers-self-gen" name="self_gen_enabled" type="checkbox">
+                        <span>Allow Self-Generation</span>
+                      </label>
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <input id="stickers-auto-tag" name="auto_tag_vision" type="checkbox">
+                        <span>Vision Auto-Tag</span>
+                      </label>
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <span>Size</span>
+                        <select id="stickers-target-size" name="target_size" style="width: auto; margin: 0;">
+                          <option value="512">512x512 (Telegram)</option>
+                          <option value="384">384x384</option>
+                          <option value="256">256x256</option>
+                        </select>
+                      </label>
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <span>Daily Cap</span>
+                        <input id="stickers-daily-limit" name="self_gen_daily_limit" type="number" min="0" max="50" value="5" style="width: 72px; margin: 0;">
+                      </label>
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <span>Cooldown (min)</span>
+                        <input id="stickers-cooldown" name="self_gen_cooldown_minutes" type="number" min="0" max="1440" value="15" style="width: 80px; margin: 0;">
+                      </label>
+                      <button id="stickers-settings-save-btn" type="submit" style="margin: 0;">Save Sticker Settings</button>
+                    </div>
+                  </form>
+
+                  <div class="two-col-grid" style="margin-top: 10px;">
+                    <form id="stickers-import-form">
+                      <h4 style="margin: 0 0 6px;">Import Single Image</h4>
+                      <label for="sticker-import-file">Image (PNG/JPEG/WebP/GIF)</label>
+                      <input id="sticker-import-file" name="file" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
+                      <label for="sticker-import-pack">Pack</label>
+                      <input id="sticker-import-pack" name="pack" placeholder="default">
+                      <label for="sticker-import-tags">Tags (comma-separated, optional)</label>
+                      <input id="sticker-import-tags" name="tags" placeholder="shocked, 无语, cat">
+                      <label for="sticker-import-desc">Short Description (optional)</label>
+                      <input id="sticker-import-desc" name="short_desc" placeholder="Leave blank for filename / Vision auto-tag">
+                      <button id="sticker-import-btn" type="submit">Import Image</button>
+                    </form>
+
+                    <form id="stickers-import-zip-form">
+                      <h4 style="margin: 0 0 6px;">Import ZIP Pack</h4>
+                      <label for="sticker-zip-file">ZIP Archive (up to 60 MiB, 100 images)</label>
+                      <input id="sticker-zip-file" name="file" type="file" accept=".zip,application/zip">
+                      <label for="sticker-zip-pack">Pack Name (optional, defaults to ZIP name)</label>
+                      <input id="sticker-zip-pack" name="pack" placeholder="gemini / claude / qwen">
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 6px 0;">
+                        <input id="sticker-zip-skip-ref" name="skip_reference" type="checkbox" checked="checked">
+                        <span>Skip character reference sheets (参考 / reference)</span>
+                      </label>
+                      <div>
+                        <button id="sticker-zip-btn" type="submit">Import ZIP Pack</button>
+                      </div>
+                    </form>
+                  </div>
+
+                  <form id="stickers-generate-form" style="margin-top: 10px;">
+                    <h4 style="margin: 0 0 6px;">Generate New Sticker (Lane 2)</h4>
+                    <div class="toolbar" style="flex-wrap: wrap; gap: 8px;">
+                      <input id="sticker-gen-prompt" name="prompt" placeholder="Prompt (e.g. cute cat holding coffee looking sleepy)" style="flex: 2 1 220px; margin: 0;">
+                      <input id="sticker-gen-pack" name="pack" placeholder="generated" style="flex: 1 1 110px; margin: 0;">
+                      <input id="sticker-gen-tags" name="tags" placeholder="tags (comma-separated)" style="flex: 1 1 140px; margin: 0;">
+                      <input id="sticker-gen-desc" name="short_desc" placeholder="short description" style="flex: 1 1 160px; margin: 0;">
+                      <button id="sticker-gen-btn" type="submit" style="margin: 0;">Generate Sticker</button>
+                    </div>
+                  </form>
+
+                  <div class="toolbar" style="flex-wrap: wrap; gap: 8px; margin-top: 12px;">
+                    <select id="stickers-filter-pack" aria-label="Filter stickers by pack" style="width: auto; margin: 0;">
+                      <option value="">All packs</option>
+                    </select>
+                    <input id="stickers-filter-q" placeholder="Search tags or short_desc…" style="flex: 1 1 180px; margin: 0;">
+                    <button id="stickers-refresh-btn" class="secondary" type="button" style="margin: 0;">Search / Refresh</button>
+                    <button id="stickers-delete-pack-btn" class="secondary" type="button" style="margin: 0;">Delete Selected Pack</button>
+                  </div>
+                  <div id="stickers-feedback" class="muted" style="margin-top: 6px;"></div>
+                  <div id="stickers-list" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-top: 10px;"></div>
+                </div>
               </section>
 
               <section id="info-sources-section">
@@ -3825,8 +3918,27 @@
               element("strong", "Assistant" + (rep.task_id ? " · " + String(rep.task_id) : "")),
               right
             );
-            const body = element("pre", String(rep.text || ""));
-            card.replaceChildren(head, body);
+            const bodyParts = [head];
+            if (String(rep.text || "").trim() !== "") {
+              bodyParts.push(element("pre", String(rep.text || "")));
+            }
+            const sid = String(rep.sticker_id || "").trim();
+            if (/^stk_[0-9a-f]{16}$/.test(sid)) {
+              const img = document.createElement("img");
+              img.src = "/local/stickers/" + encodeURIComponent(sid) + "/image";
+              img.alt = "Sticker " + sid;
+              img.className = "chat-sticker-img";
+              if (img.style) {
+                img.style.width = "160px";
+                img.style.height = "160px";
+                img.style.objectFit = "contain";
+                img.style.display = "block";
+                img.style.marginTop = "8px";
+                img.style.borderRadius = "8px";
+              }
+              bodyParts.push(img);
+            }
+            card.replaceChildren(...bodyParts);
             return card;
           });
           feed.replaceChildren(...nodes);
@@ -4896,6 +5008,250 @@
         }
       });
 
+      // Sticker Library UI
+      const loadStickers = async () => {
+        const meta = document.getElementById("stickers-meta");
+        const list = document.getElementById("stickers-list");
+        const packSel = document.getElementById("stickers-filter-pack");
+        if (!meta || !list) return;
+        try {
+          const qp = [];
+          const packVal = String(packSel?.value || "").trim();
+          const qVal = String(document.getElementById("stickers-filter-q")?.value || "").trim();
+          if (packVal) qp.push("pack=" + encodeURIComponent(packVal));
+          if (qVal) qp.push("q=" + encodeURIComponent(qVal));
+          const url = "/local/stickers" + (qp.length ? "?" + qp.join("&") : "");
+          const data = await request(url);
+          const settings = data?.settings || {};
+          const items = Array.isArray(data?.stickers) ? data.stickers : [];
+          const packs = Array.isArray(data?.packs) ? data.packs : [];
+          const total = Number(data?.total ?? items.length);
+
+          const enEl = document.getElementById("stickers-enabled");
+          const sgEl = document.getElementById("stickers-self-gen");
+          const atEl = document.getElementById("stickers-auto-tag");
+          const szEl = document.getElementById("stickers-target-size");
+          const dlEl = document.getElementById("stickers-daily-limit");
+          const cdEl = document.getElementById("stickers-cooldown");
+          if (enEl) enEl.checked = Boolean(settings.enabled);
+          if (sgEl) sgEl.checked = Boolean(settings.self_gen_enabled);
+          if (atEl) atEl.checked = settings.auto_tag_vision !== false;
+          if (szEl) szEl.value = String(settings.target_size || 512);
+          if (dlEl) dlEl.value = String(settings.self_gen_daily_limit ?? 5);
+          if (cdEl) cdEl.value = String(settings.self_gen_cooldown_minutes ?? 15);
+
+          meta.textContent = `${settings.enabled ? "enabled" : "disabled"} · ${String(total)} stickers · ${String(packs.length)} packs`;
+
+          if (packSel) {
+            const opts = [element("option", "All packs")];
+            opts[0].value = "";
+            for (const p of packs) {
+              const o = element("option", String(p));
+              o.value = String(p);
+              opts.push(o);
+            }
+            packSel.replaceChildren(...opts);
+            packSel.value = packVal;
+          }
+
+          if (!items.length) {
+            list.replaceChildren(emptyBox("No stickers match the current filter. Import an image or ZIP pack above."));
+            return;
+          }
+
+          const cards = items.map((st) => {
+            const sid = String(st.id || "");
+            const card = element("article", "", "card");
+            const img = document.createElement("img");
+            if (/^stk_[0-9a-f]{16}$/.test(sid)) {
+              img.src = "/local/stickers/" + encodeURIComponent(sid) + "/image";
+            }
+            img.alt = String(st.short_desc || sid);
+            if (img.style) {
+              img.style.width = "128px";
+              img.style.height = "128px";
+              img.style.objectFit = "contain";
+              img.style.display = "block";
+              img.style.margin = "0 auto 8px";
+            }
+            const badges = element("div", `${String(st.pack || "default")} · ${String(st.source || "imported")} · ${String(st.width || 512)}x${String(st.height || 512)} · used ${String(st.use_count || 0)}`, "card-meta");
+            const tagsInput = document.createElement("input");
+            tagsInput.value = Array.isArray(st.tags) ? st.tags.join(", ") : "";
+            tagsInput.placeholder = "tags";
+            const descInput = document.createElement("input");
+            descInput.value = String(st.short_desc || "");
+            descInput.placeholder = "short description";
+
+            const saveBtn = element("button", "Save", "secondary");
+            saveBtn.type = "button";
+            saveBtn.addEventListener("click", async () => {
+              try {
+                const tags = String(tagsInput.value || "").split(",").map((t) => t.trim()).filter(Boolean);
+                await request("/local/stickers/" + encodeURIComponent(sid), {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ tags, short_desc: String(descInput.value || "") })
+                });
+                showMessage("Sticker metadata updated.");
+                await loadStickers();
+              } catch (error) {
+                showMessage(error.message, true);
+              }
+            });
+
+            const toggleBtn = element("button", st.enabled ? "Disable" : "Enable", "secondary");
+            toggleBtn.type = "button";
+            toggleBtn.addEventListener("click", async () => {
+              try {
+                await request("/local/stickers/" + encodeURIComponent(sid), {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ enabled: !st.enabled })
+                });
+                await loadStickers();
+              } catch (error) {
+                showMessage(error.message, true);
+              }
+            });
+
+            const delBtn = element("button", "Delete", "secondary");
+            delBtn.type = "button";
+            delBtn.addEventListener("click", async () => {
+              try {
+                await request("/local/stickers/" + encodeURIComponent(sid), { method: "DELETE" });
+                showMessage("Sticker deleted.");
+                await loadStickers();
+              } catch (error) {
+                showMessage(error.message, true);
+              }
+            });
+
+            const bar = element("div", "", "toolbar");
+            bar.replaceChildren(saveBtn, toggleBtn, delBtn);
+            card.replaceChildren(img, badges, element("div", sid, "muted"), tagsInput, descInput, bar);
+            return card;
+          });
+          list.replaceChildren(...cards);
+        } catch (error) {
+          meta.textContent = "unavailable";
+          list.replaceChildren(element("div", error.message, "muted"));
+        }
+      };
+
+      document.getElementById("stickers-settings-form")?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        try {
+          await request("/local/stickers/settings", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              enabled: Boolean(document.getElementById("stickers-enabled")?.checked),
+              self_gen_enabled: Boolean(document.getElementById("stickers-self-gen")?.checked),
+              auto_tag_vision: Boolean(document.getElementById("stickers-auto-tag")?.checked),
+              target_size: Number(document.getElementById("stickers-target-size")?.value || 512),
+              self_gen_daily_limit: Number(document.getElementById("stickers-daily-limit")?.value || 5),
+              self_gen_cooldown_minutes: Number(document.getElementById("stickers-cooldown")?.value || 15)
+            })
+          });
+          showMessage("Sticker settings saved.");
+          await loadStickers();
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("stickers-import-form")?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const fb = document.getElementById("stickers-feedback");
+        try {
+          const fileInput = document.getElementById("sticker-import-file");
+          const file = fileInput?.files?.[0];
+          if (!file) throw new Error("Choose an image file first.");
+          const fd = new FormData();
+          fd.append("file", file);
+          const pack = String(document.getElementById("sticker-import-pack")?.value || "").trim();
+          const tags = String(document.getElementById("sticker-import-tags")?.value || "").trim();
+          const desc = String(document.getElementById("sticker-import-desc")?.value || "").trim();
+          if (pack) fd.append("pack", pack);
+          if (tags) fd.append("tags", tags);
+          if (desc) fd.append("short_desc", desc);
+          const resp = await fetch("/local/stickers/import", { method: "POST", headers: { "X-Companion-Upload": "1" }, body: fd });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.error || `Import failed (${resp.status})`);
+          if (fb) fb.textContent = data.duplicate ? `Duplicate sticker already in library (${String(data.sticker?.id || "")}).` : `Imported sticker ${String(data.sticker?.id || "")}.`;
+          event.currentTarget?.reset?.();
+          await loadStickers();
+        } catch (error) {
+          if (fb) fb.textContent = error.message;
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("stickers-import-zip-form")?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const fb = document.getElementById("stickers-feedback");
+        try {
+          const fileInput = document.getElementById("sticker-zip-file");
+          const file = fileInput?.files?.[0];
+          if (!file) throw new Error("Choose a ZIP archive first.");
+          const fd = new FormData();
+          fd.append("file", file);
+          const pack = String(document.getElementById("sticker-zip-pack")?.value || "").trim();
+          if (pack) fd.append("pack", pack);
+          fd.append("skip_reference", String(Boolean(document.getElementById("sticker-zip-skip-ref")?.checked)));
+          const resp = await fetch("/local/stickers/import-zip", { method: "POST", headers: { "X-Companion-Upload": "1" }, body: fd });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.error || `ZIP import failed (${resp.status})`);
+          if (fb) fb.textContent = `ZIP pack "${String(data.pack || "")}": imported ${String(data.imported || 0)}, duplicates ${String(data.duplicates || 0)}, skipped ${String((data.skipped || []).length)}, failed ${String((data.failed || []).length)}.`;
+          event.currentTarget?.reset?.();
+          await loadStickers();
+        } catch (error) {
+          if (fb) fb.textContent = error.message;
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("stickers-generate-form")?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const fb = document.getElementById("stickers-feedback");
+        try {
+          const prompt = String(document.getElementById("sticker-gen-prompt")?.value || "").trim();
+          if (!prompt) throw new Error("Prompt is required.");
+          const pack = String(document.getElementById("sticker-gen-pack")?.value || "").trim();
+          const tags = String(document.getElementById("sticker-gen-tags")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+          const shortDesc = String(document.getElementById("sticker-gen-desc")?.value || "").trim();
+          const data = await request("/local/stickers/generate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ prompt, pack, tags, short_desc: shortDesc })
+          });
+          if (fb) fb.textContent = `Queued sticker generation task ${String(data.task_id || "")}.`;
+          event.currentTarget?.reset?.();
+          showMessage("Sticker generation queued.");
+        } catch (error) {
+          if (fb) fb.textContent = error.message;
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("stickers-refresh-btn")?.addEventListener("click", () => loadStickers());
+      document.getElementById("stickers-filter-pack")?.addEventListener("change", () => loadStickers());
+      document.getElementById("stickers-delete-pack-btn")?.addEventListener("click", async () => {
+        const packVal = String(document.getElementById("stickers-filter-pack")?.value || "").trim();
+        if (!packVal) {
+          showMessage("Select a pack in the filter dropdown first.", true);
+          return;
+        }
+        try {
+          await request("/local/stickers/packs/" + encodeURIComponent(packVal), { method: "DELETE" });
+          document.getElementById("stickers-filter-pack").value = "";
+          showMessage(`Deleted sticker pack "${packVal}".`);
+          await loadStickers();
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
       // Runtime Settings Control Plane (Issue #76)
       let settingsDiscoveredDAGs = [];
       const settingsParseCSV = (raw) => String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -5727,6 +6083,7 @@
           loadPersonaTemplates(),
           loadSelfEvolve(),
           loadAffectEngine(),
+          loadStickers(),
           loadRuntimeSettings(),
           loadInfoSources(),
           loadCockpitOverview()

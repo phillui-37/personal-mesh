@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -375,4 +377,140 @@ func TestReplyConsumerQuietHoursAndUrgency(t *testing.T) {
 	if err != nil || res3.Status != "succeeded" || sent.Load() != 2 {
 		t.Fatalf("expected daytime delivery, got res=%+v err=%v sent=%d", res3, err, sent.Load())
 	}
+}
+
+func TestReplyTelegramStickerPairedAndFailureSemantics(t *testing.T) {
+	stickerDir := t.TempDir()
+	stickerPath := filepath.Join(stickerDir, "stk_0123456789abcdef.png")
+	if err := os.WriteFile(stickerPath, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("text and sticker both succeed in order", func(t *testing.T) {
+		var calls []string
+		tg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls = append(calls, r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer tg.Close()
+
+		c := reply.NewConsumer(reply.Config{
+			ConsumerName:      reply.TelegramConsumerName,
+			TelegramAPIBase:   tg.URL,
+			TelegramToken:     "tok",
+			AllowedStickerDir: stickerDir,
+		})
+		act := makeAction("act-s1", "task-s1", reply.TelegramConsumerName, "send", map[string]any{
+			"channel":      "telegram",
+			"address":      "12345",
+			"text":         "haha",
+			"sticker_id":   "stk_0123456789abcdef",
+			"sticker_path": stickerPath,
+		})
+		res, err := c.Dispatch(context.Background(), act)
+		if err != nil || res.Status != "succeeded" {
+			t.Fatalf("expected succeeded, got res=%+v err=%v", res, err)
+		}
+		if len(calls) != 2 || calls[0] != "/bottok/sendMessage" || calls[1] != "/bottok/sendSticker" {
+			t.Fatalf("unexpected telegram call order: %v", calls)
+		}
+	})
+
+	t.Run("sendMessage failure suppresses sendSticker", func(t *testing.T) {
+		var calls []string
+		tg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls = append(calls, r.URL.Path)
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer tg.Close()
+
+		c := reply.NewConsumer(reply.Config{
+			ConsumerName:      reply.TelegramConsumerName,
+			TelegramAPIBase:   tg.URL,
+			TelegramToken:     "tok",
+			AllowedStickerDir: stickerDir,
+		})
+		act := makeAction("act-s2", "task-s2", reply.TelegramConsumerName, "send", map[string]any{
+			"channel":      "telegram",
+			"address":      "12345",
+			"text":         "hello",
+			"sticker_path": stickerPath,
+		})
+		if _, err := c.Dispatch(context.Background(), act); err == nil {
+			t.Fatalf("expected sendMessage error")
+		}
+		if len(calls) != 1 || calls[0] != "/bottok/sendMessage" {
+			t.Fatalf("sendSticker must not run when sendMessage fails, calls=%v", calls)
+		}
+	})
+
+	t.Run("paired sendSticker failure does not fail delivered text", func(t *testing.T) {
+		var calls []string
+		tg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls = append(calls, r.URL.Path)
+			if r.URL.Path == "/bottok/sendSticker" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer tg.Close()
+
+		c := reply.NewConsumer(reply.Config{
+			ConsumerName:      reply.TelegramConsumerName,
+			TelegramAPIBase:   tg.URL,
+			TelegramToken:     "tok",
+			AllowedStickerDir: stickerDir,
+		})
+		act := makeAction("act-s3", "task-s3", reply.TelegramConsumerName, "send", map[string]any{
+			"channel":      "telegram",
+			"address":      "12345",
+			"text":         "delivered once",
+			"sticker_path": stickerPath,
+		})
+		res, err := c.Dispatch(context.Background(), act)
+		if err != nil || res.Status != "succeeded" {
+			t.Fatalf("expected succeeded after text delivered, got res=%+v err=%v", res, err)
+		}
+		if len(calls) != 2 {
+			t.Fatalf("expected both endpoints attempted, calls=%v", calls)
+		}
+	})
+
+	t.Run("sticker-only delivery works and rejects path escape", func(t *testing.T) {
+		var calls []string
+		tg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls = append(calls, r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer tg.Close()
+
+		c := reply.NewConsumer(reply.Config{
+			ConsumerName:      reply.TelegramConsumerName,
+			TelegramAPIBase:   tg.URL,
+			TelegramToken:     "tok",
+			AllowedStickerDir: stickerDir,
+		})
+		act := makeAction("act-s4", "task-s4", reply.TelegramConsumerName, "send", map[string]any{
+			"channel":      "telegram",
+			"address":      "12345",
+			"sticker_path": stickerPath,
+		})
+		res, err := c.Dispatch(context.Background(), act)
+		if err != nil || res.Status != "succeeded" || len(calls) != 1 || calls[0] != "/bottok/sendSticker" {
+			t.Fatalf("sticker-only failed: res=%+v err=%v calls=%v", res, err, calls)
+		}
+
+		evilAct := makeAction("act-s5", "task-s5", reply.TelegramConsumerName, "send", map[string]any{
+			"channel":      "telegram",
+			"address":      "12345",
+			"sticker_path": filepath.Join(stickerDir, "..", "outside.png"),
+		})
+		if _, err := c.Dispatch(context.Background(), evilAct); err == nil {
+			t.Fatalf("expected path escape rejection")
+		}
+	})
 }

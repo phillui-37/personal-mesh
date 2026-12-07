@@ -76,28 +76,30 @@ func parseClockMinutes(hhmm string) (int, error) {
 
 // Config configures a reply delivery consumer (reply.telegram or reply.webhook).
 type Config struct {
-	ConsumerName    string
-	TelegramAPIBase string
-	TelegramToken   string
-	AllowedMediaDir string
-	WebhookURL      string
-	WebhookToken    string
-	QuietHours      QuietHours
-	HTTPClient      *http.Client
-	Now             func() time.Time
+	ConsumerName      string
+	TelegramAPIBase   string
+	TelegramToken     string
+	AllowedMediaDir   string
+	AllowedStickerDir string
+	WebhookURL        string
+	WebhookToken      string
+	QuietHours        QuietHours
+	HTTPClient        *http.Client
+	Now               func() time.Time
 }
 
 // Consumer delivers user-facing replies while honoring quiet-hours / urgency rules.
 type Consumer struct {
-	name            string
-	telegramAPIBase string
-	telegramToken   string
-	allowedMediaDir string
-	webhookURL      string
-	webhookToken    string
-	quietHours      QuietHours
-	httpClient      *http.Client
-	nowFn           func() time.Time
+	name              string
+	telegramAPIBase   string
+	telegramToken     string
+	allowedMediaDir   string
+	allowedStickerDir string
+	webhookURL        string
+	webhookToken      string
+	quietHours        QuietHours
+	httpClient        *http.Client
+	nowFn             func() time.Time
 }
 
 // NewConsumer creates a reply consumer adapter.
@@ -123,15 +125,16 @@ func NewConsumer(cfg Config) *Consumer {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	return &Consumer{
-		name:            name,
-		telegramAPIBase: tgBase,
-		telegramToken:   cfg.TelegramToken,
-		allowedMediaDir: strings.TrimSpace(cfg.AllowedMediaDir),
-		webhookURL:      strings.TrimSpace(cfg.WebhookURL),
-		webhookToken:    cfg.WebhookToken,
-		quietHours:      cfg.QuietHours,
-		httpClient:      client,
-		nowFn:           nowFn,
+		name:              name,
+		telegramAPIBase:   tgBase,
+		telegramToken:     cfg.TelegramToken,
+		allowedMediaDir:   strings.TrimSpace(cfg.AllowedMediaDir),
+		allowedStickerDir: strings.TrimSpace(cfg.AllowedStickerDir),
+		webhookURL:        strings.TrimSpace(cfg.WebhookURL),
+		webhookToken:      cfg.WebhookToken,
+		quietHours:        cfg.QuietHours,
+		httpClient:        client,
+		nowFn:             nowFn,
 	}
 }
 
@@ -148,10 +151,16 @@ type replyInput struct {
 	PhotoBase64   string `json:"photo_base64,omitempty"`
 	PhotoFilename string `json:"photo_filename,omitempty"`
 	PhotoURL      string `json:"photo_url,omitempty"`
+	StickerID     string `json:"sticker_id,omitempty"`
+	StickerPath   string `json:"sticker_path,omitempty"`
 }
 
 func (in replyInput) hasPhoto() bool {
 	return strings.TrimSpace(in.PhotoPath) != "" || strings.TrimSpace(in.PhotoBase64) != "" || strings.TrimSpace(in.PhotoURL) != ""
+}
+
+func (in replyInput) hasSticker() bool {
+	return strings.TrimSpace(in.StickerPath) != ""
 }
 
 func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) (*contracts.ConsumerResult, error) {
@@ -164,8 +173,8 @@ func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) 
 	if err := json.Unmarshal(intent.Input, &in); err != nil {
 		return nil, fmt.Errorf("decode reply input: %w", err)
 	}
-	if strings.TrimSpace(in.Text) == "" && !in.hasPhoto() {
-		return nil, errors.New("reply input text or photo is required")
+	if strings.TrimSpace(in.Text) == "" && !in.hasPhoto() && !in.hasSticker() {
+		return nil, errors.New("reply input text, photo, or sticker is required")
 	}
 
 	inQuiet, err := c.quietHours.ActiveAt(c.nowFn())
@@ -197,6 +206,9 @@ func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxActi
 	if in.hasPhoto() {
 		return c.sendTelegramPhoto(ctx, action, in)
 	}
+	if in.hasSticker() && strings.TrimSpace(in.Text) == "" {
+		return c.sendTelegramSticker(ctx, action, in)
+	}
 	body, err := json.Marshal(map[string]any{
 		"chat_id": in.Address,
 		"text":    in.Text,
@@ -221,12 +233,98 @@ func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxActi
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("telegram sendMessage returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
+	summary := "delivered telegram reply"
+	if in.hasSticker() {
+		// Paired sticker delivery is best-effort after text succeeds so outbox retries
+		// never resend a duplicate text message.
+		if _, serr := c.sendTelegramSticker(ctx, action, in); serr != nil {
+			summary = "delivered telegram reply (paired sticker skipped: " + serr.Error() + ")"
+		} else {
+			summary = "delivered telegram reply with sticker"
+		}
+	}
 	return &contracts.ConsumerResult{
 		ActionID:      action.ActionID,
 		TaskID:        action.TaskID,
 		Status:        "succeeded",
 		ExternalRunID: action.ActionID,
-		Summary:       "delivered telegram reply",
+		Summary:       summary,
+	}, nil
+}
+
+const maxTelegramStickerBytes = 512 << 10
+
+func (c *Consumer) sendTelegramSticker(ctx context.Context, action contracts.OutboxAction, in replyInput) (*contracts.ConsumerResult, error) {
+	if c.allowedStickerDir == "" {
+		return nil, errors.New("sticker_path delivery requires allowed_sticker_dir")
+	}
+	absDir, err := filepath.Abs(c.allowedStickerDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve allowed_sticker_dir: %w", err)
+	}
+	absSticker, err := filepath.Abs(strings.TrimSpace(in.StickerPath))
+	if err != nil {
+		return nil, fmt.Errorf("resolve sticker_path: %w", err)
+	}
+	rel, err := filepath.Rel(absDir, absSticker)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return nil, errors.New("sticker_path is outside allowed_sticker_dir")
+	}
+	root, err := os.OpenRoot(absDir)
+	if err != nil {
+		return nil, fmt.Errorf("open allowed_sticker_dir: %w", err)
+	}
+	defer root.Close()
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, fmt.Errorf("open sticker_path: %w", err)
+	}
+	data, rerr := io.ReadAll(io.LimitReader(f, maxTelegramStickerBytes+1))
+	_ = f.Close()
+	if rerr != nil {
+		return nil, fmt.Errorf("read sticker_path: %w", rerr)
+	}
+	if len(data) == 0 || len(data) > maxTelegramStickerBytes {
+		return nil, errors.New("sticker_path size invalid")
+	}
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("chat_id", in.Address); err != nil {
+		return nil, err
+	}
+	part, err := mw.CreateFormFile("sticker", filepath.Base(rel))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := part.Write(data); err != nil {
+		return nil, err
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
+	}
+
+	endpoint := fmt.Sprintf("%s/bot%s/sendSticker", c.telegramAPIBase, c.telegramToken)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &buf)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("send telegram sticker: %w", err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("telegram sendSticker returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	return &contracts.ConsumerResult{
+		ActionID:      action.ActionID,
+		TaskID:        action.TaskID,
+		Status:        "succeeded",
+		ExternalRunID: action.ActionID,
+		Summary:       "delivered telegram sticker",
 	}, nil
 }
 

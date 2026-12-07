@@ -59,6 +59,9 @@ type Server struct {
 	selfEvolveOwnerID    string
 	affectStore          *AffectStore
 	affectOwnerID        string
+	stickerStore         *StickerStore
+	stickerOwnerID       string
+	stickerGenEnq        StickerGenEnqueuer
 	runtimeSettings      *RuntimeSettingsController
 }
 
@@ -117,6 +120,15 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("GET /v1/persona/affect", s.requireAuth(s.requireUserRole(s.handleAffectOverview)))
 	s.mux.HandleFunc("PUT /v1/persona/affect/settings", s.requireAuth(s.requireUserRole(s.handleAffectPutSettings)))
 	s.mux.HandleFunc("POST /v1/persona/affect/reset", s.requireAuth(s.requireUserRole(s.handleAffectReset)))
+	s.mux.HandleFunc("GET /v1/stickers", s.requireAuth(s.requireUserRole(s.handleListStickers)))
+	s.mux.HandleFunc("PUT /v1/stickers/settings", s.requireAuth(s.requireUserRole(s.handlePutStickerSettings)))
+	s.mux.HandleFunc("POST /v1/stickers/import", s.requireAuth(s.requireUserRole(s.handleImportSticker)))
+	s.mux.HandleFunc("POST /v1/stickers/import-zip", s.requireAuth(s.requireUserRole(s.handleImportStickerZIP)))
+	s.mux.HandleFunc("POST /v1/stickers/generate", s.requireAuth(s.requireUserRole(s.handleGenerateSticker)))
+	s.mux.HandleFunc("PATCH /v1/stickers/{id}", s.requireAuth(s.requireUserRole(s.handlePatchSticker)))
+	s.mux.HandleFunc("DELETE /v1/stickers/{id}", s.requireAuth(s.requireUserRole(s.handleDeleteSticker)))
+	s.mux.HandleFunc("DELETE /v1/stickers/packs/{pack}", s.requireAuth(s.requireUserRole(s.handleDeleteStickerPack)))
+	s.mux.HandleFunc("GET /v1/stickers/{id}/image", s.requireAuth(s.requireUserRole(s.handleGetStickerImage)))
 	s.mux.HandleFunc("GET /v1/cockpit/overview", s.requireAuth(s.requireUserRole(s.handleCockpitOverview)))
 	s.mux.HandleFunc("GET /v1/cockpit/logs", s.requireAuth(s.requireUserRole(s.handleCockpitLogs)))
 	s.mux.HandleFunc("GET /v1/settings", s.requireAuth(s.requireUserRole(s.handleGetRuntimeSettings)))

@@ -610,6 +610,15 @@ func runContext(ctx context.Context, args []string) error {
 			affectStore = assistant.NewAffectStore(sqlDB)
 			apiServer.SetAffectStore(affectStore, memoryOwner)
 		}
+		var stickerStore *assistant.StickerStore
+		var tgMediaFetcher assistant.MediaFetcher
+		if pollerToken != "" || strings.TrimSpace(cfg.TelegramPoller.APIBase) != "" || strings.TrimSpace(cfg.Consumers.TelegramAPIBase) != "" {
+			tgAPIBase := strings.TrimSpace(cfg.TelegramPoller.APIBase)
+			if tgAPIBase == "" {
+				tgAPIBase = strings.TrimSpace(cfg.Consumers.TelegramAPIBase)
+			}
+			tgMediaFetcher = assistant.NewTelegramMediaFetcher(tgAPIBase, pollerToken, nil)
+		}
 		var lane1Skills []assistant.ReadOnlySkill
 		if cfg.WebSearch.Enabled {
 			lane1Skills = append(lane1Skills, assistant.NewMagpieWebSearchSkill(cfg.WebSearch, cfg.ModelHubURL))
@@ -624,13 +633,10 @@ func runContext(ctx context.Context, args []string) error {
 			skillRegistry = assistant.NewSkillRegistry(lane1Skills...)
 		}
 		var visionAnalyzer assistant.VisionAnalyzer
+		var openAIVision *assistant.OpenAIVisionAnalyzer
 		if cfg.Vision.Enabled {
-			tgAPIBase := strings.TrimSpace(cfg.TelegramPoller.APIBase)
-			if tgAPIBase == "" {
-				tgAPIBase = strings.TrimSpace(cfg.Consumers.TelegramAPIBase)
-			}
-			fetcher := assistant.NewTelegramMediaFetcher(tgAPIBase, pollerToken, nil)
-			visionAnalyzer = assistant.NewOpenAIVisionAnalyzer(cfg.ModelHubURL, hubToken, cfg.Vision, fetcher)
+			openAIVision = assistant.NewOpenAIVisionAnalyzer(cfg.ModelHubURL, hubToken, cfg.Vision, tgMediaFetcher)
+			visionAnalyzer = openAIVision
 		}
 		var imageGen assistant.ImageGenerator
 		if cfg.ImageGen.Enabled {
@@ -639,6 +645,54 @@ func runContext(ctx context.Context, args []string) error {
 				mediaDir = filepath.Join(os.TempDir(), "assistant-media")
 			}
 			imageGen = assistant.NewChainedImageGenerator(cfg.ImageGen, imgGenComfyToken, mediaDir, cfg.ModelHubURL)
+		}
+		if memoryOwner != "" {
+			stickersDir := filepath.Join(cfg.StateDir, "stickers")
+			if strings.TrimSpace(cfg.StateDir) == "" {
+				stickersDir = filepath.Join(os.TempDir(), "assistant-stickers")
+			}
+			stickerStore = assistant.NewStickerStore(sqlDB, stickersDir)
+			if openAIVision != nil {
+				stickerStore.SetAutoTagger(openAIVision)
+			}
+			var stickerGenEnq assistant.StickerGenEnqueuer
+			if imageGen != nil {
+				stickerGenEnq = func(gctx context.Context, req assistant.StickerGenRequest) (string, error) {
+					now := time.Now().UTC()
+					evID := assistant.DeterministicEventID("cockpit-sgen", req.OwnerID, req.Prompt, fmt.Sprintf("%d", now.UnixNano()))
+					taskID := assistant.DeterministicEventID("task-sgen", "cockpit", evID)
+					payload, _ := json.Marshal(map[string]any{
+						"task_id":    taskID,
+						"action":     "generate_sticker",
+						"pool_hint":  contracts.PoolDeterministic,
+						"owner_id":   req.OwnerID,
+						"prompt":     req.Prompt,
+						"tags":       req.Tags,
+						"short_desc": req.ShortDesc,
+						"pack":       req.Pack,
+						"autonomous": false,
+					})
+					p2 := contracts.PriorityEvent
+					if _, ierr := store.IngestSignal(gctx, contracts.Signal{
+						SchemaVersion: "1",
+						Source:        "assistant:offload",
+						EventID:       evID,
+						EmittedAt:     now,
+						Actor:         req.OwnerID,
+						Kind:          "backend.job",
+						Payload:       payload,
+						Priority:      &p2,
+						Lane:          contracts.LaneBackend,
+						Provider:      "assistant",
+						AccountID:     "cockpit",
+						EventKind:     contracts.EventAgentResult,
+					}); ierr != nil {
+						return "", ierr
+					}
+					return taskID, nil
+				}
+			}
+			apiServer.SetStickerStore(stickerStore, memoryOwner, stickerGenEnq)
 		}
 		capabilityRegistry := buildRuntimeCapabilityRegistry(cfg, daguCreds, skillRegistry)
 		apiServer.SetCapabilityRegistry(capabilityRegistry, fleetOwner)
@@ -683,6 +737,8 @@ func runContext(ctx context.Context, args []string) error {
 			Notifications:    cfg.Notifications,
 			InfoSources:       infoSourcesRunner,
 			ImageGen:          imageGen,
+			StickerStore:      stickerStore,
+			StickerOwnerID:    memoryOwner,
 			SelfEvolve:        selfEvolveEngine,
 			SelfEvolveOwnerID: memoryOwner,
 		}
@@ -893,10 +949,13 @@ func runContext(ctx context.Context, args []string) error {
 				MemoryQuery:           memorySkill,
 				SelfEvolve:        selfEvolveEngine,
 				SelfEvolveOwnerID: memoryOwner,
-				AffectStore:       affectStore,
-				AffectOwnerID:     memoryOwner,
-				MemoryLedger:      ledger,
-				MemoryOwnerID:     memoryOwner,
+				AffectStore:         affectStore,
+				AffectOwnerID:       memoryOwner,
+				StickerStore:        stickerStore,
+				StickerOwnerID:      memoryOwner,
+				StickerMediaFetcher: tgMediaFetcher,
+				MemoryLedger:        ledger,
+				MemoryOwnerID:       memoryOwner,
 				DiaryRouteAllowed: func(route string) bool {
 					diaryLocalOnlyMu.RLock()
 					localOnly := diaryLocalOnly
@@ -1035,10 +1094,12 @@ func wireDagu(
 	creds daguCredentials, emailToken string,
 ) (*assistant.RoutineScheduler, assistant.DaguReconciler) {
 	mediaDir := ""
+	stickersDir := ""
 	if strings.TrimSpace(cfg.StateDir) != "" {
 		mediaDir = filepath.Join(cfg.StateDir, "media")
+		stickersDir = filepath.Join(cfg.StateDir, "stickers")
 	}
-	registerConfiguredConsumers(dispatcher, apiServer.SelectAttachedWorker, cfg.Consumers, creds.consumerToken, comfyToken, tgToken, replyWebhookToken, emailToken, mediaDir)
+	registerConfiguredConsumers(dispatcher, apiServer.SelectAttachedWorker, cfg.Consumers, creds.consumerToken, comfyToken, tgToken, replyWebhookToken, emailToken, mediaDir, stickersDir)
 	if cfg.DaguBaseURL == "" {
 		return nil, nil
 	}
@@ -1077,7 +1138,7 @@ func registerConfiguredConsumers(
 	dispatcher *assistant.Dispatcher,
 	selectWorker func(context.Context, map[string]string) (map[string]string, error),
 	ep assistant.ConsumerEndpoints,
-	daguToken, comfyToken, tgToken, replyWebhookToken, emailToken, mediaDir string,
+	daguToken, comfyToken, tgToken, replyWebhookToken, emailToken, mediaDir, stickersDir string,
 ) {
 	if strings.TrimSpace(ep.DaguBaseURL) != "" {
 		dispatcher.Register(dagu.NewConsumer(dagu.Config{
@@ -1102,11 +1163,12 @@ func registerConfiguredConsumers(
 	}
 	if tgToken != "" || strings.TrimSpace(ep.TelegramAPIBase) != "" {
 		dispatcher.Register(reply.NewConsumer(reply.Config{
-			ConsumerName:    reply.TelegramConsumerName,
-			TelegramAPIBase: ep.TelegramAPIBase,
-			TelegramToken:   tgToken,
-			AllowedMediaDir: mediaDir,
-			QuietHours:      quiet,
+			ConsumerName:      reply.TelegramConsumerName,
+			TelegramAPIBase:   ep.TelegramAPIBase,
+			TelegramToken:     tgToken,
+			AllowedMediaDir:   mediaDir,
+			AllowedStickerDir: stickersDir,
+			QuietHours:        quiet,
 		}))
 	}
 	if ep.ReplyEmailWebhookURL != "" {
@@ -1159,8 +1221,8 @@ func (w webReplyConsumer) Dispatch(_ context.Context, action contracts.OutboxAct
 	if err := json.Unmarshal(intent.Input, &rp); err != nil {
 		return nil, fmt.Errorf("decode web reply payload: %w", err)
 	}
-	if strings.TrimSpace(rp.Text) == "" {
-		return nil, errors.New("web reply text is required")
+	if strings.TrimSpace(rp.Text) == "" && strings.TrimSpace(rp.StickerID) == "" {
+		return nil, errors.New("web reply text or sticker_id is required")
 	}
 	if w.feed != nil {
 		if err := w.feed.Append(assistant.WebReply{
@@ -1168,6 +1230,7 @@ func (w webReplyConsumer) Dispatch(_ context.Context, action contracts.OutboxAct
 			TaskID:      action.TaskID,
 			DeviceID:    strings.TrimSpace(rp.Address),
 			Text:        rp.Text,
+			StickerID:   strings.TrimSpace(rp.StickerID),
 			Urgency:     rp.Urgency,
 			DeliveredAt: time.Now().UTC(),
 		}); err != nil {
@@ -1316,6 +1379,8 @@ type backendPoolOptions struct {
 	Notifications    assistant.NotificationsConfig
 	InfoSources       assistant.InfoSourcesRunner
 	ImageGen          assistant.ImageGenerator
+	StickerStore      *assistant.StickerStore
+	StickerOwnerID    string
 	SelfEvolve        *assistant.SelfEvolveEngine
 	SelfEvolveOwnerID string
 }
@@ -1612,6 +1677,222 @@ func handleLane2ImageGen(
 	}, nil
 }
 
+func handleLane2StickerGen(
+	ctx context.Context,
+	sig contracts.Signal,
+	parent *contracts.Task,
+	ownerID, prompt, pack, shortDesc string,
+	tags []string,
+	autonomous bool,
+	gen assistant.ImageGenerator,
+	stickerStore *assistant.StickerStore,
+	now time.Time,
+) (assistant.BackendOutcome, error) {
+	taskID := assistant.DeterministicEventID("task-sgen", sig.Source, sig.EventID)
+	isNew := true
+	var task contracts.Task
+	var replyTarget *contracts.ReplyTarget
+	if parent != nil {
+		isNew = false
+		task = *parent
+		taskID = parent.ID
+		replyTarget = parent.OriginChannel
+	} else {
+		task = contracts.Task{
+			ID:             taskID,
+			Title:          "Generate sticker",
+			Status:         contracts.TaskNew,
+			OriginChannel:  sig.ReplyTarget,
+			ConversationID: sig.ConversationID,
+			Revision:       1,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+	}
+	if replyTarget == nil {
+		replyTarget = sig.ReplyTarget
+	}
+
+	var replyPayload *assistant.ReplyPayload
+	targetStatus := contracts.TaskCompleted
+	var summary string
+	if stickerStore == nil || strings.TrimSpace(ownerID) == "" || gen == nil {
+		targetStatus = contracts.TaskFailed
+		summary = "sticker generator is not configured"
+		if !autonomous {
+			replyPayload = &assistant.ReplyPayload{
+				Text:    "表情包生成未啟用（未設定生圖引擎或表情包庫）。",
+				Urgency: "normal",
+			}
+		}
+	} else if okQuota, reason, qerr := stickerStore.CheckGenQuota(ctx, ownerID, autonomous); qerr != nil || !okQuota {
+		targetStatus = contracts.TaskFailed
+		if qerr != nil {
+			summary = "sticker quota check failed: " + qerr.Error()
+		} else {
+			summary = "sticker generation blocked: " + reason
+		}
+		if !autonomous {
+			replyPayload = &assistant.ReplyPayload{
+				Text:    "未能生成表情包（" + summary + "）。",
+				Urgency: "normal",
+			}
+		}
+	} else {
+		stickerPrompt := strings.TrimSpace(prompt) + ", cute expressive chat sticker style, centered subject, clean edges, simple plain background"
+		res, gerr := gen.Generate(ctx, assistant.ImageGenRequest{
+			TaskID: taskID,
+			Prompt: stickerPrompt,
+			Size:   "512x512",
+		})
+		if gerr != nil {
+			_ = stickerStore.RecordGenEvent(ctx, assistant.StickerGenEvent{
+				OwnerID: ownerID,
+				TaskID:  taskID,
+				Prompt:  prompt,
+				Status:  "failed",
+			})
+			targetStatus = contracts.TaskFailed
+			summary = "sticker image generation failed: " + gerr.Error()
+			if !autonomous {
+				replyPayload = &assistant.ReplyPayload{
+					Text:    fmt.Sprintf("生成表情包失敗（%s）。", gerr.Error()),
+					Urgency: "normal",
+				}
+			}
+		} else {
+			rawBytes, rerr := os.ReadFile(res.PhotoPath)
+			_ = os.Remove(res.PhotoPath)
+			if rerr != nil {
+				_ = stickerStore.RecordGenEvent(ctx, assistant.StickerGenEvent{
+					OwnerID: ownerID,
+					TaskID:  taskID,
+					Prompt:  prompt,
+					Status:  "failed",
+				})
+				targetStatus = contracts.TaskFailed
+				summary = "read generated sticker image failed: " + rerr.Error()
+			} else {
+				impRes, ierr := stickerStore.ImportImage(ctx, ownerID, assistant.StickerImportRequest{
+					RawBytes:  rawBytes,
+					Filename:  "generated_sticker.png",
+					Pack:      pack,
+					Source:    assistant.StickerSourceGenerated,
+					Tags:      tags,
+					ShortDesc: shortDesc,
+				})
+				if ierr != nil {
+					_ = stickerStore.RecordGenEvent(ctx, assistant.StickerGenEvent{
+						OwnerID: ownerID,
+						TaskID:  taskID,
+						Prompt:  prompt,
+						Status:  "failed",
+					})
+					targetStatus = contracts.TaskFailed
+					summary = "save generated sticker failed: " + ierr.Error()
+					if !autonomous {
+						replyPayload = &assistant.ReplyPayload{
+							Text:    fmt.Sprintf("儲存生成嘅表情包失敗（%s）。", ierr.Error()),
+							Urgency: "normal",
+						}
+					}
+				} else {
+					_ = stickerStore.RecordGenEvent(ctx, assistant.StickerGenEvent{
+						OwnerID:   ownerID,
+						TaskID:    taskID,
+						StickerID: impRes.Sticker.ID,
+						Prompt:    prompt,
+						Status:    "succeeded",
+					})
+					summary = fmt.Sprintf("Generated sticker %s via %s", impRes.Sticker.ID, res.Backend)
+					if sp, perr := stickerStore.StickerFilePath(impRes.Sticker); perr == nil {
+						replyPayload = &assistant.ReplyPayload{
+							Urgency:     "normal",
+							StickerID:   impRes.Sticker.ID,
+							StickerPath: sp,
+						}
+						_ = stickerStore.RecordUsage(ctx, ownerID, impRes.Sticker.ID)
+					}
+				}
+			}
+		}
+	}
+
+	var events []contracts.TaskEvent
+	cur := task.Status
+	if cur != contracts.TaskActive && (targetStatus == contracts.TaskCompleted || cur == contracts.TaskNew) {
+		if contracts.ValidTaskTransition(cur, contracts.TaskActive) {
+			events = append(events, contracts.TaskEvent{
+				ID:            assistant.DeterministicEventID("ev", taskID, sig.Source, sig.EventID, "active"),
+				TaskID:        taskID,
+				SignalSource:  sig.Source,
+				SignalEventID: sig.EventID,
+				FromStatus:    cur,
+				ToStatus:      contracts.TaskActive,
+				Rationale:     "lane2 sticker generation started",
+				CreatedAt:     now,
+			})
+			cur = contracts.TaskActive
+		}
+	}
+	if cur != targetStatus && contracts.ValidTaskTransition(cur, targetStatus) {
+		events = append(events, contracts.TaskEvent{
+			ID:            assistant.DeterministicEventID("ev", taskID, sig.Source, sig.EventID, string(targetStatus)),
+			TaskID:        taskID,
+			SignalSource:  sig.Source,
+			SignalEventID: sig.EventID,
+			FromStatus:    cur,
+			ToStatus:      targetStatus,
+			Rationale:     summary,
+			CreatedAt:     now,
+		})
+		cur = targetStatus
+	}
+	task.Status = cur
+	task.Summary = summary
+	task.Revision++
+	task.UpdatedAt = now
+
+	var outbox []contracts.OutboxAction
+	if replyPayload != nil && replyTarget != nil && strings.TrimSpace(replyTarget.Channel) != "" && strings.TrimSpace(replyTarget.Address) != "" {
+		replyPayload.Channel = strings.TrimSpace(replyTarget.Channel)
+		replyPayload.Address = strings.TrimSpace(replyTarget.Address)
+		inputBytes, err := json.Marshal(replyPayload)
+		if err != nil {
+			return assistant.BackendOutcome{}, fmt.Errorf("marshal sticker reply payload: %w", err)
+		}
+		actionID := assistant.DeterministicEventID("act-sgen-reply", taskID, sig.Source, sig.EventID)
+		consumer := "reply." + replyPayload.Channel
+		intentBytes, err := json.Marshal(contracts.WorkIntent{
+			SchemaVersion: "1",
+			ActionID:      actionID,
+			TaskID:        taskID,
+			Consumer:      consumer,
+			Operation:     "send",
+			Input:         inputBytes,
+		})
+		if err != nil {
+			return assistant.BackendOutcome{}, fmt.Errorf("marshal sticker reply work intent: %w", err)
+		}
+		outbox = append(outbox, contracts.OutboxAction{
+			ActionID:  actionID,
+			TaskID:    taskID,
+			Consumer:  consumer,
+			Operation: "send",
+			Payload:   intentBytes,
+			Status:    contracts.OutboxPending,
+			CreatedAt: now,
+		})
+	}
+
+	return assistant.BackendOutcome{
+		Task:      &task,
+		IsNewTask: isNew,
+		Events:    events,
+		Outbox:    outbox,
+	}, nil
+}
+
 func buildBackendPoolHandlerWithOptions(
 	store assistant.PriorityQueueStore,
 	model assistant.ModelClient,
@@ -1700,8 +1981,13 @@ func buildBackendPoolHandlerWithOptions(
 		var trustedPayload struct {
 			TaskID           string                     `json:"task_id"`
 			Action           string                     `json:"action"`
+			OwnerID          string                     `json:"owner_id"`
 			Prompt           string                     `json:"prompt"`
 			Size             string                     `json:"size"`
+			Pack             string                     `json:"pack"`
+			ShortDesc        string                     `json:"short_desc"`
+			Tags             []string                   `json:"tags"`
+			Autonomous       bool                       `json:"autonomous"`
 			Approved         bool                       `json:"approved"`
 			ExpectedRevision int                        `json:"expected_revision"`
 			ApprovalBinding  *contracts.ApprovalBinding `json:"approval_binding"`
@@ -1731,6 +2017,14 @@ func buildBackendPoolHandlerWithOptions(
 			// Deterministic async image generation (Windows ComfyUI primary -> Magpie fallback).
 			if sig.Source == "assistant:offload" && strings.EqualFold(strings.TrimSpace(trustedPayload.Action), "generate_image") {
 				return handleLane2ImageGen(ctx, sig, parent, trustedPayload.Prompt, trustedPayload.Size, opts.ImageGen, now)
+			}
+			// Deterministic async sticker generation -> normalize to fixed 512x512 PNG -> store -> deliver.
+			if sig.Source == "assistant:offload" && strings.EqualFold(strings.TrimSpace(trustedPayload.Action), "generate_sticker") {
+				owner := strings.TrimSpace(trustedPayload.OwnerID)
+				if owner == "" {
+					owner = strings.TrimSpace(opts.StickerOwnerID)
+				}
+				return handleLane2StickerGen(ctx, sig, parent, owner, trustedPayload.Prompt, trustedPayload.Pack, trustedPayload.ShortDesc, trustedPayload.Tags, trustedPayload.Autonomous, opts.ImageGen, opts.StickerStore, now)
 			}
 			// Fail closed for approved privileged actions: revalidate cryptographic binding and
 			// execute via the allowlisted GitHub REST publisher.
