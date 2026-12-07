@@ -25,6 +25,7 @@ type ChannelIngestor func(ctx context.Context, msg contracts.ChannelMessage) err
 
 // WebhookConfig configures fail-closed GitHub App / repository webhook ingress.
 type WebhookConfig struct {
+	Override      func(repo, event string) (bool, bool)
 	Secret        string
 	AllowedRepos  []string
 	AllowedEvents []string
@@ -34,6 +35,7 @@ type WebhookConfig struct {
 // WebhookHandler verifies HMAC-SHA256 GitHub webhook deliveries and routes allowed events
 // directly into Lane 2 (backend, P2) so automated repo events never block interactive chat.
 type WebhookHandler struct {
+	override      func(repo, event string) (bool, bool)
 	secret        []byte
 	allowedRepos  map[string]bool
 	allowedOwners map[string]bool
@@ -98,7 +100,7 @@ func NewWebhookHandler(cfg WebhookConfig, ingestor ChannelIngestor) (*WebhookHan
 			repos[strings.ToLower(trimmed)] = true
 		}
 	}
-	if len(repos) == 0 && len(owners) == 0 {
+	if len(repos) == 0 && len(owners) == 0 && cfg.Override == nil {
 		return nil, errors.New("github webhook requires at least one allowed_repo (fail-closed)")
 	}
 	events := cfg.AllowedEvents
@@ -118,6 +120,7 @@ func NewWebhookHandler(cfg WebhookConfig, ingestor ChannelIngestor) (*WebhookHan
 	}
 	return &WebhookHandler{
 		secret:        []byte(sec),
+		override:      cfg.Override,
 		allowedRepos:  repos,
 		allowedOwners: owners,
 		allowedEvents: evMap,
@@ -136,6 +139,11 @@ func (h *WebhookHandler) isRepoAllowed(repo string) bool {
 		return false
 	}
 	norm := strings.ToLower(trimmed)
+	if h.override != nil {
+		if allow, ok := h.override(norm, ""); ok {
+			return allow
+		}
+	}
 	if h.allowedRepos[norm] {
 		return true
 	}
@@ -260,7 +268,13 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGHJSON(w, http.StatusForbidden, map[string]string{"error": "repository is not allowlisted"})
 		return
 	}
-	if !h.allowedEvents[eventName] {
+	allowedEvent := h.allowedEvents[eventName]
+	if h.override != nil {
+		if allow, ok := h.override(strings.ToLower(repo), eventName); ok {
+			allowedEvent = allow
+		}
+	}
+	if !allowedEvent {
 		writeGHJSON(w, http.StatusAccepted, map[string]any{"accepted": false, "ignored": true, "event": eventName})
 		return
 	}

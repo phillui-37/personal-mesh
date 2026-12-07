@@ -23,12 +23,14 @@ import (
 const ConsumerName = "consumer.github"
 
 var (
-	validRepoSlugRe     = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
-	validOwnerWildRe    = regexp.MustCompile(`^[A-Za-z0-9._-]+/\*$`)
+	validRepoSlugRe  = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
+	validOwnerWildRe = regexp.MustCompile(`^[A-Za-z0-9._-]+/\*$`)
 )
 
 // PublisherConfig configures the fail-closed, approval-bound GitHub REST action publisher.
 type PublisherConfig struct {
+	CurrentToken func() string
+	RepoOverride func(string) (bool, bool)
 	APIBase      string
 	Token        string
 	AllowedRepos []string
@@ -53,6 +55,8 @@ type PublishResult struct {
 
 // Publisher executes strictly owner-approved, cryptographically bound GitHub write actions.
 type Publisher struct {
+	currentToken  func() string
+	repoOverride  func(string) (bool, bool)
 	apiBase       string
 	token         string
 	allowedRepos  map[string]bool
@@ -65,7 +69,7 @@ type Publisher struct {
 // bare "*" or multi-wildcard patterns are rejected fail-closed.
 func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 	tok := strings.TrimSpace(cfg.Token)
-	if tok == "" {
+	if tok == "" && cfg.CurrentToken == nil {
 		return nil, errors.New("github publisher token is required (fail-closed)")
 	}
 	allowed := make(map[string]bool, len(cfg.AllowedRepos))
@@ -88,7 +92,7 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 		}
 		allowed[strings.ToLower(trimmed)] = true
 	}
-	if len(allowed) == 0 && len(owners) == 0 {
+	if len(allowed) == 0 && len(owners) == 0 && cfg.RepoOverride == nil {
 		return nil, errors.New("github publisher requires at least one allowed_repo (fail-closed)")
 	}
 	base := strings.TrimRight(strings.TrimSpace(cfg.APIBase), "/")
@@ -101,6 +105,8 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 	}
 	return &Publisher{
 		apiBase:       base,
+		currentToken:  cfg.CurrentToken,
+		repoOverride:  cfg.RepoOverride,
 		token:         tok,
 		allowedRepos:  allowed,
 		allowedOwners: owners,
@@ -113,6 +119,11 @@ func (p *Publisher) isRepoAllowed(repo string) bool {
 		return false
 	}
 	norm := strings.ToLower(repo)
+	if p.repoOverride != nil {
+		if allow, ok := p.repoOverride(norm); ok {
+			return allow
+		}
+	}
 	if p.allowedRepos[norm] {
 		return true
 	}
@@ -121,8 +132,8 @@ func (p *Publisher) isRepoAllowed(repo string) bool {
 }
 
 const (
-	defaultGitHubAPIVersion      = "2022-11-28"
-	issueStatusGitHubAPIVersion  = "2026-03-10"
+	defaultGitHubAPIVersion     = "2022-11-28"
+	issueStatusGitHubAPIVersion = "2026-03-10"
 )
 
 var allowedIssueStatuses = map[string]string{
@@ -344,7 +355,11 @@ func (p *Publisher) commentMarkerExists(ctx context.Context, repo string, issueN
 		return false, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("Authorization", "Bearer "+p.token)
+	token := p.activeToken()
+	if token == "" {
+		return false, errors.New("GitHub token is not configured")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	resp, err := p.client.Do(req)
 	if err != nil {
@@ -385,7 +400,11 @@ func (p *Publisher) doJSONWithVersion(ctx context.Context, method, path, apiVers
 		apiVersion = defaultGitHubAPIVersion
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("Authorization", "Bearer "+p.token)
+	token := p.activeToken()
+	if token == "" {
+		return 0, errors.New("GitHub token is not configured")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-GitHub-Api-Version", apiVersion)
 
@@ -394,9 +413,9 @@ func (p *Publisher) doJSONWithVersion(ctx context.Context, method, path, apiVers
 		return 0, fmt.Errorf("github API %s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, fmt.Errorf("github API %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return resp.StatusCode, fmt.Errorf("github API %s %s returned HTTP %d", method, path, resp.StatusCode)
 	}
 	return resp.StatusCode, nil
 }
@@ -424,7 +443,11 @@ func (p *Publisher) ListOpenIssues(ctx context.Context, repo string, limit int) 
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("Authorization", "Bearer "+p.token)
+	token := p.activeToken()
+	if token == "" {
+		return nil, errors.New("GitHub token is not configured")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("X-GitHub-Api-Version", issueStatusGitHubAPIVersion)
 	resp, err := p.client.Do(req)
 	if err != nil {
@@ -513,4 +536,11 @@ func (p *Publisher) ResolveIssueFromMergedPR(ctx context.Context, repo string, i
 	}
 	_, _ = p.UpdateIssueStatus(ctx, repo, issueNumber, "Done")
 	return nil
+}
+
+func (p *Publisher) activeToken() string {
+	if p.currentToken != nil {
+		return p.currentToken()
+	}
+	return p.token
 }

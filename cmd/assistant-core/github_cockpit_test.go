@@ -1,0 +1,171 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/phillui-37/personal-mesh/internal/assistant"
+)
+
+type githubRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f githubRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGitHubCockpitWorkflow(t *testing.T) {
+	dir := t.TempDir()
+	db, _, err := assistant.OpenDatabase(context.Background(), filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	g := &githubIntegration{pollingEnabled: true, db: db, path: filepath.Join(dir, "credential"), hook: "https://example.invalid", secret: "fixture-signing-key", baseline: []string{"sample/*"}}
+	if err := g.load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	const credential = "synthetic-picker-input"
+	const rotated = "synthetic-rotated-input"
+	accepted := credential
+	hookState := "missing"
+	g.client.Transport = githubRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") != "Bearer "+accepted {
+			t.Fatal("missing credential")
+		}
+		code := 200
+		body := "{}"
+		header := http.Header{}
+		switch r.URL.Path {
+		case "/user":
+			body = `{"login":"fixture"}`
+			header.Set("X-OAuth-Scopes", "repo, admin:repo_hook")
+		case "/user/repos":
+			body = `[{"full_name":"sample/project"}]`
+		case "/repos/sample/project":
+		case "/repos/sample/project/hooks", "/repos/sample/project/hooks/123":
+			if hookState == "denied" {
+				code = 403
+				body = credential
+				break
+			}
+			switch r.Method {
+			case "GET":
+				body = "[]"
+				if hookState == "existing" {
+					body = `[{"id":123,"config":{"url":"https://example.invalid/v1/ingress/webhook/github"}}]`
+				}
+			case "POST", "PATCH":
+				if hookState == "existing" && (r.Method != "PATCH" || !strings.HasSuffix(r.URL.Path, "/123")) {
+					t.Fatal("duplicate webhook")
+				}
+				var hook struct {
+					Active bool
+					Events []string
+					Config map[string]string
+				}
+				if err := json.NewDecoder(r.Body).Decode(&hook); err != nil || !hook.Active || len(hook.Events) != 1 || hook.Config["secret"] != g.secret || hook.Config["url"] != g.hook {
+					t.Fatal("incorrect hook")
+				}
+				hookState = "existing"
+			default:
+				t.Fatalf("unexpected method %s", r.Method)
+			}
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		return &http.Response{Header: header, StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	var logs bytes.Buffer
+	server := assistant.NewServer(assistant.NewMemoryStore(), "local-test-auth", slog.New(slog.NewTextHandler(&logs, nil)))
+	server.SetGitHubIntegration(g, "", g.currentToken)
+	call := func(method, path, body string) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "/v1/cockpit/github/"+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer local-test-auth")
+		server.ServeHTTP(w, req)
+		if strings.Contains(w.Body.String(), credential) || strings.Contains(w.Body.String(), rotated) {
+			t.Fatal("credential disclosed")
+		}
+		if w.Code != 200 {
+			t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	call("PUT", "token", `{"token":"`+credential+`"}`)
+	if got := call("GET", "token", ""); !strings.Contains(got, `"masked_suffix":"nput"`) || !strings.Contains(got, "admin:repo_hook") {
+		t.Fatal("missing verified metadata")
+	}
+	server.SetCockpit(assistant.CockpitConfig{Enabled: true, LogDir: dir}, "", nil)
+	if err := os.WriteFile(filepath.Join(dir, "assistant-core.log"), []byte("fixture: "+credential), 0600); err != nil {
+		t.Fatal(err)
+	}
+	logReq := httptest.NewRequest("GET", "/v1/cockpit/logs?service=assistant-core", nil)
+	logReq.Header.Set("Authorization", "Bearer local-test-auth")
+	logRes := httptest.NewRecorder()
+	server.ServeHTTP(logRes, logReq)
+	if logRes.Code != 200 || strings.Contains(logRes.Body.String(), credential) || !strings.Contains(logRes.Body.String(), "[redacted]") {
+		t.Fatal("Cockpit log redaction failed")
+	}
+	info, err := os.Stat(g.path)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("unsafe credential permissions")
+	}
+	watch := `{"repo":"sample/project","enabled":true,"events":["issues"]}`
+	for _, state := range []string{"missing", "existing", "denied"} {
+		hookState = state
+		want := "webhook"
+		if state == "denied" {
+			want = "polling"
+		}
+		if !strings.Contains(call("PUT", "repos", watch), want) || !strings.Contains(call("GET", "repos", ""), want) {
+			t.Fatalf("missing %s status", want)
+		}
+	}
+	if allowed, ok := g.override("sample/project", "release"); !ok || allowed {
+		t.Fatal("event filter ignored")
+	}
+	if got := g.pollTargets(); len(got) != 1 || got[0] != "sample/project" {
+		t.Fatal("poller is missing concrete repository")
+	}
+	if !strings.Contains(g.monitoringNote(), "sample/project (polling)") {
+		t.Fatal("missing concrete polling repo")
+	}
+	call("PUT", "repos", `{"repo":"sample/project","enabled":false}`)
+	call("PUT", "repos", `{"repo":"sample/*","enabled":true,"events":["issues"]}`)
+	if allow, ok := g.override("sample/project", "issues"); !ok || allow {
+		t.Fatal("wildcard overrode disabled concrete repository")
+	}
+	if allow, ok := g.override("sample/another", "issues"); !ok || !allow || len(g.monitored()) != 0 {
+		t.Fatal("wildcard authorization must not add polling targets")
+	}
+	accepted = rotated
+	call("PUT", "token", `{"token":"`+rotated+`"}`)
+	if g.currentToken() != rotated {
+		t.Fatal("rotation did not reach runtime")
+	}
+	if err := g.load(context.Background()); err != nil || g.currentToken() != rotated {
+		t.Fatal("rotated credential was not restored")
+	}
+	call("DELETE", "token", "")
+	if strings.Contains(logs.String(), credential) || strings.Contains(logs.String(), rotated) {
+		t.Fatal("credential written to logs")
+	}
+	g.token = "environment-fallback"
+	if err := g.load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if g.currentToken() != "" {
+		t.Fatal("cleared credential resurrected")
+	}
+	if allow, ok := g.override("sample/project", ""); !ok || allow || len(g.monitored()) != 0 {
+		t.Fatal("disabled override lost")
+	}
+}
