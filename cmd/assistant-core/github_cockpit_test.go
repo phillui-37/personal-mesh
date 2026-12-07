@@ -227,3 +227,104 @@ func TestGitHubCockpitWorkflow(t *testing.T) {
 		t.Fatal("disabled override lost")
 	}
 }
+
+func TestGitHubCockpitBulkArchivedAndDedup(t *testing.T) {
+	dir := t.TempDir()
+	db, _, err := assistant.OpenDatabase(context.Background(), filepath.Join(dir, "assistant.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/user/repos"):
+			json.NewEncoder(w).Encode([]map[string]any{
+				{"full_name": "sample/active-a", "archived": false},
+				{"full_name": "sample/active-a", "archived": false}, // duplicate entry from upstream
+				{"full_name": "sample/active-b", "archived": false},
+				{"full_name": "sample/old-archived", "archived": true},
+			})
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/repos/sample/"):
+			json.NewEncoder(w).Encode(map[string]any{"full_name": strings.TrimPrefix(r.URL.Path, "/repos/")})
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/hooks"):
+			json.NewEncoder(w).Encode([]any{})
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/hooks"):
+			w.WriteHeader(201)
+			json.NewEncoder(w).Encode(map[string]any{"id": 10})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer api.Close()
+
+	g := &githubIntegration{
+		db:             db,
+		path:           filepath.Join(dir, "github-credential"),
+		base:           api.URL,
+		token:          "synthetic-bulk-token-1234",
+		pollingEnabled: true,
+	}
+	if err := g.load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	server := assistant.NewServerWithOptions(assistant.NewMemoryStore(), assistant.NewMemoryLedger(), "local-auth", nil, slog.Default())
+	server.SetGitHubIntegration(g, "", g.redactionSecrets)
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/v1/cockpit/github/"+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer local-auth")
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// GET /repos deduplicates upstream entries and includes archived metadata.
+	listRec := doReq("GET", "repos", "")
+	if listRec.Code != 200 {
+		t.Fatalf("GET repos = %d (%s)", listRec.Code, listRec.Body.String())
+	}
+	var listed []githubWatch
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listed); err != nil {
+		t.Fatalf("decode listed: %v", err)
+	}
+	if len(listed) != 3 {
+		t.Fatalf("expected 3 deduplicated repos, got %d: %+v", len(listed), listed)
+	}
+	archivedFound := false
+	for _, item := range listed {
+		if item.Repo == "sample/old-archived" && item.Archived {
+			archivedFound = true
+		}
+	}
+	if !archivedFound {
+		t.Fatalf("expected sample/old-archived to have archived=true: %+v", listed)
+	}
+
+	// PUT /repos/bulk updates multiple repos in one request and reports per-repo errors without aborting.
+	bulkRec := doReq("PUT", "repos/bulk", `{"items":[
+		{"repo":"sample/active-a","enabled":true,"events":["issues","issue_comment"]},
+		{"repo":"sample/active-b","enabled":true,"events":["issues","issue_comment","release"]},
+		{"repo":"../bad","enabled":true,"events":["issues"]}
+	]}`)
+	if bulkRec.Code != 200 {
+		t.Fatalf("PUT repos/bulk = %d (%s)", bulkRec.Code, bulkRec.Body.String())
+	}
+	var bulkResp struct {
+		Updated int                     `json:"updated"`
+		Failed  int                     `json:"failed"`
+		Results []githubBulkWatchResult `json:"results"`
+	}
+	if err := json.Unmarshal(bulkRec.Body.Bytes(), &bulkResp); err != nil {
+		t.Fatalf("decode bulkResp: %v", err)
+	}
+	if bulkResp.Updated != 2 || bulkResp.Failed != 1 || len(bulkResp.Results) != 3 {
+		t.Fatalf("unexpected bulk result: %+v", bulkResp)
+	}
+	if allow, ok := g.override("sample/active-a", "issue_comment"); !ok || !allow {
+		t.Fatal("expected sample/active-a to be enabled for issue_comment")
+	}
+	if allow, ok := g.override("sample/active-b", "release"); !ok || !allow {
+		t.Fatal("expected sample/active-b to be enabled for release")
+	}
+}

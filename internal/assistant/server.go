@@ -1524,7 +1524,7 @@ func clampQueryLimit(raw string, fallback int64) int {
 
 func (s *Server) SetGitHubIntegration(h http.Handler, owner string, credentials func() []string) {
 	s.githubCredential = credentials
-	for _, pattern := range []string{"GET /v1/cockpit/github/token", "PUT /v1/cockpit/github/token", "DELETE /v1/cockpit/github/token", "GET /v1/cockpit/github/repos", "PUT /v1/cockpit/github/repos"} {
+	for _, pattern := range []string{"GET /v1/cockpit/github/token", "PUT /v1/cockpit/github/token", "DELETE /v1/cockpit/github/token", "GET /v1/cockpit/github/repos", "PUT /v1/cockpit/github/repos", "PUT /v1/cockpit/github/repos/bulk"} {
 		s.mux.HandleFunc(pattern, s.requireAuth(s.requireUserRole(func(w http.ResponseWriter, r *http.Request) {
 			if s.authorizePersonaOwner(w, r, owner) {
 				h.ServeHTTP(w, r)

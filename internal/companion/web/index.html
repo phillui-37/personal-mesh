@@ -1270,6 +1270,72 @@
         }
       }
 
+      .github-controls-bar {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 10px;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        background: var(--surface-elevated);
+      }
+
+      .github-controls-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 12px;
+      }
+
+      .github-repos-scroll {
+        max-height: 440px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 10px;
+        padding-right: 4px;
+      }
+
+      .github-repo-row {
+        margin: 0;
+        padding: 8px 10px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        background: var(--surface-elevated);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 10px;
+      }
+
+      .github-repo-row legend {
+        font-family: var(--font-mono);
+        font-size: 0.82rem;
+        font-weight: 600;
+        padding: 0 4px;
+      }
+
+      .github-repo-row label {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        margin: 0;
+        font-size: 0.8rem;
+        cursor: pointer;
+      }
+
+      .github-repo-row.is-unwatched .github-event-label {
+        opacity: 0.5;
+      }
+
+      .github-repo-status {
+        font-size: 0.78rem;
+        color: var(--text-muted);
+        margin-left: auto;
+      }
+
       @media (prefers-reduced-motion: reduce) {
         *,
         *::before,
@@ -1428,13 +1494,42 @@
               <section>
                 <h2>GitHub integration</h2>
                 <label>Personal access token<input id="github-pat" type="password" autocomplete="off"></label>
-                <button id="github-save" type="button">Save token</button>
-                <button id="github-clear" type="button">Clear token</button>
-                <button id="github-refresh" type="button">Load repositories</button>
+                <div class="toolbar">
+                  <button id="github-save" type="button" style="margin: 0;">Save token</button>
+                  <button id="github-clear" class="secondary" type="button" style="margin: 0;">Clear token</button>
+                  <button id="github-refresh" class="secondary" type="button" style="margin: 0;">Load repositories</button>
+                </div>
                 <div id="github-status" role="status"></div>
-                <label>Owner allowlist (optional)<input id="github-owner" placeholder="owner/*"></label>
-                <button id="github-owner-save" type="button">Allow owner pattern</button>
-                <div id="github-repos"></div>
+                <div class="toolbar" style="margin-top: 8px;">
+                  <label style="flex: 1 1 200px; margin: 0;">Owner allowlist (optional)<input id="github-owner" placeholder="owner/*"></label>
+                  <button id="github-owner-save" class="secondary" type="button" style="margin: 0;">Allow owner pattern</button>
+                </div>
+                <div id="github-controls" class="github-controls-bar">
+                  <div class="github-controls-row">
+                    <input id="github-filter-query" placeholder="Filter repositories by name…" style="flex: 1 1 200px; margin: 0;">
+                    <select id="github-filter-state" style="width: auto; margin: 0;">
+                      <option value="all">All states</option>
+                      <option value="watched">Watched only</option>
+                      <option value="unwatched">Unwatched only</option>
+                    </select>
+                    <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                      <input id="github-show-archived" type="checkbox">
+                      <span id="github-archived-label">Show archived (0)</span>
+                    </label>
+                    <span id="github-filter-count" class="badge">0 repos</span>
+                  </div>
+                  <div class="github-controls-row">
+                    <span class="muted" style="font-size: 0.78rem;">Bulk events:</span>
+                    <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-issues" type="checkbox" checked="checked"><span>issues</span></label>
+                    <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-issue_comment" type="checkbox" checked="checked"><span>issue_comment</span></label>
+                    <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-pull_request" type="checkbox" checked="checked"><span>pull_request</span></label>
+                    <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-check_suite" type="checkbox" checked="checked"><span>check_suite</span></label>
+                    <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-release" type="checkbox" checked="checked"><span>release</span></label>
+                    <button id="github-bulk-enable" type="button" style="margin: 0;">Watch &amp; Apply to Filtered (0)</button>
+                    <button id="github-bulk-disable" class="secondary" type="button" style="margin: 0;">Unwatch Filtered (0)</button>
+                  </div>
+                </div>
+                <div id="github-repos" class="github-repos-scroll"></div>
               </section>
               <section id="cockpit-section">
                 <h2>
@@ -1882,7 +1977,7 @@
                   <h3 style="margin: 0;">1. GitHub Integration &amp; Repo Monitoring</h3>
                   <button id="settings-jump-github-picker" class="ghost" type="button" style="margin: 0;">Open Token &amp; Repo Picker</button>
                 </div>
-                <p class="muted" style="margin-top: 4px;">GitHub PAT &amp; watched repository toggles live in Workflows → GitHub Repo Picker; configure webhook events &amp; release DAG mappings here.</p>
+                <p class="muted" style="margin-top: 4px;">GitHub PAT &amp; watched repository toggles live in Infrastructure → GitHub integration; configure webhook events &amp; release DAG mappings here.</p>
                 <form id="settings-github-form">
                   <label for="cfg-gh-events">Webhook Allowed Events (comma-separated)</label>
                   <input id="cfg-gh-events" name="allowed_events" placeholder="issues, issue_comment, pull_request, check_suite, release">
@@ -4970,7 +5065,7 @@
 
       document.getElementById("settings-refresh-btn")?.addEventListener("click", () => loadRuntimeSettings());
       document.getElementById("settings-discover-btn")?.addEventListener("click", () => discoverSettingsOptions());
-      document.getElementById("settings-jump-github-picker")?.addEventListener("click", () => { switchView("workflows"); });
+      document.getElementById("settings-jump-github-picker")?.addEventListener("click", () => { switchView("infra"); });
       document.getElementById("settings-reset-btn")?.addEventListener("click", async () => {
         try {
           const updated = await request("/local/settings/reset", { method: "POST" });
@@ -5154,50 +5249,211 @@
       const githubPath = "/local/cockpit/github/";
       const githubStatus = document.getElementById("github-status");
       const githubList = document.getElementById("github-repos");
+      const githubEventsOrder = ["issues", "issue_comment", "pull_request", "check_suite", "release"];
+      let githubAllRows = [];
+      let githubLoadSeq = 0;
+
+      const githubDescribeMode = (mode) => mode === "polling" ? "Issue polling · webhook unavailable" : String(mode || "");
+
+      const getFilteredGitHubRows = () => {
+        const query = String(document.getElementById("github-filter-query")?.value || "").trim().toLowerCase();
+        const stateFilter = String(document.getElementById("github-filter-state")?.value || "all");
+        const showArchived = Boolean(document.getElementById("github-show-archived")?.checked);
+        return githubAllRows.filter((row) => {
+          if (row.archived && !row.enabled && !showArchived) return false;
+          if (query && !String(row.repo || "").toLowerCase().includes(query)) return false;
+          if (stateFilter === "watched" && !row.enabled) return false;
+          if (stateFilter === "unwatched" && row.enabled) return false;
+          return true;
+        });
+      };
+
+      const renderGitHubRepos = () => {
+        const showArchived = Boolean(document.getElementById("github-show-archived")?.checked);
+        const archivedTotal = githubAllRows.filter((r) => Boolean(r.archived)).length;
+        const archivedHidden = githubAllRows.filter((r) => Boolean(r.archived) && !r.enabled && !showArchived).length;
+        const archivedLabel = document.getElementById("github-archived-label");
+        if (archivedLabel) archivedLabel.textContent = `Show archived (${archivedTotal})`;
+
+        const visible = getFilteredGitHubRows();
+        const concreteTargets = visible.filter((r) => !String(r.repo || "").endsWith("/*"));
+        const countBadge = document.getElementById("github-filter-count");
+        if (countBadge) {
+          const suffix = archivedHidden > 0 ? ` (${archivedHidden} archived hidden)` : "";
+          countBadge.textContent = `Showing ${visible.length} of ${githubAllRows.length}${suffix}`;
+        }
+        const bulkEnableBtn = document.getElementById("github-bulk-enable");
+        const bulkDisableBtn = document.getElementById("github-bulk-disable");
+        if (bulkEnableBtn) {
+          bulkEnableBtn.textContent = `Watch & Apply to Filtered (${concreteTargets.length})`;
+          bulkEnableBtn.disabled = concreteTargets.length === 0;
+        }
+        if (bulkDisableBtn) {
+          bulkDisableBtn.textContent = `Unwatch Filtered (${concreteTargets.length})`;
+          bulkDisableBtn.disabled = concreteTargets.length === 0;
+        }
+
+        if (!visible.length) {
+          githubList.replaceChildren(element("p", githubAllRows.length ? "No repositories match the current filter." : "No repositories loaded.", "muted"));
+          return;
+        }
+
+        const nodes = [];
+        for (const row of visible) {
+          const section = document.createElement("fieldset");
+          const isWild = String(row.repo || "").endsWith("/*");
+          const name = document.createElement("legend");
+          name.textContent = row.archived ? `${row.repo} [archived]` : row.repo;
+          section.appendChild(name);
+
+          const makeCheck = (text, checked, extraClass = "") => {
+            const label = document.createElement("label");
+            if (extraClass) label.className = extraClass;
+            label.textContent = text;
+            const input = document.createElement("input");
+            input.type = "checkbox";
+            input.checked = Boolean(checked);
+            label.appendChild(input);
+            section.appendChild(label);
+            return input;
+          };
+
+          const watched = makeCheck(isWild ? "Authorize matching repositories" : "Watch repository", row.enabled);
+          const filters = githubEventsOrder.map((ev) => [ev, makeCheck(ev, Boolean(row.enabled && row.events?.includes(ev)), "github-event-label")]);
+          const filterByName = Object.fromEntries(filters);
+
+          const syncRowStyle = () => {
+            section.className = watched.checked ? "github-repo-row" : "github-repo-row is-unwatched";
+          };
+          syncRowStyle();
+
+          watched.addEventListener("change", () => {
+            if (!watched.checked) {
+              for (const [, inp] of filters) inp.checked = false;
+            } else if (!filters.some(([, inp]) => inp.checked)) {
+              const seed = Array.isArray(row.events) && row.events.length ? row.events : githubEventsOrder;
+              for (const [ev, inp] of filters) inp.checked = seed.includes(ev);
+              if (filterByName.issues?.checked && filterByName.issue_comment) {
+                filterByName.issue_comment.checked = true;
+              }
+            }
+            syncRowStyle();
+          });
+
+          for (const [ev, inp] of filters) {
+            inp.addEventListener("change", () => {
+              if (inp.checked) {
+                watched.checked = true;
+                if (ev === "issues" && filterByName.issue_comment) {
+                  filterByName.issue_comment.checked = true;
+                }
+              } else if (!filters.some(([, item]) => item.checked)) {
+                watched.checked = false;
+              }
+              syncRowStyle();
+            });
+          }
+
+          const status = document.createElement("span");
+          status.className = "github-repo-status";
+          status.textContent = row.allowlisted && !row.enabled ? "Allowlisted · monitoring disabled" : githubDescribeMode(row.mode);
+          const save = document.createElement("button");
+          save.type = "button";
+          save.textContent = "Apply";
+          save.addEventListener("click", async () => {
+            save.disabled = true;
+            try {
+              const events = watched.checked ? filters.filter(([, input]) => input.checked).map(([event]) => event) : [];
+              const updated = await request(githubPath + "repos", { method: "PUT", body: JSON.stringify({ repo: row.repo, enabled: watched.checked, events }) });
+              row.enabled = watched.checked;
+              row.events = events;
+              row.mode = updated.mode;
+              row.allowlisted = false;
+              status.textContent = updated.warning ? `${githubDescribeMode(updated.mode)} (${updated.warning})` : githubDescribeMode(updated.mode);
+            } catch (err) { status.textContent = err.message; }
+            finally { save.disabled = false; }
+          });
+          section.appendChild(status);
+          section.appendChild(save);
+          nodes.push(section);
+        }
+        githubList.replaceChildren(...nodes);
+      };
+
       const refreshGitHub = async (method = "GET", token) => {
-        githubList.replaceChildren();
+        const seq = ++githubLoadSeq;
         try {
           const meta = await request(githubPath + "token", { method, body: token ? JSON.stringify({ token }) : undefined });
+          if (seq !== githubLoadSeq) return;
           githubStatus.textContent = meta.configured ? [meta.login, "…" + meta.masked_suffix, ...meta.scopes].join(" · ") : "No token configured";
 
           const rows = await request(githubPath + "repos");
-          for (const row of rows) {
-            const section = document.createElement("fieldset");
-            const name = document.createElement("legend");
-            name.textContent = row.repo;
-            section.appendChild(name);
-            const checkbox = (text, checked) => {
-              const label = document.createElement("label");
-              label.textContent = text;
-              const input = document.createElement("input");
-              input.type = "checkbox";
-              input.checked = checked;
-              label.appendChild(input);
-              section.appendChild(label);
-              return input;
-            };
-            const watched = checkbox(row.repo.endsWith("/*") ? "Authorize matching repositories" : "Watch repository", row.enabled);
-            const filters = ["issues", "issue_comment", "pull_request", "check_suite", "release"].map(event => [event, checkbox(event, row.events?.includes(event))]);
-            const status = document.createElement("span");
-            const describe = mode => mode === "polling" ? "Issue polling · webhook unavailable" : mode;
-            status.textContent = row.allowlisted && !row.enabled ? "Allowlisted · monitoring disabled" : describe(row.mode);
-            const save = document.createElement("button");
-            save.textContent = "Apply";
-            save.addEventListener("click", async () => {
-              save.disabled = true;
-              try {
-                const events = filters.filter(([, input]) => input.checked).map(([event]) => event);
-                const updated = await request(githubPath + "repos", { method: "PUT", body: JSON.stringify({ repo: row.repo, enabled: watched.checked, events }) });
-                status.textContent = describe(updated.mode);
-              } catch (err) { status.textContent = err.message; }
-              finally { save.disabled = false; }
-            });
-            section.appendChild(status);
-            section.appendChild(save);
-            githubList.appendChild(section);
+          if (seq !== githubLoadSeq) return;
+          const deduped = new Map();
+          for (const row of Array.isArray(rows) ? rows : []) {
+            const key = String(row.repo || "").toLowerCase();
+            if (!key || deduped.has(key)) continue;
+            deduped.set(key, { ...row });
           }
-        } catch (err) { githubStatus.textContent = err.message; }
+          githubAllRows = Array.from(deduped.values());
+          renderGitHubRepos();
+        } catch (err) {
+          if (seq === githubLoadSeq) githubStatus.textContent = err.message;
+        }
       };
+
+      const bulkApplyFilteredGitHub = async (enable) => {
+        const targets = getFilteredGitHubRows().filter((r) => !String(r.repo || "").endsWith("/*"));
+        if (!targets.length) return;
+        let events = [];
+        if (enable) {
+          events = githubEventsOrder.filter((ev) => Boolean(document.getElementById("github-bulk-ev-" + ev)?.checked));
+          if (!events.length) {
+            githubStatus.textContent = "Select at least one bulk event to watch repositories.";
+            return;
+          }
+          if (events.includes("issues") && !events.includes("issue_comment")) {
+            events.push("issue_comment");
+          }
+        }
+        const bulkEnableBtn = document.getElementById("github-bulk-enable");
+        const bulkDisableBtn = document.getElementById("github-bulk-disable");
+        if (bulkEnableBtn) bulkEnableBtn.disabled = true;
+        if (bulkDisableBtn) bulkDisableBtn.disabled = true;
+        githubStatus.textContent = `${enable ? "Applying watch" : "Disabling watch"} for ${targets.length} filtered repos…`;
+        try {
+          const items = targets.map((r) => ({ repo: r.repo, enabled: enable, events }));
+          const resp = await request(githubPath + "repos/bulk", { method: "PUT", body: JSON.stringify({ items }) });
+          const byRepo = new Map((resp.results || []).map((r) => [String(r.repo || "").toLowerCase(), r]));
+          for (const row of githubAllRows) {
+            const res = byRepo.get(String(row.repo || "").toLowerCase());
+            if (!res || res.error) continue;
+            row.enabled = Boolean(res.enabled);
+            row.events = Array.isArray(res.events) ? res.events : events;
+            row.mode = res.mode || row.mode;
+            row.allowlisted = false;
+          }
+          renderGitHubRepos();
+          const failNote = resp.failed ? `, ${resp.failed} failed` : "";
+          githubStatus.textContent = `Bulk update complete: ${resp.updated || 0} updated${failNote}.`;
+        } catch (err) {
+          githubStatus.textContent = err.message;
+          renderGitHubRepos();
+        }
+      };
+
+      document.getElementById("github-filter-query")?.addEventListener("input", () => renderGitHubRepos());
+      document.getElementById("github-filter-state")?.addEventListener("change", () => renderGitHubRepos());
+      document.getElementById("github-show-archived")?.addEventListener("change", () => renderGitHubRepos());
+      document.getElementById("github-bulk-ev-issues")?.addEventListener("change", () => {
+        if (document.getElementById("github-bulk-ev-issues")?.checked) {
+          const ic = document.getElementById("github-bulk-ev-issue_comment");
+          if (ic) ic.checked = true;
+        }
+      });
+      document.getElementById("github-bulk-enable")?.addEventListener("click", () => bulkApplyFilteredGitHub(true));
+      document.getElementById("github-bulk-disable")?.addEventListener("click", () => bulkApplyFilteredGitHub(false));
+
       document.getElementById("github-owner-save").addEventListener("click", async () => {
         const repo = document.getElementById("github-owner").value.trim();
         if (!/^[a-z0-9_-]+\/\*$/i.test(repo)) {

@@ -76,7 +76,7 @@ func NewServer(daemon *Daemon) http.Handler {
 	mux.HandleFunc("GET /local/info-sources", server.requireLocalGuard(server.getInfoSources))
 	mux.HandleFunc("PUT /local/info-sources", server.requireLocalGuard(server.putInfoSources))
 	mux.HandleFunc("POST /local/info-sources/crawl", server.requireLocalGuard(server.crawlInfoSources))
-	for _, pattern := range []string{"GET /local/cockpit/github/token", "PUT /local/cockpit/github/token", "DELETE /local/cockpit/github/token", "GET /local/cockpit/github/repos", "PUT /local/cockpit/github/repos"} {
+	for _, pattern := range []string{"GET /local/cockpit/github/token", "PUT /local/cockpit/github/token", "DELETE /local/cockpit/github/token", "GET /local/cockpit/github/repos", "PUT /local/cockpit/github/repos", "PUT /local/cockpit/github/repos/bulk"} {
 		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyGitHub))
 	}
 	for _, pattern := range []string{
@@ -1027,7 +1027,11 @@ func (s *Server) proxyGitHub(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var body any
 	if r.Method == "PUT" {
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8192))
+		limit := int64(8192)
+		if strings.HasSuffix(r.URL.Path, "/repos/bulk") {
+			limit = 128 << 10
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 		if err != nil || !json.Valid(raw) {
 			write(w, 400, map[string]string{"error": "invalid GitHub settings"})
 			return

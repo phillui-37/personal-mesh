@@ -1007,6 +1007,69 @@ const run = async () => {
   assert.deepEqual(JSON.parse(calls.at(-1).body), { repo: hostile, enabled: true, events: ["issues"] });
   assert.ok(pickerRow.textContent.includes("webhook"));
 
+  // GitHub Repo Picker UX improvements: dedup, archived hidden by default, event deps, filter + bulk apply
+  const githubBulkPath = "/local/cockpit/github/repos/bulk";
+  const slowTok = deferred();
+  enqueue("GET", githubTokenPath, slowTok.promise);
+  enqueue("GET", githubTokenPath, response(200, { configured: true, login: "fixture", masked_suffix: "nput", scopes: [] }));
+  enqueue("GET", githubReposPath, response(200, [
+    { repo: "fixture/alpha-app", enabled: false, archived: false, mode: "disabled", events: ["issues", "issue_comment", "pull_request", "check_suite", "release"] },
+    { repo: "fixture/alpha-app", enabled: false, archived: false, mode: "disabled", events: ["issues"] },
+    { repo: "fixture/beta-tool", enabled: false, archived: false, mode: "disabled", events: ["issues", "issue_comment"] },
+    { repo: "fixture/alpha-archived", enabled: false, archived: true, mode: "disabled", events: ["issues"] }
+  ]));
+  const staleRefresh = get("github-refresh").dispatch("click");
+  const freshRefresh = get("github-refresh").dispatch("click");
+  await freshRefresh;
+  slowTok.resolve(response(200, { configured: true, login: "stale", masked_suffix: "0000", scopes: [] }));
+  await staleRefresh;
+  // Duplicate concurrent refresh & upstream duplicate must collapse; archived repo hidden by default.
+  assert.equal(get("github-repos").children.length, 2);
+  assert.ok(!get("github-repos").textContent.includes("fixture/alpha-archived"));
+  assert.ok(get("github-archived-label").textContent.includes("1"));
+
+  // Dependency check: checking "issues" auto-checks "issue_comment" AND "Watch repository"; unchecking watch clears events.
+  const alphaRow = get("github-repos").children[0];
+  const rowChecks = alphaRow.children.filter((c) => c.children?.length === 1 && c.children[0].type === "checkbox").map((c) => [c.ownText, c.children[0]]);
+  const watchCb = rowChecks.find(([t]) => t === "Watch repository")[1];
+  const issuesCb = rowChecks.find(([t]) => t === "issues")[1];
+  const commentCb = rowChecks.find(([t]) => t === "issue_comment")[1];
+  assert.equal(watchCb.checked, false);
+  assert.equal(issuesCb.checked, false);
+  assert.equal(commentCb.checked, false);
+  issuesCb.checked = true;
+  issuesCb.dispatch("change");
+  assert.equal(watchCb.checked, true);
+  assert.equal(commentCb.checked, true);
+  watchCb.checked = false;
+  watchCb.dispatch("change");
+  assert.equal(issuesCb.checked, false);
+  assert.equal(commentCb.checked, false);
+
+  // Filter + Bulk Apply only targets filtered non-archived repos.
+  get("github-filter-query").value = "alpha";
+  get("github-filter-query").dispatch("input");
+  assert.equal(get("github-repos").children.length, 1);
+  get("github-bulk-ev-issues").checked = true;
+  get("github-bulk-ev-issues").dispatch("change");
+  assert.equal(get("github-bulk-ev-issue_comment").checked, true);
+  enqueue("PUT", githubBulkPath, response(200, {
+    updated: 1,
+    failed: 0,
+    results: [{ repo: "fixture/alpha-app", enabled: true, events: ["issues", "issue_comment"], mode: "webhook" }]
+  }));
+  await get("github-bulk-enable").dispatch("click");
+  const bulkReq = JSON.parse(calls.at(-1).body);
+  assert.equal(bulkReq.items.length, 1);
+  assert.equal(bulkReq.items[0].repo, "fixture/alpha-app");
+  assert.deepEqual(bulkReq.items[0].events, ["issues", "issue_comment"]);
+
+  // Toggling Show archived reveals archived repo.
+  get("github-show-archived").checked = true;
+  get("github-show-archived").dispatch("change");
+  assert.equal(get("github-repos").children.length, 2);
+  assert.ok(get("github-repos").textContent.includes("fixture/alpha-archived"));
+
   // Runtime Settings Control Plane UI checks (Issue #76)
   const settingsFixture = (ver, lvl, hot) => ({
     scope: "global",
