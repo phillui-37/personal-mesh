@@ -57,6 +57,7 @@ type Server struct {
 	infoSourcesOwnerID   string
 	selfEvolve           *SelfEvolveEngine
 	selfEvolveOwnerID    string
+	runtimeSettings      *RuntimeSettingsController
 }
 
 // NewServer constructs an HTTP API handler backed by an embedded MemoryLedger for shared memory.
@@ -113,6 +114,13 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("POST /v1/persona/self-evolve/rollback", s.requireAuth(s.requireUserRole(s.handleSelfEvolveRollback)))
 	s.mux.HandleFunc("GET /v1/cockpit/overview", s.requireAuth(s.requireUserRole(s.handleCockpitOverview)))
 	s.mux.HandleFunc("GET /v1/cockpit/logs", s.requireAuth(s.requireUserRole(s.handleCockpitLogs)))
+	s.mux.HandleFunc("GET /v1/settings", s.requireAuth(s.requireUserRole(s.handleGetRuntimeSettings)))
+	s.mux.HandleFunc("PUT /v1/settings", s.requireAuth(s.requireUserRole(s.handlePutRuntimeSettings)))
+	s.mux.HandleFunc("POST /v1/settings/reset", s.requireAuth(s.requireUserRole(s.handleResetRuntimeSettings)))
+	s.mux.HandleFunc("GET /v1/settings/discovery", s.requireAuth(s.requireUserRole(s.handleDiscoverRuntimeSettings)))
+	s.mux.HandleFunc("PUT /v1/settings/secrets/{name}", s.requireAuth(s.requireUserRole(s.handlePutRuntimeSecret)))
+	s.mux.HandleFunc("DELETE /v1/settings/secrets/{name}", s.requireAuth(s.requireUserRole(s.handleDeleteRuntimeSecret)))
+	s.mux.HandleFunc("POST /v1/settings/cron/{name}/run", s.requireAuth(s.requireUserRole(s.handleRunCronNow)))
 	for _, pattern := range []string{"POST /v1/devices/managed", "PUT /v1/devices/managed/{id}", "DELETE /v1/devices/managed/{id}", "POST /v1/devices/managed/{id}/attach", "POST /v1/devices/managed/{id}/detach"} {
 		s.mux.HandleFunc(pattern, s.requireAuth(s.requireUserRole(s.manageDevice)))
 	}
@@ -305,6 +313,18 @@ func (s *Server) SetCockpit(cfg CockpitConfig, ownerID string, redactionSecrets 
 	s.personaMu.Unlock()
 }
 
+// UpdateCockpitRuntime hot-reloads safe Cockpit fields while preserving the server-only log_dir.
+func (s *Server) UpdateCockpitRuntime(next CockpitConfig) {
+	s.personaMu.Lock()
+	if s.cockpitCfg.Enabled {
+		logDir := s.cockpitCfg.LogDir
+		next.Enabled = true
+		next.LogDir = logDir
+		s.cockpitCfg = next
+	}
+	s.personaMu.Unlock()
+}
+
 func (s *Server) handleCockpitOverview(w http.ResponseWriter, r *http.Request) {
 	s.personaMu.Lock()
 	cfg := s.cockpitCfg
@@ -328,6 +348,13 @@ func (s *Server) handleCockpitLogs(w http.ResponseWriter, r *http.Request) {
 	secrets := append([]string(nil), s.cockpitSecrets...)
 	if s.githubCredential != nil {
 		for _, tok := range s.githubCredential() {
+			if tok != "" {
+				secrets = append(secrets, tok)
+			}
+		}
+	}
+	if s.runtimeSettings != nil && s.runtimeSettings.secrets != nil {
+		for _, tok := range s.runtimeSettings.secrets.RedactionSecrets() {
 			if tok != "" {
 				secrets = append(secrets, tok)
 			}

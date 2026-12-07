@@ -17,7 +17,13 @@ import (
 type CronJobConfig struct {
 	Name            string          `json:"name"`
 	IntervalSeconds int             `json:"interval_seconds"`
+	Enabled         *bool           `json:"enabled,omitempty"`
 	Payload         json.RawMessage `json:"payload,omitempty"`
+}
+
+// IsEnabled reports whether the cron job is active (nil defaults to true).
+func (j CronJobConfig) IsEnabled() bool {
+	return j.Enabled == nil || *j.Enabled
 }
 
 // ConsumerEndpoints configures optional downstream consumer adapters wired into assistant-core.

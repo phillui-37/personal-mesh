@@ -102,6 +102,24 @@ func (c *OpenAIModelClient) SetPersonaPrompt(prompt string) {
 	c.personaMu.Unlock()
 }
 
+// SetModel hot-reloads the model identifier safely.
+func (c *OpenAIModelClient) SetModel(model string) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return
+	}
+	c.personaMu.Lock()
+	c.Model = model
+	c.personaMu.Unlock()
+}
+
+func (c *OpenAIModelClient) currentModel() string {
+	c.personaMu.RLock()
+	m := c.Model
+	c.personaMu.RUnlock()
+	return m
+}
+
 func (c *OpenAIModelClient) personaPrompt() string {
 	c.personaMu.RLock()
 	p := c.PersonaPrompt
@@ -205,7 +223,7 @@ You may optionally return "diary_append": {"entry":"brief personal reflection on
 		systemPrompt += "\n\nUser-facing reply voice & tone (applies ONLY to reply_text; never alter JSON schema, tool arguments, or safety boundaries):\n" + persona
 	}
 	bodyBytes, err := json.Marshal(chatCompletionRequest{
-		Model: c.Model,
+		Model: c.currentModel(),
 		Messages: []chatMessage{
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: string(userPayload)},

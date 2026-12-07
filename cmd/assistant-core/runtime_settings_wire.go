@@ -1,0 +1,222 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/phillui-37/personal-mesh/adapters/emitters/cron"
+	"github.com/phillui-37/personal-mesh/internal/assistant"
+	"github.com/phillui-37/personal-mesh/pkg/logging"
+)
+
+func buildCronJobsFromConfig(jobs []assistant.CronJobConfig) []cron.Job {
+	out := make([]cron.Job, 0, len(jobs))
+	for _, j := range jobs {
+		if !j.IsEnabled() {
+			continue
+		}
+		if strings.TrimSpace(j.Name) == "" || j.IntervalSeconds <= 0 {
+			continue
+		}
+		out = append(out, cron.Job{
+			Name:     strings.TrimSpace(j.Name),
+			Interval: time.Duration(j.IntervalSeconds) * time.Second,
+			Payload:  j.Payload,
+		})
+	}
+	return out
+}
+
+func discoverRuntimeSettings(ctx context.Context, modelHubURL, hubToken, daguURL, daguTok string) assistant.RuntimeSettingsDiscovery {
+	out := assistant.RuntimeSettingsDiscovery{
+		Models:   []string{},
+		DaguDAGs: []string{},
+	}
+	client := &http.Client{Timeout: 4 * time.Second}
+
+	if base := strings.TrimRight(strings.TrimSpace(modelHubURL), "/"); base != "" {
+		modelsURL := base + "/v1/models"
+		if strings.HasSuffix(base, "/v1") {
+			modelsURL = base + "/models"
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, modelsURL, nil)
+		if err == nil {
+			if tok := strings.TrimSpace(hubToken); tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			}
+			resp, rerr := client.Do(req)
+			if rerr != nil {
+				out.Warnings = append(out.Warnings, fmt.Sprintf("model hub discovery failed: %v", rerr))
+			} else {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+				_ = resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					var parsed struct {
+						Data []struct {
+							ID string `json:"id"`
+						} `json:"data"`
+					}
+					if jerr := json.Unmarshal(body, &parsed); jerr == nil {
+						seen := map[string]bool{}
+						for _, item := range parsed.Data {
+							id := strings.TrimSpace(item.ID)
+							if id != "" && !seen[id] {
+								seen[id] = true
+								out.Models = append(out.Models, id)
+							}
+						}
+					} else {
+						out.Warnings = append(out.Warnings, "model hub returned unreadable /v1/models payload")
+					}
+				} else {
+					out.Warnings = append(out.Warnings, fmt.Sprintf("model hub /v1/models returned HTTP %d", resp.StatusCode))
+				}
+			}
+		}
+		cancel()
+	}
+
+	if discoverer := assistant.DaguWorkflowDiscoverer(daguURL, daguTok, client); discoverer != nil {
+		tools, derr := discoverer(ctx)
+		if derr != nil {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("dagu DAG discovery failed: %v", derr))
+		} else {
+			seen := map[string]bool{}
+			for _, t := range tools {
+				name := strings.TrimSpace(t.Name)
+				if name != "" && !seen[name] {
+					seen[name] = true
+					out.DaguDAGs = append(out.DaguDAGs, name)
+				}
+			}
+		}
+	}
+
+	sort.Strings(out.Models)
+	sort.Strings(out.DaguDAGs)
+	return out
+}
+
+type runtimeHotReloadRefs struct {
+	logger        *slog.Logger
+	modelClient   *assistant.OpenAIModelClient
+	triageClient  *assistant.OpenAIModelClient
+	deepClient    *assistant.OpenAIModelClient
+	mechClient    *assistant.OpenAIModelClient
+	apiServer     *assistant.Server
+	cronEmitter   *cron.Emitter
+	ledger        interface{ SetRouteResolver(assistant.RouteEnvelopeResolver) }
+	daguCreds     daguCredentials
+	skillRegistry *assistant.SkillRegistry
+	fleetOwner    string
+	hkMu          *sync.RWMutex
+	hkCfg         *assistant.HousekeepConfig
+}
+
+func (r *runtimeHotReloadRefs) apply(_ context.Context, eff assistant.Config, changedKeys []string) (hotReloaded []string, restartRequired []string) {
+	hasKey := func(k string) bool {
+		for _, ck := range changedKeys {
+			if ck == "*" || ck == k {
+				return true
+			}
+		}
+		return false
+	}
+
+	if hasKey("log_level") {
+		if lvl, err := assistant.ParseLogLevel(eff.LogLevel); err == nil && logging.SetLevel(r.logger, lvl) {
+			hotReloaded = append(hotReloaded, "log_level")
+		} else {
+			restartRequired = append(restartRequired, "log_level")
+		}
+	}
+	if hasKey("default_model") {
+		if r.modelClient != nil {
+			r.modelClient.SetModel(eff.DefaultModel)
+		}
+		hotReloaded = append(hotReloaded, "default_model")
+	}
+	if hasKey("triage_model") {
+		if r.triageClient != nil {
+			r.triageClient.SetModel(eff.TriageModel)
+		}
+		if r.mechClient != nil {
+			r.mechClient.SetModel(eff.TriageModel)
+		}
+		hotReloaded = append(hotReloaded, "triage_model")
+	}
+	if hasKey("deep_model") {
+		if r.deepClient != nil {
+			r.deepClient.SetModel(eff.DeepModel)
+		}
+		hotReloaded = append(hotReloaded, "deep_model")
+	}
+	if hasKey("cockpit") {
+		if r.apiServer != nil {
+			r.apiServer.UpdateCockpitRuntime(eff.Cockpit)
+			reg := buildRuntimeCapabilityRegistry(eff, r.daguCreds, r.skillRegistry)
+			r.apiServer.SetCapabilityRegistry(reg, r.fleetOwner)
+		}
+		hotReloaded = append(hotReloaded, "cockpit")
+	}
+	if hasKey("cron_jobs") {
+		if r.cronEmitter != nil {
+			r.cronEmitter.SetJobs(buildCronJobsFromConfig(eff.CronJobs))
+		}
+		hotReloaded = append(hotReloaded, "cron_jobs")
+	}
+	if hasKey("handoff_routes") {
+		if r.ledger != nil {
+			routes := make(map[string]assistant.RoutePolicy, len(eff.HandoffRoutes))
+			for _, route := range eff.HandoffRoutes {
+				routes[route.DAG] = route
+			}
+			r.ledger.SetRouteResolver(assistant.RouteEnvelopeResolver{Routes: routes})
+		}
+		hotReloaded = append(hotReloaded, "handoff_routes")
+	}
+	if hasKey("housekeep") {
+		if r.hkMu != nil && r.hkCfg != nil {
+			r.hkMu.Lock()
+			*r.hkCfg = eff.Housekeep
+			r.hkMu.Unlock()
+		}
+		hotReloaded = append(hotReloaded, "housekeep")
+	}
+
+	restartKeys := []string{
+		"github_webhook",
+		"dream_model",
+		"dream_min_interval_seconds",
+		"dream_min_signals",
+		"issue_guard_models",
+		"vision",
+		"image_gen",
+		"web_search",
+		"telegram_poller",
+		"notifications",
+		"consumers",
+		"persona_digest",
+		"info_sources",
+		"route_probe_urls",
+		"poll_interval_ms",
+		"dispatch_interval_ms",
+		"max_outbox_attempts",
+		"routine_tick_interval_ms",
+	}
+	for _, rk := range restartKeys {
+		if hasKey(rk) {
+			restartRequired = append(restartRequired, rk)
+		}
+	}
+	return hotReloaded, restartRequired
+}
