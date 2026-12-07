@@ -687,21 +687,9 @@ func (s *SelfEvolveStore) ApproveProposal(ctx context.Context, ownerID, proposal
 		if _, err := sanitizeSelfEvolveText(p.WorldStatement, maxDiaryEntryBytes, true); err != nil {
 			return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
 		}
-	default:
-		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, fmt.Errorf("%w: unsupported target_layer %q", ErrSelfEvolveInvalid, p.TargetLayer)
-	}
-
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE self_evolve_proposals SET status = 'approved', applied_version = $1, decided_at = $2 WHERE id = $3 AND owner_id = $4`,
-		nextVersion, now, pid, owner,
-	); err != nil {
-		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
-	}
-
-	if p.TargetLayer == "world_memory" {
+		// Release the read transaction before calling ledger.ApplyMutation (avoids SQLite
+		// single-connection deadlock and ensures ledger failure keeps proposal pending/retryable).
+		_ = tx.Rollback()
 		if _, err := s.ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{
 			OwnerID:           owner,
 			DeviceID:          "assistant-core",
@@ -721,6 +709,29 @@ func (s *SelfEvolveStore) ApproveProposal(ctx context.Context, ownerID, proposal
 		}); err != nil {
 			return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
 		}
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE self_evolve_proposals SET status = 'approved', applied_version = $1, decided_at = $2 WHERE id = $3 AND owner_id = $4 AND status = 'pending'`,
+			nextVersion, now, pid, owner,
+		); err != nil {
+			return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
+		}
+		p.Status = "approved"
+		p.AppliedVersion = nextVersion
+		p.DecidedAt = &now
+		state, err := s.GetPersonaState(ctx, owner, p.PersonaID)
+		return p, state, err
+	default:
+		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, fmt.Errorf("%w: unsupported target_layer %q", ErrSelfEvolveInvalid, p.TargetLayer)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE self_evolve_proposals SET status = 'approved', applied_version = $1, decided_at = $2 WHERE id = $3 AND owner_id = $4 AND status = 'pending'`,
+		nextVersion, now, pid, owner,
+	); err != nil {
+		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
 	}
 
 	p.Status = "approved"
