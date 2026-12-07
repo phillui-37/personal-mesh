@@ -26,6 +26,8 @@ type ReplyPayload struct {
 	PhotoBase64   string `json:"photo_base64,omitempty"`
 	PhotoFilename string `json:"photo_filename,omitempty"`
 	PhotoURL      string `json:"photo_url,omitempty"`
+	StickerID     string `json:"sticker_id,omitempty"`
+	StickerPath   string `json:"sticker_path,omitempty"`
 }
 
 // NodeReadyPayload is expected for signals with kind == "node.ready".

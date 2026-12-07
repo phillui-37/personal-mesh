@@ -19,6 +19,7 @@ type WebReply struct {
 	TaskID      string    `json:"task_id"`
 	DeviceID    string    `json:"device_id"`
 	Text        string    `json:"text"`
+	StickerID   string    `json:"sticker_id,omitempty"`
 	Urgency     string    `json:"urgency,omitempty"`
 	DeliveredAt time.Time `json:"delivered_at"`
 }
@@ -82,8 +83,8 @@ func (f *WebReplyFeed) loadLocked() {
 
 // Append durably records a web reply before outbox delivery is acknowledged.
 func (f *WebReplyFeed) Append(item WebReply) error {
-	if strings.TrimSpace(item.ActionID) == "" || strings.TrimSpace(item.Text) == "" {
-		return errors.New("web reply action_id and text are required")
+	if strings.TrimSpace(item.ActionID) == "" || (strings.TrimSpace(item.Text) == "" && strings.TrimSpace(item.StickerID) == "") {
+		return errors.New("web reply action_id and text or sticker_id are required")
 	}
 	if item.DeliveredAt.IsZero() {
 		item.DeliveredAt = time.Now().UTC()
