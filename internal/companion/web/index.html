@@ -1668,6 +1668,42 @@
                   </form>
                   <div id="persona-templates-list"></div>
                 </div>
+                <div id="self-evolve-panel" class="persona-templates-panel" style="margin-top: 16px;">
+                  <div class="card-header">
+                    <h3 style="margin: 0;">Self-Evolve (Daily Diary &amp; Sleep Consolidation)</h3>
+                    <span id="self-evolve-meta" class="badge">Loading self-evolve…</span>
+                  </div>
+                  <form id="self-evolve-settings-form">
+                    <div class="toolbar" style="flex-wrap: wrap; gap: 12px;">
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <input id="se-diary-enabled" name="diary_enabled" type="checkbox">
+                        <span>Daily Diary (append-only)</span>
+                      </label>
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <input id="se-sleep-enabled" name="sleep_enabled" type="checkbox">
+                        <span>Sleep Consolidation (N-1 idle)</span>
+                      </label>
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <input id="se-auto-apply" name="auto_apply_persona_notes" type="checkbox">
+                        <span>Auto-apply persona notes</span>
+                      </label>
+                      <input id="se-timezone" name="timezone" value="UTC" placeholder="Timezone (e.g. UTC, Asia/Hong_Kong)" style="width: 190px; margin: 0;">
+                      <button id="se-save-settings-btn" type="submit" style="margin: 0;">Save Self-Evolve Settings</button>
+                      <button id="se-run-sleep-btn" class="secondary" type="button" style="margin: 0;">Run Sleep Now (N-1)</button>
+                    </div>
+                  </form>
+                  <div id="self-evolve-state" style="margin-top: 10px;"></div>
+                  <div id="self-evolve-proposals" style="margin-top: 10px;"></div>
+                  <div id="self-evolve-versions" style="margin-top: 10px;"></div>
+                  <form id="self-evolve-diary-search-form" style="margin-top: 10px;">
+                    <div class="toolbar">
+                      <input id="se-diary-query" name="q" placeholder="Search diary entries (literal text)…" style="flex: 1 1 200px; margin: 0;">
+                      <input id="se-diary-date" name="date" placeholder="YYYY-MM-DD" style="width: 140px; margin: 0;">
+                      <button id="se-diary-search-btn" class="secondary" type="submit" style="margin: 0;">Search Diary</button>
+                    </div>
+                  </form>
+                  <div id="self-evolve-diary-list" style="margin-top: 8px;"></div>
+                </div>
               </section>
 
               <section id="info-sources-section">
@@ -4190,6 +4226,203 @@
         });
       }
 
+      const loadSelfEvolve = async () => {
+        const meta = document.getElementById("self-evolve-meta");
+        if (!meta) return;
+        try {
+          const ov = await request("/local/persona/self-evolve");
+          renderSelfEvolve(ov);
+        } catch (error) {
+          meta.textContent = "Self-evolve unavailable";
+          const st = document.getElementById("self-evolve-state");
+          if (st) st.replaceChildren(element("div", error.message || "Self-evolve unavailable", "muted"));
+        }
+      };
+
+      const renderSelfEvolveDiary = (entries) => {
+        const list = document.getElementById("self-evolve-diary-list");
+        if (!list) return;
+        const rows = Array.isArray(entries) ? entries : [];
+        if (!rows.length) {
+          list.replaceChildren(element("div", "No diary entries matched.", "muted"));
+          return;
+        }
+        list.replaceChildren(...rows.map((entry) => {
+          const card = element("div", "", "item");
+          const hdr = element("div", `${String(entry.diary_date || "")} · ${entry.sleep_processed_at ? "consolidated" : "unprocessed"} · ${String(entry.id || "")}`, "muted");
+          const body = element("div", String(entry.content || ""));
+          card.replaceChildren(hdr, body);
+          return card;
+        }));
+      };
+
+      const renderSelfEvolve = (ov) => {
+        const meta = document.getElementById("self-evolve-meta");
+        const stateEl = document.getElementById("self-evolve-state");
+        const propEl = document.getElementById("self-evolve-proposals");
+        const verEl = document.getElementById("self-evolve-versions");
+        if (!meta || !ov) return;
+        const settings = ov.settings || {};
+        const state = ov.state || {};
+        const diaryBox = document.getElementById("se-diary-enabled");
+        const sleepBox = document.getElementById("se-sleep-enabled");
+        const autoBox = document.getElementById("se-auto-apply");
+        const tzInput = document.getElementById("se-timezone");
+        if (diaryBox) diaryBox.checked = Boolean(settings.diary_enabled);
+        if (sleepBox) sleepBox.checked = Boolean(settings.sleep_enabled);
+        if (autoBox) autoBox.checked = Boolean(settings.auto_apply_persona_notes);
+        if (tzInput) tzInput.value = String(settings.timezone || "UTC");
+        const pendingCount = (ov.proposals || []).filter((p) => p.status === "pending").length;
+        meta.textContent = `v${Number(state.version || 0)} · ${Number(ov.unprocessed_older || 0)} unprocessed N-1 · ${pendingCount} pending`;
+
+        if (stateEl) {
+          const sumBox = element("div", "", "item");
+          sumBox.replaceChildren(
+            element("strong", "Diary Summary: "),
+            element("span", String(state.diary_summary || "(empty)"))
+          );
+          const obsBox = element("div", "", "item");
+          obsBox.replaceChildren(
+            element("strong", `Evolving Persona Observations (v${Number(state.version || 0)}): `),
+            element("div", String(state.observations || "(none yet)"))
+          );
+          stateEl.replaceChildren(sumBox, obsBox);
+        }
+
+        if (propEl) {
+          const proposals = Array.isArray(ov.proposals) ? ov.proposals : [];
+          if (!proposals.length) {
+            propEl.replaceChildren(element("div", "No sleep consolidation proposals yet.", "muted"));
+          } else {
+            propEl.replaceChildren(...proposals.map((p) => {
+              const card = element("div", "", "item");
+              const title = element("div", `[${String(p.target_layer || "")}] ${String(p.status || "")} · ${String(p.rationale || p.id || "")}`);
+              const previewText = p.target_layer === "world_memory"
+                ? `[${String(p.world_scope || "core")}] ${String(p.world_subject || "")}: ${String(p.world_statement || "")}`
+                : String(p.proposed_observations || p.proposed_diary_summary || "");
+              const body = element("pre", previewText);
+              const children = [title, body];
+              if (p.status === "pending") {
+                const bar = element("div", "", "toolbar");
+                const approveBtn = element("button", "Approve", "");
+                approveBtn.type = "button";
+                approveBtn.addEventListener("click", async () => {
+                  try {
+                    await request(`/local/persona/self-evolve/proposals/${encodeURIComponent(p.id)}/approve`, { method: "POST" });
+                    showMessage(`Approved proposal ${p.id}.`);
+                    await loadSelfEvolve();
+                  } catch (error) {
+                    showMessage(error.message, true);
+                  }
+                });
+                const rejectBtn = element("button", "Reject", "secondary");
+                rejectBtn.type = "button";
+                rejectBtn.addEventListener("click", async () => {
+                  try {
+                    await request(`/local/persona/self-evolve/proposals/${encodeURIComponent(p.id)}/reject`, { method: "POST" });
+                    showMessage(`Rejected proposal ${p.id}.`);
+                    await loadSelfEvolve();
+                  } catch (error) {
+                    showMessage(error.message, true);
+                  }
+                });
+                bar.replaceChildren(approveBtn, rejectBtn);
+                children.push(bar);
+              }
+              card.replaceChildren(...children);
+              return card;
+            }));
+          }
+        }
+
+        if (verEl) {
+          const versions = Array.isArray(ov.versions) ? ov.versions : [];
+          if (!versions.length) {
+            verEl.replaceChildren(element("div", "No persona evolution versions recorded yet.", "muted"));
+          } else {
+            verEl.replaceChildren(...versions.slice(0, 6).map((v) => {
+              const row = element("div", "", "toolbar");
+              const lbl = element("span", `v${Number(v.version || 0)} · ${String(v.reason || "")}`, "muted");
+              const rbBtn = element("button", `Rollback to v${Number(v.version || 0)}`, "ghost");
+              rbBtn.type = "button";
+              rbBtn.addEventListener("click", async () => {
+                try {
+                  await request("/local/persona/self-evolve/rollback", {
+                    method: "POST",
+                    body: JSON.stringify({ target_version: Number(v.version) })
+                  });
+                  showMessage(`Rolled back persona evolution to v${Number(v.version)}.`);
+                  await loadSelfEvolve();
+                } catch (error) {
+                  showMessage(error.message, true);
+                }
+              });
+              row.replaceChildren(lbl, rbBtn);
+              return row;
+            }));
+          }
+        }
+
+        renderSelfEvolveDiary(ov.recent_diary || []);
+      };
+
+      const seSettingsForm = document.getElementById("self-evolve-settings-form");
+      if (seSettingsForm) {
+        seSettingsForm.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          try {
+            await request("/local/persona/self-evolve/settings", {
+              method: "PUT",
+              body: JSON.stringify({
+                diary_enabled: Boolean(document.getElementById("se-diary-enabled")?.checked),
+                sleep_enabled: Boolean(document.getElementById("se-sleep-enabled")?.checked),
+                auto_apply_persona_notes: Boolean(document.getElementById("se-auto-apply")?.checked),
+                timezone: String(document.getElementById("se-timezone")?.value || "UTC").trim() || "UTC",
+                idle_cooldown_seconds: 60
+              })
+            });
+            showMessage("Self-evolve settings saved.");
+            await loadSelfEvolve();
+          } catch (error) {
+            showMessage(error.message, true);
+          }
+        });
+      }
+
+      const seRunSleepBtn = document.getElementById("se-run-sleep-btn");
+      if (seRunSleepBtn) {
+        seRunSleepBtn.addEventListener("click", async () => {
+          try {
+            const res = await request("/local/persona/self-evolve/sleep", {
+              method: "POST",
+              body: JSON.stringify({ force_idle: true })
+            });
+            showMessage(`Sleep consolidation: ${String(res.status || "done")} (${String(res.message || "")}).`);
+            await loadSelfEvolve();
+          } catch (error) {
+            showMessage(error.message, true);
+          }
+        });
+      }
+
+      const seDiarySearchForm = document.getElementById("self-evolve-diary-search-form");
+      if (seDiarySearchForm) {
+        seDiarySearchForm.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          const qs = new URLSearchParams();
+          const q = String(document.getElementById("se-diary-query")?.value || "").trim();
+          const dt = String(document.getElementById("se-diary-date")?.value || "").trim();
+          if (q) qs.set("q", q);
+          if (dt) qs.set("date", dt);
+          try {
+            const data = await request("/local/persona/self-evolve/diary" + (qs.toString() ? "?" + qs.toString() : ""));
+            renderSelfEvolveDiary(data.entries || []);
+          } catch (error) {
+            showMessage(error.message, true);
+          }
+        });
+      }
+
       const defaultCommands = [
         { command: "status", usage: "/status", description: "Show active tasks and dead-letter signals" },
         { command: "help", usage: "/help", description: "List available assistant commands and usage" },
@@ -4397,6 +4630,7 @@
           refreshDevices(),
           loadPersonaBase(),
           loadPersonaTemplates(),
+          loadSelfEvolve(),
           loadInfoSources(),
           loadCockpitOverview()
         ]);

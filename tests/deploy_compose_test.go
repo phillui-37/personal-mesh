@@ -792,7 +792,7 @@ func validateShippedMigrations(mounts []string, names []string, contents map[str
 	if err := validateMigrations(mounts, names, contents); err != nil {
 		return err
 	}
-	want := []string{"001_init.sql", "002_shared_memory_ledger.sql", "003_snapshot_and_provenance.sql", "004_handoff_and_routines.sql", "005_priority_queue_and_aggregator.sql", "006_memory_tags.sql", "007_dream_observation.sql", "008_github_watches.sql"}
+	want := []string{"001_init.sql", "002_shared_memory_ledger.sql", "003_snapshot_and_provenance.sql", "004_handoff_and_routines.sql", "005_priority_queue_and_aggregator.sql", "006_memory_tags.sql", "007_dream_observation.sql", "008_github_watches.sql", "009_self_evolve.sql"}
 	sorted := slices.Clone(names)
 	slices.Sort(sorted)
 	if !slices.Equal(sorted, want) {
@@ -1190,7 +1190,7 @@ func TestDeployValidationRejectsDrift(t *testing.T) {
 			t.Fatalf("validateDockerfile(EXPOSE /tcp): %v", err)
 		}
 	})
-	migrations := []string{"001_init.sql", "002_shared_memory_ledger.sql", "003_snapshot_and_provenance.sql", "004_handoff_and_routines.sql", "005_priority_queue_and_aggregator.sql", "006_memory_tags.sql", "007_dream_observation.sql", "008_github_watches.sql"}
+	migrations := []string{"001_init.sql", "002_shared_memory_ledger.sql", "003_snapshot_and_provenance.sql", "004_handoff_and_routines.sql", "005_priority_queue_and_aggregator.sql", "006_memory_tags.sql", "007_dream_observation.sql", "008_github_watches.sql", "009_self_evolve.sql"}
 	migrationContents := make(map[string][]byte)
 	for _, name := range migrations {
 		migrationContents[name] = []byte("SELECT 1;\n")

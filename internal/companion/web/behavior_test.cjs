@@ -43,7 +43,7 @@ class Element {
 
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
+    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
     assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
     this.textContent = "";
   }
@@ -135,6 +135,7 @@ const defaults = new Map([
   ["/local/chat/replies", { replies: [] }],
   ["/local/persona/base", { editable: true, content: "Initial base persona", sha256: "abc123def456", bytes: 20 }],
   ["/local/persona/templates", {}],
+  ["/local/persona/self-evolve", { settings: { diary_enabled: false, sleep_enabled: false, auto_apply_persona_notes: false, timezone: "UTC" }, state: { version: 0, diary_summary: "", observations: "" }, versions: [], proposals: [], recent_diary: [], unprocessed_older: 0 }],
   ["/local/cockpit/overview", {
     enabled: true,
     monitor_label: "Fleet Monitor",
@@ -884,6 +885,74 @@ const run = async () => {
   defaults.set("/local/persona/templates", {});
   await findTplButtons("Delete Template")[0].dispatch("click");
   assert.equal(tplMeta.textContent, "No templates saved");
+
+  // Self-Evolve UI: renders hostile diary/proposal text safely via pure DOM, toggles settings, approves proposal, rolls back.
+  get("se-diary-enabled").checked = true;
+  get("se-sleep-enabled").checked = true;
+  get("se-auto-apply").checked = false;
+  get("se-timezone").value = "Asia/Hong_Kong";
+  enqueue("PUT", "/local/persona/self-evolve/settings", response(200, {
+    diary_enabled: true,
+    sleep_enabled: true,
+    auto_apply_persona_notes: false,
+    timezone: "Asia/Hong_Kong",
+    idle_cooldown_seconds: 60
+  }));
+  enqueue("GET", "/local/persona/self-evolve", response(200, {
+    settings: { diary_enabled: true, sleep_enabled: true, auto_apply_persona_notes: false, timezone: "Asia/Hong_Kong" },
+    state: { version: 1, diary_summary: "Summary " + hostile, observations: "Obs " + hostile },
+    versions: [{ version: 1, reason: "initial " + hostile }],
+    proposals: [{
+      id: "seprop-1",
+      target_layer: "persona_notes",
+      status: "pending",
+      rationale: "Consolidated " + hostile,
+      proposed_observations: "- [2026-12-06] Prefers direct replies " + hostile
+    }],
+    recent_diary: [{ id: "diary-1", diary_date: "2026-12-06", content: "Entry " + hostile }],
+    unprocessed_older: 1
+  }));
+  await get("self-evolve-settings-form").dispatch("submit");
+  const sePut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/persona/self-evolve/settings");
+  assert.equal(JSON.parse(sePut.body).diary_enabled, true);
+  assert.ok(get("self-evolve-meta").textContent.includes("1 pending"));
+  assert.ok(get("self-evolve-state").textContent.includes(hostile));
+  assert.ok(get("self-evolve-diary-list").textContent.includes(hostile));
+
+  const findSEButtons = (root, label) => {
+    const out = [];
+    const walk = (n) => {
+      if (!n) return;
+      if (n.textContent === label && n.listeners?.has("click")) out.push(n);
+      for (const ch of n.children || []) walk(ch);
+    };
+    walk(root);
+    return out;
+  };
+  enqueue("POST", "/local/persona/self-evolve/proposals/seprop-1/approve", response(200, { proposal: { id: "seprop-1", status: "approved" } }));
+  enqueue("GET", "/local/persona/self-evolve", response(200, {
+    settings: { diary_enabled: true, sleep_enabled: true, auto_apply_persona_notes: false, timezone: "Asia/Hong_Kong" },
+    state: { version: 2, diary_summary: "Updated", observations: "Updated obs" },
+    versions: [{ version: 2, reason: "approved" }, { version: 1, reason: "initial" }],
+    proposals: [{ id: "seprop-1", target_layer: "persona_notes", status: "approved", rationale: "Consolidated" }],
+    recent_diary: [],
+    unprocessed_older: 0
+  }));
+  await findSEButtons(get("self-evolve-proposals"), "Approve")[0].dispatch("click");
+  assert.ok(get("self-evolve-meta").textContent.includes("v2"));
+
+  enqueue("POST", "/local/persona/self-evolve/rollback", response(200, { version: 3, observations: "Obs" }));
+  enqueue("GET", "/local/persona/self-evolve", response(200, {
+    settings: { diary_enabled: true, sleep_enabled: true, auto_apply_persona_notes: false, timezone: "Asia/Hong_Kong" },
+    state: { version: 3, diary_summary: "Summary", observations: "Obs" },
+    versions: [{ version: 3, reason: "rollback to v1" }],
+    proposals: [],
+    recent_diary: [],
+    unprocessed_older: 0
+  }));
+  await findSEButtons(get("self-evolve-versions"), "Rollback to v1")[0].dispatch("click");
+  const rbCall = calls.findLast((c) => c.method === "POST" && c.url === "/local/persona/self-evolve/rollback");
+  assert.deepEqual(JSON.parse(rbCall.body), { target_version: 1 });
 
   const githubTokenPath = "/local/cockpit/github/token";
   const githubReposPath = "/local/cockpit/github/repos";

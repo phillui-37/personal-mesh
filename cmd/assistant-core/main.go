@@ -504,12 +504,35 @@ func runContext(ctx context.Context, args []string) error {
 				ModelRoute: cfg.TriageModel,
 			})
 		}
+		var selfEvolveEngine *assistant.SelfEvolveEngine
+		var diarySkill *assistant.DiaryQuerySkill
+		if sqlDB != nil && memoryOwner != "" {
+			if seStore, serr := assistant.NewSelfEvolveStore(sqlDB, ledger); serr == nil {
+				selfEvolveEngine = assistant.NewSelfEvolveEngine(seStore, nil, func(ictx context.Context, _ time.Duration) (bool, error) {
+					activeTasks, lerr := store.ListTasks(ictx, assistant.TaskFilter{ExcludeTerminal: true, Limit: 25})
+					if lerr != nil {
+						return false, lerr
+					}
+					for _, t := range activeTasks {
+						if t.Status == contracts.TaskNew || t.Status == contracts.TaskActive {
+							return false, nil
+						}
+					}
+					return true, nil
+				})
+				apiServer.SetSelfEvolveEngine(selfEvolveEngine, memoryOwner)
+				diarySkill = assistant.NewDiaryQuerySkill(selfEvolveEngine, memoryOwner, "")
+			}
+		}
 		var lane1Skills []assistant.ReadOnlySkill
 		if cfg.WebSearch.Enabled {
 			lane1Skills = append(lane1Skills, assistant.NewMagpieWebSearchSkill(cfg.WebSearch, cfg.ModelHubURL))
 		}
 		if memorySkill != nil {
 			lane1Skills = append(lane1Skills, memorySkill)
+		}
+		if diarySkill != nil {
+			lane1Skills = append(lane1Skills, diarySkill)
 		}
 		var skillRegistry *assistant.SkillRegistry
 		if len(lane1Skills) > 0 {
@@ -573,8 +596,10 @@ func runContext(ctx context.Context, args []string) error {
 			ReleaseDAGs:      cfg.GitHubWebhook.ReleaseDAGs,
 			Capabilities:     capabilityRegistry,
 			Notifications:    cfg.Notifications,
-			InfoSources:      infoSourcesRunner,
-			ImageGen:         imageGen,
+			InfoSources:       infoSourcesRunner,
+			ImageGen:          imageGen,
+			SelfEvolve:        selfEvolveEngine,
+			SelfEvolveOwnerID: memoryOwner,
 		}
 		pools := map[string]assistant.PoolHandler{
 			contracts.PoolDeterministic:  buildBackendPoolHandlerWithOptions(store, nil, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
@@ -781,6 +806,8 @@ func runContext(ctx context.Context, args []string) error {
 				InfoSources:           infoSourcesRunner,
 				InfoSourcesOwnerID:    infoSourcesOwner,
 				MemoryQuery:           memorySkill,
+				SelfEvolve:            selfEvolveEngine,
+				SelfEvolveOwnerID:     memoryOwner,
 				AllowedTelegramActors: tgAllowedActors,
 			}),
 			assistant.RuleFirstClassifier{},
@@ -1162,8 +1189,10 @@ type backendPoolOptions struct {
 	ReleaseDAGs      map[string]assistant.GitHubReleaseDAGConfig
 	Capabilities     *assistant.CapabilityRegistry
 	Notifications    assistant.NotificationsConfig
-	InfoSources      assistant.InfoSourcesRunner
-	ImageGen         assistant.ImageGenerator
+	InfoSources       assistant.InfoSourcesRunner
+	ImageGen          assistant.ImageGenerator
+	SelfEvolve        *assistant.SelfEvolveEngine
+	SelfEvolveOwnerID string
 }
 
 type fileInfoSourcesRunner struct {
@@ -1484,6 +1513,13 @@ func buildBackendPoolHandlerWithOptions(
 			res, emitted, err := assistant.RunPersonaDreamDigest(ctx, store, snapshotStore, digestCfg, now)
 			if err != nil {
 				return assistant.BackendOutcome{}, err
+			}
+			if opts.SelfEvolve != nil && opts.SelfEvolveOwnerID != "" && assistant.IsTrustedCronSignal(sig) {
+				if seRes, seErr := opts.SelfEvolve.RunSleep(ctx, assistant.RunSleepOptions{OwnerID: opts.SelfEvolveOwnerID}); seErr != nil {
+					logger.Warn("self-evolve sleep consolidation failed", "error", seErr.Error())
+				} else {
+					logger.Info("self-evolve sleep consolidation tick", "status", seRes.Status, "processed", seRes.ProcessedEntries, "proposals", len(seRes.Proposals))
+				}
 			}
 			if emitted && res != nil && res.Outbox != nil && res.Task != nil {
 				res.Task.Pool = cls.Pool

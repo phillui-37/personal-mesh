@@ -183,6 +183,8 @@ type ReceptionistOptions struct {
 	InfoSources           InfoSourcesRunner
 	InfoSourcesOwnerID    string
 	MemoryQuery           *MemoryQuerySkill
+	SelfEvolve            *SelfEvolveEngine
+	SelfEvolveOwnerID     string
 	AllowedTelegramActors []string
 }
 
@@ -292,6 +294,22 @@ func DefaultReceptionistWithOptions(
 			}
 		}
 
+		diaryEnabled := false
+		selfEvolveOwner := strings.TrimSpace(opts.SelfEvolveOwnerID)
+		if selfEvolveOwner == "" {
+			selfEvolveOwner = strings.TrimSpace(opts.AuthorizedOwnerID)
+		}
+		if opts.SelfEvolve != nil && selfEvolveOwner != "" && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
+			sctx, scancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			seNotes, enabled, serr := opts.SelfEvolve.ContextNotes(sctx, selfEvolveOwner, "")
+			scancel()
+			if serr == nil {
+				diaryEnabled = enabled
+				if len(seNotes) > 0 {
+					notes = append(notes, seNotes...)
+				}
+			}
+		}
 		var turns []ConversationTurn
 		if isInteractiveOwnerSignal(sig) && strings.TrimSpace(sig.ConversationID) != "" {
 			turns, err = store.RecentConversationTurns(ctx, stored)
@@ -304,12 +322,18 @@ func DefaultReceptionistWithOptions(
 			RecentTurns:  turns,
 			ActiveTasks:  activeTasks,
 			ContextNotes: notes,
+			diaryEnabled: diaryEnabled,
 		})
 		if err != nil {
 			return TriageOutcome{}, fmt.Errorf("lane1 triage model: %w", err)
 		}
 		if !decision.Decision.Valid() {
 			return TriageOutcome{}, fmt.Errorf("invalid lane1 triage decision %q", decision.Decision)
+		}
+		if diaryEnabled && decision.Decision != DecisionToolCall && decision.DiaryAppend != nil && strings.TrimSpace(decision.DiaryAppend.Entry) != "" {
+			dctx, dcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			_, _ = opts.SelfEvolve.Store().AppendDiary(dctx, selfEvolveOwner, "", decision.DiaryAppend.Entry, decision.DiaryAppend.Summary, sig.EventID)
+			dcancel()
 		}
 
 		// Bounded 1-step read-only Lane 1 skill execution (e.g. web_search).
@@ -325,8 +349,8 @@ func DefaultReceptionistWithOptions(
 				skillName = strings.TrimSpace(decision.ToolCall.Name)
 				skillInput = decision.ToolCall.Input
 			}
-			if strings.EqualFold(skillName, "memory_query") && !canReadOwnerMemory(sig, opts) {
-				return directCompletedOutcome(sig, now, "Unauthorized skill", "Unauthorized: memory_query is restricted to the owning principal.", "declined unauthorized memory_query skill call"), nil
+			if (strings.EqualFold(skillName, "memory_query") || strings.EqualFold(skillName, "diary_query")) && !canReadOwnerMemory(sig, opts) {
+				return directCompletedOutcome(sig, now, "Unauthorized skill", "Unauthorized: this read-only skill is restricted to the owning principal.", "declined unauthorized memory/diary skill call"), nil
 			}
 			skill, ok := opts.Skills.Get(skillName)
 			if !ok {

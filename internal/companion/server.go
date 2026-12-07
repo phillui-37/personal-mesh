@@ -61,6 +61,18 @@ func NewServer(daemon *Daemon) http.Handler {
 	} {
 		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyPersonaTemplates))
 	}
+	for _, pattern := range []string{
+		"GET /local/persona/self-evolve",
+		"PUT /local/persona/self-evolve/settings",
+		"GET /local/persona/self-evolve/diary",
+		"POST /local/persona/self-evolve/diary",
+		"POST /local/persona/self-evolve/sleep",
+		"POST /local/persona/self-evolve/proposals/{id}/approve",
+		"POST /local/persona/self-evolve/proposals/{id}/reject",
+		"POST /local/persona/self-evolve/rollback",
+	} {
+		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxySelfEvolve))
+	}
 	mux.HandleFunc("GET /local/info-sources", server.requireLocalGuard(server.getInfoSources))
 	mux.HandleFunc("PUT /local/info-sources", server.requireLocalGuard(server.putInfoSources))
 	mux.HandleFunc("POST /local/info-sources/crawl", server.requireLocalGuard(server.crawlInfoSources))
@@ -830,6 +842,40 @@ func (s *Server) proxyPersonaTemplates(w http.ResponseWriter, r *http.Request) {
 	}
 	if code == http.StatusNoContent {
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) proxySelfEvolve(w http.ResponseWriter, r *http.Request) {
+	path := strings.Replace(r.URL.Path, "/local/", "/v1/", 1)
+	if !strings.HasPrefix(path, "/v1/persona/self-evolve") || strings.Contains(path, "..") {
+		write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid self-evolve path"})
+		return
+	}
+	if r.URL.RawQuery != "" {
+		path += "?" + r.URL.RawQuery
+	}
+	var body any
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<10))
+		if err != nil {
+			write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid self-evolve payload"})
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if !json.Valid(raw) {
+				write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid self-evolve JSON"})
+				return
+			}
+			body = json.RawMessage(raw)
+		}
+	}
+	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
+	if err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"code": "offline", "error": "self-evolve unavailable"})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
