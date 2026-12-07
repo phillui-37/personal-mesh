@@ -448,11 +448,33 @@ func runContext(ctx context.Context, args []string) error {
 		if len(cfg.IssueGuardModels) > 0 {
 			guardReviewer = assistant.NewOpenAIIssueGuardReviewer(cfg.ModelHubURL, hubToken)
 		}
-		var skillRegistry *assistant.SkillRegistry
+		fleetOwner := singleOwnerID(deviceTokens)
+		memoryOwner := fleetOwner
+		if memoryOwner == "" && len(deviceTokens) == 0 {
+			memoryOwner = strings.TrimSpace(cfg.PersonaDigest.OwnerID)
+			if memoryOwner == "" {
+				memoryOwner = strings.TrimSpace(cfg.InfoSources.OwnerID)
+			}
+		}
+		var memorySkill *assistant.MemoryQuerySkill
+		if ledger != nil && memoryOwner != "" {
+			memorySkill = assistant.NewMemoryQuerySkill(assistant.SharedMemoryContextConfig{
+				Ledger:     ledger,
+				Snapshots:  snapshotStore,
+				OwnerID:    memoryOwner,
+				ModelRoute: cfg.TriageModel,
+			})
+		}
+		var lane1Skills []assistant.ReadOnlySkill
 		if cfg.WebSearch.Enabled {
-			skillRegistry = assistant.NewSkillRegistry(
-				assistant.NewMagpieWebSearchSkill(cfg.WebSearch, cfg.ModelHubURL),
-			)
+			lane1Skills = append(lane1Skills, assistant.NewMagpieWebSearchSkill(cfg.WebSearch, cfg.ModelHubURL))
+		}
+		if memorySkill != nil {
+			lane1Skills = append(lane1Skills, memorySkill)
+		}
+		var skillRegistry *assistant.SkillRegistry
+		if len(lane1Skills) > 0 {
+			skillRegistry = assistant.NewSkillRegistry(lane1Skills...)
 		}
 		var visionAnalyzer assistant.VisionAnalyzer
 		if cfg.Vision.Enabled {
@@ -472,7 +494,6 @@ func runContext(ctx context.Context, args []string) error {
 			imageGen = assistant.NewChainedImageGenerator(cfg.ImageGen, imgGenComfyToken, mediaDir, cfg.ModelHubURL)
 		}
 		capabilityRegistry := buildRuntimeCapabilityRegistry(cfg, daguCreds, skillRegistry)
-		fleetOwner := singleOwnerID(deviceTokens)
 		apiServer.SetCapabilityRegistry(capabilityRegistry, fleetOwner)
 		var infoSourcesRunner assistant.InfoSourcesRunner
 		var infoSourcesOwner string
@@ -712,6 +733,7 @@ func runContext(ctx context.Context, args []string) error {
 				Vision:                visionAnalyzer,
 				InfoSources:           infoSourcesRunner,
 				InfoSourcesOwnerID:    infoSourcesOwner,
+				MemoryQuery:           memorySkill,
 				AllowedTelegramActors: tgAllowedActors,
 			}),
 			assistant.RuleFirstClassifier{},
@@ -1391,9 +1413,9 @@ func buildBackendPoolHandlerWithOptions(
 		now := time.Now().UTC()
 
 		// Nightly consolidation and persona evolution use the same scheduled signal.
-		if strings.EqualFold(strings.TrimSpace(sig.Kind), "cron.dream_cycle") {
+		if assistant.MatchCronJobKind(sig, "dream_cycle") {
 			var outcome assistant.BackendOutcome
-			if opts.Dream != nil && sig.Source == "cron" {
+			if opts.Dream != nil && assistant.IsTrustedCronSignal(sig) {
 				var err error
 				outcome, err = opts.Dream.BackendOutcome(ctx, sig, now)
 				if err != nil {
@@ -1418,8 +1440,8 @@ func buildBackendPoolHandlerWithOptions(
 
 		// Daily cron.info_crawl -> crawl personal blog/RSS/X sources into Shared Memory Ledger.
 		// Strictly require trusted cron scheduler ingress so arbitrary POST /v1/signals callers cannot trigger it.
-		if strings.EqualFold(strings.TrimSpace(sig.Kind), "cron.info_crawl") {
-			isTrustedCron := strings.EqualFold(strings.TrimSpace(sig.Source), "cron") || sig.EventKind == contracts.EventCron
+		if assistant.MatchCronJobKind(sig, "info_crawl") {
+			isTrustedCron := assistant.IsTrustedCronSignal(sig)
 			if !isTrustedCron || opts.InfoSources == nil {
 				if !isTrustedCron {
 					logger.Warn("rejected untrusted cron.info_crawl signal", "source", sig.Source, "event_kind", sig.EventKind)

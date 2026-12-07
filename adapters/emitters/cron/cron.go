@@ -74,6 +74,7 @@ func BuildSignal(job Job, t time.Time) (contracts.Signal, error) {
 		SchemaVersion: "1",
 		Source:        "cron",
 		EventID:       fmt.Sprintf("%s:%d", job.Name, bucket.Unix()),
+		EventKind:     contracts.EventCron,
 		EmittedAt:     utc,
 		Actor:         "system:cron",
 		Kind:          job.Name,
