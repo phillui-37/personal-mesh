@@ -35,6 +35,7 @@ func TestGitHubCockpitWorkflow(t *testing.T) {
 	const rotated = "synthetic-rotated-input"
 	accepted := credential
 	hookState := "missing"
+	deactivatedHook := false
 	g.client.Transport = githubRoundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.Header.Get("Authorization") != "Bearer "+accepted {
 			t.Fatal("missing credential")
@@ -59,21 +60,33 @@ func TestGitHubCockpitWorkflow(t *testing.T) {
 			case "GET":
 				body = "[]"
 				if hookState == "existing" {
-					body = `[{"id":123,"config":{"url":"https://example.invalid/v1/ingress/webhook/github"}}]`
+					body = `[{"id":123,"active":true,"config":{"url":"https://example.invalid/v1/ingress/webhook/github"}}]`
 				}
 			case "POST", "PATCH":
-				if hookState == "existing" && (r.Method != "PATCH" || !strings.HasSuffix(r.URL.Path, "/123")) {
-					t.Fatal("duplicate webhook")
-				}
 				var hook struct {
-					Active bool
+					Active *bool
 					Events []string
 					Config map[string]string
 				}
-				if err := json.NewDecoder(r.Body).Decode(&hook); err != nil || !hook.Active || len(hook.Events) != 1 || hook.Config["secret"] != g.secret || hook.Config["url"] != g.hook {
+				if err := json.NewDecoder(r.Body).Decode(&hook); err != nil {
+					t.Fatal("invalid hook json")
+				}
+				if hook.Active != nil && !*hook.Active {
+					if r.Method != "PATCH" || !strings.HasSuffix(r.URL.Path, "/123") {
+						t.Fatal("expected PATCH /123 on deactivate")
+					}
+					deactivatedHook = true
+					hookState = "missing"
+					break
+				}
+				if hookState == "existing" && (r.Method != "PATCH" || !strings.HasSuffix(r.URL.Path, "/123")) {
+					t.Fatal("duplicate webhook")
+				}
+				if hook.Active == nil || !*hook.Active || len(hook.Events) != 1 || hook.Config["secret"] != g.secret || hook.Config["url"] != g.hook {
 					t.Fatal("incorrect hook")
 				}
 				hookState = "existing"
+				body = `{"id":123}`
 			default:
 				t.Fatalf("unexpected method %s", r.Method)
 			}
@@ -84,7 +97,7 @@ func TestGitHubCockpitWorkflow(t *testing.T) {
 	})
 	var logs bytes.Buffer
 	server := assistant.NewServer(assistant.NewMemoryStore(), "local-test-auth", slog.New(slog.NewTextHandler(&logs, nil)))
-	server.SetGitHubIntegration(g, "", g.currentToken)
+	server.SetGitHubIntegration(g, "", g.redactionSecrets)
 	call := func(method, path, body string) string {
 		t.Helper()
 		w := httptest.NewRecorder()
@@ -114,10 +127,15 @@ func TestGitHubCockpitWorkflow(t *testing.T) {
 	if logRes.Code != 200 || strings.Contains(logRes.Body.String(), credential) || !strings.Contains(logRes.Body.String(), "[redacted]") {
 		t.Fatal("Cockpit log redaction failed")
 	}
-	info, err := os.Stat(g.path)
-	if err != nil || info.Mode().Perm() != 0600 {
-		t.Fatal("unsafe credential permissions")
+	credFile, err := os.Open(g.path)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := verifyOwnerOnlyCredentialFile(credFile); err != nil {
+		credFile.Close()
+		t.Fatalf("unsafe credential permissions: %v", err)
+	}
+	credFile.Close()
 	watch := `{"repo":"sample/project","enabled":true,"events":["issues"]}`
 	for _, state := range []string{"missing", "existing", "denied"} {
 		hookState = state
@@ -138,7 +156,22 @@ func TestGitHubCockpitWorkflow(t *testing.T) {
 	if !strings.Contains(g.monitoringNote(), "sample/project (polling)") {
 		t.Fatal("missing concrete polling repo")
 	}
+	// Re-provision as active webhook then verify disabling deactivates remote hook #123.
+	hookState = "existing"
+	if !strings.Contains(call("PUT", "repos", watch), "webhook") {
+		t.Fatal("expected webhook before disable test")
+	}
 	call("PUT", "repos", `{"repo":"sample/project","enabled":false}`)
+	if !deactivatedHook {
+		t.Fatal("disabling watch did not deactivate remote GitHub webhook")
+	}
+	// Verify remote deactivation failure reports warning without failing local disable.
+	hookState = "existing"
+	call("PUT", "repos", watch)
+	hookState = "denied"
+	if got := call("PUT", "repos", `{"repo":"sample/project","enabled":false}`); !strings.Contains(got, `"warning"`) {
+		t.Fatalf("expected warning when remote hook deactivation is denied, got %s", got)
+	}
 	call("PUT", "repos", `{"repo":"sample/*","enabled":true,"events":["issues"]}`)
 	if allow, ok := g.override("sample/project", "issues"); !ok || allow {
 		t.Fatal("wildcard overrode disabled concrete repository")
@@ -146,15 +179,40 @@ func TestGitHubCockpitWorkflow(t *testing.T) {
 	if allow, ok := g.override("sample/another", "issues"); !ok || !allow || len(g.monitored()) != 0 {
 		t.Fatal("wildcard authorization must not add polling targets")
 	}
+	// Verify owner/* event filter omitting "issues" suppresses polling on concrete static publisher repo.
+	g.baseline = append(g.baseline, "sample/static-pub")
+	g.staticPublisher = []string{"sample/static-pub"}
+	call("PUT", "repos", `{"repo":"sample/*","enabled":true,"events":["release"]}`)
+	if got := g.pollTargets(); len(got) != 0 {
+		t.Fatalf("static publisher repo must not be polled when owner/* omits issues, got %v", got)
+	}
+	g.baseline = []string{"sample/*"}
+	g.staticPublisher = nil
 	accepted = rotated
 	call("PUT", "token", `{"token":"`+rotated+`"}`)
 	if g.currentToken() != rotated {
 		t.Fatal("rotation did not reach runtime")
 	}
+	// Historical log line containing previous PAT must remain redacted after rotation.
+	logReqRot := httptest.NewRequest("GET", "/v1/cockpit/logs?service=assistant-core", nil)
+	logReqRot.Header.Set("Authorization", "Bearer local-test-auth")
+	logResRot := httptest.NewRecorder()
+	server.ServeHTTP(logResRot, logReqRot)
+	if logResRot.Code != 200 || strings.Contains(logResRot.Body.String(), credential) || !strings.Contains(logResRot.Body.String(), "[redacted]") {
+		t.Fatalf("historical credential exposed after rotation: %s", logResRot.Body.String())
+	}
 	if err := g.load(context.Background()); err != nil || g.currentToken() != rotated {
 		t.Fatal("rotated credential was not restored")
 	}
 	call("DELETE", "token", "")
+	// Historical log line containing previous PAT must remain redacted after clearing credential.
+	logReqDel := httptest.NewRequest("GET", "/v1/cockpit/logs?service=assistant-core", nil)
+	logReqDel.Header.Set("Authorization", "Bearer local-test-auth")
+	logResDel := httptest.NewRecorder()
+	server.ServeHTTP(logResDel, logReqDel)
+	if logResDel.Code != 200 || strings.Contains(logResDel.Body.String(), credential) || !strings.Contains(logResDel.Body.String(), "[redacted]") {
+		t.Fatalf("historical credential exposed after delete: %s", logResDel.Body.String())
+	}
 	if strings.Contains(logs.String(), credential) || strings.Contains(logs.String(), rotated) {
 		t.Fatal("credential written to logs")
 	}

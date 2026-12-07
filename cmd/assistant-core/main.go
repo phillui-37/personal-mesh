@@ -401,7 +401,7 @@ func runContext(ctx context.Context, args []string) error {
 		if err := integration.load(ctx); err != nil {
 			return fmt.Errorf("load GitHub integration: %w", err)
 		}
-		apiServer.SetGitHubIntegration(integration, singleOwnerID(deviceTokens), integration.currentToken)
+		apiServer.SetGitHubIntegration(integration, singleOwnerID(deviceTokens), integration.redactionSecrets)
 		hookOverride = integration.override
 		repoOverride = func(repo string) (bool, bool) { return integration.override(repo, "") }
 		tokenProvider = integration.currentToken
@@ -487,11 +487,33 @@ func runContext(ctx context.Context, args []string) error {
 		if len(cfg.IssueGuardModels) > 0 {
 			guardReviewer = assistant.NewOpenAIIssueGuardReviewer(cfg.ModelHubURL, hubToken)
 		}
-		var skillRegistry *assistant.SkillRegistry
+		fleetOwner := singleOwnerID(deviceTokens)
+		memoryOwner := fleetOwner
+		if memoryOwner == "" && len(deviceTokens) == 0 {
+			memoryOwner = strings.TrimSpace(cfg.PersonaDigest.OwnerID)
+			if memoryOwner == "" {
+				memoryOwner = strings.TrimSpace(cfg.InfoSources.OwnerID)
+			}
+		}
+		var memorySkill *assistant.MemoryQuerySkill
+		if ledger != nil && memoryOwner != "" {
+			memorySkill = assistant.NewMemoryQuerySkill(assistant.SharedMemoryContextConfig{
+				Ledger:     ledger,
+				Snapshots:  snapshotStore,
+				OwnerID:    memoryOwner,
+				ModelRoute: cfg.TriageModel,
+			})
+		}
+		var lane1Skills []assistant.ReadOnlySkill
 		if cfg.WebSearch.Enabled {
-			skillRegistry = assistant.NewSkillRegistry(
-				assistant.NewMagpieWebSearchSkill(cfg.WebSearch, cfg.ModelHubURL),
-			)
+			lane1Skills = append(lane1Skills, assistant.NewMagpieWebSearchSkill(cfg.WebSearch, cfg.ModelHubURL))
+		}
+		if memorySkill != nil {
+			lane1Skills = append(lane1Skills, memorySkill)
+		}
+		var skillRegistry *assistant.SkillRegistry
+		if len(lane1Skills) > 0 {
+			skillRegistry = assistant.NewSkillRegistry(lane1Skills...)
 		}
 		var visionAnalyzer assistant.VisionAnalyzer
 		if cfg.Vision.Enabled {
@@ -511,7 +533,6 @@ func runContext(ctx context.Context, args []string) error {
 			imageGen = assistant.NewChainedImageGenerator(cfg.ImageGen, imgGenComfyToken, mediaDir, cfg.ModelHubURL)
 		}
 		capabilityRegistry := buildRuntimeCapabilityRegistry(cfg, daguCreds, skillRegistry)
-		fleetOwner := singleOwnerID(deviceTokens)
 		apiServer.SetCapabilityRegistry(capabilityRegistry, fleetOwner)
 		var infoSourcesRunner assistant.InfoSourcesRunner
 		var infoSourcesOwner string
@@ -549,6 +570,7 @@ func runContext(ctx context.Context, args []string) error {
 			GuardReviewer:    guardReviewer,
 			AllowedRepos:     allowedRepos,
 			DispatchAllowed:  dispatchAllowed,
+			ReleaseDAGs:      cfg.GitHubWebhook.ReleaseDAGs,
 			Capabilities:     capabilityRegistry,
 			Notifications:    cfg.Notifications,
 			InfoSources:      infoSourcesRunner,
@@ -758,6 +780,7 @@ func runContext(ctx context.Context, args []string) error {
 				Vision:                visionAnalyzer,
 				InfoSources:           infoSourcesRunner,
 				InfoSourcesOwnerID:    infoSourcesOwner,
+				MemoryQuery:           memorySkill,
 				AllowedTelegramActors: tgAllowedActors,
 			}),
 			assistant.RuleFirstClassifier{},
@@ -1136,6 +1159,7 @@ type backendPoolOptions struct {
 	GuardReviewer    assistant.IssueGuardReviewer
 	AllowedRepos     []string
 	DispatchAllowed  func(string) bool
+	ReleaseDAGs      map[string]assistant.GitHubReleaseDAGConfig
 	Capabilities     *assistant.CapabilityRegistry
 	Notifications    assistant.NotificationsConfig
 	InfoSources      assistant.InfoSourcesRunner
@@ -1208,12 +1232,22 @@ func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredenti
 	// Match dispatcher registration strictly: only advertise consumer.dagu when
 	// cfg.Consumers.DaguBaseURL is configured (not reconciler-only cfg.DaguBaseURL).
 	if strings.TrimSpace(cfg.Consumers.DaguBaseURL) != "" {
+		workflows := []string{"github-issue-fix", "github-pr-review"}
+		seenWF := map[string]bool{"github-issue-fix": true, "github-pr-review": true}
+		for _, rcfg := range cfg.GitHubWebhook.ReleaseDAGs {
+			dagName := strings.TrimSpace(rcfg.DAG)
+			if dagName != "" && !seenWF[strings.ToLower(dagName)] {
+				seenWF[strings.ToLower(dagName)] = true
+				workflows = append(workflows, dagName)
+			}
+		}
+		sort.Strings(workflows)
 		specs = append(specs, assistant.CapabilitySpec{
 			Name:        "dagu-workflows",
 			Kind:        "consumer",
 			Consumer:    dagu.ConsumerName,
 			Operations:  []string{"enqueue_dag"},
-			Workflows:   []string{"github-issue-fix", "github-pr-review"},
+			Workflows:   workflows,
 			Description: "Run registered Dagu workflows on mesh workers (live-discovered via Dagu API)",
 		})
 	}
@@ -1438,9 +1472,9 @@ func buildBackendPoolHandlerWithOptions(
 		now := time.Now().UTC()
 
 		// Nightly consolidation and persona evolution use the same scheduled signal.
-		if strings.EqualFold(strings.TrimSpace(sig.Kind), "cron.dream_cycle") {
+		if assistant.MatchCronJobKind(sig, "dream_cycle") {
 			var outcome assistant.BackendOutcome
-			if opts.Dream != nil && sig.Source == "cron" {
+			if opts.Dream != nil && assistant.IsTrustedCronSignal(sig) {
 				var err error
 				outcome, err = opts.Dream.BackendOutcome(ctx, sig, now)
 				if err != nil {
@@ -1465,8 +1499,8 @@ func buildBackendPoolHandlerWithOptions(
 
 		// Daily cron.info_crawl -> crawl personal blog/RSS/X sources into Shared Memory Ledger.
 		// Strictly require trusted cron scheduler ingress so arbitrary POST /v1/signals callers cannot trigger it.
-		if strings.EqualFold(strings.TrimSpace(sig.Kind), "cron.info_crawl") {
-			isTrustedCron := strings.EqualFold(strings.TrimSpace(sig.Source), "cron") || sig.EventKind == contracts.EventCron
+		if assistant.MatchCronJobKind(sig, "info_crawl") {
+			isTrustedCron := assistant.IsTrustedCronSignal(sig)
 			if !isTrustedCron || opts.InfoSources == nil {
 				if !isTrustedCron {
 					logger.Warn("rejected untrusted cron.info_crawl signal", "source", sig.Source, "event_kind", sig.EventKind)
@@ -1829,6 +1863,90 @@ func buildBackendPoolHandlerWithOptions(
 						},
 					},
 					Outbox: notifyOutbox,
+				}, nil
+			}
+			// GitHub Release published -> deterministically enqueue configured self-hosted release DAG (e.g. Android signing on XPS).
+			if ghMeta, ok := parseGitHubSignalMeta(sig); ok && ghMeta.Event == "release" && ghMeta.Action == "published" {
+				if ghMeta.Draft || !isSafeGitHubTag(ghMeta.TagName) {
+					logger.Warn("ignored github release webhook with draft or unsafe tag", "repo", ghMeta.Repo, "tag", ghMeta.TagName, "draft", ghMeta.Draft)
+					return assistant.BackendOutcome{}, nil
+				}
+				relCfg, matched := lookupReleaseDAG(opts.ReleaseDAGs, ghMeta.Repo)
+				if !matched || strings.TrimSpace(relCfg.DAG) == "" {
+					logger.Info("no release_dags mapping for published github release", "repo", ghMeta.Repo, "tag", ghMeta.TagName)
+					return assistant.BackendOutcome{}, nil
+				}
+				actor := ghMeta.Sender
+				if actor == "" {
+					actor = ghMeta.Author
+				}
+				if !assistant.IsTrustedGitHubActor(actor, ghMeta.Repo, nil) {
+					logger.Warn("rejected untrusted github release actor", "repo", ghMeta.Repo, "tag", ghMeta.TagName, "actor", actor)
+					return assistant.BackendOutcome{}, nil
+				}
+				params := buildGitHubReleaseDAGParams(ghMeta.TagName, relCfg.ExtraParams)
+				daguInput, _ := json.Marshal(map[string]any{
+					"dag":    strings.TrimSpace(relCfg.DAG),
+					"params": params,
+				})
+				taskID := fmt.Sprintf("task-release-%d", stored.Seq)
+				actionID := fmt.Sprintf("act-release-%d-dagu", stored.Seq)
+				rawIntent, _ := json.Marshal(contracts.WorkIntent{
+					SchemaVersion: "1",
+					ActionID:      actionID,
+					TaskID:        taskID,
+					Consumer:      dagu.ConsumerName,
+					Operation:     "enqueue_dag",
+					Input:         daguInput,
+				})
+				summary := fmt.Sprintf("Dispatched release DAG %s for %s %s", strings.TrimSpace(relCfg.DAG), ghMeta.Repo, ghMeta.TagName)
+				task := &contracts.Task{
+					ID:             taskID,
+					Title:          fmt.Sprintf("Release %s %s", ghMeta.Repo, ghMeta.TagName),
+					Status:         contracts.TaskWaitingWorker,
+					Summary:        summary,
+					ConversationID: sig.ConversationID,
+					Pool:           contracts.PoolDeterministic,
+					Revision:       1,
+					CreatedAt:      now,
+					UpdatedAt:      now,
+				}
+				return assistant.BackendOutcome{
+					Task:      task,
+					IsNewTask: true,
+					Events: []contracts.TaskEvent{
+						{
+							ID:            fmt.Sprintf("ev-release-%d-active", stored.Seq),
+							TaskID:        taskID,
+							SignalSource:  sig.Source,
+							SignalEventID: sig.EventID,
+							FromStatus:    contracts.TaskNew,
+							ToStatus:      contracts.TaskActive,
+							Rationale:     "accepted published github release webhook",
+							CreatedAt:     now,
+						},
+						{
+							ID:            fmt.Sprintf("ev-release-%d-worker", stored.Seq),
+							TaskID:        taskID,
+							SignalSource:  sig.Source,
+							SignalEventID: sig.EventID,
+							FromStatus:    contracts.TaskActive,
+							ToStatus:      contracts.TaskWaitingWorker,
+							Rationale:     summary,
+							CreatedAt:     now,
+						},
+					},
+					Outbox: []contracts.OutboxAction{
+						{
+							ActionID:  actionID,
+							TaskID:    taskID,
+							Consumer:  dagu.ConsumerName,
+							Operation: "enqueue_dag",
+							Payload:   rawIntent,
+							Status:    contracts.OutboxPending,
+							CreatedAt: now,
+						},
+					},
 				}, nil
 			}
 			// Routine operational status events (node.ready, dagu.health): zero-cost noop.
@@ -2288,6 +2406,59 @@ func isSafeGitHubRepo(repo string) bool {
 		}
 	}
 	return true
+}
+
+func isSafeGitHubTag(tag string) bool {
+	tag = strings.TrimSpace(tag)
+	if tag == "" || len(tag) > 128 || strings.Contains(tag, "..") || strings.HasPrefix(tag, "-") {
+		return false
+	}
+	for _, r := range tag {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func lookupReleaseDAG(m map[string]assistant.GitHubReleaseDAGConfig, repo string) (assistant.GitHubReleaseDAGConfig, bool) {
+	if len(m) == 0 {
+		return assistant.GitHubReleaseDAGConfig{}, false
+	}
+	want := strings.ToLower(strings.TrimSpace(repo))
+	for k, v := range m {
+		if strings.ToLower(strings.TrimSpace(k)) == want {
+			return v, true
+		}
+	}
+	return assistant.GitHubReleaseDAGConfig{}, false
+}
+
+func buildGitHubReleaseDAGParams(tag string, extra map[string]string) string {
+	parts := []string{
+		"GIT_REF=" + tag,
+		"PUBLISH_GITHUB=1",
+		"RELEASE_TAG=" + tag,
+	}
+	if len(extra) > 0 {
+		keys := make([]string, 0, len(extra))
+		for k := range extra {
+			kk := strings.TrimSpace(k)
+			if kk == "" || kk == "GIT_REF" || kk == "PUBLISH_GITHUB" || kk == "RELEASE_TAG" {
+				continue
+			}
+			keys = append(keys, kk)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := strings.TrimSpace(extra[k])
+			if v == "" || strings.ContainsAny(v, " \t\r\n;\"'`$") {
+				continue
+			}
+			parts = append(parts, k+"="+v)
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 func repoMatchesAllowlist(allowlist []string, repo string) bool {
@@ -2810,6 +2981,8 @@ type githubSignalMeta struct {
 	Title         string
 	Body          string
 	ContentSHA256 string
+	TagName       string
+	Draft         bool
 	LinkedIssues  []int
 }
 
@@ -2835,6 +3008,8 @@ func parseGitHubSignalMeta(sig contracts.Signal) (githubSignalMeta, bool) {
 	title, _ := payload.Metadata["title"].(string)
 	body, _ := payload.Metadata["body"].(string)
 	contentSHA, _ := payload.Metadata["issue_content_sha256"].(string)
+	tagName, _ := payload.Metadata["tag_name"].(string)
+	draft, _ := payload.Metadata["draft"].(bool)
 	if strings.TrimSpace(title) == "" && strings.TrimSpace(payload.Text) != "" {
 		firstLine := strings.SplitN(strings.TrimSpace(payload.Text), "\n", 2)[0]
 		if idx := strings.Index(firstLine, ": "); idx >= 0 && idx+2 < len(firstLine) {
@@ -2857,6 +3032,8 @@ func parseGitHubSignalMeta(sig contracts.Signal) (githubSignalMeta, bool) {
 		Title:         strings.TrimSpace(title),
 		Body:          strings.TrimSpace(body),
 		ContentSHA256: strings.TrimSpace(contentSHA),
+		TagName:       strings.TrimSpace(tagName),
+		Draft:         draft,
 	}
 	switch v := payload.Metadata["number"].(type) {
 	case float64:

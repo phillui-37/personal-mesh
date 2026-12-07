@@ -25,6 +25,7 @@ type githubWatch struct {
 	Events      []string `json:"events"`
 	Mode        string   `json:"mode"`
 	Allowlisted bool     `json:"allowlisted,omitempty"`
+	Warning     string   `json:"warning,omitempty"`
 }
 
 var pickerEvents = []string{"issues", "issue_comment", "pull_request", "check_suite", "release"}
@@ -36,6 +37,8 @@ type githubIntegration struct {
 	mu                              sync.RWMutex
 	db                              *sql.DB
 	path, base, hook, secret, token string
+	retiredTokens                   []string
+	hookIDs                         map[string]int64
 	watches                         map[string]githubWatch
 	baseline                        []string
 	client                          *http.Client
@@ -59,11 +62,22 @@ func (g *githubIntegration) load(ctx context.Context) error {
 		}
 		g.hook = u.String()
 	}
-	b, err := os.ReadFile(g.path)
+	b, err := readOwnerOnlyCredentialFile(g.path)
 	if err == nil {
+		g.mu.Lock()
+		if g.token != "" && g.token != string(b) {
+			g.rememberRetiredTokenLocked(g.token)
+		}
 		g.token = string(b)
+		if g.token != "" {
+			g.rememberRetiredTokenLocked(g.token)
+		}
+		g.mu.Unlock()
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	if g.hookIDs == nil {
+		g.hookIDs = map[string]int64{}
 	}
 	rows, err := g.db.QueryContext(ctx, "SELECT repo,enabled,events,mode FROM github_watches")
 	if err != nil {
@@ -89,6 +103,32 @@ func (g *githubIntegration) currentToken() string {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.token
+}
+
+func (g *githubIntegration) rememberRetiredTokenLocked(tok string) {
+	tok = strings.TrimSpace(tok)
+	if tok == "" || slices.Contains(g.retiredTokens, tok) {
+		return
+	}
+	g.retiredTokens = append(g.retiredTokens, tok)
+	if len(g.retiredTokens) > 32 {
+		g.retiredTokens = g.retiredTokens[len(g.retiredTokens)-32:]
+	}
+}
+
+func (g *githubIntegration) redactionSecrets() []string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	out := make([]string, 0, len(g.retiredTokens)+1)
+	if g.token != "" {
+		out = append(out, g.token)
+	}
+	for _, old := range g.retiredTokens {
+		if old != "" && old != g.token {
+			out = append(out, old)
+		}
+	}
+	return out
 }
 
 func (g *githubIntegration) override(repo, event string) (bool, bool) {
@@ -121,7 +161,11 @@ func (g *githubIntegration) monitored() []githubWatch {
 		owner, _, _ := strings.Cut(r, "/")
 		ownerRule, overridden := g.watches[owner+"/*"]
 		if isSafeGitHubRepo(r) && (!overridden || ownerRule.Enabled) && (repoMatchesAllowlist(g.staticHooks, r) || repoMatchesAllowlist(g.staticPublisher, r)) {
-			all[r] = githubWatch{Repo: r, Enabled: true, Mode: "static"}
+			events := pickerEvents
+			if overridden {
+				events = append([]string(nil), ownerRule.Events...)
+			}
+			all[r] = githubWatch{Repo: r, Enabled: true, Events: events, Mode: "static"}
 		}
 	}
 	for r, w := range g.watches {
@@ -182,6 +226,7 @@ func (g *githubIntegration) provision(ctx context.Context, w githubWatch) string
 	}
 	path := "/repos/" + w.Repo + "/hooks"
 	method := "POST"
+	var matchedID int64
 	for page := 1; ; page++ {
 		var hooks []struct {
 			ID     int64
@@ -193,6 +238,7 @@ func (g *githubIntegration) provision(ctx context.Context, w githubWatch) string
 		}
 		for _, h := range hooks {
 			if h.Config.URL == g.hook {
+				matchedID = h.ID
 				path += fmt.Sprintf("/%d", h.ID)
 				method = "PATCH"
 				break
@@ -215,11 +261,77 @@ func (g *githubIntegration) provision(ctx context.Context, w githubWatch) string
 	if method == http.MethodPost {
 		hook["name"] = "web"
 	}
-	_, err := g.api(ctx, g.currentToken(), method, path, hook, nil)
+	var res struct {
+		ID int64 `json:"id"`
+	}
+	_, err := g.api(ctx, g.currentToken(), method, path, hook, &res)
 	if err != nil {
 		return "polling"
 	}
+	if res.ID > 0 {
+		matchedID = res.ID
+	}
+	if matchedID > 0 {
+		g.mu.Lock()
+		if g.hookIDs == nil {
+			g.hookIDs = map[string]int64{}
+		}
+		g.hookIDs[w.Repo] = matchedID
+		g.mu.Unlock()
+	}
 	return "webhook"
+}
+
+func (g *githubIntegration) deactivateWebhook(ctx context.Context, repo, token string, hadWebhook bool) string {
+	if g.hook == "" || token == "" {
+		if hadWebhook {
+			return "remote GitHub webhook was not deactivated (missing token or webhook URL)"
+		}
+		return ""
+	}
+	g.mu.RLock()
+	hookID := g.hookIDs[repo]
+	g.mu.RUnlock()
+	if hookID == 0 {
+		basePath := "/repos/" + repo + "/hooks"
+		for page := 1; ; page++ {
+			var hooks []struct {
+				ID     int64
+				Active bool
+				Config struct{ URL string }
+			}
+			_, err := g.api(ctx, token, "GET", fmt.Sprintf("%s?per_page=100&page=%d", basePath, page), nil, &hooks)
+			if err != nil {
+				if hadWebhook {
+					return "failed to inspect remote GitHub webhook: " + err.Error()
+				}
+				return ""
+			}
+			for _, h := range hooks {
+				if h.Config.URL == g.hook {
+					hookID = h.ID
+					if !h.Active {
+						return ""
+					}
+					break
+				}
+			}
+			if hookID > 0 || len(hooks) < 100 {
+				break
+			}
+		}
+	}
+	if hookID == 0 {
+		return ""
+	}
+	_, err := g.api(ctx, token, "PATCH", fmt.Sprintf("/repos/%s/hooks/%d", repo, hookID), map[string]any{"active": false}, nil)
+	if err != nil {
+		return "failed to deactivate remote GitHub webhook: " + err.Error()
+	}
+	g.mu.Lock()
+	delete(g.hookIDs, repo)
+	g.mu.Unlock()
+	return ""
 }
 
 func (g *githubIntegration) metadata(ctx context.Context, token string) (map[string]any, error) {
@@ -288,7 +400,7 @@ func (g *githubIntegration) credentialHTTP(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if r.Method != "GET" {
-		f, err := os.CreateTemp(filepath.Dir(g.path), ".github-credential-*")
+		f, err := createOwnerOnlyCredentialFile(filepath.Dir(g.path))
 		if err == nil {
 			defer os.Remove(f.Name())
 			_, err = f.WriteString(token)
@@ -305,7 +417,13 @@ func (g *githubIntegration) credentialHTTP(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		g.mu.Lock()
+		if g.token != "" {
+			g.rememberRetiredTokenLocked(g.token)
+		}
 		g.token = token
+		if token != "" {
+			g.rememberRetiredTokenLocked(token)
+		}
 		g.mu.Unlock()
 	}
 	json.NewEncoder(w).Encode(meta)
@@ -394,8 +512,13 @@ func (g *githubIntegration) saveWatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	g.mu.RLock()
+	prevWatch := g.watches[entry.Repo]
+	hadHookID := g.hookIDs[entry.Repo] > 0
+	g.mu.RUnlock()
 	entry.Allowlisted = false
 	entry.Mode = "disabled"
+	var disableWarning string
 	if wild && entry.Enabled {
 		entry.Mode = "allowlist only"
 	} else if entry.Enabled {
@@ -404,6 +527,8 @@ func (g *githubIntegration) saveWatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		entry.Mode = g.provision(ctx, entry)
+	} else if !wild {
+		disableWarning = g.deactivateWebhook(ctx, entry.Repo, token, prevWatch.Mode == "webhook" || hadHookID)
 	}
 	events, _ := json.Marshal(entry.Events)
 	_, err := g.db.ExecContext(ctx, `INSERT INTO github_watches(repo,enabled,events,mode) VALUES($1,$2,$3,$4) ON CONFLICT(repo) DO UPDATE SET enabled=excluded.enabled,events=excluded.events,mode=excluded.mode`, entry.Repo, entry.Enabled, string(events), entry.Mode)
@@ -414,7 +539,9 @@ func (g *githubIntegration) saveWatch(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
 	g.watches[entry.Repo] = entry
 	g.mu.Unlock()
-	json.NewEncoder(w).Encode(g.effective(entry, token))
+	resp := g.effective(entry, token)
+	resp.Warning = disableWarning
+	json.NewEncoder(w).Encode(resp)
 }
 
 func (g *githubIntegration) monitoringNote() string {
@@ -435,9 +562,13 @@ func (g *githubIntegration) pollTargets() []string {
 	}
 	var repos []string
 	for _, w := range g.monitored() {
-		if (w.Mode == "static" && repoMatchesAllowlist(g.staticPublisher, w.Repo)) || slices.Contains(w.Events, "issues") {
-			repos = append(repos, w.Repo)
+		if !slices.Contains(w.Events, "issues") {
+			continue
 		}
+		if w.Mode == "static" && !repoMatchesAllowlist(g.staticPublisher, w.Repo) {
+			continue
+		}
+		repos = append(repos, w.Repo)
 	}
 	return repos
 }
@@ -462,7 +593,7 @@ func (g *githubIntegration) effective(w githubWatch, token string) githubWatch {
 		if repoMatchesAllowlist(g.staticHooks, w.Repo) {
 			modes = append(modes, "static webhook (unverified)")
 		}
-		if token != "" && g.pollingEnabled && repoMatchesAllowlist(g.staticPublisher, w.Repo) {
+		if token != "" && g.pollingEnabled && repoMatchesAllowlist(g.staticPublisher, w.Repo) && slices.Contains(w.Events, "issues") {
 			modes = append(modes, "polling")
 		}
 		if len(modes) == 0 {

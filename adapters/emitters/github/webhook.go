@@ -222,6 +222,16 @@ type webhookEnvelope struct {
 		Conclusion string `json:"conclusion"`
 		Status     string `json:"status"`
 	} `json:"check_suite"`
+	Release *struct {
+		TagName    string `json:"tag_name"`
+		Name       string `json:"name"`
+		Draft      bool   `json:"draft"`
+		Prerelease bool   `json:"prerelease"`
+		HTMLURL    string `json:"html_url"`
+		Author     struct {
+			Login string `json:"login"`
+		} `json:"author"`
+	} `json:"release"`
 }
 
 func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -363,6 +373,8 @@ func isActionableGitHubAction(eventName string, env webhookEnvelope) bool {
 		return act == "created"
 	case "check_suite":
 		return act == "completed"
+	case "release":
+		return act == "published" && env.Release != nil && !env.Release.Draft && strings.TrimSpace(env.Release.TagName) != ""
 	default:
 		return true
 	}
@@ -450,6 +462,23 @@ func normalizeWebhook(eventName, deliveryID string, rawBody []byte, env webhookE
 		meta["conclusion"] = env.CheckSuite.Conclusion
 		meta["status"] = env.CheckSuite.Status
 		summary = fmt.Sprintf("[github check_suite/%s] %s (%s)", env.CheckSuite.Conclusion, repo, env.CheckSuite.HeadSHA)
+	} else if env.Release != nil {
+		rel := env.Release
+		tag := strings.TrimSpace(rel.TagName)
+		title := strings.TrimSpace(rel.Name)
+		if title == "" {
+			title = tag
+		}
+		convID = fmt.Sprintf("github:%s@%s", strings.ToLower(repo), tag)
+		summary = fmt.Sprintf("[github %s/%s] %s %s", eventName, action, repo, tag)
+		meta["tag_name"] = tag
+		meta["title"] = title
+		meta["draft"] = rel.Draft
+		meta["prerelease"] = rel.Prerelease
+		meta["html_url"] = rel.HTMLURL
+		if author := strings.TrimSpace(rel.Author.Login); author != "" {
+			meta["author"] = author
+		}
 	} else if env.Ref != "" {
 		meta["ref"] = env.Ref
 		meta["head_sha"] = env.After

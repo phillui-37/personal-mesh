@@ -53,6 +53,12 @@ func OwnerCommandCatalog() []OwnerCommandSpec {
 			Aliases:     []string{"source"},
 		},
 		{
+			Command:     "memory",
+			Usage:       "/memory [stats|search <query>|scope <name>]",
+			Description: "Inspect shared memory counts, scopes, or search stored memories",
+			Aliases:     []string{"mem"},
+		},
+		{
 			Command:     "help",
 			Usage:       "/help",
 			Description: "List available assistant commands and usage",
@@ -124,6 +130,8 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 		return OwnerCommand{Kind: "tools"}, true
 	case "sources", "source":
 		return OwnerCommand{Kind: "sources", Note: strings.Join(fields[1:], " ")}, true
+	case "memory", "mem":
+		return OwnerCommand{Kind: "memory", Note: strings.Join(fields[1:], " ")}, true
 	case "help":
 		return OwnerCommand{Kind: "help"}, true
 	case "status":
@@ -174,6 +182,7 @@ type ReceptionistOptions struct {
 	Vision                VisionAnalyzer
 	InfoSources           InfoSourcesRunner
 	InfoSourcesOwnerID    string
+	MemoryQuery           *MemoryQuerySkill
 	AllowedTelegramActors []string
 }
 
@@ -232,7 +241,17 @@ func DefaultReceptionistWithOptions(
 			}
 		}
 		if opts.GitHubMonitoring != nil && canReadFleetStatus(sig, opts) {
-			notes = append(notes, opts.GitHubMonitoring())
+			if ghNote := strings.TrimSpace(opts.GitHubMonitoring()); ghNote != "" {
+				notes = append(notes, ghNote)
+			}
+		}
+		if opts.MemoryQuery != nil && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
+			mctx, mcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			memNotes, merr := opts.MemoryQuery.ContextNotes(mctx)
+			mcancel()
+			if merr == nil && len(memNotes) > 0 {
+				notes = append(notes, memNotes...)
+			}
 		}
 		if opts.Capabilities != nil && canReadFleetStatus(sig, opts) {
 			if manifest := opts.Capabilities.FormatForPromptContext(ctx); manifest != "" {
@@ -305,6 +324,9 @@ func DefaultReceptionistWithOptions(
 			if decision.ToolCall != nil {
 				skillName = strings.TrimSpace(decision.ToolCall.Name)
 				skillInput = decision.ToolCall.Input
+			}
+			if strings.EqualFold(skillName, "memory_query") && !canReadOwnerMemory(sig, opts) {
+				return directCompletedOutcome(sig, now, "Unauthorized skill", "Unauthorized: memory_query is restricted to the owning principal.", "declined unauthorized memory_query skill call"), nil
 			}
 			skill, ok := opts.Skills.Get(skillName)
 			if !ok {
@@ -660,6 +682,26 @@ func canReadFleetStatus(sig contracts.Signal, opts ReceptionistOptions) bool {
 	return true
 }
 
+func canReadOwnerMemory(sig contracts.Signal, opts ReceptionistOptions) bool {
+	if !canReadFleetStatus(sig, opts) {
+		return false
+	}
+	srcLower := strings.ToLower(strings.TrimSpace(sig.Source))
+	if strings.HasPrefix(srcLower, "telegram:") && len(opts.AllowedTelegramActors) > 0 {
+		actor := strings.TrimSpace(sig.Actor)
+		if actor == "" {
+			return false
+		}
+		for _, allowed := range opts.AllowedTelegramActors {
+			if strings.TrimSpace(allowed) == actor {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
 func directCompletedOutcome(sig contracts.Signal, now time.Time, title, replyText, rationale string) TriageOutcome {
 	taskID := deterministicID("task", sig.Source, sig.EventID)
 	task := &contracts.Task{
@@ -729,6 +771,25 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 
 	case "sources":
 		return handleSourcesOwnerCommand(ctx, sig, cmd, opts)
+
+	case "memory":
+		if !canReadOwnerMemory(sig, opts) {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /memory is restricted to the owning principal."},
+			}, nil
+		}
+		if opts.MemoryQuery == nil {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Shared memory ledger is not configured on this assistant instance."},
+			}, nil
+		}
+		mctx, mcancel := context.WithTimeout(ctx, 4*time.Second)
+		text, err := opts.MemoryQuery.FormatOwnerCommand(mctx, cmd.Note)
+		mcancel()
+		if err != nil {
+			return TriageOutcome{}, err
+		}
+		return TriageOutcome{Reply: &ReplyPayload{Text: text}}, nil
 
 	case "devices":
 		// Fail closed on multi-owner deployments or mismatched web principals.
