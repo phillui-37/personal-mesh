@@ -124,14 +124,30 @@ func isSensitiveKey(key string) bool {
 type RedactingHandler struct {
 	inner    slog.Handler
 	redactor *Redactor
+	levelVar *slog.LevelVar
 }
 
 func NewJSONLogger(w io.Writer, level slog.Level, secrets ...string) *slog.Logger {
-	base := slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})
+	lv := new(slog.LevelVar)
+	lv.Set(level)
+	base := slog.NewJSONHandler(w, &slog.HandlerOptions{Level: lv})
 	return slog.New(&RedactingHandler{
 		inner:    base,
 		redactor: NewRedactor(secrets...),
+		levelVar: lv,
 	})
+}
+
+// SetLevel hot-switches the minimum log level on a logger created by NewJSONLogger.
+func SetLevel(logger *slog.Logger, level slog.Level) bool {
+	if logger == nil {
+		return false
+	}
+	if handler, ok := logger.Handler().(*RedactingHandler); ok && handler.levelVar != nil {
+		handler.levelVar.Set(level)
+		return true
+	}
+	return false
 }
 
 func AddSecrets(logger *slog.Logger, secrets ...string) {
@@ -161,11 +177,11 @@ func (h *RedactingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	for i, a := range attrs {
 		scrubbed[i] = h.scrubAttr(a)
 	}
-	return &RedactingHandler{inner: h.inner.WithAttrs(scrubbed), redactor: h.redactor}
+	return &RedactingHandler{inner: h.inner.WithAttrs(scrubbed), redactor: h.redactor, levelVar: h.levelVar}
 }
 
 func (h *RedactingHandler) WithGroup(name string) slog.Handler {
-	return &RedactingHandler{inner: h.inner.WithGroup(name), redactor: h.redactor}
+	return &RedactingHandler{inner: h.inner.WithGroup(name), redactor: h.redactor, levelVar: h.levelVar}
 }
 
 func (h *RedactingHandler) scrubAttr(a slog.Attr) slog.Attr {

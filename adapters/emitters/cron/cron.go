@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/phillui-37/personal-mesh/adapters/emitters"
@@ -21,6 +23,7 @@ type Job struct {
 
 // Emitter emits scheduled signals with deterministic interval-bucketed event_ids.
 type Emitter struct {
+	mu     sync.RWMutex
 	jobs   []Job
 	sink   emitters.Sink
 	logger *slog.Logger
@@ -40,6 +43,67 @@ func NewEmitter(sink emitters.Sink, jobs []Job, logger *slog.Logger) *Emitter {
 		logger: logger,
 		nowFn:  func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// SetJobs hot-reloads the configured cron jobs safely.
+func (e *Emitter) SetJobs(jobs []Job) {
+	cp := make([]Job, len(jobs))
+	copy(cp, jobs)
+	e.mu.Lock()
+	e.jobs = cp
+	e.mu.Unlock()
+}
+
+// Jobs returns a copy of the currently active cron jobs.
+func (e *Emitter) Jobs() []Job {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	cp := make([]Job, len(e.jobs))
+	copy(cp, e.jobs)
+	return cp
+}
+
+// TriggerNow emits an immediate manual signal for the named configured job.
+func (e *Emitter) TriggerNow(ctx context.Context, name string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	want := strings.TrimSpace(name)
+	if want == "" {
+		return false, errors.New("cron job name is required")
+	}
+	jobs := e.Jobs()
+	var matched *Job
+	for i := range jobs {
+		if strings.EqualFold(strings.TrimSpace(jobs[i].Name), want) {
+			matched = &jobs[i]
+			break
+		}
+	}
+	if matched == nil {
+		return false, fmt.Errorf("cron job %q not found", name)
+	}
+	now := e.nowFn().UTC()
+	payload := matched.Payload
+	if len(payload) == 0 {
+		b, _ := json.Marshal(map[string]any{
+			"job":        matched.Name,
+			"manual_run": true,
+			"bucket_at":  now.Format(time.RFC3339),
+		})
+		payload = b
+	}
+	sig := contracts.Signal{
+		SchemaVersion: "1",
+		Source:        "cron",
+		EventID:       fmt.Sprintf("%s:manual:%d", matched.Name, now.UnixNano()),
+		EventKind:     contracts.EventCron,
+		EmittedAt:     now,
+		Actor:         "system:cron:manual",
+		Kind:          matched.Name,
+		Payload:       payload,
+	}
+	return e.sink.Submit(ctx, sig)
 }
 
 // SetClock overrides the clock for deterministic tests.
@@ -89,9 +153,10 @@ func (e *Emitter) EmitAll(ctx context.Context) (int, error) {
 	}
 
 	now := e.nowFn()
+	jobs := e.Jobs()
 	insertedCount := 0
 	var errs []error
-	for _, job := range e.jobs {
+	for _, job := range jobs {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			errs = append(errs, ctxErr)
 			break
@@ -124,13 +189,9 @@ func (e *Emitter) EmitAll(ctx context.Context) (int, error) {
 // Run ticks at tickInterval (defaulting to the smallest job interval, clamped to 1s..1m)
 // and emits deterministic scheduled signals until ctx is cancelled.
 func (e *Emitter) Run(ctx context.Context, tickInterval time.Duration) error {
-	if len(e.jobs) == 0 {
-		<-ctx.Done()
-		return ctx.Err()
-	}
 	if tickInterval <= 0 {
-		tickInterval = time.Minute
-		for _, j := range e.jobs {
+		tickInterval = 30 * time.Second
+		for _, j := range e.Jobs() {
 			if j.Interval > 0 && j.Interval < tickInterval {
 				tickInterval = j.Interval
 			}

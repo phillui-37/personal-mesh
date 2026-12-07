@@ -1304,6 +1304,9 @@
                 <span>Knowledge</span>
                 <span id="nav-conflicts-badge" class="nav-count" hidden>0</span>
               </button>
+              <button id="nav-settings" class="nav-tab" type="button">
+                <span>Settings</span>
+              </button>
             </nav>
           </div>
           <div class="topbar-actions">
@@ -1853,6 +1856,230 @@
               </div>
             </div>
           </div>
+
+          <!-- VIEW 5: SETTINGS (Whole-Mesh Cockpit Settings Control Plane) -->
+          <div id="view-settings" class="workspace-view" hidden>
+            <section id="settings-header-section">
+              <div class="card-header">
+                <div>
+                  <h2 style="margin: 0;">Runtime Settings Control Plane</h2>
+                  <p id="settings-meta" class="muted" style="margin: 4px 0 0;">Loading runtime settings…</p>
+                </div>
+                <div class="toolbar" style="margin: 0;">
+                  <button id="settings-discover-btn" class="secondary" type="button" style="margin: 0;">Discover Models &amp; DAGs</button>
+                  <button id="settings-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh</button>
+                  <button id="settings-reset-btn" class="danger" type="button" style="margin: 0;">Reset Overrides</button>
+                </div>
+              </div>
+              <div id="settings-feedback" class="muted" style="margin-top: 8px;"></div>
+              <datalist id="settings-discovered-models"></datalist>
+            </section>
+
+            <div class="workspace-grid" style="margin-top: 14px;">
+              <!-- Category 1: GitHub Integration & Repo Monitoring -->
+              <section id="settings-cat-github">
+                <div class="card-header">
+                  <h3 style="margin: 0;">1. GitHub Integration &amp; Repo Monitoring</h3>
+                  <button id="settings-jump-github-picker" class="ghost" type="button" style="margin: 0;">Open Token &amp; Repo Picker</button>
+                </div>
+                <p class="muted" style="margin-top: 4px;">GitHub PAT &amp; watched repository toggles live in Workflows → GitHub Repo Picker; configure webhook events &amp; release DAG mappings here.</p>
+                <form id="settings-github-form">
+                  <label for="cfg-gh-events">Webhook Allowed Events (comma-separated)</label>
+                  <input id="cfg-gh-events" name="allowed_events" placeholder="issues, issue_comment, pull_request, check_suite, release">
+                  <label for="cfg-gh-release-dags">Release DAG Mappings (JSON: {"owner/repo":{"dag":"...","extra_params":{}}})</label>
+                  <textarea id="cfg-gh-release-dags" name="release_dags" rows="3"></textarea>
+                  <div class="toolbar">
+                    <button id="settings-save-github" type="submit" style="margin: 0;">Save GitHub Settings</button>
+                  </div>
+                </form>
+              </section>
+
+              <!-- Category 2: Model Routing & Capabilities -->
+              <section id="settings-cat-models">
+                <h3>2. Model Routing &amp; Capabilities</h3>
+                <form id="settings-models-form">
+                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                    <label style="flex: 1 1 180px;">Default Model<input id="cfg-default-model" name="default_model" list="settings-discovered-models"></label>
+                    <label style="flex: 1 1 180px;">Triage Model (Lane 1)<input id="cfg-triage-model" name="triage_model" list="settings-discovered-models"></label>
+                    <label style="flex: 1 1 180px;">Deep Model (Lane 2)<input id="cfg-deep-model" name="deep_model" list="settings-discovered-models"></label>
+                    <label style="flex: 1 1 180px;">Dream Model<input id="cfg-dream-model" name="dream_model" list="settings-discovered-models"></label>
+                  </div>
+                  <label for="cfg-issue-guard-models">Issue Guard Models (comma-separated)</label>
+                  <input id="cfg-issue-guard-models" name="issue_guard_models" placeholder="group/judge">
+
+                  <h4>Vision</h4>
+                  <label><input id="cfg-vision-enabled" name="vision_enabled" type="checkbox"> Enable Vision Recognition</label>
+                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                    <label style="flex: 2 1 220px;">Vision Models (comma-separated)<input id="cfg-vision-models" name="vision_models" list="settings-discovered-models"></label>
+                    <label style="flex: 1 1 100px;">Timeout (s)<input id="cfg-vision-timeout" name="vision_timeout" type="number" min="1" max="45"></label>
+                    <label style="flex: 1 1 120px;">Max Image Bytes<input id="cfg-vision-max-img" name="vision_max_img" type="number" min="1024"></label>
+                    <label style="flex: 1 1 120px;">Max Output Bytes<input id="cfg-vision-max-out" name="vision_max_out" type="number" min="256"></label>
+                  </div>
+
+                  <h4>Image Generation</h4>
+                  <div class="toolbar" style="gap: 14px; flex-wrap: wrap;">
+                    <label><input id="cfg-img-enabled" name="img_enabled" type="checkbox"> Enable Image Gen</label>
+                    <label><input id="cfg-img-magpie-fallback" name="img_magpie_fallback" type="checkbox"> Magpie Fallback</label>
+                  </div>
+                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                    <label style="flex: 1 1 200px;">ComfyUI Gateway URL<input id="cfg-img-gateway-url" name="img_gateway_url"></label>
+                    <label style="flex: 1 1 200px;">ComfyUI URL<input id="cfg-img-comfy-url" name="img_comfy_url"></label>
+                    <label style="flex: 1 1 200px;">ComfyUI Guard URL<input id="cfg-img-guard-url" name="img_guard_url"></label>
+                    <label style="flex: 1 1 140px;">Magpie Model<input id="cfg-img-magpie-model" name="img_magpie_model" list="settings-discovered-models"></label>
+                    <label style="flex: 1 1 100px;">Timeout (s)<input id="cfg-img-timeout" name="img_timeout" type="number" min="1"></label>
+                  </div>
+
+                  <h4>Web Search</h4>
+                  <label><input id="cfg-ws-enabled" name="ws_enabled" type="checkbox"> Enable Web Search Skill</label>
+                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                    <label style="flex: 1 1 100px;">Default Count<input id="cfg-ws-count" name="ws_count" type="number" min="1" max="10"></label>
+                    <label style="flex: 1 1 100px;">Timeout (s)<input id="cfg-ws-timeout" name="ws_timeout" type="number" min="1" max="30"></label>
+                    <label style="flex: 1 1 120px;">Max Result Bytes<input id="cfg-ws-max-bytes" name="ws_max_bytes" type="number" min="256" max="12000"></label>
+                  </div>
+                  <div class="toolbar">
+                    <button id="settings-save-models" type="submit" style="margin: 0;">Save Model &amp; Capability Settings</button>
+                  </div>
+                </form>
+              </section>
+
+              <!-- Category 3: Channels, Notifications & Quiet Hours -->
+              <section id="settings-cat-channels">
+                <h3>3. Channels, Notifications &amp; Quiet Hours</h3>
+                <form id="settings-channels-form">
+                  <h4>Telegram Poller</h4>
+                  <label><input id="cfg-tg-enabled" name="tg_enabled" type="checkbox"> Enable Telegram Poller</label>
+                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                    <label style="flex: 1 1 140px;">Account ID<input id="cfg-tg-account" name="tg_account"></label>
+                    <label style="flex: 2 1 200px;">Allowed User IDs (comma-separated)<input id="cfg-tg-users" name="tg_users"></label>
+                    <label style="flex: 1 1 120px;">Poll Timeout (s)<input id="cfg-tg-timeout" name="tg_timeout" type="number" min="0" max="120"></label>
+                  </div>
+
+                  <h4>Lifecycle Notifications</h4>
+                  <label><input id="cfg-notif-enabled" name="notif_enabled" type="checkbox"> Enable Notifications</label>
+                  <label for="cfg-notif-events">Subscribed Events (comma-separated)</label>
+                  <input id="cfg-notif-events" name="notif_events" placeholder="code_work_done, pr_merged">
+                  <label for="cfg-notif-targets">Targets (JSON array: [{"channel":"telegram","address":"..."}])</label>
+                  <textarea id="cfg-notif-targets" name="notif_targets" rows="2"></textarea>
+
+                  <h4>Quiet Hours &amp; Reply Webhooks</h4>
+                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                    <label style="flex: 1 1 120px;">Quiet Hours Start (HH:MM)<input id="cfg-quiet-start" name="quiet_start" placeholder="23:00"></label>
+                    <label style="flex: 1 1 120px;">Quiet Hours End (HH:MM)<input id="cfg-quiet-end" name="quiet_end" placeholder="08:00"></label>
+                    <label style="flex: 2 1 200px;">Reply Webhook URL<input id="cfg-reply-webhook" name="reply_webhook"></label>
+                    <label style="flex: 2 1 200px;">Reply Email Webhook URL<input id="cfg-reply-email-webhook" name="reply_email_webhook"></label>
+                  </div>
+
+                  <h4>Nightly Persona Digest</h4>
+                  <label><input id="cfg-pdigest-enabled" name="pdigest_enabled" type="checkbox"> Enable Persona Digest</label>
+                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                    <label style="flex: 1 1 140px;">Owner ID<input id="cfg-pdigest-owner" name="pdigest_owner"></label>
+                    <label style="flex: 1 1 160px;">Telegram Chat ID<input id="cfg-pdigest-chat" name="pdigest_chat"></label>
+                  </div>
+                  <div class="toolbar">
+                    <button id="settings-save-channels" type="submit" style="margin: 0;">Save Channel &amp; Notification Settings</button>
+                  </div>
+                </form>
+              </section>
+
+              <!-- Category 4: Schedules, Dreaming, Info Sources & Housekeeping -->
+              <section id="settings-cat-schedules">
+                <h3>4. Schedules, Dreaming, Info Sources &amp; Housekeeping</h3>
+                <div id="settings-cron-list" class="svc-list" style="margin-bottom: 10px;"></div>
+                <form id="settings-schedules-form">
+                  <label for="cfg-cron-jobs">Cron Jobs (JSON array: [{"name":"...","interval_seconds":3600,"enabled":true}])</label>
+                  <textarea id="cfg-cron-jobs" name="cron_jobs" rows="3"></textarea>
+                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                    <label style="flex: 1 1 150px;">Dream Min Interval (s)<input id="cfg-dream-interval" name="dream_interval" type="number" min="0"></label>
+                    <label style="flex: 1 1 130px;">Dream Min Signals<input id="cfg-dream-signals" name="dream_signals" type="number" min="0"></label>
+                  </div>
+
+                  <h4>Info Sources</h4>
+                  <label><input id="cfg-info-enabled" name="info_enabled" type="checkbox"> Enable Info Sources Crawl</label>
+                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                    <label style="flex: 2 1 200px;">X Feed Base URL<input id="cfg-info-xfeed" name="info_xfeed"></label>
+                    <label style="flex: 1 1 140px;">Default Scope<input id="cfg-info-scope" name="info_scope"></label>
+                    <label style="flex: 1 1 120px;">Max Items/Source<input id="cfg-info-max" name="info_max" type="number" min="0" max="200"></label>
+                  </div>
+
+                  <h4>Database Housekeeping</h4>
+                  <div class="toolbar" style="gap: 14px; flex-wrap: wrap;">
+                    <label><input id="cfg-hk-enabled" name="hk_enabled" type="checkbox"> Enable Scheduled Housekeep</label>
+                    <label><input id="cfg-hk-vacuum" name="hk_vacuum" type="checkbox"> Run Vacuum</label>
+                  </div>
+                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                    <label style="flex: 1 1 100px;">Interval (h)<input id="cfg-hk-interval" name="hk_interval" type="number" min="1" max="720"></label>
+                    <label style="flex: 1 1 100px;">Signals (d)<input id="cfg-hk-signals" name="hk_signals" type="number" min="1"></label>
+                    <label style="flex: 1 1 100px;">DLQ (d)<input id="cfg-hk-dlq" name="hk_dlq" type="number" min="1"></label>
+                    <label style="flex: 1 1 100px;">Outbox (d)<input id="cfg-hk-outbox" name="hk_outbox" type="number" min="1"></label>
+                    <label style="flex: 1 1 100px;">Tasks (d)<input id="cfg-hk-tasks" name="hk_tasks" type="number" min="1"></label>
+                    <label style="flex: 1 1 100px;">Audit (d)<input id="cfg-hk-audit" name="hk_audit" type="number" min="1"></label>
+                    <label style="flex: 1 1 100px;">Dev Outbox (d)<input id="cfg-hk-devout" name="hk_devout" type="number" min="1"></label>
+                  </div>
+                  <div class="toolbar">
+                    <button id="settings-save-schedules" type="submit" style="margin: 0;">Save Schedule &amp; Housekeeping Settings</button>
+                  </div>
+                </form>
+              </section>
+
+              <!-- Category 5: Cockpit, Workflows & Runtime Tuning -->
+              <section id="settings-cat-cockpit">
+                <h3>5. Cockpit, Workflows &amp; Runtime Tuning</h3>
+                <form id="settings-cockpit-form">
+                  <label for="cfg-cockpit-dags">Allowed Dagu DAGs (comma-separated; or pick discovered DAGs below)</label>
+                  <input id="cfg-cockpit-dags" name="allowed_dagu_dags">
+                  <div id="settings-dags-picker" class="toolbar" style="flex-wrap: wrap; gap: 8px; margin: 6px 0;"></div>
+
+                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                    <label style="flex: 1 1 160px;">Monitor Label<input id="cfg-cockpit-mon-label" name="monitor_label"></label>
+                    <label style="flex: 2 1 220px;">Monitor URL<input id="cfg-cockpit-mon-url" name="monitor_url"></label>
+                  </div>
+                  <label for="cfg-cockpit-probes">Service Probes (JSON map, loopback URLs only)</label>
+                  <textarea id="cfg-cockpit-probes" name="service_probes" rows="2"></textarea>
+                  <label for="cfg-cockpit-log-files">Allowed Log Files (JSON map of service to filename inside server log_dir)</label>
+                  <textarea id="cfg-cockpit-log-files" name="log_files" rows="2"></textarea>
+                  <label for="cfg-handoff-routes">Handoff Routes (JSON array)</label>
+                  <textarea id="cfg-handoff-routes" name="handoff_routes" rows="2"></textarea>
+                  <label for="cfg-route-probes">Route Probe URLs (JSON map)</label>
+                  <textarea id="cfg-route-probes" name="route_probe_urls" rows="2"></textarea>
+
+                  <h4>Runtime Tuning</h4>
+                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                    <label style="flex: 1 1 120px;">Log Level (hot-reload)
+                      <select id="cfg-log-level" name="log_level">
+                        <option value="debug">debug</option>
+                        <option value="info">info</option>
+                        <option value="warn">warn</option>
+                        <option value="error">error</option>
+                      </select>
+                    </label>
+                    <label style="flex: 1 1 110px;">Poll (ms)<input id="cfg-poll-ms" name="poll_ms" type="number" min="50" max="60000"></label>
+                    <label style="flex: 1 1 110px;">Dispatch (ms)<input id="cfg-dispatch-ms" name="dispatch_ms" type="number" min="50" max="60000"></label>
+                    <label style="flex: 1 1 110px;">Max Outbox Attempts<input id="cfg-max-attempts" name="max_attempts" type="number" min="1" max="50"></label>
+                    <label style="flex: 1 1 120px;">Routine Tick (ms)<input id="cfg-routine-tick" name="routine_tick" type="number" min="0" max="300000"></label>
+                  </div>
+                  <div class="toolbar">
+                    <button id="settings-save-cockpit" type="submit" style="margin: 0;">Save Cockpit &amp; Runtime Settings</button>
+                  </div>
+                </form>
+              </section>
+
+              <!-- Write-Only Secrets -->
+              <section id="settings-secrets-section">
+                <h3>Write-Only Integration Secrets</h3>
+                <p class="muted" style="margin-top: 4px;">Stored server-side with owner-only file permissions (<code>0600</code> / protected DACL). Plaintext values are never returned to the browser or written to audit logs.</p>
+                <div id="settings-secrets-list" class="svc-list">Loading secret slots…</div>
+              </section>
+
+              <!-- Audit Log & Server-Only Boundary -->
+              <section id="settings-audit-section">
+                <h3>Settings Audit Log &amp; Server-Only Security Boundary</h3>
+                <p class="muted" style="margin-top: 4px;">Protected bootstrap fields (SSH / <code>config.json</code> only — rejected by API if mutated from Cockpit):</p>
+                <div id="settings-server-only-list" class="toolbar" style="flex-wrap: wrap; gap: 6px; margin-bottom: 10px;"></div>
+                <h4>Recent Changes</h4>
+                <div id="settings-audit-list" class="svc-list">No runtime changes recorded yet.</div>
+              </section>
+            </div>
+          </div>
         </main>
       </div>
 
@@ -1944,7 +2171,8 @@
         operate: { tab: document.getElementById("nav-operate"), panel: document.getElementById("view-operate") },
         infra: { tab: document.getElementById("nav-infra"), panel: document.getElementById("view-infra") },
         workflows: { tab: document.getElementById("nav-workflows"), panel: document.getElementById("view-workflows") },
-        knowledge: { tab: document.getElementById("nav-knowledge"), panel: document.getElementById("view-knowledge") }
+        knowledge: { tab: document.getElementById("nav-knowledge"), panel: document.getElementById("view-knowledge") },
+        settings: { tab: document.getElementById("nav-settings"), panel: document.getElementById("view-settings") }
       };
       const switchView = (name) => {
         if (!views[name]) return;
@@ -4423,6 +4651,469 @@
         });
       }
 
+      // Runtime Settings Control Plane (Issue #76)
+      let settingsDiscoveredDAGs = [];
+      const settingsParseCSV = (raw) => String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
+      const settingsParseIntCSV = (raw) => settingsParseCSV(raw).map((s) => {
+        const n = Number(s);
+        if (!Number.isInteger(n) || n <= 0) throw new Error("Allowed user IDs must be positive integers.");
+        return n;
+      });
+      const settingsParseJSON = (id, fallback) => {
+        const raw = String(document.getElementById(id)?.value || "").trim();
+        if (!raw) return fallback;
+        return JSON.parse(raw);
+      };
+      const settingsNum = (id, fallback = 0) => {
+        const v = String(document.getElementById(id)?.value || "").trim();
+        if (!v) return fallback;
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.trunc(n) : fallback;
+      };
+      const settingsSetVal = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.value = val == null ? "" : String(val);
+      };
+      const settingsSetCheck = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.checked = Boolean(val);
+      };
+
+      const renderDiscoveredDAGPicker = () => {
+        const host = document.getElementById("settings-dags-picker");
+        if (!host) return;
+        const selected = new Set(settingsParseCSV(document.getElementById("cfg-cockpit-dags")?.value || ""));
+        const all = Array.from(new Set([...settingsDiscoveredDAGs, ...selected])).sort();
+        if (!all.length) {
+          host.replaceChildren(element("span", "Click 'Discover Models & DAGs' to load live Dagu workflows.", "muted"));
+          return;
+        }
+        const nodes = all.map((dagName) => {
+          const wrap = element("label", "", "badge");
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = selected.has(dagName);
+          cb.addEventListener("change", () => {
+            const cur = new Set(settingsParseCSV(document.getElementById("cfg-cockpit-dags")?.value || ""));
+            if (cb.checked) cur.add(dagName);
+            else cur.delete(dagName);
+            settingsSetVal("cfg-cockpit-dags", Array.from(cur).sort().join(", "));
+          });
+          wrap.appendChild(cb);
+          wrap.appendChild(element("span", " " + dagName));
+          return wrap;
+        });
+        host.replaceChildren(...nodes);
+      };
+
+      const renderSettingsCronList = (jobs) => {
+        const host = document.getElementById("settings-cron-list");
+        if (!host) return;
+        if (!Array.isArray(jobs) || !jobs.length) {
+          host.replaceChildren(element("p", "No cron jobs configured.", "muted"));
+          return;
+        }
+        const rows = jobs.map((job) => {
+          const card = element("div", "", "card");
+          const head = element("div", "", "card-header");
+          const enabled = job.enabled !== false;
+          const title = element("strong", String(job.name || ""));
+          const badge = element("span", enabled ? `${String(job.interval_seconds || 0)}s` : "disabled", enabled ? "badge badge-ok" : "badge badge-warn");
+          const runBtn = element("button", "Run Now", "secondary");
+          runBtn.type = "button";
+          runBtn.addEventListener("click", async () => {
+            try {
+              const res = await request(`/local/settings/cron/${encodeURIComponent(String(job.name || ""))}/run`, { method: "POST" });
+              showMessage(`Triggered cron job ${String(res.job || job.name)} (enqueued: ${String(Boolean(res.enqueued))}).`);
+              await loadRuntimeSettings();
+            } catch (error) {
+              showMessage(error.message, true);
+            }
+          });
+          head.replaceChildren(title, badge, runBtn);
+          card.replaceChildren(head);
+          return card;
+        });
+        host.replaceChildren(...rows);
+      };
+
+      const renderSettingsSecrets = (secretsMap) => {
+        const host = document.getElementById("settings-secrets-list");
+        if (!host) return;
+        const entries = Object.entries(secretsMap || {}).sort(([a], [b]) => a.localeCompare(b));
+        if (!entries.length) {
+          host.replaceChildren(element("p", "No secret slots available.", "muted"));
+          return;
+        }
+        const rows = entries.map(([name, info]) => {
+          const card = element("div", "", "card");
+          const head = element("div", "", "card-header");
+          const statusText = info?.configured
+            ? `configured (${String(info.source || "unknown")}${info.masked_suffix ? ", …" + String(info.masked_suffix) : ""})`
+            : "not configured";
+          head.replaceChildren(
+            element("strong", String(name)),
+            element("span", statusText, info?.configured ? "badge badge-ok" : "badge badge-warn")
+          );
+          const bar = element("div", "", "toolbar");
+          const input = document.createElement("input");
+          input.type = "password";
+          input.autocomplete = "off";
+          input.placeholder = `Set new ${name} (write-only)`;
+          const saveBtn = element("button", "Save Secret", "");
+          saveBtn.type = "button";
+          saveBtn.addEventListener("click", async () => {
+            const val = String(input.value || "").trim();
+            if (!val) {
+              showMessage("Secret value must not be empty.", true);
+              return;
+            }
+            try {
+              await request(`/local/settings/secrets/${encodeURIComponent(name)}`, {
+                method: "PUT",
+                body: JSON.stringify({ value: val })
+              });
+              input.value = "";
+              showMessage(`Updated write-only secret ${name} (restart assistant-core to apply).`);
+              await loadRuntimeSettings();
+            } catch (error) {
+              showMessage(error.message, true);
+            }
+          });
+          const clearBtn = element("button", "Clear Override", "secondary");
+          clearBtn.type = "button";
+          clearBtn.addEventListener("click", async () => {
+            try {
+              await request(`/local/settings/secrets/${encodeURIComponent(name)}`, { method: "DELETE" });
+              input.value = "";
+              showMessage(`Cleared Cockpit override for ${name}.`);
+              await loadRuntimeSettings();
+            } catch (error) {
+              showMessage(error.message, true);
+            }
+          });
+          bar.replaceChildren(input, saveBtn, clearBtn);
+          card.replaceChildren(head, bar);
+          return card;
+        });
+        host.replaceChildren(...rows);
+      };
+
+      const renderSettingsAudit = (entries, serverOnly) => {
+        const soHost = document.getElementById("settings-server-only-list");
+        if (soHost) {
+          const chips = (Array.isArray(serverOnly) ? serverOnly : []).map((f) => element("span", String(f), "badge"));
+          soHost.replaceChildren(...chips);
+        }
+        const host = document.getElementById("settings-audit-list");
+        if (!host) return;
+        if (!Array.isArray(entries) || !entries.length) {
+          host.replaceChildren(element("p", "No runtime changes recorded yet.", "muted"));
+          return;
+        }
+        const rows = entries.map((e) => {
+          const card = element("div", "", "card");
+          const head = element("div", "", "card-header");
+          head.replaceChildren(
+            element("strong", `v${String(e.version ?? 0)} · ${String(e.action || "")}`),
+            element("span", `${String(e.actor || "owner")} · ${String(e.created_at || "")}`, "muted")
+          );
+          const detail = element("p", String(e.summary || ""), "muted");
+          card.replaceChildren(head, detail);
+          return card;
+        });
+        host.replaceChildren(...rows);
+      };
+
+      const renderRuntimeSettings = (data) => {
+        const eff = data?.effective || {};
+        const meta = document.getElementById("settings-meta");
+        if (meta) {
+          meta.textContent = `Version v${String(data?.version ?? 0)} · Updated by ${String(data?.updated_by || "static defaults")}`;
+        }
+        const fb = document.getElementById("settings-feedback");
+        if (fb) {
+          const parts = [];
+          if (Array.isArray(data?.hot_reloaded) && data.hot_reloaded.length) {
+            parts.push(`Hot-reloaded immediately: ${data.hot_reloaded.join(", ")}`);
+          }
+          if (Array.isArray(data?.restart_required) && data.restart_required.length) {
+            parts.push(`Saved (restart assistant-core to apply): ${data.restart_required.join(", ")}`);
+          }
+          fb.textContent = parts.join(" · ");
+        }
+
+        // Category 1
+        settingsSetVal("cfg-gh-events", (eff.github_webhook?.allowed_events || []).join(", "));
+        settingsSetVal("cfg-gh-release-dags", JSON.stringify(eff.github_webhook?.release_dags || {}, null, 2));
+
+        // Category 2
+        settingsSetVal("cfg-default-model", eff.default_model || "");
+        settingsSetVal("cfg-triage-model", eff.triage_model || "");
+        settingsSetVal("cfg-deep-model", eff.deep_model || "");
+        settingsSetVal("cfg-dream-model", eff.dream_model || "");
+        settingsSetVal("cfg-issue-guard-models", (eff.issue_guard_models || []).join(", "));
+        settingsSetCheck("cfg-vision-enabled", eff.vision?.enabled);
+        settingsSetVal("cfg-vision-models", (eff.vision?.models || []).join(", "));
+        settingsSetVal("cfg-vision-timeout", eff.vision?.timeout_seconds || 15);
+        settingsSetVal("cfg-vision-max-img", eff.vision?.max_image_bytes || 4194304);
+        settingsSetVal("cfg-vision-max-out", eff.vision?.max_output_bytes || 2000);
+        settingsSetCheck("cfg-img-enabled", eff.image_gen?.enabled);
+        settingsSetCheck("cfg-img-magpie-fallback", eff.image_gen?.magpie_fallback);
+        settingsSetVal("cfg-img-gateway-url", eff.image_gen?.comfyui_gateway_url || "");
+        settingsSetVal("cfg-img-comfy-url", eff.image_gen?.comfyui_url || "");
+        settingsSetVal("cfg-img-guard-url", eff.image_gen?.comfyui_guard_url || "");
+        settingsSetVal("cfg-img-magpie-model", eff.image_gen?.magpie_model || "");
+        settingsSetVal("cfg-img-timeout", eff.image_gen?.timeout_seconds || 120);
+        settingsSetCheck("cfg-ws-enabled", eff.web_search?.enabled);
+        settingsSetVal("cfg-ws-count", eff.web_search?.default_count || 4);
+        settingsSetVal("cfg-ws-timeout", eff.web_search?.timeout_seconds || 15);
+        settingsSetVal("cfg-ws-max-bytes", eff.web_search?.max_result_bytes || 4000);
+
+        // Category 3
+        settingsSetCheck("cfg-tg-enabled", eff.telegram_poller?.enabled);
+        settingsSetVal("cfg-tg-account", eff.telegram_poller?.account_id || "");
+        settingsSetVal("cfg-tg-users", (eff.telegram_poller?.allowed_user_ids || []).join(", "));
+        settingsSetVal("cfg-tg-timeout", eff.telegram_poller?.poll_timeout_seconds || 0);
+        settingsSetCheck("cfg-notif-enabled", eff.notifications?.enabled);
+        settingsSetVal("cfg-notif-events", (eff.notifications?.events || []).join(", "));
+        settingsSetVal("cfg-notif-targets", JSON.stringify(eff.notifications?.targets || [], null, 2));
+        settingsSetVal("cfg-quiet-start", eff.consumers?.quiet_hours_start || "");
+        settingsSetVal("cfg-quiet-end", eff.consumers?.quiet_hours_end || "");
+        settingsSetVal("cfg-reply-webhook", eff.consumers?.reply_webhook_url || "");
+        settingsSetVal("cfg-reply-email-webhook", eff.consumers?.reply_email_webhook_url || "");
+        settingsSetCheck("cfg-pdigest-enabled", eff.persona_digest?.enabled);
+        settingsSetVal("cfg-pdigest-owner", eff.persona_digest?.owner_id || "");
+        settingsSetVal("cfg-pdigest-chat", eff.persona_digest?.telegram_chat_id || "");
+
+        // Category 4
+        renderSettingsCronList(eff.cron_jobs || []);
+        settingsSetVal("cfg-cron-jobs", JSON.stringify(eff.cron_jobs || [], null, 2));
+        settingsSetVal("cfg-dream-interval", eff.dream_min_interval_seconds ?? 0);
+        settingsSetVal("cfg-dream-signals", eff.dream_min_signals ?? 0);
+        settingsSetCheck("cfg-info-enabled", eff.info_sources?.enabled);
+        settingsSetVal("cfg-info-xfeed", eff.info_sources?.x_feed_base_url || "");
+        settingsSetVal("cfg-info-scope", eff.info_sources?.default_scope || "");
+        settingsSetVal("cfg-info-max", eff.info_sources?.max_items_per_source ?? 0);
+        settingsSetCheck("cfg-hk-enabled", eff.housekeep?.enabled !== false);
+        settingsSetCheck("cfg-hk-vacuum", eff.housekeep?.run_vacuum !== false);
+        settingsSetVal("cfg-hk-interval", eff.housekeep?.interval_hours || 24);
+        settingsSetVal("cfg-hk-signals", eff.housekeep?.processed_signals_days || 30);
+        settingsSetVal("cfg-hk-dlq", eff.housekeep?.dead_letter_signals_days || 90);
+        settingsSetVal("cfg-hk-outbox", eff.housekeep?.terminal_outbox_days || 30);
+        settingsSetVal("cfg-hk-tasks", eff.housekeep?.terminal_tasks_days || 90);
+        settingsSetVal("cfg-hk-audit", eff.housekeep?.retrieval_audit_days || 60);
+        settingsSetVal("cfg-hk-devout", eff.housekeep?.device_outbox_days || 30);
+
+        // Category 5
+        settingsSetVal("cfg-cockpit-dags", (eff.cockpit?.allowed_dagu_dags || []).join(", "));
+        renderDiscoveredDAGPicker();
+        settingsSetVal("cfg-cockpit-mon-label", eff.cockpit?.monitor_label || "");
+        settingsSetVal("cfg-cockpit-mon-url", eff.cockpit?.monitor_url || "");
+        settingsSetVal("cfg-cockpit-probes", JSON.stringify(eff.cockpit?.service_probes || {}, null, 2));
+        settingsSetVal("cfg-cockpit-log-files", JSON.stringify(eff.cockpit?.log_files || {}, null, 2));
+        settingsSetVal("cfg-handoff-routes", JSON.stringify(eff.handoff_routes || [], null, 2));
+        settingsSetVal("cfg-route-probes", JSON.stringify(eff.route_probe_urls || {}, null, 2));
+        settingsSetVal("cfg-log-level", eff.log_level || "info");
+        settingsSetVal("cfg-poll-ms", eff.poll_interval_ms || 500);
+        settingsSetVal("cfg-dispatch-ms", eff.dispatch_interval_ms || 500);
+        settingsSetVal("cfg-max-attempts", eff.max_outbox_attempts || 5);
+        settingsSetVal("cfg-routine-tick", eff.routine_tick_interval_ms ?? 0);
+
+        renderSettingsSecrets(data?.secrets || {});
+        renderSettingsAudit(data?.audit || [], data?.server_only_fields || []);
+      };
+
+      const loadRuntimeSettings = async () => {
+        try {
+          const data = await request("/local/settings");
+          renderRuntimeSettings(data);
+        } catch (error) {
+          const meta = document.getElementById("settings-meta");
+          if (meta) meta.textContent = "Runtime settings control plane unavailable.";
+        }
+      };
+
+      const discoverSettingsOptions = async () => {
+        try {
+          const disc = await request("/local/settings/discovery");
+          const list = document.getElementById("settings-discovered-models");
+          if (list) {
+            const opts = (disc.models || []).map((m) => {
+              const o = document.createElement("option");
+              o.value = String(m);
+              return o;
+            });
+            list.replaceChildren(...opts);
+          }
+          settingsDiscoveredDAGs = Array.isArray(disc.dagu_dags) ? disc.dagu_dags.map(String) : [];
+          renderDiscoveredDAGPicker();
+          const warn = Array.isArray(disc.warnings) && disc.warnings.length ? ` (${disc.warnings.join("; ")})` : "";
+          showMessage(`Discovered ${String((disc.models || []).length)} models and ${String(settingsDiscoveredDAGs.length)} Dagu DAGs${warn}.`);
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      };
+
+      const saveRuntimeSettingsPatch = async (patch, label) => {
+        try {
+          const updated = await request("/local/settings", {
+            method: "PUT",
+            body: JSON.stringify(patch)
+          });
+          renderRuntimeSettings(updated);
+          showMessage(`${label} saved (v${String(updated.version ?? 0)}).`);
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      };
+
+      document.getElementById("settings-refresh-btn")?.addEventListener("click", () => loadRuntimeSettings());
+      document.getElementById("settings-discover-btn")?.addEventListener("click", () => discoverSettingsOptions());
+      document.getElementById("settings-jump-github-picker")?.addEventListener("click", () => { switchView("workflows"); });
+      document.getElementById("settings-reset-btn")?.addEventListener("click", async () => {
+        try {
+          const updated = await request("/local/settings/reset", { method: "POST" });
+          renderRuntimeSettings(updated);
+          showMessage("Runtime overrides reset to static config.json defaults.");
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("settings-github-form")?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        try {
+          await saveRuntimeSettingsPatch({
+            github_webhook: {
+              allowed_events: settingsParseCSV(document.getElementById("cfg-gh-events")?.value),
+              release_dags: settingsParseJSON("cfg-gh-release-dags", {})
+            }
+          }, "GitHub settings");
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("settings-models-form")?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        await saveRuntimeSettingsPatch({
+          default_model: String(document.getElementById("cfg-default-model")?.value || "").trim(),
+          triage_model: String(document.getElementById("cfg-triage-model")?.value || "").trim(),
+          deep_model: String(document.getElementById("cfg-deep-model")?.value || "").trim(),
+          dream_model: String(document.getElementById("cfg-dream-model")?.value || "").trim(),
+          issue_guard_models: settingsParseCSV(document.getElementById("cfg-issue-guard-models")?.value),
+          vision: {
+            enabled: Boolean(document.getElementById("cfg-vision-enabled")?.checked),
+            models: settingsParseCSV(document.getElementById("cfg-vision-models")?.value),
+            timeout_seconds: settingsNum("cfg-vision-timeout", 15),
+            max_image_bytes: settingsNum("cfg-vision-max-img", 4194304),
+            max_output_bytes: settingsNum("cfg-vision-max-out", 2000)
+          },
+          image_gen: {
+            enabled: Boolean(document.getElementById("cfg-img-enabled")?.checked),
+            comfyui_gateway_url: String(document.getElementById("cfg-img-gateway-url")?.value || "").trim(),
+            comfyui_url: String(document.getElementById("cfg-img-comfy-url")?.value || "").trim(),
+            comfyui_guard_url: String(document.getElementById("cfg-img-guard-url")?.value || "").trim(),
+            magpie_fallback: Boolean(document.getElementById("cfg-img-magpie-fallback")?.checked),
+            magpie_model: String(document.getElementById("cfg-img-magpie-model")?.value || "").trim(),
+            timeout_seconds: settingsNum("cfg-img-timeout", 120)
+          },
+          web_search: {
+            enabled: Boolean(document.getElementById("cfg-ws-enabled")?.checked),
+            default_count: settingsNum("cfg-ws-count", 4),
+            timeout_seconds: settingsNum("cfg-ws-timeout", 15),
+            max_result_bytes: settingsNum("cfg-ws-max-bytes", 4000)
+          }
+        }, "Model & capability settings");
+      });
+
+      document.getElementById("settings-channels-form")?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        try {
+          await saveRuntimeSettingsPatch({
+            telegram_poller: {
+              enabled: Boolean(document.getElementById("cfg-tg-enabled")?.checked),
+              account_id: String(document.getElementById("cfg-tg-account")?.value || "").trim(),
+              allowed_user_ids: settingsParseIntCSV(document.getElementById("cfg-tg-users")?.value),
+              poll_timeout_seconds: settingsNum("cfg-tg-timeout", 0)
+            },
+            notifications: {
+              enabled: Boolean(document.getElementById("cfg-notif-enabled")?.checked),
+              events: settingsParseCSV(document.getElementById("cfg-notif-events")?.value),
+              targets: settingsParseJSON("cfg-notif-targets", [])
+            },
+            consumers: {
+              quiet_hours_start: String(document.getElementById("cfg-quiet-start")?.value || "").trim(),
+              quiet_hours_end: String(document.getElementById("cfg-quiet-end")?.value || "").trim(),
+              reply_webhook_url: String(document.getElementById("cfg-reply-webhook")?.value || "").trim(),
+              reply_email_webhook_url: String(document.getElementById("cfg-reply-email-webhook")?.value || "").trim()
+            },
+            persona_digest: {
+              enabled: Boolean(document.getElementById("cfg-pdigest-enabled")?.checked),
+              owner_id: String(document.getElementById("cfg-pdigest-owner")?.value || "").trim(),
+              telegram_chat_id: String(document.getElementById("cfg-pdigest-chat")?.value || "").trim()
+            }
+          }, "Channel & notification settings");
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("settings-schedules-form")?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        try {
+          await saveRuntimeSettingsPatch({
+            cron_jobs: settingsParseJSON("cfg-cron-jobs", []),
+            dream_min_interval_seconds: settingsNum("cfg-dream-interval", 0),
+            dream_min_signals: settingsNum("cfg-dream-signals", 0),
+            info_sources: {
+              enabled: Boolean(document.getElementById("cfg-info-enabled")?.checked),
+              x_feed_base_url: String(document.getElementById("cfg-info-xfeed")?.value || "").trim(),
+              default_scope: String(document.getElementById("cfg-info-scope")?.value || "").trim(),
+              max_items_per_source: settingsNum("cfg-info-max", 0)
+            },
+            housekeep: {
+              enabled: Boolean(document.getElementById("cfg-hk-enabled")?.checked),
+              run_vacuum: Boolean(document.getElementById("cfg-hk-vacuum")?.checked),
+              interval_hours: settingsNum("cfg-hk-interval", 24),
+              processed_signals_days: settingsNum("cfg-hk-signals", 30),
+              dead_letter_signals_days: settingsNum("cfg-hk-dlq", 90),
+              terminal_outbox_days: settingsNum("cfg-hk-outbox", 30),
+              terminal_tasks_days: settingsNum("cfg-hk-tasks", 90),
+              retrieval_audit_days: settingsNum("cfg-hk-audit", 60),
+              device_outbox_days: settingsNum("cfg-hk-devout", 30)
+            }
+          }, "Schedule & housekeeping settings");
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
+      document.getElementById("settings-cockpit-form")?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        try {
+          await saveRuntimeSettingsPatch({
+            cockpit: {
+              allowed_dagu_dags: settingsParseCSV(document.getElementById("cfg-cockpit-dags")?.value),
+              monitor_label: String(document.getElementById("cfg-cockpit-mon-label")?.value || "").trim(),
+              monitor_url: String(document.getElementById("cfg-cockpit-mon-url")?.value || "").trim(),
+              service_probes: settingsParseJSON("cfg-cockpit-probes", {}),
+              log_files: settingsParseJSON("cfg-cockpit-log-files", {})
+            },
+            handoff_routes: settingsParseJSON("cfg-handoff-routes", []),
+            route_probe_urls: settingsParseJSON("cfg-route-probes", {}),
+            log_level: String(document.getElementById("cfg-log-level")?.value || "info").trim(),
+            poll_interval_ms: settingsNum("cfg-poll-ms", 500),
+            dispatch_interval_ms: settingsNum("cfg-dispatch-ms", 500),
+            max_outbox_attempts: settingsNum("cfg-max-attempts", 5),
+            routine_tick_interval_ms: settingsNum("cfg-routine-tick", 0)
+          }, "Cockpit & runtime settings");
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
+
       const defaultCommands = [
         { command: "status", usage: "/status", description: "Show active tasks and dead-letter signals" },
         { command: "help", usage: "/help", description: "List available assistant commands and usage" },
@@ -4631,6 +5322,7 @@
           loadPersonaBase(),
           loadPersonaTemplates(),
           loadSelfEvolve(),
+          loadRuntimeSettings(),
           loadInfoSources(),
           loadCockpitOverview()
         ]);

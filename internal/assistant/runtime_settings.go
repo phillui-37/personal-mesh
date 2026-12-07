@@ -1,0 +1,1622 @@
+package assistant
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const runtimeSettingsGlobalScope = "global"
+
+var (
+	ErrRuntimeSettingsInvalid   = errors.New("assistant: invalid runtime settings")
+	ErrRuntimeSettingsForbidden = errors.New("assistant: server-only setting cannot be modified from Cockpit")
+
+	hhmmRe = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
+
+	serverOnlyTopLevelFields = []string{
+		"listen_addr",
+		"allow_non_loopback",
+		"database_url_env",
+		"auth_token_env",
+		"state_dir",
+		"persona_file",
+		"device_tokens",
+		"model_hub_url",
+		"model_hub_token_env",
+		"dagu_base_url",
+		"dagu_token_env",
+		"route_probe_token_envs",
+		"two_lane_enabled",
+	}
+
+	serverOnlyNestedFields = map[string][]string{
+		"cockpit":          {"log_dir"},
+		"web_search":       {"magpie_bin", "provider", "gateway_url"},
+		"image_gen":        {"magpie_bin", "comfyui_workflow_file", "comfyui_token_env", "magpie_gateway_url"},
+		"info_sources":     {"sources_file", "x_bearer_token_env", "x_api_base_url"},
+		"telegram_poller":  {"token_env", "api_base"},
+		"consumers":        {"dagu_base_url", "dagu_token_env", "comfyui_token_env", "telegram_api_base", "telegram_token_env", "reply_email_webhook_token_env", "reply_webhook_token_env"},
+		"github_webhook":   {"secret_env", "public_url", "enabled"},
+		"github_publisher": {"token_env", "api_base"},
+	}
+
+	allowedGitHubWebhookEvents = []string{
+		"issues",
+		"issue_comment",
+		"pull_request",
+		"pull_request_review",
+		"check_suite",
+		"release",
+		"push",
+	}
+)
+
+// ServerOnlySettingsFields returns a stable list of server-only bootstrap fields
+// that are strictly protected from mutation via Cockpit.
+func ServerOnlySettingsFields() []string {
+	out := append([]string(nil), serverOnlyTopLevelFields...)
+	for parent, children := range serverOnlyNestedFields {
+		for _, child := range children {
+			out = append(out, parent+"."+child)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// RuntimeGitHubWebhookOverride holds Cockpit-editable GitHub webhook event/release-DAG rules.
+type RuntimeGitHubWebhookOverride struct {
+	AllowedEvents *[]string                         `json:"allowed_events,omitempty"`
+	ReleaseDAGs   map[string]GitHubReleaseDAGConfig `json:"release_dags,omitempty"`
+}
+
+// RuntimeVisionOverride holds Cockpit-editable inbound vision recognition settings.
+type RuntimeVisionOverride struct {
+	Enabled        *bool     `json:"enabled,omitempty"`
+	Models         *[]string `json:"models,omitempty"`
+	TimeoutSeconds *int      `json:"timeout_seconds,omitempty"`
+	MaxImageBytes  *int      `json:"max_image_bytes,omitempty"`
+	MaxOutputBytes *int      `json:"max_output_bytes,omitempty"`
+}
+
+// RuntimeImageGenOverride holds Cockpit-editable image generation settings (excluding binary/workflow paths).
+type RuntimeImageGenOverride struct {
+	Enabled           *bool   `json:"enabled,omitempty"`
+	ComfyUIGatewayURL *string `json:"comfyui_gateway_url,omitempty"`
+	ComfyUIURL        *string `json:"comfyui_url,omitempty"`
+	ComfyUIGuardURL   *string `json:"comfyui_guard_url,omitempty"`
+	MagpieFallback    *bool   `json:"magpie_fallback,omitempty"`
+	MagpieModel       *string `json:"magpie_model,omitempty"`
+	TimeoutSeconds    *int    `json:"timeout_seconds,omitempty"`
+}
+
+// RuntimeWebSearchOverride holds Cockpit-editable read-only web search parameters (excluding binary paths).
+type RuntimeWebSearchOverride struct {
+	Enabled        *bool `json:"enabled,omitempty"`
+	DefaultCount   *int  `json:"default_count,omitempty"`
+	TimeoutSeconds *int  `json:"timeout_seconds,omitempty"`
+	MaxResultBytes *int  `json:"max_result_bytes,omitempty"`
+}
+
+// RuntimeTelegramPollerOverride holds Cockpit-editable Telegram polling settings (token is write-only secret).
+type RuntimeTelegramPollerOverride struct {
+	Enabled            *bool    `json:"enabled,omitempty"`
+	AccountID          *string  `json:"account_id,omitempty"`
+	AllowedUserIDs     *[]int64 `json:"allowed_user_ids,omitempty"`
+	PollTimeoutSeconds *int     `json:"poll_timeout_seconds,omitempty"`
+}
+
+// RuntimeNotificationsOverride holds Cockpit-editable lifecycle notification settings.
+type RuntimeNotificationsOverride struct {
+	Enabled *bool                 `json:"enabled,omitempty"`
+	Targets *[]NotificationTarget `json:"targets,omitempty"`
+	Events  *[]string             `json:"events,omitempty"`
+}
+
+// RuntimeConsumersOverride holds Cockpit-editable quiet hours and reply webhook URLs (tokens are write-only secrets).
+type RuntimeConsumersOverride struct {
+	QuietHoursStart      *string `json:"quiet_hours_start,omitempty"`
+	QuietHoursEnd        *string `json:"quiet_hours_end,omitempty"`
+	ReplyEmailWebhookURL *string `json:"reply_email_webhook_url,omitempty"`
+	ReplyWebhookURL      *string `json:"reply_webhook_url,omitempty"`
+}
+
+// RuntimePersonaDigestOverride holds Cockpit-editable nightly persona digest delivery settings.
+type RuntimePersonaDigestOverride struct {
+	Enabled        *bool   `json:"enabled,omitempty"`
+	OwnerID        *string `json:"owner_id,omitempty"`
+	TelegramChatID *string `json:"telegram_chat_id,omitempty"`
+}
+
+// RuntimeInfoSourcesOverride holds Cockpit-editable info crawl settings (excluding local file paths).
+type RuntimeInfoSourcesOverride struct {
+	Enabled           *bool   `json:"enabled,omitempty"`
+	XFeedBaseURL      *string `json:"x_feed_base_url,omitempty"`
+	DefaultScope      *string `json:"default_scope,omitempty"`
+	MaxItemsPerSource *int    `json:"max_items_per_source,omitempty"`
+}
+
+// RuntimeHousekeepOverride holds Cockpit-editable DB retention and vacuum maintenance settings.
+type RuntimeHousekeepOverride struct {
+	Enabled               *bool `json:"enabled,omitempty"`
+	IntervalHours         *int  `json:"interval_hours,omitempty"`
+	ProcessedSignalsDays  *int  `json:"processed_signals_days,omitempty"`
+	DeadLetterSignalsDays *int  `json:"dead_letter_signals_days,omitempty"`
+	TerminalOutboxDays    *int  `json:"terminal_outbox_days,omitempty"`
+	TerminalTasksDays     *int  `json:"terminal_tasks_days,omitempty"`
+	RetrievalAuditDays    *int  `json:"retrieval_audit_days,omitempty"`
+	DeviceOutboxDays      *int  `json:"device_outbox_days,omitempty"`
+	RunVacuum             *bool `json:"run_vacuum,omitempty"`
+}
+
+// RuntimeCockpitOverride holds Cockpit-editable probe, monitor, log filename allowlist, and Dagu DAG allowlist settings.
+// Server log_dir is strictly excluded.
+type RuntimeCockpitOverride struct {
+	AllowedDaguDAGs *[]string         `json:"allowed_dagu_dags,omitempty"`
+	ServiceProbes   map[string]string `json:"service_probes,omitempty"`
+	MonitorLabel    *string           `json:"monitor_label,omitempty"`
+	MonitorURL      *string           `json:"monitor_url,omitempty"`
+	LogFiles        map[string]string `json:"log_files,omitempty"`
+}
+
+// RuntimeSettingsOverride captures all safely user-tunable runtime configuration overrides
+// across the 5 Cockpit Settings categories, layered over static config.json defaults.
+type RuntimeSettingsOverride struct {
+	// Category 1: GitHub Integration & Repo Monitoring (PAT & repo picker via /v1/cockpit/github/*)
+	GitHubWebhook *RuntimeGitHubWebhookOverride `json:"github_webhook,omitempty"`
+
+	// Category 2: Model Routing & Capabilities
+	DefaultModel     *string                   `json:"default_model,omitempty"`
+	TriageModel      *string                   `json:"triage_model,omitempty"`
+	DeepModel        *string                   `json:"deep_model,omitempty"`
+	DreamModel       *string                   `json:"dream_model,omitempty"`
+	IssueGuardModels *[]string                 `json:"issue_guard_models,omitempty"`
+	Vision           *RuntimeVisionOverride    `json:"vision,omitempty"`
+	ImageGen         *RuntimeImageGenOverride  `json:"image_gen,omitempty"`
+	WebSearch        *RuntimeWebSearchOverride `json:"web_search,omitempty"`
+
+	// Category 3: Channels, Notifications & Quiet Hours
+	TelegramPoller *RuntimeTelegramPollerOverride `json:"telegram_poller,omitempty"`
+	Notifications  *RuntimeNotificationsOverride  `json:"notifications,omitempty"`
+	Consumers      *RuntimeConsumersOverride      `json:"consumers,omitempty"`
+	PersonaDigest  *RuntimePersonaDigestOverride  `json:"persona_digest,omitempty"`
+
+	// Category 4: Schedules, Dreaming, Info Sources & Housekeeping
+	CronJobs                *[]CronJobConfig            `json:"cron_jobs,omitempty"`
+	DreamMinIntervalSeconds *int                        `json:"dream_min_interval_seconds,omitempty"`
+	DreamMinSignals         *int                        `json:"dream_min_signals,omitempty"`
+	InfoSources             *RuntimeInfoSourcesOverride `json:"info_sources,omitempty"`
+	Housekeep               *RuntimeHousekeepOverride   `json:"housekeep,omitempty"`
+
+	// Category 5: Cockpit, Workflows & Runtime Tuning
+	Cockpit               *RuntimeCockpitOverride `json:"cockpit,omitempty"`
+	HandoffRoutes         *[]RoutePolicy          `json:"handoff_routes,omitempty"`
+	RouteProbeURLs        map[string]string       `json:"route_probe_urls,omitempty"`
+	LogLevel              *string                 `json:"log_level,omitempty"`
+	PollIntervalMS        *int                    `json:"poll_interval_ms,omitempty"`
+	DispatchIntervalMS    *int                    `json:"dispatch_interval_ms,omitempty"`
+	MaxOutboxAttempts     *int                    `json:"max_outbox_attempts,omitempty"`
+	RoutineTickIntervalMs *int                    `json:"routine_tick_interval_ms,omitempty"`
+}
+
+// RuntimeSettingsEffective is the sanitized read-only view of effective merged settings
+// returned by GET /v1/settings (zero secrets, zero server-only filesystem/bootstrap fields).
+type RuntimeSettingsEffective struct {
+	GitHubWebhook struct {
+		Enabled       bool                              `json:"enabled"`
+		AllowedEvents []string                          `json:"allowed_events"`
+		ReleaseDAGs   map[string]GitHubReleaseDAGConfig `json:"release_dags"`
+	} `json:"github_webhook"`
+	DefaultModel     string   `json:"default_model"`
+	TriageModel      string   `json:"triage_model"`
+	DeepModel        string   `json:"deep_model"`
+	DreamModel       string   `json:"dream_model"`
+	IssueGuardModels []string `json:"issue_guard_models"`
+	Vision           struct {
+		Enabled        bool     `json:"enabled"`
+		Models         []string `json:"models"`
+		TimeoutSeconds int      `json:"timeout_seconds"`
+		MaxImageBytes  int      `json:"max_image_bytes"`
+		MaxOutputBytes int      `json:"max_output_bytes"`
+	} `json:"vision"`
+	ImageGen struct {
+		Enabled           bool   `json:"enabled"`
+		ComfyUIGatewayURL string `json:"comfyui_gateway_url"`
+		ComfyUIURL        string `json:"comfyui_url"`
+		ComfyUIGuardURL   string `json:"comfyui_guard_url"`
+		MagpieFallback    bool   `json:"magpie_fallback"`
+		MagpieModel       string `json:"magpie_model"`
+		TimeoutSeconds    int    `json:"timeout_seconds"`
+	} `json:"image_gen"`
+	WebSearch struct {
+		Enabled        bool `json:"enabled"`
+		DefaultCount   int  `json:"default_count"`
+		TimeoutSeconds int  `json:"timeout_seconds"`
+		MaxResultBytes int  `json:"max_result_bytes"`
+	} `json:"web_search"`
+	TelegramPoller struct {
+		Enabled            bool    `json:"enabled"`
+		AccountID          string  `json:"account_id"`
+		AllowedUserIDs     []int64 `json:"allowed_user_ids"`
+		PollTimeoutSeconds int     `json:"poll_timeout_seconds"`
+	} `json:"telegram_poller"`
+	Notifications NotificationsConfig `json:"notifications"`
+	Consumers     struct {
+		QuietHoursStart      string `json:"quiet_hours_start"`
+		QuietHoursEnd        string `json:"quiet_hours_end"`
+		ReplyEmailWebhookURL string `json:"reply_email_webhook_url"`
+		ReplyWebhookURL      string `json:"reply_webhook_url"`
+	} `json:"consumers"`
+	PersonaDigest struct {
+		Enabled        bool   `json:"enabled"`
+		OwnerID        string `json:"owner_id"`
+		TelegramChatID string `json:"telegram_chat_id"`
+	} `json:"persona_digest"`
+	CronJobs                []CronJobConfig `json:"cron_jobs"`
+	DreamMinIntervalSeconds int             `json:"dream_min_interval_seconds"`
+	DreamMinSignals         int             `json:"dream_min_signals"`
+	InfoSources             struct {
+		Enabled           bool   `json:"enabled"`
+		XFeedBaseURL      string `json:"x_feed_base_url"`
+		DefaultScope      string `json:"default_scope"`
+		MaxItemsPerSource int    `json:"max_items_per_source"`
+	} `json:"info_sources"`
+	Housekeep struct {
+		Enabled               bool `json:"enabled"`
+		IntervalHours         int  `json:"interval_hours"`
+		ProcessedSignalsDays  int  `json:"processed_signals_days"`
+		DeadLetterSignalsDays int  `json:"dead_letter_signals_days"`
+		TerminalOutboxDays    int  `json:"terminal_outbox_days"`
+		TerminalTasksDays     int  `json:"terminal_tasks_days"`
+		RetrievalAuditDays    int  `json:"retrieval_audit_days"`
+		DeviceOutboxDays      int  `json:"device_outbox_days"`
+		RunVacuum             bool `json:"run_vacuum"`
+	} `json:"housekeep"`
+	Cockpit struct {
+		Enabled         bool              `json:"enabled"`
+		AllowedDaguDAGs []string          `json:"allowed_dagu_dags"`
+		ServiceProbes   map[string]string `json:"service_probes"`
+		MonitorLabel    string            `json:"monitor_label"`
+		MonitorURL      string            `json:"monitor_url"`
+		LogFiles        map[string]string `json:"log_files"`
+	} `json:"cockpit"`
+	HandoffRoutes         []RoutePolicy     `json:"handoff_routes"`
+	RouteProbeURLs        map[string]string `json:"route_probe_urls"`
+	LogLevel              string            `json:"log_level"`
+	PollIntervalMS        int               `json:"poll_interval_ms"`
+	DispatchIntervalMS    int               `json:"dispatch_interval_ms"`
+	MaxOutboxAttempts     int               `json:"max_outbox_attempts"`
+	RoutineTickIntervalMs int               `json:"routine_tick_interval_ms"`
+}
+
+// RuntimeSettingsRecord is the persisted versioned override document.
+type RuntimeSettingsRecord struct {
+	Scope     string                  `json:"scope"`
+	Version   int                     `json:"version"`
+	Overrides RuntimeSettingsOverride `json:"overrides"`
+	UpdatedAt time.Time               `json:"updated_at"`
+	UpdatedBy string                  `json:"updated_by"`
+}
+
+// RuntimeSettingsAuditEntry records one non-secret configuration change event.
+type RuntimeSettingsAuditEntry struct {
+	ID          string    `json:"id"`
+	Scope       string    `json:"scope"`
+	Version     int       `json:"version"`
+	Actor       string    `json:"actor"`
+	Action      string    `json:"action"`
+	ChangedKeys []string  `json:"changed_keys"`
+	Summary     string    `json:"summary"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// RuntimeSettingsDiscovery holds live-discovered models and Dagu DAGs for Cockpit pickers.
+type RuntimeSettingsDiscovery struct {
+	Models   []string `json:"models"`
+	DaguDAGs []string `json:"dagu_dags"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// ParseRuntimeSettingsOverride strictly validates raw JSON against the server-only security
+// boundary, disallows unknown fields, and returns the decoded override + top-level changed keys.
+func ParseRuntimeSettingsOverride(raw []byte) (RuntimeSettingsOverride, []string, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return RuntimeSettingsOverride{}, nil, fmt.Errorf("%w: empty payload", ErrRuntimeSettingsInvalid)
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		return RuntimeSettingsOverride{}, nil, fmt.Errorf("%w: invalid JSON object: %v", ErrRuntimeSettingsInvalid, err)
+	}
+	if rawMap == nil {
+		return RuntimeSettingsOverride{}, nil, fmt.Errorf("%w: payload must be a JSON object", ErrRuntimeSettingsInvalid)
+	}
+
+	// Enforce server-only bootstrap boundary before typed decoding so error messages are explicit.
+	for key, val := range rawMap {
+		lk := strings.ToLower(strings.TrimSpace(key))
+		if slices.Contains(serverOnlyTopLevelFields, lk) || strings.HasSuffix(lk, "_token_env") || strings.HasSuffix(lk, "_secret_env") {
+			return RuntimeSettingsOverride{}, nil, fmt.Errorf("%w: field %q is server-only and cannot be mutated from Cockpit", ErrRuntimeSettingsForbidden, key)
+		}
+		if blockedChildren, ok := serverOnlyNestedFields[lk]; ok {
+			var childMap map[string]json.RawMessage
+			if err := json.Unmarshal(val, &childMap); err == nil && childMap != nil {
+				for ck := range childMap {
+					lck := strings.ToLower(strings.TrimSpace(ck))
+					if slices.Contains(blockedChildren, lck) || strings.HasSuffix(lck, "_token_env") || strings.HasSuffix(lck, "_secret_env") {
+						return RuntimeSettingsOverride{}, nil, fmt.Errorf("%w: field %q.%q is server-only and cannot be mutated from Cockpit", ErrRuntimeSettingsForbidden, key, ck)
+					}
+				}
+			}
+		}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var ov RuntimeSettingsOverride
+	if err := dec.Decode(&ov); err != nil {
+		return RuntimeSettingsOverride{}, nil, fmt.Errorf("%w: %v", ErrRuntimeSettingsInvalid, err)
+	}
+	if err := dec.Decode(&struct{}{}); err == nil {
+		return RuntimeSettingsOverride{}, nil, fmt.Errorf("%w: trailing JSON data", ErrRuntimeSettingsInvalid)
+	}
+
+	keys := make([]string, 0, len(rawMap))
+	for k := range rawMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return ov, keys, nil
+}
+
+// MergeRuntimeSettingsOverride layers patch over existing saved overrides.
+func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSettingsOverride {
+	out := dst
+	if patch.GitHubWebhook != nil {
+		if out.GitHubWebhook == nil {
+			out.GitHubWebhook = &RuntimeGitHubWebhookOverride{}
+		} else {
+			cp := *out.GitHubWebhook
+			out.GitHubWebhook = &cp
+		}
+		if patch.GitHubWebhook.AllowedEvents != nil {
+			ev := append([]string(nil), (*patch.GitHubWebhook.AllowedEvents)...)
+			out.GitHubWebhook.AllowedEvents = &ev
+		}
+		if patch.GitHubWebhook.ReleaseDAGs != nil {
+			out.GitHubWebhook.ReleaseDAGs = cloneReleaseDAGs(patch.GitHubWebhook.ReleaseDAGs)
+		}
+	}
+	if patch.DefaultModel != nil {
+		v := *patch.DefaultModel
+		out.DefaultModel = &v
+	}
+	if patch.TriageModel != nil {
+		v := *patch.TriageModel
+		out.TriageModel = &v
+	}
+	if patch.DeepModel != nil {
+		v := *patch.DeepModel
+		out.DeepModel = &v
+	}
+	if patch.DreamModel != nil {
+		v := *patch.DreamModel
+		out.DreamModel = &v
+	}
+	if patch.IssueGuardModels != nil {
+		cp := append([]string(nil), (*patch.IssueGuardModels)...)
+		out.IssueGuardModels = &cp
+	}
+	if patch.Vision != nil {
+		if out.Vision == nil {
+			out.Vision = &RuntimeVisionOverride{}
+		} else {
+			cp := *out.Vision
+			out.Vision = &cp
+		}
+		if patch.Vision.Enabled != nil {
+			v := *patch.Vision.Enabled
+			out.Vision.Enabled = &v
+		}
+		if patch.Vision.Models != nil {
+			cp := append([]string(nil), (*patch.Vision.Models)...)
+			out.Vision.Models = &cp
+		}
+		if patch.Vision.TimeoutSeconds != nil {
+			v := *patch.Vision.TimeoutSeconds
+			out.Vision.TimeoutSeconds = &v
+		}
+		if patch.Vision.MaxImageBytes != nil {
+			v := *patch.Vision.MaxImageBytes
+			out.Vision.MaxImageBytes = &v
+		}
+		if patch.Vision.MaxOutputBytes != nil {
+			v := *patch.Vision.MaxOutputBytes
+			out.Vision.MaxOutputBytes = &v
+		}
+	}
+	if patch.ImageGen != nil {
+		if out.ImageGen == nil {
+			out.ImageGen = &RuntimeImageGenOverride{}
+		} else {
+			cp := *out.ImageGen
+			out.ImageGen = &cp
+		}
+		if patch.ImageGen.Enabled != nil {
+			v := *patch.ImageGen.Enabled
+			out.ImageGen.Enabled = &v
+		}
+		if patch.ImageGen.ComfyUIGatewayURL != nil {
+			v := *patch.ImageGen.ComfyUIGatewayURL
+			out.ImageGen.ComfyUIGatewayURL = &v
+		}
+		if patch.ImageGen.ComfyUIURL != nil {
+			v := *patch.ImageGen.ComfyUIURL
+			out.ImageGen.ComfyUIURL = &v
+		}
+		if patch.ImageGen.ComfyUIGuardURL != nil {
+			v := *patch.ImageGen.ComfyUIGuardURL
+			out.ImageGen.ComfyUIGuardURL = &v
+		}
+		if patch.ImageGen.MagpieFallback != nil {
+			v := *patch.ImageGen.MagpieFallback
+			out.ImageGen.MagpieFallback = &v
+		}
+		if patch.ImageGen.MagpieModel != nil {
+			v := *patch.ImageGen.MagpieModel
+			out.ImageGen.MagpieModel = &v
+		}
+		if patch.ImageGen.TimeoutSeconds != nil {
+			v := *patch.ImageGen.TimeoutSeconds
+			out.ImageGen.TimeoutSeconds = &v
+		}
+	}
+	if patch.WebSearch != nil {
+		if out.WebSearch == nil {
+			out.WebSearch = &RuntimeWebSearchOverride{}
+		} else {
+			cp := *out.WebSearch
+			out.WebSearch = &cp
+		}
+		if patch.WebSearch.Enabled != nil {
+			v := *patch.WebSearch.Enabled
+			out.WebSearch.Enabled = &v
+		}
+		if patch.WebSearch.DefaultCount != nil {
+			v := *patch.WebSearch.DefaultCount
+			out.WebSearch.DefaultCount = &v
+		}
+		if patch.WebSearch.TimeoutSeconds != nil {
+			v := *patch.WebSearch.TimeoutSeconds
+			out.WebSearch.TimeoutSeconds = &v
+		}
+		if patch.WebSearch.MaxResultBytes != nil {
+			v := *patch.WebSearch.MaxResultBytes
+			out.WebSearch.MaxResultBytes = &v
+		}
+	}
+	if patch.TelegramPoller != nil {
+		if out.TelegramPoller == nil {
+			out.TelegramPoller = &RuntimeTelegramPollerOverride{}
+		} else {
+			cp := *out.TelegramPoller
+			out.TelegramPoller = &cp
+		}
+		if patch.TelegramPoller.Enabled != nil {
+			v := *patch.TelegramPoller.Enabled
+			out.TelegramPoller.Enabled = &v
+		}
+		if patch.TelegramPoller.AccountID != nil {
+			v := *patch.TelegramPoller.AccountID
+			out.TelegramPoller.AccountID = &v
+		}
+		if patch.TelegramPoller.AllowedUserIDs != nil {
+			cp := append([]int64(nil), (*patch.TelegramPoller.AllowedUserIDs)...)
+			out.TelegramPoller.AllowedUserIDs = &cp
+		}
+		if patch.TelegramPoller.PollTimeoutSeconds != nil {
+			v := *patch.TelegramPoller.PollTimeoutSeconds
+			out.TelegramPoller.PollTimeoutSeconds = &v
+		}
+	}
+	if patch.Notifications != nil {
+		if out.Notifications == nil {
+			out.Notifications = &RuntimeNotificationsOverride{}
+		} else {
+			cp := *out.Notifications
+			out.Notifications = &cp
+		}
+		if patch.Notifications.Enabled != nil {
+			v := *patch.Notifications.Enabled
+			out.Notifications.Enabled = &v
+		}
+		if patch.Notifications.Targets != nil {
+			cp := append([]NotificationTarget(nil), (*patch.Notifications.Targets)...)
+			out.Notifications.Targets = &cp
+		}
+		if patch.Notifications.Events != nil {
+			cp := append([]string(nil), (*patch.Notifications.Events)...)
+			out.Notifications.Events = &cp
+		}
+	}
+	if patch.Consumers != nil {
+		if out.Consumers == nil {
+			out.Consumers = &RuntimeConsumersOverride{}
+		} else {
+			cp := *out.Consumers
+			out.Consumers = &cp
+		}
+		if patch.Consumers.QuietHoursStart != nil {
+			v := *patch.Consumers.QuietHoursStart
+			out.Consumers.QuietHoursStart = &v
+		}
+		if patch.Consumers.QuietHoursEnd != nil {
+			v := *patch.Consumers.QuietHoursEnd
+			out.Consumers.QuietHoursEnd = &v
+		}
+		if patch.Consumers.ReplyEmailWebhookURL != nil {
+			v := *patch.Consumers.ReplyEmailWebhookURL
+			out.Consumers.ReplyEmailWebhookURL = &v
+		}
+		if patch.Consumers.ReplyWebhookURL != nil {
+			v := *patch.Consumers.ReplyWebhookURL
+			out.Consumers.ReplyWebhookURL = &v
+		}
+	}
+	if patch.PersonaDigest != nil {
+		if out.PersonaDigest == nil {
+			out.PersonaDigest = &RuntimePersonaDigestOverride{}
+		} else {
+			cp := *out.PersonaDigest
+			out.PersonaDigest = &cp
+		}
+		if patch.PersonaDigest.Enabled != nil {
+			v := *patch.PersonaDigest.Enabled
+			out.PersonaDigest.Enabled = &v
+		}
+		if patch.PersonaDigest.OwnerID != nil {
+			v := *patch.PersonaDigest.OwnerID
+			out.PersonaDigest.OwnerID = &v
+		}
+		if patch.PersonaDigest.TelegramChatID != nil {
+			v := *patch.PersonaDigest.TelegramChatID
+			out.PersonaDigest.TelegramChatID = &v
+		}
+	}
+	if patch.CronJobs != nil {
+		cp := append([]CronJobConfig(nil), (*patch.CronJobs)...)
+		out.CronJobs = &cp
+	}
+	if patch.DreamMinIntervalSeconds != nil {
+		v := *patch.DreamMinIntervalSeconds
+		out.DreamMinIntervalSeconds = &v
+	}
+	if patch.DreamMinSignals != nil {
+		v := *patch.DreamMinSignals
+		out.DreamMinSignals = &v
+	}
+	if patch.InfoSources != nil {
+		if out.InfoSources == nil {
+			out.InfoSources = &RuntimeInfoSourcesOverride{}
+		} else {
+			cp := *out.InfoSources
+			out.InfoSources = &cp
+		}
+		if patch.InfoSources.Enabled != nil {
+			v := *patch.InfoSources.Enabled
+			out.InfoSources.Enabled = &v
+		}
+		if patch.InfoSources.XFeedBaseURL != nil {
+			v := *patch.InfoSources.XFeedBaseURL
+			out.InfoSources.XFeedBaseURL = &v
+		}
+		if patch.InfoSources.DefaultScope != nil {
+			v := *patch.InfoSources.DefaultScope
+			out.InfoSources.DefaultScope = &v
+		}
+		if patch.InfoSources.MaxItemsPerSource != nil {
+			v := *patch.InfoSources.MaxItemsPerSource
+			out.InfoSources.MaxItemsPerSource = &v
+		}
+	}
+	if patch.Housekeep != nil {
+		if out.Housekeep == nil {
+			out.Housekeep = &RuntimeHousekeepOverride{}
+		} else {
+			cp := *out.Housekeep
+			out.Housekeep = &cp
+		}
+		if patch.Housekeep.Enabled != nil {
+			v := *patch.Housekeep.Enabled
+			out.Housekeep.Enabled = &v
+		}
+		if patch.Housekeep.IntervalHours != nil {
+			v := *patch.Housekeep.IntervalHours
+			out.Housekeep.IntervalHours = &v
+		}
+		if patch.Housekeep.ProcessedSignalsDays != nil {
+			v := *patch.Housekeep.ProcessedSignalsDays
+			out.Housekeep.ProcessedSignalsDays = &v
+		}
+		if patch.Housekeep.DeadLetterSignalsDays != nil {
+			v := *patch.Housekeep.DeadLetterSignalsDays
+			out.Housekeep.DeadLetterSignalsDays = &v
+		}
+		if patch.Housekeep.TerminalOutboxDays != nil {
+			v := *patch.Housekeep.TerminalOutboxDays
+			out.Housekeep.TerminalOutboxDays = &v
+		}
+		if patch.Housekeep.TerminalTasksDays != nil {
+			v := *patch.Housekeep.TerminalTasksDays
+			out.Housekeep.TerminalTasksDays = &v
+		}
+		if patch.Housekeep.RetrievalAuditDays != nil {
+			v := *patch.Housekeep.RetrievalAuditDays
+			out.Housekeep.RetrievalAuditDays = &v
+		}
+		if patch.Housekeep.DeviceOutboxDays != nil {
+			v := *patch.Housekeep.DeviceOutboxDays
+			out.Housekeep.DeviceOutboxDays = &v
+		}
+		if patch.Housekeep.RunVacuum != nil {
+			v := *patch.Housekeep.RunVacuum
+			out.Housekeep.RunVacuum = &v
+		}
+	}
+	if patch.Cockpit != nil {
+		if out.Cockpit == nil {
+			out.Cockpit = &RuntimeCockpitOverride{}
+		} else {
+			cp := *out.Cockpit
+			out.Cockpit = &cp
+		}
+		if patch.Cockpit.AllowedDaguDAGs != nil {
+			cp := append([]string(nil), (*patch.Cockpit.AllowedDaguDAGs)...)
+			out.Cockpit.AllowedDaguDAGs = &cp
+		}
+		if patch.Cockpit.ServiceProbes != nil {
+			out.Cockpit.ServiceProbes = cloneStringMap(patch.Cockpit.ServiceProbes)
+		}
+		if patch.Cockpit.MonitorLabel != nil {
+			v := *patch.Cockpit.MonitorLabel
+			out.Cockpit.MonitorLabel = &v
+		}
+		if patch.Cockpit.MonitorURL != nil {
+			v := *patch.Cockpit.MonitorURL
+			out.Cockpit.MonitorURL = &v
+		}
+		if patch.Cockpit.LogFiles != nil {
+			out.Cockpit.LogFiles = cloneStringMap(patch.Cockpit.LogFiles)
+		}
+	}
+	if patch.HandoffRoutes != nil {
+		cp := append([]RoutePolicy(nil), (*patch.HandoffRoutes)...)
+		out.HandoffRoutes = &cp
+	}
+	if patch.RouteProbeURLs != nil {
+		out.RouteProbeURLs = cloneStringMap(patch.RouteProbeURLs)
+	}
+	if patch.LogLevel != nil {
+		v := *patch.LogLevel
+		out.LogLevel = &v
+	}
+	if patch.PollIntervalMS != nil {
+		v := *patch.PollIntervalMS
+		out.PollIntervalMS = &v
+	}
+	if patch.DispatchIntervalMS != nil {
+		v := *patch.DispatchIntervalMS
+		out.DispatchIntervalMS = &v
+	}
+	if patch.MaxOutboxAttempts != nil {
+		v := *patch.MaxOutboxAttempts
+		out.MaxOutboxAttempts = &v
+	}
+	if patch.RoutineTickIntervalMs != nil {
+		v := *patch.RoutineTickIntervalMs
+		out.RoutineTickIntervalMs = &v
+	}
+	return out
+}
+
+// ApplyRuntimeOverrides layers validated Cockpit overrides over static Config defaults.
+// Server-only bootstrap fields are strictly preserved from base.
+func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
+	cfg := base
+	cfg.ApplyDefaults()
+
+	if ov.GitHubWebhook != nil {
+		if ov.GitHubWebhook.AllowedEvents != nil {
+			cfg.GitHubWebhook.AllowedEvents = append([]string(nil), (*ov.GitHubWebhook.AllowedEvents)...)
+		}
+		if ov.GitHubWebhook.ReleaseDAGs != nil {
+			cfg.GitHubWebhook.ReleaseDAGs = cloneReleaseDAGs(ov.GitHubWebhook.ReleaseDAGs)
+		}
+	}
+	if ov.DefaultModel != nil && strings.TrimSpace(*ov.DefaultModel) != "" {
+		cfg.DefaultModel = strings.TrimSpace(*ov.DefaultModel)
+	}
+	if ov.TriageModel != nil && strings.TrimSpace(*ov.TriageModel) != "" {
+		cfg.TriageModel = strings.TrimSpace(*ov.TriageModel)
+	}
+	if ov.DeepModel != nil && strings.TrimSpace(*ov.DeepModel) != "" {
+		cfg.DeepModel = strings.TrimSpace(*ov.DeepModel)
+	}
+	if ov.DreamModel != nil && strings.TrimSpace(*ov.DreamModel) != "" {
+		cfg.DreamModel = strings.TrimSpace(*ov.DreamModel)
+	}
+	if ov.IssueGuardModels != nil {
+		cfg.IssueGuardModels = trimNonEmptyStrings(*ov.IssueGuardModels)
+	}
+	if ov.Vision != nil {
+		if ov.Vision.Enabled != nil {
+			cfg.Vision.Enabled = *ov.Vision.Enabled
+		}
+		if ov.Vision.Models != nil {
+			cfg.Vision.Models = trimNonEmptyStrings(*ov.Vision.Models)
+		}
+		if ov.Vision.TimeoutSeconds != nil {
+			cfg.Vision.TimeoutSeconds = *ov.Vision.TimeoutSeconds
+		}
+		if ov.Vision.MaxImageBytes != nil {
+			cfg.Vision.MaxImageBytes = *ov.Vision.MaxImageBytes
+		}
+		if ov.Vision.MaxOutputBytes != nil {
+			cfg.Vision.MaxOutputBytes = *ov.Vision.MaxOutputBytes
+		}
+	}
+	if ov.ImageGen != nil {
+		if ov.ImageGen.Enabled != nil {
+			cfg.ImageGen.Enabled = *ov.ImageGen.Enabled
+		}
+		if ov.ImageGen.ComfyUIGatewayURL != nil {
+			cfg.ImageGen.ComfyUIGatewayURL = strings.TrimSpace(*ov.ImageGen.ComfyUIGatewayURL)
+		}
+		if ov.ImageGen.ComfyUIURL != nil {
+			cfg.ImageGen.ComfyUIURL = strings.TrimSpace(*ov.ImageGen.ComfyUIURL)
+		}
+		if ov.ImageGen.ComfyUIGuardURL != nil {
+			cfg.ImageGen.ComfyUIGuardURL = strings.TrimSpace(*ov.ImageGen.ComfyUIGuardURL)
+		}
+		if ov.ImageGen.MagpieFallback != nil {
+			cfg.ImageGen.MagpieFallback = *ov.ImageGen.MagpieFallback
+		}
+		if ov.ImageGen.MagpieModel != nil {
+			cfg.ImageGen.MagpieModel = strings.TrimSpace(*ov.ImageGen.MagpieModel)
+		}
+		if ov.ImageGen.TimeoutSeconds != nil {
+			cfg.ImageGen.TimeoutSeconds = *ov.ImageGen.TimeoutSeconds
+		}
+	}
+	if ov.WebSearch != nil {
+		if ov.WebSearch.Enabled != nil {
+			cfg.WebSearch.Enabled = *ov.WebSearch.Enabled
+		}
+		if ov.WebSearch.DefaultCount != nil {
+			cfg.WebSearch.DefaultCount = *ov.WebSearch.DefaultCount
+		}
+		if ov.WebSearch.TimeoutSeconds != nil {
+			cfg.WebSearch.TimeoutSeconds = *ov.WebSearch.TimeoutSeconds
+		}
+		if ov.WebSearch.MaxResultBytes != nil {
+			cfg.WebSearch.MaxResultBytes = *ov.WebSearch.MaxResultBytes
+		}
+	}
+	if ov.TelegramPoller != nil {
+		if ov.TelegramPoller.Enabled != nil {
+			cfg.TelegramPoller.Enabled = *ov.TelegramPoller.Enabled
+		}
+		if ov.TelegramPoller.AccountID != nil {
+			cfg.TelegramPoller.AccountID = strings.TrimSpace(*ov.TelegramPoller.AccountID)
+		}
+		if ov.TelegramPoller.AllowedUserIDs != nil {
+			cfg.TelegramPoller.AllowedUserIDs = append([]int64(nil), (*ov.TelegramPoller.AllowedUserIDs)...)
+		}
+		if ov.TelegramPoller.PollTimeoutSeconds != nil {
+			cfg.TelegramPoller.PollTimeoutSeconds = *ov.TelegramPoller.PollTimeoutSeconds
+		}
+	}
+	if ov.Notifications != nil {
+		if ov.Notifications.Enabled != nil {
+			cfg.Notifications.Enabled = *ov.Notifications.Enabled
+		}
+		if ov.Notifications.Targets != nil {
+			cfg.Notifications.Targets = append([]NotificationTarget(nil), (*ov.Notifications.Targets)...)
+		}
+		if ov.Notifications.Events != nil {
+			cfg.Notifications.Events = trimNonEmptyStrings(*ov.Notifications.Events)
+		}
+	}
+	if ov.Consumers != nil {
+		if ov.Consumers.QuietHoursStart != nil {
+			cfg.Consumers.QuietHoursStart = strings.TrimSpace(*ov.Consumers.QuietHoursStart)
+		}
+		if ov.Consumers.QuietHoursEnd != nil {
+			cfg.Consumers.QuietHoursEnd = strings.TrimSpace(*ov.Consumers.QuietHoursEnd)
+		}
+		if ov.Consumers.ReplyEmailWebhookURL != nil {
+			cfg.Consumers.ReplyEmailWebhookURL = strings.TrimSpace(*ov.Consumers.ReplyEmailWebhookURL)
+		}
+		if ov.Consumers.ReplyWebhookURL != nil {
+			cfg.Consumers.ReplyWebhookURL = strings.TrimSpace(*ov.Consumers.ReplyWebhookURL)
+		}
+	}
+	if ov.PersonaDigest != nil {
+		if ov.PersonaDigest.Enabled != nil {
+			cfg.PersonaDigest.Enabled = *ov.PersonaDigest.Enabled
+		}
+		if ov.PersonaDigest.OwnerID != nil {
+			cfg.PersonaDigest.OwnerID = strings.TrimSpace(*ov.PersonaDigest.OwnerID)
+		}
+		if ov.PersonaDigest.TelegramChatID != nil {
+			cfg.PersonaDigest.TelegramChatID = strings.TrimSpace(*ov.PersonaDigest.TelegramChatID)
+		}
+	}
+	if ov.CronJobs != nil {
+		cfg.CronJobs = append([]CronJobConfig(nil), (*ov.CronJobs)...)
+	}
+	if ov.DreamMinIntervalSeconds != nil {
+		cfg.DreamMinIntervalSeconds = *ov.DreamMinIntervalSeconds
+	}
+	if ov.DreamMinSignals != nil {
+		cfg.DreamMinSignals = *ov.DreamMinSignals
+	}
+	if ov.InfoSources != nil {
+		if ov.InfoSources.Enabled != nil {
+			cfg.InfoSources.Enabled = *ov.InfoSources.Enabled
+		}
+		if ov.InfoSources.XFeedBaseURL != nil {
+			cfg.InfoSources.XFeedBaseURL = strings.TrimSpace(*ov.InfoSources.XFeedBaseURL)
+		}
+		if ov.InfoSources.DefaultScope != nil {
+			cfg.InfoSources.DefaultScope = strings.TrimSpace(*ov.InfoSources.DefaultScope)
+		}
+		if ov.InfoSources.MaxItemsPerSource != nil {
+			cfg.InfoSources.MaxItemsPerSource = *ov.InfoSources.MaxItemsPerSource
+		}
+	}
+	if ov.Housekeep != nil {
+		if ov.Housekeep.Enabled != nil {
+			v := *ov.Housekeep.Enabled
+			cfg.Housekeep.Enabled = &v
+		}
+		if ov.Housekeep.IntervalHours != nil {
+			cfg.Housekeep.IntervalHours = *ov.Housekeep.IntervalHours
+		}
+		if ov.Housekeep.ProcessedSignalsDays != nil {
+			cfg.Housekeep.ProcessedSignalsDays = *ov.Housekeep.ProcessedSignalsDays
+		}
+		if ov.Housekeep.DeadLetterSignalsDays != nil {
+			cfg.Housekeep.DeadLetterSignalsDays = *ov.Housekeep.DeadLetterSignalsDays
+		}
+		if ov.Housekeep.TerminalOutboxDays != nil {
+			cfg.Housekeep.TerminalOutboxDays = *ov.Housekeep.TerminalOutboxDays
+		}
+		if ov.Housekeep.TerminalTasksDays != nil {
+			cfg.Housekeep.TerminalTasksDays = *ov.Housekeep.TerminalTasksDays
+		}
+		if ov.Housekeep.RetrievalAuditDays != nil {
+			cfg.Housekeep.RetrievalAuditDays = *ov.Housekeep.RetrievalAuditDays
+		}
+		if ov.Housekeep.DeviceOutboxDays != nil {
+			cfg.Housekeep.DeviceOutboxDays = *ov.Housekeep.DeviceOutboxDays
+		}
+		if ov.Housekeep.RunVacuum != nil {
+			v := *ov.Housekeep.RunVacuum
+			cfg.Housekeep.RunVacuum = &v
+		}
+	}
+	if ov.Cockpit != nil {
+		if ov.Cockpit.AllowedDaguDAGs != nil {
+			cfg.Cockpit.AllowedDaguDAGs = trimNonEmptyStrings(*ov.Cockpit.AllowedDaguDAGs)
+		}
+		if ov.Cockpit.ServiceProbes != nil {
+			cfg.Cockpit.ServiceProbes = cloneStringMap(ov.Cockpit.ServiceProbes)
+		}
+		if ov.Cockpit.MonitorLabel != nil {
+			cfg.Cockpit.MonitorLabel = strings.TrimSpace(*ov.Cockpit.MonitorLabel)
+		}
+		if ov.Cockpit.MonitorURL != nil {
+			cfg.Cockpit.MonitorURL = strings.TrimSpace(*ov.Cockpit.MonitorURL)
+		}
+		if ov.Cockpit.LogFiles != nil {
+			cfg.Cockpit.LogFiles = cloneStringMap(ov.Cockpit.LogFiles)
+		}
+	}
+	if ov.HandoffRoutes != nil {
+		cfg.HandoffRoutes = append([]RoutePolicy(nil), (*ov.HandoffRoutes)...)
+	}
+	if ov.RouteProbeURLs != nil {
+		cfg.RouteProbeURLs = cloneStringMap(ov.RouteProbeURLs)
+	}
+	if ov.LogLevel != nil && strings.TrimSpace(*ov.LogLevel) != "" {
+		cfg.LogLevel = strings.ToLower(strings.TrimSpace(*ov.LogLevel))
+	}
+	if ov.PollIntervalMS != nil {
+		cfg.PollIntervalMS = *ov.PollIntervalMS
+	}
+	if ov.DispatchIntervalMS != nil {
+		cfg.DispatchIntervalMS = *ov.DispatchIntervalMS
+	}
+	if ov.MaxOutboxAttempts != nil {
+		cfg.MaxOutboxAttempts = *ov.MaxOutboxAttempts
+	}
+	if ov.RoutineTickIntervalMs != nil {
+		cfg.RoutineTickIntervalMs = *ov.RoutineTickIntervalMs
+	}
+
+	// Re-assert immutable server-only bootstrap fields from base.
+	cfg.ListenAddr = base.ListenAddr
+	cfg.AllowNonLoopback = base.AllowNonLoopback
+	cfg.DatabaseURLEnv = base.DatabaseURLEnv
+	cfg.AuthTokenEnv = base.AuthTokenEnv
+	cfg.StateDir = base.StateDir
+	cfg.PersonaFile = base.PersonaFile
+	cfg.DeviceTokens = base.DeviceTokens
+	cfg.ModelHubURL = base.ModelHubURL
+	cfg.ModelHubTokenEnv = base.ModelHubTokenEnv
+	cfg.DaguBaseURL = base.DaguBaseURL
+	cfg.DaguTokenEnv = base.DaguTokenEnv
+	cfg.RouteProbeTokenEnvs = base.RouteProbeTokenEnvs
+	cfg.Cockpit.LogDir = base.Cockpit.LogDir
+	cfg.WebSearch.MagpieBin = base.WebSearch.MagpieBin
+	cfg.ImageGen.MagpieBin = base.ImageGen.MagpieBin
+	cfg.ImageGen.ComfyUIWorkflow = base.ImageGen.ComfyUIWorkflow
+	cfg.InfoSources.SourcesFile = base.InfoSources.SourcesFile
+	cfg.ApplyDefaults()
+	return cfg
+}
+
+// ValidateRuntimeSettingsOverride validates the merged effective configuration plus strict
+// Cockpit-specific SSRF/safety bounds (e.g., quiet hours format, cloud metadata blocking, event allowlist).
+func ValidateRuntimeSettingsOverride(base Config, ov RuntimeSettingsOverride, hasSecret func(string) bool) (Config, error) {
+	eff := ApplyRuntimeOverrides(base, ov)
+
+	// Validate model names (no control chars/whitespace).
+	for label, val := range map[string]string{
+		"default_model": eff.DefaultModel,
+		"triage_model":  eff.TriageModel,
+		"deep_model":    eff.DeepModel,
+		"dream_model":   eff.DreamModel,
+	} {
+		if err := validateSafeModelName(label, val); err != nil {
+			return Config{}, err
+		}
+	}
+	for i, m := range eff.IssueGuardModels {
+		if err := validateSafeModelName(fmt.Sprintf("issue_guard_models[%d]", i), m); err != nil {
+			return Config{}, err
+		}
+	}
+
+	// Category 1: GitHub webhook allowed events & release DAGs.
+	for _, ev := range eff.GitHubWebhook.AllowedEvents {
+		lev := strings.ToLower(strings.TrimSpace(ev))
+		if !slices.Contains(allowedGitHubWebhookEvents, lev) {
+			return Config{}, fmt.Errorf("%w: unsupported github_webhook.allowed_events entry %q", ErrRuntimeSettingsInvalid, ev)
+		}
+	}
+
+	// Category 2: ImageGen & WebSearch URLs.
+	for label, rawURL := range map[string]string{
+		"image_gen.comfyui_gateway_url": eff.ImageGen.ComfyUIGatewayURL,
+		"image_gen.comfyui_url":         eff.ImageGen.ComfyUIURL,
+		"image_gen.comfyui_guard_url":   eff.ImageGen.ComfyUIGuardURL,
+	} {
+		if err := validateCockpitURL(label, rawURL, false); err != nil {
+			return Config{}, err
+		}
+	}
+	if eff.ImageGen.MagpieModel != "" {
+		if err := validateSafeModelName("image_gen.magpie_model", eff.ImageGen.MagpieModel); err != nil {
+			return Config{}, err
+		}
+	}
+
+	// Category 3: Quiet hours & external reply webhooks & Telegram.
+	if err := validateQuietHours(eff.Consumers.QuietHoursStart, eff.Consumers.QuietHoursEnd); err != nil {
+		return Config{}, err
+	}
+	if err := validateCockpitURL("consumers.reply_webhook_url", eff.Consumers.ReplyWebhookURL, true); err != nil {
+		return Config{}, err
+	}
+	if err := validateCockpitURL("consumers.reply_email_webhook_url", eff.Consumers.ReplyEmailWebhookURL, true); err != nil {
+		return Config{}, err
+	}
+	if eff.TelegramPoller.PollTimeoutSeconds < 0 || eff.TelegramPoller.PollTimeoutSeconds > 120 {
+		return Config{}, fmt.Errorf("%w: telegram_poller.poll_timeout_seconds must be between 0 and 120", ErrRuntimeSettingsInvalid)
+	}
+
+	// Category 4: Dreaming, InfoSources, Housekeep, Cron.
+	if eff.DreamMinIntervalSeconds < 0 || eff.DreamMinIntervalSeconds > 7*86400 {
+		return Config{}, fmt.Errorf("%w: dream_min_interval_seconds must be between 0 and 604800", ErrRuntimeSettingsInvalid)
+	}
+	if eff.DreamMinSignals < 0 || eff.DreamMinSignals > 10000 {
+		return Config{}, fmt.Errorf("%w: dream_min_signals must be between 0 and 10000", ErrRuntimeSettingsInvalid)
+	}
+	if err := validateCockpitURL("info_sources.x_feed_base_url", eff.InfoSources.XFeedBaseURL, true); err != nil {
+		return Config{}, err
+	}
+	if eff.InfoSources.MaxItemsPerSource < 0 || eff.InfoSources.MaxItemsPerSource > 200 {
+		return Config{}, fmt.Errorf("%w: info_sources.max_items_per_source must be between 0 and 200", ErrRuntimeSettingsInvalid)
+	}
+	if eff.Housekeep.IntervalHours < 0 || eff.Housekeep.IntervalHours > 720 {
+		return Config{}, fmt.Errorf("%w: housekeep.interval_hours must be between 0 and 720", ErrRuntimeSettingsInvalid)
+	}
+	for label, days := range map[string]int{
+		"housekeep.processed_signals_days":   eff.Housekeep.ProcessedSignalsDays,
+		"housekeep.dead_letter_signals_days": eff.Housekeep.DeadLetterSignalsDays,
+		"housekeep.terminal_outbox_days":     eff.Housekeep.TerminalOutboxDays,
+		"housekeep.terminal_tasks_days":      eff.Housekeep.TerminalTasksDays,
+		"housekeep.retrieval_audit_days":     eff.Housekeep.RetrievalAuditDays,
+		"housekeep.device_outbox_days":       eff.Housekeep.DeviceOutboxDays,
+	} {
+		if days < 0 || days > 3650 {
+			return Config{}, fmt.Errorf("%w: %s must be between 0 and 3650", ErrRuntimeSettingsInvalid, label)
+		}
+	}
+	seenCron := map[string]bool{}
+	for i, job := range eff.CronJobs {
+		name := strings.TrimSpace(job.Name)
+		if name == "" || strings.ContainsAny(name, " \t\r\n/\\;\"'`$") {
+			return Config{}, fmt.Errorf("%w: cron_jobs[%d].name is invalid", ErrRuntimeSettingsInvalid, i)
+		}
+		if seenCron[strings.ToLower(name)] {
+			return Config{}, fmt.Errorf("%w: duplicate cron job %q", ErrRuntimeSettingsInvalid, name)
+		}
+		seenCron[strings.ToLower(name)] = true
+		if job.IntervalSeconds < 10 || job.IntervalSeconds > 30*86400 {
+			return Config{}, fmt.Errorf("%w: cron_jobs[%d].interval_seconds must be between 10 and 2592000", ErrRuntimeSettingsInvalid, i)
+		}
+	}
+
+	// Category 5: Cockpit, HandoffRoutes, RouteProbeURLs, tuning bounds.
+	if err := validateCockpitURL("cockpit.monitor_url", eff.Cockpit.MonitorURL, false); err != nil {
+		return Config{}, err
+	}
+	for _, dagName := range eff.Cockpit.AllowedDaguDAGs {
+		if strings.ContainsAny(dagName, " \t\r\n/\\;\"'`$") || strings.Contains(dagName, "..") {
+			return Config{}, fmt.Errorf("%w: cockpit.allowed_dagu_dags entry %q is invalid", ErrRuntimeSettingsInvalid, dagName)
+		}
+	}
+	for route, probeURL := range eff.RouteProbeURLs {
+		if err := validateCockpitURL("route_probe_urls["+route+"]", probeURL, false); err != nil {
+			return Config{}, err
+		}
+	}
+	if eff.PollIntervalMS < 50 || eff.PollIntervalMS > 60000 {
+		return Config{}, fmt.Errorf("%w: poll_interval_ms must be between 50 and 60000", ErrRuntimeSettingsInvalid)
+	}
+	if eff.DispatchIntervalMS < 50 || eff.DispatchIntervalMS > 60000 {
+		return Config{}, fmt.Errorf("%w: dispatch_interval_ms must be between 50 and 60000", ErrRuntimeSettingsInvalid)
+	}
+	if eff.MaxOutboxAttempts < 1 || eff.MaxOutboxAttempts > 50 {
+		return Config{}, fmt.Errorf("%w: max_outbox_attempts must be between 1 and 50", ErrRuntimeSettingsInvalid)
+	}
+	if eff.RoutineTickIntervalMs < 0 || eff.RoutineTickIntervalMs > 300000 {
+		return Config{}, fmt.Errorf("%w: routine_tick_interval_ms must be between 0 and 300000", ErrRuntimeSettingsInvalid)
+	}
+
+	// Run core Config.Validate(), allowing Cockpit-stored telegram_bot_token to satisfy telegram_poller.
+	validateCfg := eff
+	if validateCfg.TelegramPoller.Enabled && strings.TrimSpace(validateCfg.TelegramPoller.TokenEnv) == "" && strings.TrimSpace(validateCfg.Consumers.TelegramTokenEnv) == "" {
+		if hasSecret != nil && hasSecret(SecretTelegramBotToken) {
+			validateCfg.TelegramPoller.TokenEnv = "COCKPIT_SECRET_CONFIGURED"
+		}
+	}
+	if err := validateCfg.Validate(); err != nil {
+		return Config{}, fmt.Errorf("%w: %v", ErrRuntimeSettingsInvalid, err)
+	}
+	return eff, nil
+}
+
+func validateSafeModelName(label, val string) error {
+	val = strings.TrimSpace(val)
+	if val == "" || len(val) > 128 || strings.ContainsAny(val, " \t\r\n\x00;\"'`$") {
+		return fmt.Errorf("%w: %s is invalid", ErrRuntimeSettingsInvalid, label)
+	}
+	return nil
+}
+
+func validateQuietHours(start, end string) error {
+	s, e := strings.TrimSpace(start), strings.TrimSpace(end)
+	if s == "" && e == "" {
+		return nil
+	}
+	if !hhmmRe.MatchString(s) || !hhmmRe.MatchString(e) {
+		return fmt.Errorf("%w: quiet hours start and end must both be HH:MM (24-hour) or both empty", ErrRuntimeSettingsInvalid)
+	}
+	return nil
+}
+
+// validateCockpitURL enforces strict http(s) scheme, no embedded credentials, and SSRF protection
+// against cloud metadata endpoints (plus link-local restriction for external webhook URLs).
+func validateCockpitURL(label, raw string, blockLinkLocal bool) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if len(trimmed) > 2048 || strings.ContainsAny(trimmed, " \t\r\n\x00") {
+		return fmt.Errorf("%w: %s contains unsafe characters", ErrRuntimeSettingsInvalid, label)
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return fmt.Errorf("%w: %s must be a valid http:// or https:// URL", ErrRuntimeSettingsInvalid, label)
+	}
+	if parsed.User != nil {
+		return fmt.Errorf("%w: %s must not embed credentials in URL", ErrRuntimeSettingsInvalid, label)
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if host == "" {
+		return fmt.Errorf("%w: %s host is required", ErrRuntimeSettingsInvalid, label)
+	}
+	if host == "metadata" || strings.HasPrefix(host, "metadata.") || strings.HasSuffix(host, ".internal") || strings.HasPrefix(host, "fd00:ec2:") {
+		return fmt.Errorf("%w: %s targets a blocked metadata host", ErrRuntimeSettingsInvalid, label)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return fmt.Errorf("%w: %s targets a blocked IP range", ErrRuntimeSettingsInvalid, label)
+		}
+	}
+	_ = blockLinkLocal
+	return nil
+}
+
+// SanitizeEffectiveConfig returns the Cockpit-safe projection of an effective Config.
+func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
+	cfg.ApplyDefaults()
+	var out RuntimeSettingsEffective
+	out.GitHubWebhook.Enabled = cfg.GitHubWebhook.Enabled
+	out.GitHubWebhook.AllowedEvents = nonNilStrings(cfg.GitHubWebhook.AllowedEvents)
+	out.GitHubWebhook.ReleaseDAGs = cloneReleaseDAGs(cfg.GitHubWebhook.ReleaseDAGs)
+	if out.GitHubWebhook.ReleaseDAGs == nil {
+		out.GitHubWebhook.ReleaseDAGs = map[string]GitHubReleaseDAGConfig{}
+	}
+
+	out.DefaultModel = cfg.DefaultModel
+	out.TriageModel = cfg.TriageModel
+	out.DeepModel = cfg.DeepModel
+	out.DreamModel = cfg.DreamModel
+	out.IssueGuardModels = nonNilStrings(cfg.IssueGuardModels)
+
+	out.Vision.Enabled = cfg.Vision.Enabled
+	out.Vision.Models = nonNilStrings(cfg.Vision.Models)
+	out.Vision.TimeoutSeconds = cfg.Vision.TimeoutSeconds
+	out.Vision.MaxImageBytes = cfg.Vision.MaxImageBytes
+	out.Vision.MaxOutputBytes = cfg.Vision.MaxOutputBytes
+
+	out.ImageGen.Enabled = cfg.ImageGen.Enabled
+	out.ImageGen.ComfyUIGatewayURL = cfg.ImageGen.ComfyUIGatewayURL
+	out.ImageGen.ComfyUIURL = cfg.ImageGen.ComfyUIURL
+	out.ImageGen.ComfyUIGuardURL = cfg.ImageGen.ComfyUIGuardURL
+	out.ImageGen.MagpieFallback = cfg.ImageGen.MagpieFallback
+	out.ImageGen.MagpieModel = cfg.ImageGen.MagpieModel
+	out.ImageGen.TimeoutSeconds = cfg.ImageGen.TimeoutSeconds
+
+	out.WebSearch.Enabled = cfg.WebSearch.Enabled
+	out.WebSearch.DefaultCount = cfg.WebSearch.DefaultCount
+	out.WebSearch.TimeoutSeconds = cfg.WebSearch.TimeoutSeconds
+	out.WebSearch.MaxResultBytes = cfg.WebSearch.MaxResultBytes
+
+	out.TelegramPoller.Enabled = cfg.TelegramPoller.Enabled
+	out.TelegramPoller.AccountID = cfg.TelegramPoller.AccountID
+	if cfg.TelegramPoller.AllowedUserIDs != nil {
+		out.TelegramPoller.AllowedUserIDs = append([]int64(nil), cfg.TelegramPoller.AllowedUserIDs...)
+	} else {
+		out.TelegramPoller.AllowedUserIDs = []int64{}
+	}
+	out.TelegramPoller.PollTimeoutSeconds = cfg.TelegramPoller.PollTimeoutSeconds
+
+	out.Notifications = NotificationsConfig{
+		Enabled: cfg.Notifications.Enabled,
+		Targets: append([]NotificationTarget(nil), cfg.Notifications.Targets...),
+		Events:  nonNilStrings(cfg.Notifications.Events),
+	}
+	if out.Notifications.Targets == nil {
+		out.Notifications.Targets = []NotificationTarget{}
+	}
+
+	out.Consumers.QuietHoursStart = cfg.Consumers.QuietHoursStart
+	out.Consumers.QuietHoursEnd = cfg.Consumers.QuietHoursEnd
+	out.Consumers.ReplyEmailWebhookURL = cfg.Consumers.ReplyEmailWebhookURL
+	out.Consumers.ReplyWebhookURL = cfg.Consumers.ReplyWebhookURL
+
+	out.PersonaDigest.Enabled = cfg.PersonaDigest.Enabled
+	out.PersonaDigest.OwnerID = cfg.PersonaDigest.OwnerID
+	out.PersonaDigest.TelegramChatID = cfg.PersonaDigest.TelegramChatID
+
+	if cfg.CronJobs != nil {
+		out.CronJobs = append([]CronJobConfig(nil), cfg.CronJobs...)
+	} else {
+		out.CronJobs = []CronJobConfig{}
+	}
+	out.DreamMinIntervalSeconds = cfg.DreamMinIntervalSeconds
+	out.DreamMinSignals = cfg.DreamMinSignals
+
+	out.InfoSources.Enabled = cfg.InfoSources.Enabled
+	out.InfoSources.XFeedBaseURL = cfg.InfoSources.XFeedBaseURL
+	out.InfoSources.DefaultScope = cfg.InfoSources.DefaultScope
+	out.InfoSources.MaxItemsPerSource = cfg.InfoSources.MaxItemsPerSource
+
+	hk := cfg.Housekeep.normalized()
+	out.Housekeep.Enabled = hk.isEnabled()
+	out.Housekeep.IntervalHours = hk.IntervalHours
+	out.Housekeep.ProcessedSignalsDays = hk.ProcessedSignalsDays
+	out.Housekeep.DeadLetterSignalsDays = hk.DeadLetterSignalsDays
+	out.Housekeep.TerminalOutboxDays = hk.TerminalOutboxDays
+	out.Housekeep.TerminalTasksDays = hk.TerminalTasksDays
+	out.Housekeep.RetrievalAuditDays = hk.RetrievalAuditDays
+	out.Housekeep.DeviceOutboxDays = hk.DeviceOutboxDays
+	out.Housekeep.RunVacuum = hk.shouldVacuum()
+
+	out.Cockpit.Enabled = cfg.Cockpit.Enabled
+	out.Cockpit.AllowedDaguDAGs = nonNilStrings(cfg.Cockpit.AllowedDaguDAGs)
+	out.Cockpit.ServiceProbes = cloneStringMap(cfg.Cockpit.ServiceProbes)
+	if out.Cockpit.ServiceProbes == nil {
+		out.Cockpit.ServiceProbes = map[string]string{}
+	}
+	out.Cockpit.MonitorLabel = cfg.Cockpit.MonitorLabel
+	out.Cockpit.MonitorURL = cfg.Cockpit.MonitorURL
+	out.Cockpit.LogFiles = cloneStringMap(cfg.Cockpit.LogFiles)
+	if out.Cockpit.LogFiles == nil {
+		out.Cockpit.LogFiles = map[string]string{}
+	}
+
+	if cfg.HandoffRoutes != nil {
+		out.HandoffRoutes = append([]RoutePolicy(nil), cfg.HandoffRoutes...)
+	} else {
+		out.HandoffRoutes = []RoutePolicy{}
+	}
+	out.RouteProbeURLs = cloneStringMap(cfg.RouteProbeURLs)
+	if out.RouteProbeURLs == nil {
+		out.RouteProbeURLs = map[string]string{}
+	}
+
+	out.LogLevel = cfg.LogLevel
+	out.PollIntervalMS = cfg.PollIntervalMS
+	out.DispatchIntervalMS = cfg.DispatchIntervalMS
+	out.MaxOutboxAttempts = cfg.MaxOutboxAttempts
+	out.RoutineTickIntervalMs = cfg.RoutineTickIntervalMs
+	return out
+}
+
+// RuntimeSettingsStore persists versioned runtime overrides and audit rows in PostgreSQL or SQLite
+// (with an in-memory fallback when db is nil).
+type RuntimeSettingsStore struct {
+	db    *sql.DB
+	mu    sync.RWMutex
+	mem   RuntimeSettingsRecord
+	audit []RuntimeSettingsAuditEntry
+	clock func() time.Time
+}
+
+// NewRuntimeSettingsStore constructs a RuntimeSettingsStore backed by db (or memory when db == nil).
+func NewRuntimeSettingsStore(db *sql.DB) *RuntimeSettingsStore {
+	return &RuntimeSettingsStore{
+		db: db,
+		mem: RuntimeSettingsRecord{
+			Scope: runtimeSettingsGlobalScope,
+		},
+		clock: func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// Load reads the current versioned runtime settings overrides.
+func (s *RuntimeSettingsStore) Load(ctx context.Context) (RuntimeSettingsRecord, error) {
+	if s.db == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.mem, nil
+	}
+	var rec RuntimeSettingsRecord
+	var rawOverrides string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT scope, version, overrides_json, updated_at, updated_by FROM runtime_settings WHERE scope = $1`,
+		runtimeSettingsGlobalScope,
+	).Scan(&rec.Scope, &rec.Version, &rawOverrides, &rec.UpdatedAt, &rec.UpdatedBy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RuntimeSettingsRecord{Scope: runtimeSettingsGlobalScope}, nil
+	}
+	if err != nil {
+		return RuntimeSettingsRecord{}, fmt.Errorf("load runtime settings: %w", err)
+	}
+	if strings.TrimSpace(rawOverrides) != "" {
+		if uerr := json.Unmarshal([]byte(rawOverrides), &rec.Overrides); uerr != nil {
+			return RuntimeSettingsRecord{}, fmt.Errorf("decode runtime settings overrides: %w", uerr)
+		}
+	}
+	return rec, nil
+}
+
+// Save atomically persists merged runtime overrides, increments version, and appends an audit entry.
+func (s *RuntimeSettingsStore) Save(ctx context.Context, actor string, overrides RuntimeSettingsOverride, changedKeys []string, summary string) (RuntimeSettingsRecord, error) {
+	now := s.clock().UTC()
+	keysJSON, err := json.Marshal(nonNilStrings(changedKeys))
+	if err != nil {
+		return RuntimeSettingsRecord{}, err
+	}
+	ovJSON, err := json.Marshal(overrides)
+	if err != nil {
+		return RuntimeSettingsRecord{}, err
+	}
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.mem.Version++
+		s.mem.Overrides = overrides
+		s.mem.UpdatedAt = now
+		s.mem.UpdatedBy = actor
+		s.audit = append([]RuntimeSettingsAuditEntry{{
+			ID:          newSettingsAuditID(now),
+			Scope:       runtimeSettingsGlobalScope,
+			Version:     s.mem.Version,
+			Actor:       actor,
+			Action:      "update",
+			ChangedKeys: nonNilStrings(changedKeys),
+			Summary:     summary,
+			CreatedAt:   now,
+		}}, s.audit...)
+		if len(s.audit) > 100 {
+			s.audit = s.audit[:100]
+		}
+		return s.mem, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RuntimeSettingsRecord{}, fmt.Errorf("begin runtime settings tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curVersion int
+	err = tx.QueryRowContext(ctx, `SELECT version FROM runtime_settings WHERE scope = $1`, runtimeSettingsGlobalScope).Scan(&curVersion)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return RuntimeSettingsRecord{}, fmt.Errorf("query runtime settings version: %w", err)
+	}
+	nextVersion := curVersion + 1
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO runtime_settings (scope, version, overrides_json, updated_at, updated_by)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (scope) DO UPDATE SET
+			version = excluded.version,
+			overrides_json = excluded.overrides_json,
+			updated_at = excluded.updated_at,
+			updated_by = excluded.updated_by`,
+		runtimeSettingsGlobalScope, nextVersion, string(ovJSON), now, actor,
+	); err != nil {
+		return RuntimeSettingsRecord{}, fmt.Errorf("upsert runtime settings: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO runtime_settings_audit (id, scope, version, actor, action, changed_keys_json, summary, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		newSettingsAuditID(now), runtimeSettingsGlobalScope, nextVersion, actor, "update", string(keysJSON), summary, now,
+	); err != nil {
+		return RuntimeSettingsRecord{}, fmt.Errorf("insert runtime settings audit: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return RuntimeSettingsRecord{}, fmt.Errorf("commit runtime settings: %w", err)
+	}
+	return RuntimeSettingsRecord{
+		Scope:     runtimeSettingsGlobalScope,
+		Version:   nextVersion,
+		Overrides: overrides,
+		UpdatedAt: now,
+		UpdatedBy: actor,
+	}, nil
+}
+
+// Reset atomically clears all dynamic runtime overrides back to static config.json defaults.
+func (s *RuntimeSettingsStore) Reset(ctx context.Context, actor string) (RuntimeSettingsRecord, error) {
+	now := s.clock().UTC()
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.mem.Version++
+		s.mem.Overrides = RuntimeSettingsOverride{}
+		s.mem.UpdatedAt = now
+		s.mem.UpdatedBy = actor
+		s.audit = append([]RuntimeSettingsAuditEntry{{
+			ID:          newSettingsAuditID(now),
+			Scope:       runtimeSettingsGlobalScope,
+			Version:     s.mem.Version,
+			Actor:       actor,
+			Action:      "reset",
+			ChangedKeys: []string{"*"},
+			Summary:     "Reset all Cockpit runtime overrides to static config.json defaults",
+			CreatedAt:   now,
+		}}, s.audit...)
+		return s.mem, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RuntimeSettingsRecord{}, fmt.Errorf("begin runtime settings reset tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curVersion int
+	err = tx.QueryRowContext(ctx, `SELECT version FROM runtime_settings WHERE scope = $1`, runtimeSettingsGlobalScope).Scan(&curVersion)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return RuntimeSettingsRecord{}, fmt.Errorf("query runtime settings version: %w", err)
+	}
+	nextVersion := curVersion + 1
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO runtime_settings (scope, version, overrides_json, updated_at, updated_by)
+		VALUES ($1, $2, '{}', $3, $4)
+		ON CONFLICT (scope) DO UPDATE SET
+			version = excluded.version,
+			overrides_json = '{}',
+			updated_at = excluded.updated_at,
+			updated_by = excluded.updated_by`,
+		runtimeSettingsGlobalScope, nextVersion, now, actor,
+	); err != nil {
+		return RuntimeSettingsRecord{}, fmt.Errorf("reset runtime settings: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO runtime_settings_audit (id, scope, version, actor, action, changed_keys_json, summary, created_at)
+		VALUES ($1, $2, $3, $4, 'reset', '["*"]', $5, $6)`,
+		newSettingsAuditID(now), runtimeSettingsGlobalScope, nextVersion, actor, "Reset all Cockpit runtime overrides to static config.json defaults", now,
+	); err != nil {
+		return RuntimeSettingsRecord{}, fmt.Errorf("insert runtime settings reset audit: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return RuntimeSettingsRecord{}, fmt.Errorf("commit runtime settings reset: %w", err)
+	}
+	return RuntimeSettingsRecord{
+		Scope:     runtimeSettingsGlobalScope,
+		Version:   nextVersion,
+		Overrides: RuntimeSettingsOverride{},
+		UpdatedAt: now,
+		UpdatedBy: actor,
+	}, nil
+}
+
+// RecordAudit appends an audit event for non-override operations (secret_set, secret_delete, cron_run).
+// Callers must never pass plaintext secret values into changedKeys or summary.
+func (s *RuntimeSettingsStore) RecordAudit(ctx context.Context, actor, action string, changedKeys []string, summary string) error {
+	now := s.clock().UTC()
+	keysJSON, err := json.Marshal(nonNilStrings(changedKeys))
+	if err != nil {
+		return err
+	}
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.audit = append([]RuntimeSettingsAuditEntry{{
+			ID:          newSettingsAuditID(now),
+			Scope:       runtimeSettingsGlobalScope,
+			Version:     s.mem.Version,
+			Actor:       actor,
+			Action:      action,
+			ChangedKeys: nonNilStrings(changedKeys),
+			Summary:     summary,
+			CreatedAt:   now,
+		}}, s.audit...)
+		if len(s.audit) > 100 {
+			s.audit = s.audit[:100]
+		}
+		return nil
+	}
+	var curVersion int
+	_ = s.db.QueryRowContext(ctx, `SELECT version FROM runtime_settings WHERE scope = $1`, runtimeSettingsGlobalScope).Scan(&curVersion)
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO runtime_settings_audit (id, scope, version, actor, action, changed_keys_json, summary, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		newSettingsAuditID(now), runtimeSettingsGlobalScope, curVersion, actor, action, string(keysJSON), summary, now,
+	)
+	if err != nil {
+		return fmt.Errorf("insert runtime settings audit: %w", err)
+	}
+	return nil
+}
+
+// ListAudit returns the most recent settings audit entries (newest first).
+func (s *RuntimeSettingsStore) ListAudit(ctx context.Context, limit int) ([]RuntimeSettingsAuditEntry, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 25
+	}
+	if s.db == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		n := len(s.audit)
+		if n > limit {
+			n = limit
+		}
+		out := make([]RuntimeSettingsAuditEntry, n)
+		copy(out, s.audit[:n])
+		return out, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, scope, version, actor, action, changed_keys_json, summary, created_at
+		FROM runtime_settings_audit
+		WHERE scope = $1
+		ORDER BY created_at DESC, id DESC
+		LIMIT $2`,
+		runtimeSettingsGlobalScope, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list runtime settings audit: %w", err)
+	}
+	defer rows.Close()
+	out := []RuntimeSettingsAuditEntry{}
+	for rows.Next() {
+		var e RuntimeSettingsAuditEntry
+		var keysRaw string
+		if err := rows.Scan(&e.ID, &e.Scope, &e.Version, &e.Actor, &e.Action, &keysRaw, &e.Summary, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(keysRaw), &e.ChangedKeys)
+		if e.ChangedKeys == nil {
+			e.ChangedKeys = []string{}
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func newSettingsAuditID(now time.Time) string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("rs-%020d-%s", now.UTC().UnixNano(), hex.EncodeToString(b[:]))
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return out
+}
+
+func cloneReleaseDAGs(in map[string]GitHubReleaseDAGConfig) map[string]GitHubReleaseDAGConfig {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]GitHubReleaseDAGConfig, len(in))
+	for k, v := range in {
+		cp := GitHubReleaseDAGConfig{DAG: strings.TrimSpace(v.DAG)}
+		if len(v.ExtraParams) > 0 {
+			cp.ExtraParams = make(map[string]string, len(v.ExtraParams))
+			for pk, pv := range v.ExtraParams {
+				cp.ExtraParams[strings.TrimSpace(pk)] = strings.TrimSpace(pv)
+			}
+		}
+		out[strings.ToLower(strings.TrimSpace(k))] = cp
+	}
+	return out
+}
+
+func trimNonEmptyStrings(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}

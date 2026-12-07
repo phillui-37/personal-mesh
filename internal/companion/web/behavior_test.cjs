@@ -43,7 +43,7 @@ class Element {
 
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
+    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
     assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
     this.textContent = "";
   }
@@ -136,6 +136,43 @@ const defaults = new Map([
   ["/local/persona/base", { editable: true, content: "Initial base persona", sha256: "abc123def456", bytes: 20 }],
   ["/local/persona/templates", {}],
   ["/local/persona/self-evolve", { settings: { diary_enabled: false, sleep_enabled: false, auto_apply_persona_notes: false, timezone: "UTC" }, state: { version: 0, diary_summary: "", observations: "" }, versions: [], proposals: [], recent_diary: [], unprocessed_older: 0 }],
+  ["/local/settings", {
+    scope: "global",
+    version: 0,
+    updated_by: "static defaults",
+    effective: {
+      github_webhook: { enabled: true, allowed_events: ["issues", "release"], release_dags: {} },
+      default_model: "pool/local-fast",
+      triage_model: "pool/local-fast",
+      deep_model: "pool/local-strong",
+      dream_model: "pool/local-strong",
+      issue_guard_models: [],
+      vision: { enabled: false, models: [], timeout_seconds: 15, max_image_bytes: 4194304, max_output_bytes: 2000 },
+      image_gen: { enabled: false, comfyui_gateway_url: "", comfyui_url: "", comfyui_guard_url: "", magpie_fallback: false, magpie_model: "", timeout_seconds: 120 },
+      web_search: { enabled: false, default_count: 4, timeout_seconds: 15, max_result_bytes: 4000 },
+      telegram_poller: { enabled: false, account_id: "", allowed_user_ids: [], poll_timeout_seconds: 0 },
+      notifications: { enabled: false, targets: [], events: [] },
+      consumers: { quiet_hours_start: "", quiet_hours_end: "", reply_email_webhook_url: "", reply_webhook_url: "" },
+      persona_digest: { enabled: false, owner_id: "", telegram_chat_id: "" },
+      cron_jobs: [{ name: "dream_cycle", interval_seconds: 3600 }],
+      dream_min_interval_seconds: 0,
+      dream_min_signals: 0,
+      info_sources: { enabled: false, x_feed_base_url: "", default_scope: "", max_items_per_source: 0 },
+      housekeep: { enabled: true, interval_hours: 24, processed_signals_days: 30, dead_letter_signals_days: 90, terminal_outbox_days: 30, terminal_tasks_days: 90, retrieval_audit_days: 60, device_outbox_days: 30, run_vacuum: true },
+      cockpit: { enabled: true, allowed_dagu_dags: ["github-issue-fix"], service_probes: {}, monitor_label: "", monitor_url: "", log_files: {} },
+      handoff_routes: [],
+      route_probe_urls: {},
+      log_level: "info",
+      poll_interval_ms: 500,
+      dispatch_interval_ms: 500,
+      max_outbox_attempts: 5,
+      routine_tick_interval_ms: 0
+    },
+    overrides: {},
+    secrets: { telegram_bot_token: { configured: false, source: "none" } },
+    server_only_fields: ["listen_addr", "cockpit.log_dir"],
+    audit: []
+  }],
   ["/local/cockpit/overview", {
     enabled: true,
     monitor_label: "Fleet Monitor",
@@ -969,6 +1006,61 @@ const run = async () => {
   await pickerRow.children.at(-1).dispatch("click");
   assert.deepEqual(JSON.parse(calls.at(-1).body), { repo: hostile, enabled: true, events: ["issues"] });
   assert.ok(pickerRow.textContent.includes("webhook"));
+
+  // Runtime Settings Control Plane UI checks (Issue #76)
+  const settingsFixture = (ver, lvl, hot) => ({
+    scope: "global",
+    version: ver,
+    updated_by: "owner-1",
+    effective: {
+      ...defaults.get("/local/settings").effective,
+      log_level: lvl,
+      cockpit: { enabled: true, allowed_dagu_dags: ["github-issue-fix", "xps-release-app"], service_probes: {}, monitor_label: "", monitor_url: "", log_files: {} }
+    },
+    overrides: { log_level: lvl },
+    secrets: { telegram_bot_token: { configured: ver > 1, source: ver > 1 ? "cockpit" : "none", masked_suffix: ver > 1 ? "9999" : "" } },
+    server_only_fields: ["listen_addr", "cockpit.log_dir"],
+    hot_reloaded: hot || [],
+    restart_required: [],
+    audit: [{ id: "rs-1", version: ver, actor: "owner-1", action: "update", changed_keys: ["log_level"], summary: "Updated " + hostile, created_at: "2026-12-07T00:00:00Z" }]
+  });
+  enqueue("GET", "/local/settings/discovery", response(200, {
+    models: ["group/workhorse", "group/mechanical"],
+    dagu_dags: ["github-issue-fix", "xps-release-app", hostile]
+  }));
+  await get("settings-discover-btn").dispatch("click");
+  assert.ok(get("settings-dags-picker").textContent.includes(hostile));
+
+  get("cfg-log-level").value = "debug";
+  get("cfg-cockpit-dags").value = "github-issue-fix, xps-release-app";
+  enqueue("PUT", "/local/settings", response(200, settingsFixture(1, "debug", ["log_level", "cockpit"])));
+  await get("settings-cockpit-form").dispatch("submit");
+  const settingsPut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/settings");
+  assert.equal(JSON.parse(settingsPut.body).log_level, "debug");
+  assert.ok(get("settings-feedback").textContent.includes("Hot-reloaded immediately: log_level, cockpit"));
+  assert.ok(get("settings-audit-list").textContent.includes(hostile));
+
+  const secretRow = get("settings-secrets-list").children[0];
+  const secretBar = secretRow.children[1];
+  const secretInput = secretBar.children[0];
+  const secretSaveBtn = secretBar.children[1];
+  const syntheticSecret = "synthetic-runtime-secret-9999";
+  secretInput.value = syntheticSecret;
+  enqueue("PUT", "/local/settings/secrets/telegram_bot_token", response(200, { name: "telegram_bot_token", status: { configured: true, source: "cockpit", masked_suffix: "9999" } }));
+  enqueue("GET", "/local/settings", response(200, settingsFixture(2, "debug", [])));
+  await secretSaveBtn.dispatch("click");
+  assert.equal(secretInput.value, "");
+  assert.ok(!get("settings-secrets-list").textContent.includes(syntheticSecret));
+  assert.ok(get("settings-secrets-list").textContent.includes("9999"));
+
+  enqueue("POST", "/local/settings/cron/dream_cycle/run", response(200, { job: "dream_cycle", enqueued: true }));
+  enqueue("GET", "/local/settings", response(200, settingsFixture(2, "debug", [])));
+  await findSEButtons(get("settings-cron-list"), "Run Now")[0].dispatch("click");
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/local/settings/cron/dream_cycle/run"));
+
+  enqueue("POST", "/local/settings/reset", response(200, settingsFixture(3, "info", ["log_level"])));
+  await get("settings-reset-btn").dispatch("click");
+  assert.equal(get("cfg-log-level").value, "info");
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");

@@ -79,6 +79,17 @@ func NewServer(daemon *Daemon) http.Handler {
 	for _, pattern := range []string{"GET /local/cockpit/github/token", "PUT /local/cockpit/github/token", "DELETE /local/cockpit/github/token", "GET /local/cockpit/github/repos", "PUT /local/cockpit/github/repos"} {
 		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyGitHub))
 	}
+	for _, pattern := range []string{
+		"GET /local/settings",
+		"PUT /local/settings",
+		"POST /local/settings/reset",
+		"GET /local/settings/discovery",
+		"PUT /local/settings/secrets/{name}",
+		"DELETE /local/settings/secrets/{name}",
+		"POST /local/settings/cron/{name}/run",
+	} {
+		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyRuntimeSettings))
+	}
 	mux.HandleFunc("GET /local/cockpit/overview", server.requireLocalGuard(server.getCockpitOverview))
 	mux.HandleFunc("GET /local/cockpit/logs", server.requireLocalGuard(server.getCockpitLogs))
 	mux.HandleFunc("GET /local/memories", server.memories)
@@ -876,6 +887,40 @@ func (s *Server) proxySelfEvolve(w http.ResponseWriter, r *http.Request) {
 	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
 	if err != nil {
 		write(w, http.StatusBadGateway, map[string]string{"code": "offline", "error": "self-evolve unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) proxyRuntimeSettings(w http.ResponseWriter, r *http.Request) {
+	path := strings.Replace(r.URL.Path, "/local/", "/v1/", 1)
+	if !strings.HasPrefix(path, "/v1/settings") || strings.Contains(path, "..") {
+		write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid settings path"})
+		return
+	}
+	if r.URL.RawQuery != "" {
+		path += "?" + r.URL.RawQuery
+	}
+	var body any
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
+		if err != nil {
+			write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid settings payload"})
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if !json.Valid(raw) {
+				write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid settings JSON"})
+				return
+			}
+			body = json.RawMessage(raw)
+		}
+	}
+	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
+	if err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"code": "offline", "error": "settings control plane unavailable"})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

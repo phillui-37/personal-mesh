@@ -70,6 +70,12 @@ func runContext(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	baseCfg := cfg
+
+	runtimeSecrets, err := assistant.NewRuntimeSecretStore(cfg.StateDir, nil)
+	if err != nil {
+		return fmt.Errorf("load runtime secret store: %w", err)
+	}
 
 	authToken := ""
 	if strings.TrimSpace(cfg.AuthTokenEnv) != "" {
@@ -142,7 +148,7 @@ func runContext(ctx context.Context, args []string) error {
 	}
 	pollerToken := tgToken
 	if cfg.TelegramPoller.Enabled && cfg.TelegramPoller.TokenEnv != "" && cfg.TelegramPoller.TokenEnv != cfg.Consumers.TelegramTokenEnv {
-		pollerTok, perr := config.ResolveSecret(cfg.TelegramPoller.TokenEnv, true)
+		pollerTok, perr := config.ResolveSecret(cfg.TelegramPoller.TokenEnv, runtimeSecrets.Get(assistant.SecretTelegramBotToken) == "")
 		if perr != nil {
 			return perr
 		}
@@ -151,9 +157,6 @@ func runContext(ctx context.Context, args []string) error {
 			tgToken = pollerTok
 		}
 		secrets = append(secrets, pollerTok)
-	}
-	if cfg.TelegramPoller.Enabled && pollerToken == "" {
-		return errors.New("telegram_poller enabled but telegram token resolved empty")
 	}
 	if cfg.Consumers.ReplyWebhookEnv != "" {
 		replyWebhookToken, err = config.ResolveSecret(cfg.Consumers.ReplyWebhookEnv, false)
@@ -172,7 +175,7 @@ func runContext(ctx context.Context, args []string) error {
 	}
 	var ghWebhookSecret, ghPublisherToken string
 	if cfg.GitHubWebhook.Enabled {
-		ghWebhookSecret, err = config.ResolveSecret(cfg.GitHubWebhook.SecretEnv, true)
+		ghWebhookSecret, err = config.ResolveSecret(cfg.GitHubWebhook.SecretEnv, runtimeSecrets.Get(assistant.SecretGitHubWebhookSecret) == "")
 		if err != nil {
 			return err
 		}
@@ -195,6 +198,42 @@ func runContext(ctx context.Context, args []string) error {
 			secrets = append(secrets, xBearerToken)
 		}
 	}
+	envSecrets := map[string]string{
+		assistant.SecretTelegramBotToken:       pollerToken,
+		assistant.SecretReplyWebhookToken:      replyWebhookToken,
+		assistant.SecretReplyEmailWebhookToken: emailToken,
+		assistant.SecretXBearerToken:           xBearerToken,
+		assistant.SecretGitHubWebhookSecret:    ghWebhookSecret,
+		assistant.SecretComfyUIToken:           comfyToken,
+	}
+	if envSecrets[assistant.SecretComfyUIToken] == "" {
+		envSecrets[assistant.SecretComfyUIToken] = imgGenComfyToken
+	}
+	if v := runtimeSecrets.Get(assistant.SecretTelegramBotToken); v != "" {
+		tgToken = v
+		pollerToken = v
+	}
+	if v := runtimeSecrets.Get(assistant.SecretReplyWebhookToken); v != "" {
+		replyWebhookToken = v
+	}
+	if v := runtimeSecrets.Get(assistant.SecretReplyEmailWebhookToken); v != "" {
+		emailToken = v
+	}
+	if v := runtimeSecrets.Get(assistant.SecretXBearerToken); v != "" {
+		xBearerToken = v
+	}
+	if v := runtimeSecrets.Get(assistant.SecretGitHubWebhookSecret); v != "" {
+		ghWebhookSecret = v
+	}
+	if v := runtimeSecrets.Get(assistant.SecretComfyUIToken); v != "" {
+		comfyToken = v
+		imgGenComfyToken = v
+	}
+	if cfg.TelegramPoller.Enabled && pollerToken == "" {
+		return errors.New("telegram_poller enabled but telegram token resolved empty")
+	}
+	secrets = append(secrets, runtimeSecrets.RedactionSecrets()...)
+
 	var dsn string
 	if cfg.DatabaseURLEnv != "" {
 		dsn, err = config.ResolveSecret(cfg.DatabaseURLEnv, false)
@@ -215,6 +254,13 @@ func runContext(ctx context.Context, args []string) error {
 		return err
 	}
 	logger := logging.NewJSONLogger(os.Stdout, level, secrets...)
+	// Keep newly saved Cockpit secrets scrubbed in structured logs for the process lifetime.
+	runtimeSecrets, err = assistant.NewRuntimeSecretStore(cfg.StateDir, func(sec string) {
+		logging.AddSecrets(logger, sec)
+	})
+	if err != nil {
+		return fmt.Errorf("init runtime secret store: %w", err)
+	}
 
 	var store interface {
 		assistant.PriorityQueueStore
@@ -250,6 +296,19 @@ func runContext(ctx context.Context, args []string) error {
 		store = assistant.NewMemoryStore()
 		ledger = assistant.NewMemoryLedger()
 	}
+	runtimeSettingsStore := assistant.NewRuntimeSettingsStore(sqlDB)
+	if savedRec, serr := runtimeSettingsStore.Load(ctx); serr != nil {
+		logger.Warn("runtime settings store unavailable; running with static config.json defaults", "error", serr.Error())
+	} else if savedRec.Version > 0 {
+		cfg = assistant.ApplyRuntimeOverrides(baseCfg, savedRec.Overrides)
+		if ovLevel, lerr := assistant.ParseLogLevel(cfg.LogLevel); lerr == nil {
+			logging.SetLevel(logger, ovLevel)
+		}
+		if cfg.TelegramPoller.Enabled && pollerToken == "" {
+			pollerToken = tgToken
+		}
+	}
+
 	if len(cfg.HandoffRoutes) > 0 {
 		routes := make(map[string]assistant.RoutePolicy, len(cfg.HandoffRoutes))
 		for _, route := range cfg.HandoffRoutes {
@@ -309,21 +368,18 @@ func runContext(ctx context.Context, args []string) error {
 	}
 	dispatcher := assistant.NewDispatcher(store, cfg.MaxOutboxAttempts, logger)
 
-	cronJobs := make([]cron.Job, 0, len(cfg.CronJobs))
-	for _, j := range cfg.CronJobs {
-		cronJobs = append(cronJobs, cron.Job{
-			Name:     j.Name,
-			Interval: time.Duration(j.IntervalSeconds) * time.Second,
-			Payload:  j.Payload,
-		})
-	}
+	cronJobs := buildCronJobsFromConfig(cfg.CronJobs)
 	cronEmitter := cron.NewEmitter(emitters.FuncSink(store.IngestSignal), cronJobs, logger)
 
 	apiServer := assistant.NewServerWithOptions(store, ledger, authToken, deviceTokens, logger)
+	var hkMu sync.RWMutex
+	hkCfg := cfg.Housekeep
 	if sqlDB != nil {
-		hkCfg := cfg.Housekeep
 		apiServer.SetHousekeepRunner(func(hctx context.Context, dryRun bool) (assistant.HousekeepReport, error) {
-			return assistant.RunDBHousekeep(hctx, sqlDB, dbDialect, hkCfg, dryRun, time.Now().UTC())
+			hkMu.RLock()
+			curHK := hkCfg
+			hkMu.RUnlock()
+			return assistant.RunDBHousekeep(hctx, sqlDB, dbDialect, curHK, dryRun, time.Now().UTC())
 		})
 		if hkCfg.Enabled == nil || *hkCfg.Enabled {
 			intervalHours := hkCfg.IntervalHours
@@ -338,7 +394,10 @@ func runContext(ctx context.Context, args []string) error {
 					case <-ctx.Done():
 						return
 					case nowTick := <-ticker.C:
-						rep, herr := assistant.RunDBHousekeep(ctx, sqlDB, dbDialect, hkCfg, false, nowTick.UTC())
+						hkMu.RLock()
+						curHK := hkCfg
+						hkMu.RUnlock()
+						rep, herr := assistant.RunDBHousekeep(ctx, sqlDB, dbDialect, curHK, false, nowTick.UTC())
 						if herr != nil {
 							logger.Warn("scheduled db housekeeping failed", "dialect", dbDialect, "error", herr.Error())
 							continue
@@ -454,12 +513,14 @@ func runContext(ctx context.Context, args []string) error {
 	personaDigestCfg.StateDir = cfg.StateDir
 
 	var twoLane *assistant.TwoLaneOrchestrator
+	var triageClient, deepClient, mechClient *assistant.OpenAIModelClient
+	var skillRegistry *assistant.SkillRegistry
 	if cfg.TwoLaneEnabled {
 		personaText, perr := assistant.LoadPrivatePersona(cfg.PersonaFile)
 		if perr != nil {
 			return fmt.Errorf("load persona_file: %w", perr)
 		}
-		triageClient := assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.TriageModel)
+		triageClient = assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.TriageModel)
 		triageClient.HTTPClient = &http.Client{Timeout: 15 * time.Second}
 		// Persona applies ONLY to Lane 1 interactive user replies; never to Lane 2 workers or Git/code.
 		if personaText != "" {
@@ -468,9 +529,9 @@ func runContext(ctx context.Context, args []string) error {
 		if cfg.PersonaFile != "" {
 			apiServer.SetPersonaStore(cfg.PersonaFile, singleOwnerID(deviceTokens), triageClient.SetPersonaPrompt)
 		}
-		deepClient := assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.DeepModel)
+		deepClient = assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.DeepModel)
 		deepClient.HTTPClient = &http.Client{Timeout: 2 * time.Minute}
-		mechClient := assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.TriageModel)
+		mechClient = assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.TriageModel)
 		mechClient.HTTPClient = &http.Client{Timeout: 45 * time.Second}
 
 		workerBreaker := assistant.NewWorkerCircuitBreaker(assistant.CircuitBreakerConfig{})
@@ -534,7 +595,6 @@ func runContext(ctx context.Context, args []string) error {
 		if diarySkill != nil {
 			lane1Skills = append(lane1Skills, diarySkill)
 		}
-		var skillRegistry *assistant.SkillRegistry
 		if len(lane1Skills) > 0 {
 			skillRegistry = assistant.NewSkillRegistry(lane1Skills...)
 		}
@@ -818,6 +878,33 @@ func runContext(ctx context.Context, args []string) error {
 			return fmt.Errorf("init two-lane orchestrator: %w", err)
 		}
 	}
+
+	daguDiscoverURL, daguDiscoverTok := selectDaguStatusEndpoint(cfg, daguCreds)
+	hotReloadRefs := &runtimeHotReloadRefs{
+		logger:        logger,
+		modelClient:   modelClient,
+		triageClient:  triageClient,
+		deepClient:    deepClient,
+		mechClient:    mechClient,
+		apiServer:     apiServer,
+		cronEmitter:   cronEmitter,
+		ledger:        ledger,
+		daguCreds:     daguCreds,
+		skillRegistry: skillRegistry,
+		fleetOwner:    singleOwnerID(deviceTokens),
+		hkMu:          &hkMu,
+		hkCfg:         &hkCfg,
+	}
+	apiServer.SetRuntimeSettings(assistant.RuntimeSettingsOptions{
+		BaseConfig:  baseCfg,
+		Store:       runtimeSettingsStore,
+		Secrets:     runtimeSecrets,
+		EnvSecrets:  envSecrets,
+		OwnerID:     singleOwnerID(deviceTokens),
+		OnApply:     hotReloadRefs.apply,
+		Discover:    func(dctx context.Context) assistant.RuntimeSettingsDiscovery { return discoverRuntimeSettings(dctx, cfg.ModelHubURL, hubToken, daguDiscoverURL, daguDiscoverTok) },
+		CronTrigger: cronEmitter.TriggerNow,
+	})
 
 	var tgPoller *telegram.Poller
 	if cfg.TelegramPoller.Enabled {
