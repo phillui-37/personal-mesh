@@ -1761,6 +1761,18 @@ func TestCronInfoCrawlRejectsUntrustedSignalSource(t *testing.T) {
 	if mockRunner.calls != 1 || out.Task == nil || out.Task.Status != contracts.TaskCompleted {
 		t.Fatalf("expected 1 crawl call and completed task, calls=%d out=%+v", mockRunner.calls, out)
 	}
+
+	// Trusted cron scheduler ingress with unprefixed "info_crawl" also triggers crawl.
+	unprefixed := contracts.Signal{
+		SchemaVersion: "1", Source: "cron", EventID: "cron-info-2", Kind: "info_crawl", Lane: contracts.LaneBackend,
+	}
+	out2, err := handler(ctx, assistant.StoredSignal{Seq: 903, Signal: unprefixed}, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
+	if err != nil {
+		t.Fatalf("trusted unprefixed info_crawl failed: %v", err)
+	}
+	if mockRunner.calls != 2 || out2.Task == nil || out2.Task.Status != contracts.TaskCompleted {
+		t.Fatalf("expected 2 crawl calls and completed task, calls=%d out=%+v", mockRunner.calls, out2)
+	}
 }
 
 func TestReconcileWaitingWorkerDaguTasks(t *testing.T) {
@@ -1929,6 +1941,23 @@ func TestWorkingMemoryDreamCycleBackend(t *testing.T) {
 	outcome, err := handler(context.Background(), signal, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
 	if err != nil || !called || outcome.Task == nil || outcome.Task.Status != contracts.TaskWaitingApproval || len(outcome.Events) != 2 {
 		t.Fatalf("scheduled backend dreaming outcome = %+v (%v), called = %v", outcome, err, called)
+	}
+
+	// Unprefixed "dream_cycle" from trusted source="cron" must also run dreaming.
+	unprefixedCalled := false
+	handler2 := buildBackendPoolHandlerWithOptions(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{},
+		logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{
+			Dream: func(_ context.Context, sig contracts.Signal) (*assistant.DreamOutcome, error) {
+				unprefixedCalled = assistant.MatchCronJobKind(sig, "dream_cycle")
+				return &assistant.DreamOutcome{
+					RunID: "run-2", TierCProposals: []contracts.ImprovementProposal{{ID: "proposal-2", Target: "policy"}},
+				}, nil
+			},
+		})
+	signal2 := assistant.StoredSignal{Signal: contracts.Signal{Source: "cron", Kind: "dream_cycle", EventID: "cycle-2"}}
+	outcome2, err := handler2(context.Background(), signal2, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
+	if err != nil || !unprefixedCalled || outcome2.Task == nil || outcome2.Task.Status != contracts.TaskWaitingApproval {
+		t.Fatalf("unprefixed trusted dream_cycle outcome = %+v (%v), called = %v", outcome2, err, unprefixedCalled)
 	}
 }
 
