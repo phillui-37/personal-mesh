@@ -76,6 +76,9 @@ func NewServer(daemon *Daemon) http.Handler {
 	mux.HandleFunc("GET /local/info-sources", server.requireLocalGuard(server.getInfoSources))
 	mux.HandleFunc("PUT /local/info-sources", server.requireLocalGuard(server.putInfoSources))
 	mux.HandleFunc("POST /local/info-sources/crawl", server.requireLocalGuard(server.crawlInfoSources))
+	for _, pattern := range []string{"GET /local/cockpit/github/token", "PUT /local/cockpit/github/token", "DELETE /local/cockpit/github/token", "GET /local/cockpit/github/repos", "PUT /local/cockpit/github/repos"} {
+		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyGitHub))
+	}
 	mux.HandleFunc("GET /local/cockpit/overview", server.requireLocalGuard(server.getCockpitOverview))
 	mux.HandleFunc("GET /local/cockpit/logs", server.requireLocalGuard(server.getCockpitLogs))
 	mux.HandleFunc("GET /local/memories", server.memories)
@@ -973,4 +976,25 @@ func (s *Server) manageDevice(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_, _ = w.Write(raw)
+}
+
+func (s *Server) proxyGitHub(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var body any
+	if r.Method == "PUT" {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8192))
+		if err != nil || !json.Valid(raw) {
+			write(w, 400, map[string]string{"error": "invalid GitHub settings"})
+			return
+		}
+		body = json.RawMessage(raw)
+	}
+	code, raw, err := s.d.client.call(r.Context(), r.Method, "/v1"+strings.TrimPrefix(r.URL.Path, "/local"), body)
+	if err != nil {
+		write(w, 502, map[string]string{"error": "GitHub integration unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	w.Write(raw)
 }

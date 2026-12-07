@@ -68,6 +68,7 @@ type GitHubReleaseDAGConfig struct {
 
 // GitHubWebhookConfig configures fail-closed HMAC-SHA256 GitHub webhook ingress into Lane 2.
 type GitHubWebhookConfig struct {
+	PublicURL     string                            `json:"public_url,omitempty"`
 	Enabled       bool                              `json:"enabled,omitempty"`
 	SecretEnv     string                            `json:"secret_env,omitempty"`
 	AllowedRepos  []string                          `json:"allowed_repos,omitempty"`
@@ -343,11 +344,12 @@ func (c Config) Validate() error {
 			}
 		}
 	}
+	staticGitHubRequired := !c.Cockpit.Enabled || c.StateDir == ""
 	if c.GitHubWebhook.Enabled {
 		if strings.TrimSpace(c.GitHubWebhook.SecretEnv) == "" {
 			return errors.New("github_webhook requires secret_env")
 		}
-		if len(c.GitHubWebhook.AllowedRepos) == 0 {
+		if len(c.GitHubWebhook.AllowedRepos) == 0 && staticGitHubRequired {
 			return errors.New("github_webhook requires at least one allowed_repo")
 		}
 	}
@@ -372,10 +374,10 @@ func (c Config) Validate() error {
 		}
 	}
 	if c.GitHubPublisher.Enabled {
-		if strings.TrimSpace(c.GitHubPublisher.TokenEnv) == "" {
+		if strings.TrimSpace(c.GitHubPublisher.TokenEnv) == "" && staticGitHubRequired {
 			return errors.New("github_publisher requires token_env")
 		}
-		if len(c.GitHubPublisher.AllowedRepos) == 0 {
+		if len(c.GitHubPublisher.AllowedRepos) == 0 && staticGitHubRequired {
 			return errors.New("github_publisher requires at least one allowed_repo")
 		}
 	}

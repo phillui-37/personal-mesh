@@ -62,6 +62,7 @@ func TestCapabilityAwareLane1DirectFinishAndGuards(t *testing.T) {
 			},
 		}
 		rec := assistant.DefaultReceptionistWithOptions(store, model, nil, func() time.Time { return now }, assistant.ReceptionistOptions{
+			GitHubMonitoring:  func() string { return "sample/project (polling)" },
 			DeviceStatus:      fleetProvider,
 			AuthorizedOwnerID: "owner-1",
 			Capabilities:      reg,
@@ -89,7 +90,7 @@ func TestCapabilityAwareLane1DirectFinishAndGuards(t *testing.T) {
 			t.Fatalf("expected live fleet reply mentioning xps-worker, got %+v", out.Reply)
 		}
 		joinedNotes := strings.Join(model.lastReq.ContextNotes, "\n")
-		if !strings.Contains(joinedNotes, "CAPABILITY MANIFEST") || !strings.Contains(joinedNotes, "LIVE FLEET STATUS") {
+		if !strings.Contains(joinedNotes, "sample/project (polling)") || !strings.Contains(joinedNotes, "CAPABILITY MANIFEST") || !strings.Contains(joinedNotes, "LIVE FLEET STATUS") {
 			t.Fatalf("expected manifest and live fleet status in triage ContextNotes, got %q", joinedNotes)
 		}
 	})

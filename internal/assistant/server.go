@@ -45,6 +45,7 @@ type Server struct {
 	cockpitCfg           CockpitConfig
 	cockpitOwnerID       string
 	cockpitSecrets       []string
+	githubCredential     func() []string
 	profiles             *deviceProfiles
 	deviceTracker        *DeviceActivityTracker
 	deviceStatusProvider DeviceStatusProvider
@@ -325,6 +326,13 @@ func (s *Server) handleCockpitLogs(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cockpitCfg
 	ownerID := s.cockpitOwnerID
 	secrets := append([]string(nil), s.cockpitSecrets...)
+	if s.githubCredential != nil {
+		for _, tok := range s.githubCredential() {
+			if tok != "" {
+				secrets = append(secrets, tok)
+			}
+		}
+	}
 	s.personaMu.Unlock()
 	if !s.authorizePersonaOwner(w, r, ownerID) {
 		return
@@ -1485,4 +1493,15 @@ func clampQueryLimit(raw string, fallback int64) int {
 		v = maxLedgerLimit
 	}
 	return int(v)
+}
+
+func (s *Server) SetGitHubIntegration(h http.Handler, owner string, credentials func() []string) {
+	s.githubCredential = credentials
+	for _, pattern := range []string{"GET /v1/cockpit/github/token", "PUT /v1/cockpit/github/token", "DELETE /v1/cockpit/github/token", "GET /v1/cockpit/github/repos", "PUT /v1/cockpit/github/repos"} {
+		s.mux.HandleFunc(pattern, s.requireAuth(s.requireUserRole(func(w http.ResponseWriter, r *http.Request) {
+			if s.authorizePersonaOwner(w, r, owner) {
+				h.ServeHTTP(w, r)
+			}
+		})))
+	}
 }

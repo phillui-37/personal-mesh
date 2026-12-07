@@ -119,6 +119,13 @@ CREATE INDEX IF NOT EXISTS idx_outbox_actions_task
 `
 
 const sqliteSchema = `
+CREATE TABLE IF NOT EXISTS github_watches (
+    repo TEXT PRIMARY KEY,
+    enabled BOOLEAN NOT NULL,
+    events TEXT NOT NULL,
+    mode TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS signals (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     schema_version   TEXT NOT NULL DEFAULT '1',

@@ -178,8 +178,8 @@ func runContext(ctx context.Context, args []string) error {
 		}
 		secrets = append(secrets, ghWebhookSecret)
 	}
-	if cfg.GitHubPublisher.Enabled {
-		ghPublisherToken, err = config.ResolveSecret(cfg.GitHubPublisher.TokenEnv, true)
+	if cfg.GitHubPublisher.Enabled && cfg.GitHubPublisher.TokenEnv != "" {
+		ghPublisherToken, err = config.ResolveSecret(cfg.GitHubPublisher.TokenEnv, !cfg.Cockpit.Enabled || cfg.StateDir == "")
 		if err != nil {
 			return err
 		}
@@ -373,12 +373,53 @@ func runContext(ctx context.Context, args []string) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	var ghPublisher *ghpub.Publisher
+	allowedRepos := append(append([]string(nil), cfg.GitHubWebhook.AllowedRepos...), cfg.GitHubPublisher.AllowedRepos...)
+	var integration *githubIntegration
+	var repoOverride func(string) (bool, bool)
+	var hookOverride func(string, string) (bool, bool)
+	var dispatchAllowed func(string) bool
+	var tokenProvider, monitoringNote, defaultRepo func() string
+	settings := &githubIntegration{
+		token:          ghPublisherToken,
+		baseline:       allowedRepos,
+		pollingEnabled: cfg.TwoLaneEnabled,
+	}
+	if cfg.GitHubWebhook.Enabled {
+		settings.staticHooks = cfg.GitHubWebhook.AllowedRepos
+	}
 	if cfg.GitHubPublisher.Enabled {
+		settings.staticPublisher = cfg.GitHubPublisher.AllowedRepos
+	}
+	monitoringNote = settings.monitoringNote
+	if cfg.Cockpit.Enabled && sqlDB != nil && cfg.StateDir != "" {
+		integration = settings
+		integration.db = sqlDB
+		integration.path = filepath.Join(cfg.StateDir, "github-credential")
+		integration.base = cfg.GitHubPublisher.APIBase
+		integration.hook = cfg.GitHubWebhook.PublicURL
+		integration.secret = ghWebhookSecret
+		if err := integration.load(ctx); err != nil {
+			return fmt.Errorf("load GitHub integration: %w", err)
+		}
+		apiServer.SetGitHubIntegration(integration, singleOwnerID(deviceTokens), integration.redactionSecrets)
+		hookOverride = integration.override
+		repoOverride = func(repo string) (bool, bool) { return integration.override(repo, "") }
+		tokenProvider = integration.currentToken
+		defaultRepo = integration.defaultRepo
+		dispatchAllowed = integration.dispatchAllowed
+	}
+	var ghPublisher *ghpub.Publisher
+	if cfg.GitHubPublisher.Enabled || integration != nil {
+		pubRepos := cfg.GitHubPublisher.AllowedRepos
+		if !cfg.GitHubPublisher.Enabled {
+			pubRepos = nil
+		}
 		ghPublisher, err = ghpub.NewPublisher(ghpub.PublisherConfig{
 			APIBase:      cfg.GitHubPublisher.APIBase,
 			Token:        ghPublisherToken,
-			AllowedRepos: cfg.GitHubPublisher.AllowedRepos,
+			AllowedRepos: pubRepos,
+			CurrentToken: tokenProvider,
+			RepoOverride: repoOverride,
 		})
 		if err != nil {
 			return fmt.Errorf("init github publisher: %w", err)
@@ -392,6 +433,7 @@ func runContext(ctx context.Context, args []string) error {
 		}
 		wh, werr := ghwebhook.NewWebhookHandler(ghwebhook.WebhookConfig{
 			Secret:        ghWebhookSecret,
+			Override:      hookOverride,
 			AllowedRepos:  cfg.GitHubWebhook.AllowedRepos,
 			AllowedEvents: cfg.GitHubWebhook.AllowedEvents,
 		}, func(ictx context.Context, msg contracts.ChannelMessage) error {
@@ -433,9 +475,6 @@ func runContext(ctx context.Context, args []string) error {
 
 		workerBreaker := assistant.NewWorkerCircuitBreaker(assistant.CircuitBreakerConfig{})
 		affinityStore := assistant.NewWorkerAffinityStore(cfg.StateDir)
-		allowedRepos := make([]string, 0, len(cfg.GitHubWebhook.AllowedRepos)+len(cfg.GitHubPublisher.AllowedRepos))
-		allowedRepos = append(allowedRepos, cfg.GitHubWebhook.AllowedRepos...)
-		allowedRepos = append(allowedRepos, cfg.GitHubPublisher.AllowedRepos...)
 		defaultGHRepo := ""
 		for _, r := range allowedRepos {
 			cand := strings.TrimSpace(r)
@@ -553,6 +592,7 @@ func runContext(ctx context.Context, args []string) error {
 			IssueGuardModels: cfg.IssueGuardModels,
 			GuardReviewer:    guardReviewer,
 			AllowedRepos:     allowedRepos,
+			DispatchAllowed:  dispatchAllowed,
 			ReleaseDAGs:      cfg.GitHubWebhook.ReleaseDAGs,
 			Capabilities:     capabilityRegistry,
 			Notifications:    cfg.Notifications,
@@ -646,8 +686,7 @@ func runContext(ctx context.Context, args []string) error {
 				}
 			}
 		}()
-		if ghPublisher != nil && len(allowedRepos) > 0 {
-			reposCopy := append([]string(nil), allowedRepos...)
+		if ghPublisher != nil && (len(allowedRepos) > 0 || integration != nil) {
 			go func() {
 				ticker := time.NewTicker(15 * time.Minute)
 				defer ticker.Stop()
@@ -661,7 +700,11 @@ func runContext(ctx context.Context, args []string) error {
 							continue
 						}
 						seenRepo := make(map[string]bool)
-						for _, r := range reposCopy {
+						repos := allowedRepos
+						if integration != nil {
+							repos = integration.pollTargets()
+						}
+						for _, r := range repos {
 							rNorm := strings.ToLower(strings.TrimSpace(r))
 							if rNorm == "" || strings.HasSuffix(rNorm, "/*") || seenRepo[rNorm] {
 								continue
@@ -754,6 +797,9 @@ func runContext(ctx context.Context, args []string) error {
 				AuthorizedOwnerID:     fleetOwner,
 				RequireSingleOwner:    len(deviceTokens) > 0,
 				DefaultGitHubRepo:     defaultGHRepo,
+				CurrentGitHubRepo:     defaultRepo,
+				GitHubDispatchAllowed: dispatchAllowed,
+				GitHubMonitoring:      monitoringNote,
 				Capabilities:          capabilityRegistry,
 				Skills:                skillRegistry,
 				Vision:                visionAnalyzer,
@@ -1139,6 +1185,7 @@ type backendPoolOptions struct {
 	IssueGuardModels []string
 	GuardReviewer    assistant.IssueGuardReviewer
 	AllowedRepos     []string
+	DispatchAllowed  func(string) bool
 	ReleaseDAGs      map[string]assistant.GitHubReleaseDAGConfig
 	Capabilities     *assistant.CapabilityRegistry
 	Notifications    assistant.NotificationsConfig
@@ -1693,10 +1740,12 @@ func buildBackendPoolHandlerWithOptions(
 					return assistant.BackendOutcome{}, errors.New("invalid manual issue dispatch payload")
 				}
 				repo := strings.TrimSpace(disp.Repo)
-				if len(opts.AllowedRepos) > 0 {
-					if !repoMatchesAllowlist(opts.AllowedRepos, repo) {
-						return assistant.BackendOutcome{}, fmt.Errorf("repository %q is not allowlisted for manual dispatch", repo)
-					}
+				allowed := len(opts.AllowedRepos) == 0 || repoMatchesAllowlist(opts.AllowedRepos, repo)
+				if opts.DispatchAllowed != nil {
+					allowed = opts.DispatchAllowed(repo)
+				}
+				if !allowed {
+					return assistant.BackendOutcome{}, fmt.Errorf("repository %q is not allowlisted for manual dispatch", repo)
 				}
 				daguInput, _ := json.Marshal(map[string]any{
 					"dag":    "github-issue-fix",
