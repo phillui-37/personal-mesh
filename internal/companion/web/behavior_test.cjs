@@ -43,7 +43,7 @@ class Element {
 
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
+    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "stickers-meta", "stickers-feedback", "stickers-list", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
     assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
     this.textContent = "";
   }
@@ -137,6 +137,7 @@ const defaults = new Map([
   ["/local/persona/templates", {}],
   ["/local/persona/self-evolve", { settings: { diary_enabled: false, sleep_enabled: false, auto_apply_persona_notes: false, timezone: "UTC" }, state: { version: 0, diary_summary: "", observations: "" }, versions: [], proposals: [], recent_diary: [], unprocessed_older: 0 }],
   ["/local/persona/affect", { settings: { enabled: false, mode: "companion" }, state: { mood: "calm", mood_intensity: 40, desire: 35, restraint: 55, desire_focus: "none", want: "", open_thread: "", turns_since_event: 0 }, expression_tier: "fresh" }],
+  ["/local/stickers", { settings: { enabled: false, self_gen_enabled: false, auto_tag_vision: true, target_size: 512, self_gen_daily_limit: 5, self_gen_cooldown_minutes: 15 }, stickers: [], packs: [], total: 0 }],
   ["/local/settings", {
     scope: "global",
     version: 0,
@@ -1162,6 +1163,72 @@ const run = async () => {
   const infoPut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/info-sources");
   assert.equal(JSON.parse(infoPut.body).sources[0].max_items, 35);
   assert.ok(get("info-sources-list").textContent.includes("max 35"));
+
+  // Sticker Library UI & inline chat sticker checks
+  get("stickers-enabled").checked = true;
+  get("stickers-self-gen").checked = true;
+  get("stickers-auto-tag").checked = true;
+  get("stickers-target-size").value = "512";
+  get("stickers-daily-limit").value = "6";
+  get("stickers-cooldown").value = "10";
+  enqueue("PUT", "/local/stickers/settings", response(200, { enabled: true, self_gen_enabled: true, auto_tag_vision: true, target_size: 512, self_gen_daily_limit: 6, self_gen_cooldown_minutes: 10 }));
+  enqueue("GET", "/local/stickers", response(200, {
+    settings: { enabled: true, self_gen_enabled: true, auto_tag_vision: true, target_size: 512, self_gen_daily_limit: 6, self_gen_cooldown_minutes: 10 },
+    packs: ["gemini"],
+    total: 1,
+    stickers: [{
+      id: "stk_0123456789abcdef",
+      pack: "gemini",
+      source: "imported",
+      tags: ["shocked", hostile],
+      short_desc: "cat " + hostile,
+      width: 512,
+      height: 512,
+      enabled: true,
+      use_count: 2
+    }]
+  }));
+  await get("stickers-settings-form").dispatch("submit");
+  assert.equal(get("stickers-meta").textContent, "enabled · 1 stickers · 1 packs");
+  assert.equal(get("stickers-list").children.length, 1);
+  const stkCard = get("stickers-list").children[0];
+  assert.equal(stkCard.children[0].src, "/local/stickers/stk_0123456789abcdef/image");
+
+  // Save edited sticker metadata via PATCH
+  stkCard.children[3].value = "shocked, meme";
+  stkCard.children[4].value = "updated desc";
+  enqueue("PATCH", "/local/stickers/stk_0123456789abcdef", response(200, { id: "stk_0123456789abcdef", tags: ["shocked", "meme"], short_desc: "updated desc" }));
+  enqueue("GET", "/local/stickers", response(200, {
+    settings: { enabled: true, self_gen_enabled: true, auto_tag_vision: true, target_size: 512, self_gen_daily_limit: 6, self_gen_cooldown_minutes: 10 },
+    packs: ["gemini"],
+    total: 1,
+    stickers: [{ id: "stk_0123456789abcdef", pack: "gemini", source: "imported", tags: ["shocked", "meme"], short_desc: "updated desc", width: 512, height: 512, enabled: true, use_count: 2 }]
+  }));
+  await findSEButtons(stkCard, "Save")[0].dispatch("click");
+  const patchCall = calls.findLast((c) => c.method === "PATCH" && c.url === "/local/stickers/stk_0123456789abcdef");
+  assert.equal(JSON.parse(patchCall.body).short_desc, "updated desc");
+
+  // Manual sticker generation form
+  get("sticker-gen-prompt").value = "sleepy chibi cat";
+  get("sticker-gen-pack").value = "generated";
+  get("sticker-gen-tags").value = "sleepy, cat";
+  get("sticker-gen-desc").value = "困猫";
+  enqueue("POST", "/local/stickers/generate", response(202, { queued: true, task_id: "task-sgen-99", pack: "generated" }));
+  await get("stickers-generate-form").dispatch("submit");
+  assert.ok(get("stickers-feedback").textContent.includes("task-sgen-99"));
+
+  // Inline chat sticker rendering (valid ID renders img; malicious ID ignored)
+  enqueue("GET", "/local/chat/replies", response(200, {
+    replies: [
+      { action_id: "act-stk-1", task_id: "t-1", text: "nice!", sticker_id: "stk_0123456789abcdef", delivered_at: "2026-12-08T05:30:00Z" },
+      { action_id: "act-stk-bad", task_id: "t-2", text: "bad id", sticker_id: "../evil", delivered_at: "2026-12-08T05:31:00Z" }
+    ]
+  }));
+  await get("chat-refresh-btn").dispatch("click");
+  const chatCards = get("chat-feed").children;
+  assert.equal(chatCards.length, 2);
+  assert.equal(chatCards[0].children.some((n) => n.src === "/local/stickers/stk_0123456789abcdef/image"), true);
+  assert.equal(chatCards[1].children.some((n) => Boolean(n.src)), false);
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");

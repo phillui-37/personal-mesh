@@ -76,6 +76,19 @@ func NewServer(daemon *Daemon) http.Handler {
 	} {
 		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxySelfEvolve))
 	}
+	for _, pattern := range []string{
+		"GET /local/stickers",
+		"PUT /local/stickers/settings",
+		"POST /local/stickers/import",
+		"POST /local/stickers/import-zip",
+		"POST /local/stickers/generate",
+		"PATCH /local/stickers/{id}",
+		"DELETE /local/stickers/{id}",
+		"DELETE /local/stickers/packs/{pack}",
+		"GET /local/stickers/{id}/image",
+	} {
+		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyStickers))
+	}
 	mux.HandleFunc("GET /local/info-sources", server.requireLocalGuard(server.getInfoSources))
 	mux.HandleFunc("PUT /local/info-sources", server.requireLocalGuard(server.putInfoSources))
 	mux.HandleFunc("POST /local/info-sources/crawl", server.requireLocalGuard(server.crawlInfoSources))
@@ -656,7 +669,14 @@ func (s *Server) requireLocalGuard(next http.HandlerFunc) http.HandlerFunc {
 				}
 			}
 			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-			if !strings.HasPrefix(ct, "application/json") {
+			isStickerUpload := r.Method == http.MethodPost && (r.URL.Path == "/local/stickers/import" || r.URL.Path == "/local/stickers/import-zip")
+			if isStickerUpload && strings.HasPrefix(ct, "multipart/form-data") {
+				// Require a custom non-simple header on multipart uploads so cross-origin HTML forms cannot CSRF.
+				if strings.TrimSpace(r.Header.Get("X-Companion-Upload")) != "1" {
+					write(w, http.StatusForbidden, map[string]string{"code": "forbidden_upload", "error": "X-Companion-Upload: 1 header is required for multipart upload"})
+					return
+				}
+			} else if !strings.HasPrefix(ct, "application/json") {
 				write(w, http.StatusUnsupportedMediaType, map[string]string{"code": "unsupported_media_type", "error": "Content-Type must be application/json"})
 				return
 			}
@@ -890,6 +910,83 @@ func (s *Server) proxySelfEvolve(w http.ResponseWriter, r *http.Request) {
 	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
 	if err != nil {
 		write(w, http.StatusBadGateway, map[string]string{"code": "offline", "error": "self-evolve unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) proxyStickers(w http.ResponseWriter, r *http.Request) {
+	path := strings.Replace(r.URL.Path, "/local/", "/v1/", 1)
+	if !strings.HasPrefix(path, "/v1/stickers") || strings.Contains(path, "..") {
+		write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid stickers path"})
+		return
+	}
+	if r.URL.RawQuery != "" {
+		path += "?" + r.URL.RawQuery
+	}
+
+	// Binary PNG image fetch.
+	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/image") {
+		code, ct, raw, err := s.d.client.callRaw(r.Context(), http.MethodGet, path, "", nil, 1<<20)
+		if err != nil {
+			write(w, http.StatusBadGateway, map[string]string{"code": "upstream_error", "error": err.Error()})
+			return
+		}
+		if ct == "" {
+			ct = "image/png"
+		}
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if code == http.StatusOK {
+			w.Header().Set("Cache-Control", "private, max-age=86400")
+		}
+		w.WriteHeader(code)
+		_, _ = w.Write(raw)
+		return
+	}
+
+	// Multipart single/ZIP upload proxy.
+	if r.Method == http.MethodPost && (r.URL.Path == "/local/stickers/import" || r.URL.Path == "/local/stickers/import-zip") {
+		limit := int64(12 << 20)
+		if r.URL.Path == "/local/stickers/import-zip" {
+			limit = int64(64 << 20)
+		}
+		limited := http.MaxBytesReader(w, r.Body, limit)
+		code, ct, raw, err := s.d.client.callRaw(r.Context(), http.MethodPost, path, r.Header.Get("Content-Type"), limited, 4<<20)
+		if err != nil {
+			write(w, http.StatusBadGateway, map[string]string{"code": "upstream_error", "error": err.Error()})
+			return
+		}
+		if ct == "" {
+			ct = "application/json"
+		}
+		w.Header().Set("Content-Type", ct)
+		w.WriteHeader(code)
+		_, _ = w.Write(raw)
+		return
+	}
+
+	// Standard JSON sticker management endpoints.
+	var body any
+	if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<10))
+		if err != nil {
+			write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid stickers payload"})
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if !json.Valid(raw) {
+				write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid stickers JSON"})
+				return
+			}
+			body = json.RawMessage(raw)
+		}
+	}
+	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
+	if err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"code": "upstream_error", "error": err.Error()})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

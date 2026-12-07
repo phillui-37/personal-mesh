@@ -174,6 +174,50 @@ func (c *Client) call(
 	return response.StatusCode, rawBody, nil
 }
 
+func (c *Client) callRaw(
+	ctx context.Context,
+	method string,
+	path string,
+	contentType string,
+	requestBody io.Reader,
+	maxResponse int64,
+) (int, string, []byte, error) {
+	if maxResponse <= 0 {
+		maxResponse = 2 << 20
+	}
+	request, err := http.NewRequestWithContext(ctx, method, c.base+path, requestBody)
+	if err != nil {
+		return 0, "", nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+c.token)
+	if strings.TrimSpace(contentType) != "" {
+		request.Header.Set("Content-Type", contentType)
+	}
+	// Allow longer timeout for ZIP/image imports with optional Vision auto-tagging.
+	client := c.http
+	if strings.Contains(path, "/import") {
+		cp := *c.http
+		if cp.Timeout < 120*time.Second {
+			cp.Timeout = 120 * time.Second
+		}
+		client = &cp
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return 0, "", nil, err
+	}
+	defer response.Body.Close()
+
+	rawBody, err := io.ReadAll(io.LimitReader(response.Body, maxResponse+1))
+	if err != nil {
+		return response.StatusCode, "", nil, err
+	}
+	if int64(len(rawBody)) > maxResponse {
+		return response.StatusCode, "", nil, fmt.Errorf("upstream response exceeds %d bytes", maxResponse)
+	}
+	return response.StatusCode, response.Header.Get("Content-Type"), rawBody, nil
+}
+
 // ProxySnapshot forwards an authenticated snapshot or turn-trace request.
 func (c *Client) ProxySnapshot(ctx context.Context, method, path string, body any) (int, []byte, error) {
 	return c.call(ctx, method, path, body)
@@ -394,6 +438,7 @@ type WebReplyItem struct {
 	TaskID      string    `json:"task_id"`
 	DeviceID    string    `json:"device_id"`
 	Text        string    `json:"text"`
+	StickerID   string    `json:"sticker_id,omitempty"`
 	Urgency     string    `json:"urgency,omitempty"`
 	DeliveredAt time.Time `json:"delivered_at"`
 }
