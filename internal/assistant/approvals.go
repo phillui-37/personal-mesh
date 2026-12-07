@@ -185,6 +185,10 @@ type ReceptionistOptions struct {
 	MemoryQuery           *MemoryQuerySkill
 	SelfEvolve            *SelfEvolveEngine
 	SelfEvolveOwnerID     string
+	AffectStore           *AffectStore
+	AffectOwnerID         string
+	MemoryLedger          SharedMemoryStore
+	MemoryOwnerID         string
 	AllowedTelegramActors []string
 }
 
@@ -310,6 +314,28 @@ func DefaultReceptionistWithOptions(
 				}
 			}
 		}
+		affectEnabled := false
+		affectMode := AffectModeCompanion
+		affectOwner := strings.TrimSpace(opts.AffectOwnerID)
+		if affectOwner == "" {
+			affectOwner = selfEvolveOwner
+		}
+		if opts.AffectStore != nil && affectOwner != "" && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
+			actx, acancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			if ov, aerr := opts.AffectStore.Overview(actx, affectOwner, ""); aerr == nil && ov.Settings.Enabled {
+				affectEnabled = true
+				affectMode = ov.Settings.Mode
+				if bg := strings.TrimSpace(ov.BackgroundPreview); bg != "" {
+					notes = append(notes, bg)
+				}
+			}
+			acancel()
+		}
+		memoryProposeOwner := strings.TrimSpace(opts.MemoryOwnerID)
+		if memoryProposeOwner == "" {
+			memoryProposeOwner = selfEvolveOwner
+		}
+		memoryProposeEnabled := opts.MemoryLedger != nil && memoryProposeOwner != "" && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts)
 		var turns []ConversationTurn
 		if isInteractiveOwnerSignal(sig) && strings.TrimSpace(sig.ConversationID) != "" {
 			turns, err = store.RecentConversationTurns(ctx, stored)
@@ -318,11 +344,14 @@ func DefaultReceptionistWithOptions(
 			}
 		}
 		decision, err := triageWithWorkingMemory(ctx, triageModel, opts.WorkingMemory, TriageRequest{
-			Signal:       sig,
-			RecentTurns:  turns,
-			ActiveTasks:  activeTasks,
-			ContextNotes: notes,
-			diaryEnabled: diaryEnabled,
+			Signal:               sig,
+			RecentTurns:          turns,
+			ActiveTasks:          activeTasks,
+			ContextNotes:         notes,
+			diaryEnabled:         diaryEnabled,
+			affectEnabled:        affectEnabled,
+			affectMode:           affectMode,
+			memoryProposeEnabled: memoryProposeEnabled,
 		})
 		if err != nil {
 			return TriageOutcome{}, fmt.Errorf("lane1 triage model: %w", err)
@@ -334,6 +363,16 @@ func DefaultReceptionistWithOptions(
 			dctx, dcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 			_, _ = opts.SelfEvolve.Store().AppendDiary(dctx, selfEvolveOwner, "", decision.DiaryAppend.Entry, decision.DiaryAppend.Summary, sig.EventID)
 			dcancel()
+		}
+		if affectEnabled && decision.Decision != DecisionToolCall {
+			actx, acancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			_, _ = opts.AffectStore.ApplyTurn(actx, affectOwner, "", decision.AffectEvent)
+			acancel()
+		}
+		if memoryProposeEnabled && decision.Decision != DecisionToolCall && len(decision.MemoryProposals) > 0 {
+			pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+			_ = SubmitLane1MemoryProposals(pctx, opts.MemoryLedger, memoryProposeOwner, sig.EventID, decision.MemoryProposals)
+			pcancel()
 		}
 
 		// Bounded 1-step read-only Lane 1 skill execution (e.g. web_search).
@@ -394,8 +433,10 @@ func DefaultReceptionistWithOptions(
 				return TriageOutcome{}, fmt.Errorf("invalid lane1 synthesis decision %q", decision.Decision)
 			}
 			// Never allow untrusted external tool output to mutate working memory,
-			// loop into another tool call, or hijack Lane 2 delegation.
+			// emit affect/profile proposals, loop into another tool call, or hijack Lane 2 delegation.
 			decision.WorkingMemoryOps = nil
+			decision.AffectEvent = nil
+			decision.MemoryProposals = nil
 			if decision.Decision == DecisionToolCall || decision.Decision == DecisionDelegate {
 				fallback := strings.TrimSpace(decision.ReplyText)
 				if fallback == "" {

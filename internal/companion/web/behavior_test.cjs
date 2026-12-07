@@ -43,7 +43,7 @@ class Element {
 
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
+    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
     assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
     this.textContent = "";
   }
@@ -136,6 +136,7 @@ const defaults = new Map([
   ["/local/persona/base", { editable: true, content: "Initial base persona", sha256: "abc123def456", bytes: 20 }],
   ["/local/persona/templates", {}],
   ["/local/persona/self-evolve", { settings: { diary_enabled: false, sleep_enabled: false, auto_apply_persona_notes: false, timezone: "UTC" }, state: { version: 0, diary_summary: "", observations: "" }, versions: [], proposals: [], recent_diary: [], unprocessed_older: 0 }],
+  ["/local/persona/affect", { settings: { enabled: false, mode: "companion" }, state: { mood: "calm", mood_intensity: 40, desire: 35, restraint: 55, desire_focus: "none", want: "", open_thread: "", turns_since_event: 0 }, expression_tier: "fresh" }],
   ["/local/settings", {
     scope: "global",
     version: 0,
@@ -1124,6 +1125,27 @@ const run = async () => {
   enqueue("POST", "/local/settings/reset", response(200, settingsFixture(3, "info", ["log_level"])));
   await get("settings-reset-btn").dispatch("click");
   assert.equal(get("cfg-log-level").value, "info");
+
+  // Persona Affect Engine UI checks
+  get("affect-enabled").checked = true;
+  get("affect-mode").value = "companion";
+  enqueue("PUT", "/local/persona/affect/settings", response(200, { enabled: true, mode: "companion" }));
+  enqueue("GET", "/local/persona/affect", response(200, {
+    settings: { enabled: true, mode: "companion" },
+    state: { mood: "warm", mood_intensity: 62, desire: 42, restraint: 50, desire_focus: "closeness", want: "chat " + hostile, open_thread: "topic " + hostile, turns_since_event: 1 },
+    expression_tier: "fresh"
+  }));
+  await get("affect-settings-form").dispatch("submit");
+  assert.ok(get("affect-meta").textContent.includes("warm"));
+  assert.ok(get("affect-state-view").textContent.includes(hostile));
+  enqueue("POST", "/local/persona/affect/reset", response(200, { mood: "calm", mood_intensity: 40 }));
+  enqueue("GET", "/local/persona/affect", response(200, {
+    settings: { enabled: true, mode: "companion" },
+    state: { mood: "calm", mood_intensity: 40, desire: 35, restraint: 55, desire_focus: "none", want: "", open_thread: "", turns_since_event: 0 },
+    expression_tier: "fresh"
+  }));
+  await get("affect-reset-btn").dispatch("click");
+  assert.ok(get("affect-meta").textContent.includes("calm"));
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");

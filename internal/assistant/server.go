@@ -57,6 +57,8 @@ type Server struct {
 	infoSourcesOwnerID   string
 	selfEvolve           *SelfEvolveEngine
 	selfEvolveOwnerID    string
+	affectStore          *AffectStore
+	affectOwnerID        string
 	runtimeSettings      *RuntimeSettingsController
 }
 
@@ -112,6 +114,9 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("POST /v1/persona/self-evolve/proposals/{id}/approve", s.requireAuth(s.requireUserRole(s.handleSelfEvolveProposalDecision)))
 	s.mux.HandleFunc("POST /v1/persona/self-evolve/proposals/{id}/reject", s.requireAuth(s.requireUserRole(s.handleSelfEvolveProposalDecision)))
 	s.mux.HandleFunc("POST /v1/persona/self-evolve/rollback", s.requireAuth(s.requireUserRole(s.handleSelfEvolveRollback)))
+	s.mux.HandleFunc("GET /v1/persona/affect", s.requireAuth(s.requireUserRole(s.handleAffectOverview)))
+	s.mux.HandleFunc("PUT /v1/persona/affect/settings", s.requireAuth(s.requireUserRole(s.handleAffectPutSettings)))
+	s.mux.HandleFunc("POST /v1/persona/affect/reset", s.requireAuth(s.requireUserRole(s.handleAffectReset)))
 	s.mux.HandleFunc("GET /v1/cockpit/overview", s.requireAuth(s.requireUserRole(s.handleCockpitOverview)))
 	s.mux.HandleFunc("GET /v1/cockpit/logs", s.requireAuth(s.requireUserRole(s.handleCockpitLogs)))
 	s.mux.HandleFunc("GET /v1/settings", s.requireAuth(s.requireUserRole(s.handleGetRuntimeSettings)))

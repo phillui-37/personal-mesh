@@ -70,6 +70,9 @@ func NewServer(daemon *Daemon) http.Handler {
 		"POST /local/persona/self-evolve/proposals/{id}/approve",
 		"POST /local/persona/self-evolve/proposals/{id}/reject",
 		"POST /local/persona/self-evolve/rollback",
+		"GET /local/persona/affect",
+		"PUT /local/persona/affect/settings",
+		"POST /local/persona/affect/reset",
 	} {
 		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxySelfEvolve))
 	}
@@ -862,8 +865,8 @@ func (s *Server) proxyPersonaTemplates(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) proxySelfEvolve(w http.ResponseWriter, r *http.Request) {
 	path := strings.Replace(r.URL.Path, "/local/", "/v1/", 1)
-	if !strings.HasPrefix(path, "/v1/persona/self-evolve") || strings.Contains(path, "..") {
-		write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid self-evolve path"})
+	if (!strings.HasPrefix(path, "/v1/persona/self-evolve") && !strings.HasPrefix(path, "/v1/persona/affect")) || strings.Contains(path, "..") {
+		write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid persona path"})
 		return
 	}
 	if r.URL.RawQuery != "" {
