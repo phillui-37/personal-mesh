@@ -54,6 +54,8 @@ type Server struct {
 	housekeepRunner      func(ctx context.Context, dryRun bool) (HousekeepReport, error)
 	infoSourcesRunner    InfoSourcesRunner
 	infoSourcesOwnerID   string
+	selfEvolve           *SelfEvolveEngine
+	selfEvolveOwnerID    string
 }
 
 // NewServer constructs an HTTP API handler backed by an embedded MemoryLedger for shared memory.
@@ -100,6 +102,14 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	}
 	s.mux.HandleFunc("GET /v1/persona/base", s.requireAuth(s.requireUserRole(s.handleGetPersonaBase)))
 	s.mux.HandleFunc("PUT /v1/persona/base", s.requireAuth(s.requireUserRole(s.handlePutPersonaBase)))
+	s.mux.HandleFunc("GET /v1/persona/self-evolve", s.requireAuth(s.requireUserRole(s.handleSelfEvolveOverview)))
+	s.mux.HandleFunc("PUT /v1/persona/self-evolve/settings", s.requireAuth(s.requireUserRole(s.handleSelfEvolvePutSettings)))
+	s.mux.HandleFunc("GET /v1/persona/self-evolve/diary", s.requireAuth(s.requireUserRole(s.handleSelfEvolveDiary)))
+	s.mux.HandleFunc("POST /v1/persona/self-evolve/diary", s.requireAuth(s.requireUserRole(s.handleSelfEvolveDiary)))
+	s.mux.HandleFunc("POST /v1/persona/self-evolve/sleep", s.requireAuth(s.requireUserRole(s.handleSelfEvolveRunSleep)))
+	s.mux.HandleFunc("POST /v1/persona/self-evolve/proposals/{id}/approve", s.requireAuth(s.requireUserRole(s.handleSelfEvolveProposalDecision)))
+	s.mux.HandleFunc("POST /v1/persona/self-evolve/proposals/{id}/reject", s.requireAuth(s.requireUserRole(s.handleSelfEvolveProposalDecision)))
+	s.mux.HandleFunc("POST /v1/persona/self-evolve/rollback", s.requireAuth(s.requireUserRole(s.handleSelfEvolveRollback)))
 	s.mux.HandleFunc("GET /v1/cockpit/overview", s.requireAuth(s.requireUserRole(s.handleCockpitOverview)))
 	s.mux.HandleFunc("GET /v1/cockpit/logs", s.requireAuth(s.requireUserRole(s.handleCockpitLogs)))
 	for _, pattern := range []string{"POST /v1/devices/managed", "PUT /v1/devices/managed/{id}", "DELETE /v1/devices/managed/{id}", "POST /v1/devices/managed/{id}/attach", "POST /v1/devices/managed/{id}/detach"} {
