@@ -110,6 +110,9 @@ func (c RuleFirstClassifier) Classify(ctx context.Context, stored StoredSignal) 
 				return ClassificationResult{Pool: contracts.PoolDeterministic, Reason: "github pr merged notification"}, nil
 			}
 		}
+		if metaEvent == "release" && metaAction == "published" {
+			return ClassificationResult{Pool: contracts.PoolDeterministic, Reason: "github release published"}, nil
+		}
 		if metaEvent == "pull_request" || metaEvent == "pull_request_review" || metaEvent == "check_suite" || metaEvent == "issues" {
 			return ClassificationResult{Pool: contracts.PoolCodingStandard, Reason: "github code/issue event"}, nil
 		}

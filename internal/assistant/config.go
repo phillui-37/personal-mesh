@@ -59,12 +59,20 @@ type TelegramPollerConfig struct {
 	PollTimeoutSeconds int     `json:"poll_timeout_seconds,omitempty"`
 }
 
+// GitHubReleaseDAGConfig maps a published GitHub Release on an exact repository to a Dagu DAG
+// (for example, triggering a self-hosted signing/publishing pipeline without storing signing keys on GitHub).
+type GitHubReleaseDAGConfig struct {
+	DAG         string            `json:"dag"`
+	ExtraParams map[string]string `json:"extra_params,omitempty"`
+}
+
 // GitHubWebhookConfig configures fail-closed HMAC-SHA256 GitHub webhook ingress into Lane 2.
 type GitHubWebhookConfig struct {
-	Enabled       bool     `json:"enabled,omitempty"`
-	SecretEnv     string   `json:"secret_env,omitempty"`
-	AllowedRepos  []string `json:"allowed_repos,omitempty"`
-	AllowedEvents []string `json:"allowed_events,omitempty"`
+	Enabled       bool                              `json:"enabled,omitempty"`
+	SecretEnv     string                            `json:"secret_env,omitempty"`
+	AllowedRepos  []string                          `json:"allowed_repos,omitempty"`
+	AllowedEvents []string                          `json:"allowed_events,omitempty"`
+	ReleaseDAGs   map[string]GitHubReleaseDAGConfig `json:"release_dags,omitempty"`
 }
 
 // GitHubPublisherConfig configures the approval-bound deterministic GitHub REST action publisher.
@@ -341,6 +349,26 @@ func (c Config) Validate() error {
 		}
 		if len(c.GitHubWebhook.AllowedRepos) == 0 {
 			return errors.New("github_webhook requires at least one allowed_repo")
+		}
+	}
+	for repoKey, rcfg := range c.GitHubWebhook.ReleaseDAGs {
+		rk := strings.TrimSpace(repoKey)
+		parts := strings.Split(rk, "/")
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.Contains(rk, "*") || strings.Contains(rk, "..") {
+			return fmt.Errorf("github_webhook.release_dags key %q must be an exact owner/repo slug", repoKey)
+		}
+		dagName := strings.TrimSpace(rcfg.DAG)
+		if dagName == "" || strings.ContainsAny(dagName, " \t\r\n/\\;\"'`$") {
+			return fmt.Errorf("github_webhook.release_dags[%q].dag is invalid", repoKey)
+		}
+		for k, v := range rcfg.ExtraParams {
+			kk := strings.TrimSpace(k)
+			if kk == "" || strings.ContainsAny(kk, " =\t\r\n;\"'`$") {
+				return fmt.Errorf("github_webhook.release_dags[%q].extra_params key %q is invalid", repoKey, k)
+			}
+			if strings.ContainsAny(v, " \t\r\n;\"'`$") {
+				return fmt.Errorf("github_webhook.release_dags[%q].extra_params[%q] contains unsafe characters", repoKey, k)
+			}
 		}
 	}
 	if c.GitHubPublisher.Enabled {

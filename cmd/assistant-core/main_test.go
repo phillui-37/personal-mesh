@@ -2112,3 +2112,92 @@ func TestScheduledDreamRetriesDigestAfterConsolidation(t *testing.T) {
 		})
 	}
 }
+
+func TestGitHubReleaseWebhookDispatchesConfiguredReleaseDAG(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	handler := buildBackendPoolHandlerWithOptions(
+		store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0),
+		backendPoolOptions{
+			ReleaseDAGs: map[string]assistant.GitHubReleaseDAGConfig{
+				"example/reader": {
+					DAG:         "xps-release-reader",
+					ExtraParams: map[string]string{"ABIS": "arm64"},
+				},
+			},
+		},
+	)
+
+	makeReleaseSig := func(repo, sender, tag string, draft bool) assistant.StoredSignal {
+		raw, _ := json.Marshal(map[string]any{
+			"text": "[github release/published] " + repo + " " + tag,
+			"metadata": map[string]any{
+				"github_event": "release",
+				"action":       "published",
+				"repo":         repo,
+				"sender":       sender,
+				"author":       sender,
+				"tag_name":     tag,
+				"draft":        draft,
+			},
+		})
+		return assistant.StoredSignal{
+			Seq: 401,
+			Signal: contracts.Signal{
+				Source:         "github:" + repo,
+				EventID:        "gh-rel-" + tag,
+				Provider:       "github",
+				Kind:           "github.webhook",
+				ConversationID: "github:" + repo + "@" + tag,
+				Payload:        raw,
+			},
+		}
+	}
+
+	cls := assistant.ClassificationResult{Pool: contracts.PoolDeterministic}
+
+	// 1. Trusted owner published release dispatches configured Dagu DAG with safe params.
+	out, err := handler(ctx, makeReleaseSig("example/reader", "example", "v0.2.0", false), cls)
+	if err != nil {
+		t.Fatalf("release dispatch failed: %v", err)
+	}
+	if out.Task == nil || out.Task.Status != contracts.TaskWaitingWorker || len(out.Outbox) != 1 {
+		t.Fatalf("expected 1 waiting_worker task and 1 Dagu outbox action, got %+v", out)
+	}
+	var intent contracts.WorkIntent
+	if err := json.Unmarshal(out.Outbox[0].Payload, &intent); err != nil {
+		t.Fatalf("unmarshal WorkIntent: %v", err)
+	}
+	var daguIn struct {
+		DAG    string `json:"dag"`
+		Params string `json:"params"`
+	}
+	if err := json.Unmarshal(intent.Input, &daguIn); err != nil {
+		t.Fatalf("unmarshal dagu input: %v", err)
+	}
+	if daguIn.DAG != "xps-release-reader" || daguIn.Params != "GIT_REF=v0.2.0 PUBLISH_GITHUB=1 RELEASE_TAG=v0.2.0 ABIS=arm64" {
+		t.Fatalf("unexpected dagu dispatch payload: %+v", daguIn)
+	}
+
+	// 2. Untrusted sender is rejected fail-closed.
+	outUntrusted, err := handler(ctx, makeReleaseSig("example/reader", "stranger", "v0.2.0", false), cls)
+	if err != nil || outUntrusted.Task != nil || len(outUntrusted.Outbox) != 0 {
+		t.Fatalf("untrusted release actor must not dispatch DAG: %+v (%v)", outUntrusted, err)
+	}
+
+	// 3. Unsafe tag name is rejected fail-closed.
+	outUnsafeTag, err := handler(ctx, makeReleaseSig("example/reader", "example", "v0.2.0;rm", false), cls)
+	if err != nil || outUnsafeTag.Task != nil || len(outUnsafeTag.Outbox) != 0 {
+		t.Fatalf("unsafe release tag must not dispatch DAG: %+v (%v)", outUnsafeTag, err)
+	}
+
+	// 4. Draft release or unmapped repo is ignored.
+	outDraft, err := handler(ctx, makeReleaseSig("example/reader", "example", "v0.2.0", true), cls)
+	if err != nil || outDraft.Task != nil || len(outDraft.Outbox) != 0 {
+		t.Fatalf("draft release must not dispatch DAG: %+v (%v)", outDraft, err)
+	}
+	outUnmapped, err := handler(ctx, makeReleaseSig("example/other", "example", "v0.2.0", false), cls)
+	if err != nil || outUnmapped.Task != nil || len(outUnmapped.Outbox) != 0 {
+		t.Fatalf("unmapped repo must not dispatch DAG: %+v (%v)", outUnmapped, err)
+	}
+}
