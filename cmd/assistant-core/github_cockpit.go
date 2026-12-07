@@ -150,7 +150,8 @@ func (g *githubIntegration) dispatchAllowed(repo string) bool {
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	return (len(g.watches) == 0 && len(g.baseline) == 0) || repoMatchesAllowlist(g.baseline, repo)
+	// Fail closed when no repository watch or baseline allowlist is configured.
+	return len(g.baseline) > 0 && repoMatchesAllowlist(g.baseline, repo)
 }
 
 func (g *githubIntegration) monitored() []githubWatch {
@@ -413,23 +414,28 @@ func (g *githubIntegration) credentialHTTP(w http.ResponseWriter, r *http.Reques
 			if err == nil {
 				err = cerr
 			}
-			if err == nil {
-				err = os.Rename(f.Name(), g.path)
-			}
 		}
 		if err != nil {
 			githubFailure(w, 500, "credential storage failed")
 			return
 		}
+		// Serialize file rename, retired-token registration, and in-memory token publication.
 		g.mu.Lock()
-		if g.token != "" {
-			g.rememberRetiredTokenLocked(g.token)
-		}
-		g.token = token
-		if token != "" {
-			g.rememberRetiredTokenLocked(token)
+		renameErr := os.Rename(f.Name(), g.path)
+		if renameErr == nil {
+			if g.token != "" {
+				g.rememberRetiredTokenLocked(g.token)
+			}
+			g.token = token
+			if token != "" {
+				g.rememberRetiredTokenLocked(token)
+			}
 		}
 		g.mu.Unlock()
+		if renameErr != nil {
+			githubFailure(w, 500, "credential storage failed")
+			return
+		}
 	}
 	json.NewEncoder(w).Encode(meta)
 }
@@ -495,7 +501,7 @@ func (g *githubIntegration) listRepos(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(out)
 }
 
-func (g *githubIntegration) applyWatch(ctx context.Context, entry githubWatch, token string) (githubWatch, int, string) {
+func (g *githubIntegration) applyWatch(ctx context.Context, entry githubWatch, token string, skipUnchanged bool) (githubWatch, int, string) {
 	owner, wild := strings.CutSuffix(entry.Repo, "/*")
 	if !(isSafeGitHubRepo(entry.Repo) || wild && isSafeGitHubRepo(owner+"/repo")) || strings.Contains("/"+entry.Repo+"/", "/./") {
 		return githubWatch{}, 400, "invalid repository"
@@ -510,9 +516,13 @@ func (g *githubIntegration) applyWatch(ctx context.Context, entry githubWatch, t
 		}
 	}
 	g.mu.RLock()
-	prevWatch := g.watches[entry.Repo]
+	prevWatch, hadPrev := g.watches[entry.Repo]
 	hadHookID := g.hookIDs[entry.Repo] > 0
 	g.mu.RUnlock()
+	// Skip redundant upstream lookups/provisioning in bulk mode when the watch is already identical.
+	if skipUnchanged && hadPrev && prevWatch.Enabled == entry.Enabled && slices.Equal(prevWatch.Events, entry.Events) && prevWatch.Mode != "" {
+		return g.effective(prevWatch, token), 200, ""
+	}
 	entry.Allowlisted = false
 	entry.Mode = "disabled"
 	var disableWarning string
@@ -547,7 +557,7 @@ func (g *githubIntegration) saveWatch(w http.ResponseWriter, r *http.Request) {
 		githubFailure(w, 400, "invalid repository selection")
 		return
 	}
-	resp, code, errMsg := g.applyWatch(ctx, entry, token)
+	resp, code, errMsg := g.applyWatch(ctx, entry, token, false)
 	if errMsg != "" {
 		githubFailure(w, code, errMsg)
 		return
@@ -575,9 +585,17 @@ func (g *githubIntegration) saveWatchBulk(w http.ResponseWriter, r *http.Request
 		return
 	}
 	results := make([]githubBulkWatchResult, 0, len(req.Items))
+	seen := make(map[string]bool, len(req.Items))
 	updated, failed := 0, 0
 	for _, item := range req.Items {
-		resp, _, errMsg := g.applyWatch(ctx, item, token)
+		normRepo := strings.ToLower(strings.TrimSpace(item.Repo))
+		if normRepo != "" && seen[normRepo] {
+			continue
+		}
+		if normRepo != "" {
+			seen[normRepo] = true
+		}
+		resp, _, errMsg := g.applyWatch(ctx, item, token, true)
 		if errMsg != "" {
 			failed++
 			results = append(results, githubBulkWatchResult{

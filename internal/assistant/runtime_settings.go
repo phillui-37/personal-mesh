@@ -49,7 +49,7 @@ var (
 		"image_gen":        {"magpie_bin", "comfyui_workflow_file", "comfyui_token_env", "magpie_gateway_url"},
 		"info_sources":     {"sources_file", "x_bearer_token_env", "x_api_base_url"},
 		"telegram_poller":  {"token_env", "api_base"},
-		"consumers":        {"dagu_base_url", "dagu_token_env", "comfyui_token_env", "telegram_api_base", "telegram_token_env", "reply_email_webhook_token_env", "reply_webhook_token_env"},
+		"consumers":        {"dagu_base_url", "dagu_token_env", "comfyui_token_env", "telegram_api_base", "telegram_token_env", "reply_email_webhook_token_env", "reply_webhook_token_env", "reply_webhook_url", "reply_email_webhook_url"},
 		"github_webhook":   {"secret_env", "public_url", "enabled"},
 		"github_publisher": {"token_env", "api_base"},
 	}
@@ -127,12 +127,11 @@ type RuntimeNotificationsOverride struct {
 	Events  *[]string             `json:"events,omitempty"`
 }
 
-// RuntimeConsumersOverride holds Cockpit-editable quiet hours and reply webhook URLs (tokens are write-only secrets).
+// RuntimeConsumersOverride holds Cockpit-editable quiet hours.
+// Capability-bearing reply webhook URLs and tokens are managed via write-only RuntimeSecretStore.
 type RuntimeConsumersOverride struct {
-	QuietHoursStart      *string `json:"quiet_hours_start,omitempty"`
-	QuietHoursEnd        *string `json:"quiet_hours_end,omitempty"`
-	ReplyEmailWebhookURL *string `json:"reply_email_webhook_url,omitempty"`
-	ReplyWebhookURL      *string `json:"reply_webhook_url,omitempty"`
+	QuietHoursStart *string `json:"quiet_hours_start,omitempty"`
+	QuietHoursEnd   *string `json:"quiet_hours_end,omitempty"`
 }
 
 // RuntimePersonaDigestOverride holds Cockpit-editable nightly persona digest delivery settings.
@@ -206,6 +205,7 @@ type RuntimeSettingsOverride struct {
 	Cockpit               *RuntimeCockpitOverride `json:"cockpit,omitempty"`
 	HandoffRoutes         *[]RoutePolicy          `json:"handoff_routes,omitempty"`
 	RouteProbeURLs        map[string]string       `json:"route_probe_urls,omitempty"`
+	DiaryLocalOnly        *bool                   `json:"diary_local_only,omitempty"`
 	LogLevel              *string                 `json:"log_level,omitempty"`
 	PollIntervalMS        *int                    `json:"poll_interval_ms,omitempty"`
 	DispatchIntervalMS    *int                    `json:"dispatch_interval_ms,omitempty"`
@@ -256,10 +256,10 @@ type RuntimeSettingsEffective struct {
 	} `json:"telegram_poller"`
 	Notifications NotificationsConfig `json:"notifications"`
 	Consumers     struct {
-		QuietHoursStart      string `json:"quiet_hours_start"`
-		QuietHoursEnd        string `json:"quiet_hours_end"`
-		ReplyEmailWebhookURL string `json:"reply_email_webhook_url"`
-		ReplyWebhookURL      string `json:"reply_webhook_url"`
+		QuietHoursStart             string `json:"quiet_hours_start"`
+		QuietHoursEnd               string `json:"quiet_hours_end"`
+		ReplyWebhookConfigured      bool   `json:"reply_webhook_configured"`
+		ReplyEmailWebhookConfigured bool   `json:"reply_email_webhook_configured"`
 	} `json:"consumers"`
 	PersonaDigest struct {
 		Enabled        bool   `json:"enabled"`
@@ -296,6 +296,7 @@ type RuntimeSettingsEffective struct {
 	} `json:"cockpit"`
 	HandoffRoutes         []RoutePolicy     `json:"handoff_routes"`
 	RouteProbeURLs        map[string]string `json:"route_probe_urls"`
+	DiaryLocalOnly        bool              `json:"diary_local_only"`
 	LogLevel              string            `json:"log_level"`
 	PollIntervalMS        int               `json:"poll_interval_ms"`
 	DispatchIntervalMS    int               `json:"dispatch_interval_ms"`
@@ -567,14 +568,6 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 			v := *patch.Consumers.QuietHoursEnd
 			out.Consumers.QuietHoursEnd = &v
 		}
-		if patch.Consumers.ReplyEmailWebhookURL != nil {
-			v := *patch.Consumers.ReplyEmailWebhookURL
-			out.Consumers.ReplyEmailWebhookURL = &v
-		}
-		if patch.Consumers.ReplyWebhookURL != nil {
-			v := *patch.Consumers.ReplyWebhookURL
-			out.Consumers.ReplyWebhookURL = &v
-		}
 	}
 	if patch.PersonaDigest != nil {
 		if out.PersonaDigest == nil {
@@ -708,6 +701,10 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 	}
 	if patch.RouteProbeURLs != nil {
 		out.RouteProbeURLs = cloneStringMap(patch.RouteProbeURLs)
+	}
+	if patch.DiaryLocalOnly != nil {
+		v := *patch.DiaryLocalOnly
+		out.DiaryLocalOnly = &v
 	}
 	if patch.LogLevel != nil {
 		v := *patch.LogLevel
@@ -847,12 +844,6 @@ func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
 		if ov.Consumers.QuietHoursEnd != nil {
 			cfg.Consumers.QuietHoursEnd = strings.TrimSpace(*ov.Consumers.QuietHoursEnd)
 		}
-		if ov.Consumers.ReplyEmailWebhookURL != nil {
-			cfg.Consumers.ReplyEmailWebhookURL = strings.TrimSpace(*ov.Consumers.ReplyEmailWebhookURL)
-		}
-		if ov.Consumers.ReplyWebhookURL != nil {
-			cfg.Consumers.ReplyWebhookURL = strings.TrimSpace(*ov.Consumers.ReplyWebhookURL)
-		}
 	}
 	if ov.PersonaDigest != nil {
 		if ov.PersonaDigest.Enabled != nil {
@@ -940,7 +931,24 @@ func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
 		cfg.HandoffRoutes = append([]RoutePolicy(nil), (*ov.HandoffRoutes)...)
 	}
 	if ov.RouteProbeURLs != nil {
-		cfg.RouteProbeURLs = cloneStringMap(ov.RouteProbeURLs)
+		mergedProbes := cloneStringMap(ov.RouteProbeURLs)
+		// Never allow runtime overrides to redirect a credentialed probe to a different origin.
+		for route, tokenEnv := range base.RouteProbeTokenEnvs {
+			if strings.TrimSpace(tokenEnv) == "" {
+				continue
+			}
+			baseOrigin := normalizedURLOrigin(base.RouteProbeURLs[route])
+			if cand, exists := mergedProbes[route]; exists {
+				if baseOrigin == "" || normalizedURLOrigin(cand) != baseOrigin {
+					if base.RouteProbeURLs[route] != "" {
+						mergedProbes[route] = base.RouteProbeURLs[route]
+					} else {
+						delete(mergedProbes, route)
+					}
+				}
+			}
+		}
+		cfg.RouteProbeURLs = mergedProbes
 	}
 	if ov.LogLevel != nil && strings.TrimSpace(*ov.LogLevel) != "" {
 		cfg.LogLevel = strings.ToLower(strings.TrimSpace(*ov.LogLevel))
@@ -1026,14 +1034,8 @@ func ValidateRuntimeSettingsOverride(base Config, ov RuntimeSettingsOverride, ha
 		}
 	}
 
-	// Category 3: Quiet hours & external reply webhooks & Telegram.
+	// Category 3: Quiet hours & Telegram.
 	if err := validateQuietHours(eff.Consumers.QuietHoursStart, eff.Consumers.QuietHoursEnd); err != nil {
-		return Config{}, err
-	}
-	if err := validateCockpitURL("consumers.reply_webhook_url", eff.Consumers.ReplyWebhookURL, true); err != nil {
-		return Config{}, err
-	}
-	if err := validateCockpitURL("consumers.reply_email_webhook_url", eff.Consumers.ReplyEmailWebhookURL, true); err != nil {
 		return Config{}, err
 	}
 	if eff.TelegramPoller.PollTimeoutSeconds < 0 || eff.TelegramPoller.PollTimeoutSeconds > 120 {
@@ -1090,6 +1092,17 @@ func ValidateRuntimeSettingsOverride(base Config, ov RuntimeSettingsOverride, ha
 	for _, dagName := range eff.Cockpit.AllowedDaguDAGs {
 		if strings.ContainsAny(dagName, " \t\r\n/\\;\"'`$") || strings.Contains(dagName, "..") {
 			return Config{}, fmt.Errorf("%w: cockpit.allowed_dagu_dags entry %q is invalid", ErrRuntimeSettingsInvalid, dagName)
+		}
+	}
+	for route, probeURL := range ov.RouteProbeURLs {
+		if err := validateCockpitURL("route_probe_urls["+route+"]", probeURL, false); err != nil {
+			return Config{}, err
+		}
+		if strings.TrimSpace(base.RouteProbeTokenEnvs[route]) != "" {
+			baseOrigin := normalizedURLOrigin(base.RouteProbeURLs[route])
+			if baseOrigin == "" || normalizedURLOrigin(probeURL) != baseOrigin {
+				return Config{}, fmt.Errorf("%w: route_probe_urls[%q] has a server-managed credential and its origin cannot be changed from Cockpit", ErrRuntimeSettingsForbidden, route)
+			}
 		}
 	}
 	for route, probeURL := range eff.RouteProbeURLs {
@@ -1175,7 +1188,53 @@ func validateCockpitURL(label, raw string, blockLinkLocal bool) error {
 	return nil
 }
 
-// SanitizeEffectiveConfig returns the Cockpit-safe projection of an effective Config.
+// normalizedURLOrigin returns lowercase "scheme://host[:port]" with default ports normalized.
+func normalizedURLOrigin(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port)
+	}
+	return scheme + "://" + host
+}
+
+// SafeDialContext wraps net.Dialer to enforce dial-time IP destination policy (blocking
+// unspecified, multicast, and link-local/metadata addresses after DNS resolution).
+func SafeDialContext(loopbackOnly bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, ipAddr := range ips {
+			ip := ipAddr.IP
+			if loopbackOnly {
+				if !ip.IsLoopback() {
+					return nil, fmt.Errorf("blocked non-loopback dial address %s", ip.String())
+				}
+			} else if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+				return nil, fmt.Errorf("blocked dial address %s", ip.String())
+			}
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no IP addresses resolved for %q", host)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	}
+}
 func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 	cfg.ApplyDefaults()
 	var out RuntimeSettingsEffective
@@ -1231,8 +1290,8 @@ func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 
 	out.Consumers.QuietHoursStart = cfg.Consumers.QuietHoursStart
 	out.Consumers.QuietHoursEnd = cfg.Consumers.QuietHoursEnd
-	out.Consumers.ReplyEmailWebhookURL = cfg.Consumers.ReplyEmailWebhookURL
-	out.Consumers.ReplyWebhookURL = cfg.Consumers.ReplyWebhookURL
+	out.Consumers.ReplyWebhookConfigured = strings.TrimSpace(cfg.Consumers.ReplyWebhookURL) != ""
+	out.Consumers.ReplyEmailWebhookConfigured = strings.TrimSpace(cfg.Consumers.ReplyEmailWebhookURL) != ""
 
 	out.PersonaDigest.Enabled = cfg.PersonaDigest.Enabled
 	out.PersonaDigest.OwnerID = cfg.PersonaDigest.OwnerID

@@ -1860,6 +1860,12 @@
                       <input id="info-source-tags" name="tags" placeholder="e.g. ai, engineering">
                     </div>
                   </div>
+                  <div class="two-col-grid">
+                    <div>
+                      <label for="info-source-max-items">Max items per crawl (1–100, optional)</label>
+                      <input id="info-source-max-items" name="max_items" type="number" min="1" max="100" placeholder="Default (5 or Settings override)">
+                    </div>
+                  </div>
                   <div class="toolbar">
                     <button id="info-source-add-btn" type="submit">Add Source</button>
                     <button id="info-sources-crawl-btn" class="secondary" type="button">Crawl Now into Memory</button>
@@ -2086,9 +2092,8 @@
                   <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
                     <label style="flex: 1 1 120px;">Quiet Hours Start (HH:MM)<input id="cfg-quiet-start" name="quiet_start" placeholder="23:00"></label>
                     <label style="flex: 1 1 120px;">Quiet Hours End (HH:MM)<input id="cfg-quiet-end" name="quiet_end" placeholder="08:00"></label>
-                    <label style="flex: 2 1 200px;">Reply Webhook URL<input id="cfg-reply-webhook" name="reply_webhook"></label>
-                    <label style="flex: 2 1 200px;">Reply Email Webhook URL<input id="cfg-reply-email-webhook" name="reply_email_webhook"></label>
                   </div>
+                  <p class="muted" style="margin: 4px 0 8px;">Capability-bearing reply webhook URLs (<code>reply_webhook_url</code>, <code>reply_email_webhook_url</code>) are managed below in Write-Only Integration Secrets so they are never returned in plaintext.</p>
 
                   <h4>Nightly Persona Digest</h4>
                   <label><input id="cfg-pdigest-enabled" name="pdigest_enabled" type="checkbox"> Enable Persona Digest</label>
@@ -2164,6 +2169,7 @@
                   <textarea id="cfg-route-probes" name="route_probe_urls" rows="2"></textarea>
 
                   <h4>Runtime Tuning</h4>
+                  <label><input id="cfg-diary-local-only" name="diary_local_only" type="checkbox"> Restrict Self-Evolve diary context &amp; queries to local model routes only (hot-reload)</label>
                   <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
                     <label style="flex: 1 1 120px;">Log Level (hot-reload)
                       <select id="cfg-log-level" name="log_level">
@@ -4390,12 +4396,63 @@
           const title = element("div", `${String(src.name || src.id || "")} (${String(src.id || "")})`);
           const targetText = src.handle ? `@${String(src.handle)}` : sanitizeDisplayURL(src.feed_url || src.url || "");
           const tagsText = Array.isArray(src.tags) && src.tags.length ? ` · [${src.tags.join(", ")}]` : "";
-          const sub = element("div", `${targetText}${tagsText}`, "cmd-desc");
+          const maxText = src.max_items ? ` · max ${Number(src.max_items)}` : " · default limit";
+          const sub = element("div", `${targetText}${tagsText}${maxText}`, "cmd-desc");
           textWrap.replaceChildren(title, sub);
           left.replaceChildren(kindBadge, textWrap);
 
+          const actions = element("div", "", "toolbar");
+          actions.style.margin = "0";
+          const maxInput = document.createElement("input");
+          maxInput.type = "number";
+          maxInput.min = "1";
+          maxInput.max = "100";
+          maxInput.placeholder = "default";
+          maxInput.value = src.max_items ? String(src.max_items) : "";
+          maxInput.style.width = "84px";
+          maxInput.style.margin = "0";
+          const saveMaxBtn = element("button", "Save limit", "secondary");
+          saveMaxBtn.type = "button";
+          saveMaxBtn.style.margin = "0";
+          saveMaxBtn.addEventListener("click", async () => {
+            const rawVal = String(maxInput.value || "").trim();
+            let parsedMax = 0;
+            if (rawVal !== "") {
+              const n = Number(rawVal);
+              if (!Number.isInteger(n) || n < 1 || n > 100) {
+                showMessage("Max items must be an integer between 1 and 100 (or blank for default).", true);
+                return;
+              }
+              parsedMax = n;
+            }
+            saveMaxBtn.disabled = true;
+            try {
+              const next = cachedInfoSources.map((item) => {
+                if (item.id !== src.id) return item;
+                const updated = { ...item };
+                if (parsedMax > 0) updated.max_items = parsedMax;
+                else delete updated.max_items;
+                return updated;
+              });
+              const doc = await request("/local/info-sources", {
+                method: "PUT",
+                body: JSON.stringify({ sources: next, expected_sha256: infoSourcesSHA })
+              });
+              infoSourcesEnabled = Boolean(doc?.enabled);
+              cachedInfoSources = Array.isArray(doc?.sources) ? doc.sources : [];
+              infoSourcesSHA = String(doc?.sha256 || "");
+              renderInfoSources();
+              showMessage(`Updated max items for ${src.id} to ${parsedMax > 0 ? parsedMax : "default"}.`);
+            } catch (error) {
+              showMessage(error.message, true);
+              if (error?.status === 409) await loadInfoSources();
+              saveMaxBtn.disabled = false;
+            }
+          });
+
           const rmBtn = element("button", "Remove", "ghost");
           rmBtn.type = "button";
+          rmBtn.style.margin = "0";
           rmBtn.addEventListener("click", async () => {
             rmBtn.disabled = true;
             try {
@@ -4415,7 +4472,10 @@
               rmBtn.disabled = false;
             }
           });
-          row.replaceChildren(left, rmBtn);
+          maxInput.style.order = "1";
+          saveMaxBtn.style.order = "2";
+          rmBtn.style.order = "3";
+          row.replaceChildren(left, rmBtn, maxInput, saveMaxBtn);
           return row;
         });
         listEl.replaceChildren(...rows);
@@ -4470,12 +4530,23 @@
           const target = String(document.getElementById("info-source-target")?.value || "").trim();
           const feedURL = String(document.getElementById("info-source-feed")?.value || "").trim();
           const tags = parseTagsInput(document.getElementById("info-source-tags")?.value || "");
+          const maxRaw = String(document.getElementById("info-source-max-items")?.value || "").trim();
+          let maxItems = 0;
+          if (maxRaw !== "") {
+            const n = Number(maxRaw);
+            if (!Number.isInteger(n) || n < 1 || n > 100) {
+              showMessage("Max items must be an integer between 1 and 100.", true);
+              return;
+            }
+            maxItems = n;
+          }
           if (!target) {
             showMessage("Enter a public URL or @handle.", true);
             return;
           }
           const id = makeInfoSourceSlug(kind, target, cachedInfoSources);
           const entry = { id, kind, tags };
+          if (maxItems > 0) entry.max_items = maxItems;
           if (kind === "blog") {
             entry.url = target;
             if (feedURL) entry.feed_url = feedURL;
@@ -5054,8 +5125,6 @@
         settingsSetVal("cfg-notif-targets", JSON.stringify(eff.notifications?.targets || [], null, 2));
         settingsSetVal("cfg-quiet-start", eff.consumers?.quiet_hours_start || "");
         settingsSetVal("cfg-quiet-end", eff.consumers?.quiet_hours_end || "");
-        settingsSetVal("cfg-reply-webhook", eff.consumers?.reply_webhook_url || "");
-        settingsSetVal("cfg-reply-email-webhook", eff.consumers?.reply_email_webhook_url || "");
         settingsSetCheck("cfg-pdigest-enabled", eff.persona_digest?.enabled);
         settingsSetVal("cfg-pdigest-owner", eff.persona_digest?.owner_id || "");
         settingsSetVal("cfg-pdigest-chat", eff.persona_digest?.telegram_chat_id || "");
@@ -5088,6 +5157,7 @@
         settingsSetVal("cfg-cockpit-log-files", JSON.stringify(eff.cockpit?.log_files || {}, null, 2));
         settingsSetVal("cfg-handoff-routes", JSON.stringify(eff.handoff_routes || [], null, 2));
         settingsSetVal("cfg-route-probes", JSON.stringify(eff.route_probe_urls || {}, null, 2));
+        settingsSetCheck("cfg-diary-local-only", eff.diary_local_only);
         settingsSetVal("cfg-log-level", eff.log_level || "info");
         settingsSetVal("cfg-poll-ms", eff.poll_interval_ms || 500);
         settingsSetVal("cfg-dispatch-ms", eff.dispatch_interval_ms || 500);
@@ -5219,9 +5289,7 @@
             },
             consumers: {
               quiet_hours_start: String(document.getElementById("cfg-quiet-start")?.value || "").trim(),
-              quiet_hours_end: String(document.getElementById("cfg-quiet-end")?.value || "").trim(),
-              reply_webhook_url: String(document.getElementById("cfg-reply-webhook")?.value || "").trim(),
-              reply_email_webhook_url: String(document.getElementById("cfg-reply-email-webhook")?.value || "").trim()
+              quiet_hours_end: String(document.getElementById("cfg-quiet-end")?.value || "").trim()
             },
             persona_digest: {
               enabled: Boolean(document.getElementById("cfg-pdigest-enabled")?.checked),
@@ -5277,6 +5345,7 @@
             },
             handoff_routes: settingsParseJSON("cfg-handoff-routes", []),
             route_probe_urls: settingsParseJSON("cfg-route-probes", {}),
+            diary_local_only: Boolean(document.getElementById("cfg-diary-local-only")?.checked),
             log_level: String(document.getElementById("cfg-log-level")?.value || "info").trim(),
             poll_interval_ms: settingsNum("cfg-poll-ms", 500),
             dispatch_interval_ms: settingsNum("cfg-dispatch-ms", 500),

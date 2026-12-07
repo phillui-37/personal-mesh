@@ -112,6 +112,16 @@ func (ctrl *RuntimeSettingsController) hasSecret(key string) bool {
 
 func (ctrl *RuntimeSettingsController) buildView(ctx context.Context, rec RuntimeSettingsRecord, hotReloaded, restartRequired []string) (RuntimeSettingsView, error) {
 	eff := ApplyRuntimeOverrides(ctrl.base, rec.Overrides)
+	sanitized := SanitizeEffectiveConfig(eff)
+	if rec.Overrides.DiaryLocalOnly != nil {
+		sanitized.DiaryLocalOnly = *rec.Overrides.DiaryLocalOnly
+	}
+	if ctrl.hasSecret(SecretReplyWebhookURL) {
+		sanitized.Consumers.ReplyWebhookConfigured = true
+	}
+	if ctrl.hasSecret(SecretReplyEmailWebhookURL) {
+		sanitized.Consumers.ReplyEmailWebhookConfigured = true
+	}
 	audit, err := ctrl.store.ListAudit(ctx, 25)
 	if err != nil {
 		return RuntimeSettingsView{}, err
@@ -130,7 +140,7 @@ func (ctrl *RuntimeSettingsController) buildView(ctx context.Context, rec Runtim
 		Version:          rec.Version,
 		UpdatedAt:        rec.UpdatedAt,
 		UpdatedBy:        rec.UpdatedBy,
-		Effective:        SanitizeEffectiveConfig(eff),
+		Effective:        sanitized,
 		Overrides:        rec.Overrides,
 		Secrets:          secretStatus,
 		ServerOnlyFields: ServerOnlySettingsFields(),
@@ -193,7 +203,11 @@ func (s *Server) handlePutRuntimeSettings(w http.ResponseWriter, r *http.Request
 	merged := MergeRuntimeSettingsOverride(cur.Overrides, patch)
 	eff, err := ValidateRuntimeSettingsOverride(ctrl.base, merged, ctrl.hasSecret)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrRuntimeSettingsForbidden) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 

@@ -53,15 +53,64 @@ func MatchCronJobKind(sig contracts.Signal, job string) bool {
 	return IsTrustedCronSignal(sig) && kind == base
 }
 
+type turnModelRouteKey struct{}
+
+// WithTurnModelRoute binds a single immutable model route for the duration of one Lane 1 turn
+// so memory retrieval, snapshot lookup, skill calls, and LLM synthesis all enforce the same policy.
+func WithTurnModelRoute(ctx context.Context, route string) context.Context {
+	route = strings.TrimSpace(route)
+	if route == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, turnModelRouteKey{}, route)
+}
+
+func turnModelRouteFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(turnModelRouteKey{}).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+// IsLocalModelRoute reports whether route targets a local-only model pool/provider.
+func IsLocalModelRoute(route string) bool {
+	r := strings.ToLower(strings.TrimSpace(route))
+	return strings.HasPrefix(r, "pool/local") ||
+		strings.HasPrefix(r, "local/") ||
+		strings.HasPrefix(r, "local_") ||
+		strings.HasPrefix(r, "ollama/") ||
+		strings.HasPrefix(r, "mac-ollama/") ||
+		r == "local"
+}
+
 // SharedMemoryContextConfig configures bounded, policy-filtered Lane 1 shared memory projection.
 type SharedMemoryContextConfig struct {
-	Ledger     SharedMemoryStore
-	Snapshots  SnapshotStore
-	OwnerID    string
-	ModelRoute string
-	Purpose    string
-	MaxItems   int
-	MaxChars   int
+	Ledger       SharedMemoryStore
+	Snapshots    SnapshotStore
+	OwnerID      string
+	ModelRoute   string
+	ModelRouteFn func() string
+	Purpose      string
+	MaxItems     int
+	MaxChars     int
+}
+
+func (c SharedMemoryContextConfig) effectiveRoute(ctx context.Context) string {
+	if r := turnModelRouteFromContext(ctx); r != "" {
+		return r
+	}
+	if c.ModelRouteFn != nil {
+		if r := strings.TrimSpace(c.ModelRouteFn()); r != "" {
+			return r
+		}
+	}
+	if r := strings.TrimSpace(c.ModelRoute); r != "" {
+		return r
+	}
+	return defaultLane1MemoryRoute
 }
 
 func (c SharedMemoryContextConfig) normalized() SharedMemoryContextConfig {
@@ -99,6 +148,7 @@ func nextLane1MemoryRequestID(prefix string) string {
 // active shared memory claims and compiled user snapshot slots for Lane 1 context_notes.
 func BuildSharedMemoryContextNotes(ctx context.Context, cfg SharedMemoryContextConfig) ([]string, error) {
 	cfg = cfg.normalized()
+	cfg.ModelRoute = cfg.effectiveRoute(ctx)
 	if cfg.Ledger == nil || cfg.OwnerID == "" {
 		return nil, nil
 	}
@@ -302,13 +352,14 @@ func (s *MemoryQuerySkill) runStats(ctx context.Context, scope string, previewLi
 	if previewLimit > maxMemoryQueryLimit {
 		previewLimit = maxMemoryQueryLimit
 	}
+	route := s.cfg.effectiveRoute(ctx)
 	resp, err := s.cfg.Ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
 		RequestID:  nextLane1MemoryRequestID("mem-stats"),
 		OwnerID:    s.cfg.OwnerID,
 		Actor:      "assistant:lane1",
 		DeviceID:   "assistant-core",
 		Purpose:    s.cfg.Purpose,
-		ModelRoute: s.cfg.ModelRoute,
+		ModelRoute: route,
 		Scope:      scope,
 		MaxItems:   memoryStatsScanLimit,
 		MaxChars:   memoryStatsScanMaxChars,
@@ -323,7 +374,7 @@ func (s *MemoryQuerySkill) runStats(ctx context.Context, scope string, previewLi
 			Identity:   contracts.Identity{OwnerID: s.cfg.OwnerID, DeviceID: "assistant-core"},
 			Aspect:     contracts.AspectCore,
 			Purpose:    s.cfg.Purpose,
-			ModelRoute: s.cfg.ModelRoute,
+			ModelRoute: route,
 		}); serr == nil {
 			snap = &sn
 		}
@@ -334,7 +385,7 @@ func (s *MemoryQuerySkill) runStats(ctx context.Context, scope string, previewLi
 	if scope != "" {
 		scopeLabel = scope
 	}
-	fmt.Fprintf(&b, "Shared Memory Ledger (owner=%s, route=%s, scope=%s):\n", s.cfg.OwnerID, s.cfg.ModelRoute, scopeLabel)
+	fmt.Fprintf(&b, "Shared Memory Ledger (owner=%s, route=%s, scope=%s):\n", s.cfg.OwnerID, route, scopeLabel)
 	fmt.Fprintf(&b, "- Visible claims on this route: %d\n", len(resp.Items))
 	if resp.ExcludedCount > 0 {
 		fmt.Fprintf(&b, "- Excluded by route/policy or scan cap: %d\n", resp.ExcludedCount)
@@ -394,7 +445,7 @@ func (s *MemoryQuerySkill) runSearch(ctx context.Context, query, scope, tag stri
 		Actor:      "assistant:lane1",
 		DeviceID:   "assistant-core",
 		Purpose:    s.cfg.Purpose,
-		ModelRoute: s.cfg.ModelRoute,
+		ModelRoute: s.cfg.effectiveRoute(ctx),
 		Scope:      scope,
 		Tags:       tags,
 		Keyword:    query,

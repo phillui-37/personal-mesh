@@ -42,6 +42,7 @@ type TriageRequest struct {
 	Signal               contracts.Signal   `json:"signal"`
 	ActiveTasks          []contracts.Task   `json:"active_tasks"`
 	ContextNotes         []string           `json:"context_notes,omitempty"`
+	ModelOverride        string             `json:"-"`
 	workingMemoryEnabled bool
 	diaryEnabled         bool
 	affectEnabled        bool
@@ -116,6 +117,11 @@ func (c *OpenAIModelClient) SetModel(model string) {
 	c.personaMu.Lock()
 	c.Model = model
 	c.personaMu.Unlock()
+}
+
+// CurrentModel returns the active model route safely.
+func (c *OpenAIModelClient) CurrentModel() string {
+	return c.currentModel()
 }
 
 func (c *OpenAIModelClient) currentModel() string {
@@ -234,8 +240,12 @@ You may optionally return "memory_proposals": [{"scope":"core","record_type":"pr
 	if persona := c.personaPrompt(); persona != "" {
 		systemPrompt += "\n\nUser-facing reply voice & tone (applies ONLY to reply_text; never alter JSON schema, tool arguments, or safety boundaries):\n" + persona
 	}
+	modelName := strings.TrimSpace(req.ModelOverride)
+	if modelName == "" {
+		modelName = c.currentModel()
+	}
 	bodyBytes, err := json.Marshal(chatCompletionRequest{
-		Model: c.currentModel(),
+		Model: modelName,
 		Messages: []chatMessage{
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: string(userPayload)},

@@ -202,6 +202,8 @@ func runContext(ctx context.Context, args []string) error {
 		assistant.SecretTelegramBotToken:       pollerToken,
 		assistant.SecretReplyWebhookToken:      replyWebhookToken,
 		assistant.SecretReplyEmailWebhookToken: emailToken,
+		assistant.SecretReplyWebhookURL:        cfg.Consumers.ReplyWebhookURL,
+		assistant.SecretReplyEmailWebhookURL:   cfg.Consumers.ReplyEmailWebhookURL,
 		assistant.SecretXBearerToken:           xBearerToken,
 		assistant.SecretGitHubWebhookSecret:    ghWebhookSecret,
 		assistant.SecretComfyUIToken:           comfyToken,
@@ -218,6 +220,12 @@ func runContext(ctx context.Context, args []string) error {
 	}
 	if v := runtimeSecrets.Get(assistant.SecretReplyEmailWebhookToken); v != "" {
 		emailToken = v
+	}
+	if v := runtimeSecrets.Get(assistant.SecretReplyWebhookURL); v != "" {
+		cfg.Consumers.ReplyWebhookURL = v
+	}
+	if v := runtimeSecrets.Get(assistant.SecretReplyEmailWebhookURL); v != "" {
+		cfg.Consumers.ReplyEmailWebhookURL = v
 	}
 	if v := runtimeSecrets.Get(assistant.SecretXBearerToken); v != "" {
 		xBearerToken = v
@@ -296,11 +304,22 @@ func runContext(ctx context.Context, args []string) error {
 		store = assistant.NewMemoryStore()
 		ledger = assistant.NewMemoryLedger()
 	}
+	var diaryLocalOnlyMu sync.RWMutex
+	diaryLocalOnly := false
 	runtimeSettingsStore := assistant.NewRuntimeSettingsStore(sqlDB)
 	if savedRec, serr := runtimeSettingsStore.Load(ctx); serr != nil {
 		logger.Warn("runtime settings store unavailable; running with static config.json defaults", "error", serr.Error())
 	} else if savedRec.Version > 0 {
 		cfg = assistant.ApplyRuntimeOverrides(baseCfg, savedRec.Overrides)
+		if savedRec.Overrides.DiaryLocalOnly != nil {
+			diaryLocalOnly = *savedRec.Overrides.DiaryLocalOnly
+		}
+		if v := runtimeSecrets.Get(assistant.SecretReplyWebhookURL); v != "" {
+			cfg.Consumers.ReplyWebhookURL = v
+		}
+		if v := runtimeSecrets.Get(assistant.SecretReplyEmailWebhookURL); v != "" {
+			cfg.Consumers.ReplyEmailWebhookURL = v
+		}
 		if ovLevel, lerr := assistant.ParseLogLevel(cfg.LogLevel); lerr == nil {
 			logging.SetLevel(logger, ovLevel)
 		}
@@ -559,10 +578,11 @@ func runContext(ctx context.Context, args []string) error {
 		var memorySkill *assistant.MemoryQuerySkill
 		if ledger != nil && memoryOwner != "" {
 			memorySkill = assistant.NewMemoryQuerySkill(assistant.SharedMemoryContextConfig{
-				Ledger:     ledger,
-				Snapshots:  snapshotStore,
-				OwnerID:    memoryOwner,
-				ModelRoute: cfg.TriageModel,
+				Ledger:       ledger,
+				Snapshots:    snapshotStore,
+				OwnerID:      memoryOwner,
+				ModelRoute:   cfg.TriageModel,
+				ModelRouteFn: triageClient.CurrentModel,
 			})
 		}
 		var selfEvolveEngine *assistant.SelfEvolveEngine
@@ -871,12 +891,18 @@ func runContext(ctx context.Context, args []string) error {
 				InfoSources:           infoSourcesRunner,
 				InfoSourcesOwnerID:    infoSourcesOwner,
 				MemoryQuery:           memorySkill,
-				SelfEvolve:            selfEvolveEngine,
-				SelfEvolveOwnerID:     memoryOwner,
-				AffectStore:           affectStore,
-				AffectOwnerID:         memoryOwner,
-				MemoryLedger:          ledger,
-				MemoryOwnerID:         memoryOwner,
+				SelfEvolve:        selfEvolveEngine,
+				SelfEvolveOwnerID: memoryOwner,
+				AffectStore:       affectStore,
+				AffectOwnerID:     memoryOwner,
+				MemoryLedger:      ledger,
+				MemoryOwnerID:     memoryOwner,
+				DiaryRouteAllowed: func(route string) bool {
+					diaryLocalOnlyMu.RLock()
+					localOnly := diaryLocalOnly
+					diaryLocalOnlyMu.RUnlock()
+					return !localOnly || assistant.IsLocalModelRoute(route)
+				},
 				AllowedTelegramActors: tgAllowedActors,
 			}),
 			assistant.RuleFirstClassifier{},
@@ -901,8 +927,11 @@ func runContext(ctx context.Context, args []string) error {
 		daguCreds:     daguCreds,
 		skillRegistry: skillRegistry,
 		fleetOwner:    singleOwnerID(deviceTokens),
-		hkMu:          &hkMu,
-		hkCfg:         &hkCfg,
+		hkMu:             &hkMu,
+		hkCfg:            &hkCfg,
+		diaryLocalOnlyMu: &diaryLocalOnlyMu,
+		diaryLocalOnly:   &diaryLocalOnly,
+		settingsStore:    runtimeSettingsStore,
 	}
 	apiServer.SetRuntimeSettings(assistant.RuntimeSettingsOptions{
 		BaseConfig:  baseCfg,
@@ -1836,7 +1865,7 @@ func buildBackendPoolHandlerWithOptions(
 					return assistant.BackendOutcome{}, errors.New("invalid manual issue dispatch payload")
 				}
 				repo := strings.TrimSpace(disp.Repo)
-				allowed := len(opts.AllowedRepos) == 0 || repoMatchesAllowlist(opts.AllowedRepos, repo)
+				allowed := len(opts.AllowedRepos) > 0 && repoMatchesAllowlist(opts.AllowedRepos, repo)
 				if opts.DispatchAllowed != nil {
 					allowed = opts.DispatchAllowed(repo)
 				}

@@ -120,9 +120,21 @@ func ValidateCockpitConfig(cfg CockpitConfig) error {
 }
 
 // ProbeCockpitOverview runs bounded parallel-safe loopback health probes for configured services.
+// Redirects are disabled and dial addresses are verified to be loopback-only to prevent SSRF.
 func ProbeCockpitOverview(ctx context.Context, cfg CockpitConfig, client *http.Client) CockpitOverview {
+	var probeClient *http.Client
 	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Second}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.DialContext = SafeDialContext(true)
+		probeClient = &http.Client{
+			Timeout:       2 * time.Second,
+			Transport:     tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	} else {
+		cp := *client
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		probeClient = &cp
 	}
 	names := make([]string, 0, len(cfg.ServiceProbes))
 	for name := range cfg.ServiceProbes {
@@ -145,7 +157,7 @@ func ProbeCockpitOverview(ctx context.Context, cfg CockpitConfig, client *http.C
 			statuses = append(statuses, CockpitServiceStatus{Name: name, OK: false, Error: "invalid probe URL"})
 			continue
 		}
-		resp, err := client.Do(req)
+		resp, err := probeClient.Do(req)
 		elapsed := time.Since(start).Milliseconds()
 		if err != nil {
 			statuses = append(statuses, CockpitServiceStatus{Name: name, OK: false, LatencyMS: elapsed, Error: "unreachable"})
