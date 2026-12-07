@@ -272,3 +272,41 @@ func TestGitHubWebhookOwnerWildcardAllowlist(t *testing.T) {
 		t.Fatalf("expected owner/* to reject other/another-repo, code=%d captured=%d", code, len(captured))
 	}
 }
+
+func TestWebhookHandlerReleasePublishedAndDraftFiltering(t *testing.T) {
+	var captured []contracts.ChannelMessage
+	h, err := gh.NewWebhookHandler(gh.WebhookConfig{
+		Secret:        "whsec-test-123",
+		AllowedRepos:  []string{"example/*"},
+		AllowedEvents: []string{"release"},
+	}, func(_ context.Context, msg contracts.ChannelMessage) error {
+		captured = append(captured, msg)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookHandler failed: %v", err)
+	}
+
+	send := func(body []byte) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/ingress/webhook/github", bytes.NewReader(body))
+		req.Header.Set("X-GitHub-Event", "release")
+		req.Header.Set("X-GitHub-Delivery", "d-rel")
+		req.Header.Set("X-Hub-Signature-256", signBody("whsec-test-123", body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	draftBody := []byte(`{"action":"published","repository":{"full_name":"example/app"},"sender":{"login":"example"},"release":{"tag_name":"v0.1.0","name":"v0.1.0","draft":true,"prerelease":false,"author":{"login":"example"}}}`)
+	if code := send(draftBody); code != http.StatusAccepted || len(captured) != 0 {
+		t.Fatalf("expected draft release to be ignored, code=%d captured=%d", code, len(captured))
+	}
+
+	pubBody := []byte(`{"action":"published","repository":{"full_name":"example/app"},"sender":{"login":"example"},"release":{"tag_name":"v0.2.0","name":"Release 0.2.0","draft":false,"prerelease":false,"html_url":"https://github.com/example/app/releases/tag/v0.2.0","author":{"login":"example"}}}`)
+	if code := send(pubBody); code != http.StatusAccepted || len(captured) != 1 {
+		t.Fatalf("expected published release to be accepted, code=%d captured=%d", code, len(captured))
+	}
+	if captured[0].Metadata["tag_name"] != "v0.2.0" || captured[0].ConversationID != "github:example/app@v0.2.0" {
+		t.Fatalf("unexpected normalized release metadata: %+v conv=%q", captured[0].Metadata, captured[0].ConversationID)
+	}
+}
