@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -43,7 +44,7 @@ func (s *SQLLedger) ExportLedger(ctx context.Context, ownerID string) (contracts
 	rows, err := tx.QueryContext(ctx, `SELECT memory_id, owner_id, schema_version, record_type, scope, subject, current_revision,
 		claim_status, verification_state, data_class, allowed_purposes, permitted_routes, tags, pinned, content_type, content_body,
 		content_json, artifact_refs, actor, source_device_id, source_type, source_id, imported, source_sent_at, source_timezone,
-		event_at, valid_from, valid_to, due_at, completed_at, recorded_at, supersedes_id, correction_reason, forgotten_at
+		event_at, valid_from, valid_to, due_at, completed_at, recorded_at, supersedes_id, correction_reason, forgotten_at, search_tokens
 		FROM memory_claims WHERE owner_id=$1 ORDER BY memory_id`, ownerID)
 	if err != nil {
 		return bundle, err
@@ -634,7 +635,8 @@ func (s *SQLLedger) ApplyMutation(ctx context.Context, rawReq contracts.MemoryMu
 			ctx,
 			`UPDATE memory_claims
 			 SET current_revision = $1, claim_status = 'forgotten', subject = '', content_body = NULL,
-			     content_json = NULL, artifact_refs = '[]'::jsonb, tags = '[]'::jsonb, correction_reason = '', pinned = FALSE, forgotten_at = $2
+			     content_json = NULL, artifact_refs = '[]'::jsonb, tags = '[]'::jsonb, search_tokens = '',
+			     correction_reason = '', pinned = FALSE, forgotten_at = $2
 			 WHERE memory_id = $3`,
 			revNum, now, req.MemoryID,
 		); err != nil {
@@ -704,6 +706,7 @@ func (s *SQLLedger) insertClaimAndRevisionTx(
 	artifactsJSON := mustJSONOrEmptyArray(req.ArtifactRefs)
 	contentJSON := nullableJSONString(req.ContentJSON)
 	contentBody := nullableString(req.ContentBody)
+	searchTokens := FormatSearchTokens(req.Scope, req.Subject, req.ContentBody, req.Tags)
 
 	if _, err := tx.ExecContext(
 		ctx,
@@ -713,15 +716,15 @@ func (s *SQLLedger) insertClaimAndRevisionTx(
 			content_type, content_body, content_json, artifact_refs,
 			actor, source_device_id, source_type, source_id, imported,
 			source_sent_at, source_timezone, event_at, valid_from, valid_to, due_at, completed_at,
-			recorded_at, supersedes_id, correction_reason
-		) VALUES ($1,$2,$3,$4,$5,$6,0,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)`,
+			recorded_at, supersedes_id, correction_reason, search_tokens
+		) VALUES ($1,$2,$3,$4,$5,$6,0,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33)`,
 		req.MemoryID, req.OwnerID, req.SchemaVersion, string(req.RecordType), req.Scope, req.Subject,
 		string(req.ClaimStatus), string(req.VerificationState), string(req.DataClass),
 		purposesJSON, routesJSON, tagsJSON, req.Pinned,
 		req.ContentType, contentBody, contentJSON, artifactsJSON,
 		req.Actor, req.DeviceID, req.SourceType, req.SourceID, req.Imported,
 		req.SourceSentAt, req.SourceTimezone, req.EventAt, req.ValidFrom, req.ValidTo, req.DueAt, req.CompletedAt,
-		now, req.SupersedesID, req.CorrectionReason,
+		now, req.SupersedesID, req.CorrectionReason, searchTokens,
 	); err != nil {
 		return fmt.Errorf("insert memory_claim: %w", err)
 	}
@@ -776,7 +779,7 @@ func (s *SQLLedger) updateClaimAndInsertRevisionTx(
 	artifactsJSON := mustJSONOrEmptyArray(req.ArtifactRefs)
 	contentJSON := nullableJSONString(req.ContentJSON)
 	contentBody := nullableString(req.ContentBody)
-
+	searchTokens := FormatSearchTokens(req.Scope, req.Subject, req.ContentBody, req.Tags)
 	var revNum int64
 	if err := tx.QueryRowContext(
 		ctx,
@@ -810,15 +813,16 @@ func (s *SQLLedger) updateClaimAndInsertRevisionTx(
 			content_type = $13, content_body = $14, content_json = $15, artifact_refs = $16,
 			actor = $17, source_device_id = $18, source_type = $19, source_id = $20, imported = $21,
 			source_sent_at = $22, source_timezone = $23, event_at = $24, valid_from = $25, valid_to = $26,
-			due_at = $27, completed_at = $28, recorded_at = $29, supersedes_id = $30, correction_reason = $31
-		 WHERE memory_id = $32`,
+			due_at = $27, completed_at = $28, recorded_at = $29, supersedes_id = $30, correction_reason = $31,
+			search_tokens = $32
+		 WHERE memory_id = $33`,
 		req.SchemaVersion, string(req.RecordType), req.Scope, req.Subject, revNum,
 		string(req.ClaimStatus), string(req.VerificationState), string(req.DataClass),
 		purposesJSON, routesJSON, tagsJSON, req.Pinned,
 		req.ContentType, contentBody, contentJSON, artifactsJSON,
 		req.Actor, req.DeviceID, req.SourceType, req.SourceID, req.Imported,
 		req.SourceSentAt, req.SourceTimezone, req.EventAt, req.ValidFrom, req.ValidTo,
-		req.DueAt, req.CompletedAt, now, req.SupersedesID, req.CorrectionReason, req.MemoryID,
+		req.DueAt, req.CompletedAt, now, req.SupersedesID, req.CorrectionReason, searchTokens, req.MemoryID,
 	); err != nil {
 		return fmt.Errorf("update memory_claim: %w", err)
 	}
@@ -869,7 +873,7 @@ SELECT memory_id, owner_id, schema_version, record_type, scope, subject, current
        content_type, content_body, content_json, artifact_refs,
        actor, source_device_id, source_type, source_id, imported,
        source_sent_at, source_timezone, event_at, valid_from, valid_to, due_at, completed_at,
-       recorded_at, supersedes_id, correction_reason, forgotten_at
+       recorded_at, supersedes_id, correction_reason, forgotten_at, search_tokens
 FROM memory_claims
 WHERE memory_id = $1 AND owner_id = $2`
 
@@ -1136,23 +1140,48 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 		atTime = req.AtTime.UTC()
 	}
 
-	rows, err := s.db.QueryContext(
-		ctx,
-		`SELECT memory_id, owner_id, schema_version, record_type, scope, subject, current_revision,
+	queryTokens := TokenizeBilingual(req.Keyword)
+	scanLimit := min(max(maxItems*12, 200), 500)
+	keywordLike := "%" + strings.TrimSpace(req.Keyword) + "%"
+	var query strings.Builder
+	query.WriteString(`SELECT memory_id, owner_id, schema_version, record_type, scope, subject, current_revision,
 		        claim_status, verification_state, data_class, allowed_purposes, permitted_routes, tags, pinned,
 		        content_type, content_body, content_json, artifact_refs,
 		        actor, source_device_id, source_type, source_id, imported,
 		        source_sent_at, source_timezone, event_at, valid_from, valid_to, due_at, completed_at,
-		        recorded_at, supersedes_id, correction_reason, forgotten_at
+		        recorded_at, supersedes_id, correction_reason, forgotten_at, search_tokens
 		 FROM memory_claims
 		 WHERE owner_id = $1 AND forgotten_at IS NULL AND claim_status NOT IN ('forgotten', 'superseded')
 		   AND ($2 = '' OR scope = $2)
 		   AND ($3 = FALSE OR pinned = TRUE)
 		   AND (valid_from IS NULL OR valid_from <= $4)
 		   AND (valid_to IS NULL OR valid_to > $4)
-		   AND ($5 = '' OR fts @@ plainto_tsquery('english', $5) OR content_body ILIKE '%' || $5 || '%' OR subject ILIKE '%' || $5 || '%' OR tags::text ILIKE '%' || $5 || '%')
-		ORDER BY pinned DESC, recorded_at DESC, current_revision DESC, memory_id ASC`,
-		req.OwnerID, req.Scope, req.PinnedOnly, atTime, strings.TrimSpace(req.Keyword),
+		   AND ($5 = TRUE OR verification_state NOT IN ('unverified', 'inferred'))`)
+	args := []any{req.OwnerID, req.Scope, req.PinnedOnly, atTime, includeUnverified}
+	if strings.TrimSpace(req.Keyword) != "" {
+		query.WriteString(" AND (lower(scope || ' ' || coalesce(subject,'') || ' ' || coalesce(content_body,'') || ' ' || tags::text) LIKE lower($6)")
+		args = append(args, keywordLike)
+		for _, token := range queryTokens {
+			query.WriteString(" OR lower(' ' || coalesce(search_tokens,'') || ' ') LIKE lower($" + strconv.Itoa(len(args)+1) + ")")
+			args = append(args, "% "+token+" %")
+			fallbackArg := len(args) + 1
+			query.WriteString(" OR (coalesce(search_tokens,'') = '' AND lower(scope || ' ' || coalesce(subject,'') || ' ' || coalesce(content_body,'') || ' ' || tags::text) LIKE lower($" + strconv.Itoa(fallbackArg) + "))")
+			args = append(args, "%"+strings.ToLower(token)+"%")
+		}
+		query.WriteString(")")
+	}
+	if strings.TrimSpace(req.Keyword) != "" {
+		query.WriteString(` ORDER BY pinned DESC, recorded_at DESC, current_revision DESC, memory_id ASC LIMIT $`)
+	} else {
+		query.WriteString(` ORDER BY pinned DESC,
+		 CASE verification_state WHEN 'user_verified' THEN 3 WHEN 'tool_verified' THEN 2 WHEN 'inferred' THEN 1 ELSE 0 END DESC,
+		 recorded_at DESC, current_revision DESC, memory_id ASC LIMIT $`)
+	}
+	args = append(args, scanLimit)
+	query.WriteString(strconv.Itoa(len(args)))
+	rows, err := s.db.QueryContext(
+		ctx,
+		query.String(), args...,
 	)
 	if err != nil {
 		return contracts.MemoryRetrieveResponse{}, fmt.Errorf("query claims for retrieval: %w", err)
@@ -1164,15 +1193,42 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 		typeFilter[rt] = struct{}{}
 	}
 
-	items := make([]contracts.MemoryRetrieveItem, 0, maxItems)
-	supplied := make([]contracts.SuppliedRevisionRef, 0, maxItems)
+	type rankedClaim struct {
+		claim contracts.SharedMemoryClaim
+		match int
+		score float64
+	}
+	candidates := make([]rankedClaim, 0, scanLimit)
 	excluded := 0
-	usedChars := 0
 
 	for rows.Next() {
 		c, err := scanSharedClaimRow(rows)
 		if err != nil {
 			return contracts.MemoryRetrieveResponse{}, err
+		}
+		if c.SearchTokens == "" {
+			c.SearchTokens = FormatSearchTokens(c.Scope, c.Subject, c.ContentBody, c.Tags)
+		}
+		match := 0
+		if len(queryTokens) > 0 {
+			haystack := strings.ToLower(c.Scope + " " + c.Subject + " " + c.ContentBody + " " + strings.Join(c.Tags, " "))
+			if strings.Contains(haystack, strings.ToLower(strings.TrimSpace(req.Keyword))) {
+				match = 2
+			} else {
+				doc := make(map[string]struct{})
+				for _, token := range strings.Fields(c.SearchTokens) {
+					doc[token] = struct{}{}
+				}
+				for _, token := range queryTokens {
+					if _, ok := doc[token]; ok {
+						match = 1
+						break
+					}
+				}
+			}
+			if match == 0 {
+				continue
+			}
 		}
 		if len(typeFilter) > 0 {
 			if _, ok := typeFilter[c.RecordType]; !ok {
@@ -1182,36 +1238,73 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 		if len(req.Tags) > 0 && !contracts.ClaimHasAllTags(c.Tags, req.Tags) {
 			continue
 		}
-		if !includeUnverified && (c.VerificationState == contracts.VerifyInferred || c.VerificationState == contracts.VerifyUnverified) {
-			excluded++
-			continue
-		}
 		if !contracts.PurposePermitted(req.Purpose, c.AllowedPurposes) ||
 			!contracts.RoutePermitsClaim(req.ModelRoute, c.PermittedRoutes, c.DataClass) {
 			excluded++
 			continue
 		}
+		candidates = append(candidates, rankedClaim{claim: c, match: match})
+	}
+	if err := rows.Err(); err != nil {
+		return contracts.MemoryRetrieveResponse{}, err
+	}
+	if len(queryTokens) > 0 {
+		docFreq := make(map[string]int)
+		totalLen := 0
+		for _, candidate := range candidates {
+			tokens := strings.Fields(candidate.claim.SearchTokens)
+			totalLen += len(tokens)
+			seen := make(map[string]struct{}, len(tokens))
+			for _, token := range tokens {
+				seen[token] = struct{}{}
+			}
+			for token := range seen {
+				docFreq[token]++
+			}
+		}
+		avgLen := float64(totalLen) / float64(max(len(candidates), 1))
+		for i := range candidates {
+			candidates[i].score = ScoreBilingualBM25(queryTokens, strings.Fields(candidates[i].claim.SearchTokens), docFreq, len(candidates), avgLen)
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			a, b := candidates[i], candidates[j]
+			if a.claim.Pinned != b.claim.Pinned {
+				return a.claim.Pinned
+			}
+			if a.score != b.score {
+				return a.score > b.score
+			}
+			if verificationRank(a.claim.VerificationState) != verificationRank(b.claim.VerificationState) {
+				return verificationRank(a.claim.VerificationState) > verificationRank(b.claim.VerificationState)
+			}
+			if !a.claim.RecordedAt.Equal(b.claim.RecordedAt) {
+				return a.claim.RecordedAt.After(b.claim.RecordedAt)
+			}
+			return a.claim.MemoryID < b.claim.MemoryID
+		})
+	}
+	items := make([]contracts.MemoryRetrieveItem, 0, maxItems)
+	supplied := make([]contracts.SuppliedRevisionRef, 0, maxItems)
+	usedChars := 0
+	for _, candidate := range candidates {
+		c := candidate.claim
 		if len(items) >= maxItems {
 			excluded++
 			continue
 		}
-		item := retrieveItemFromClaim(c)
 		itemLen := utf8.RuneCountInString(c.Subject) + utf8.RuneCountInString(c.ContentBody) +
-			utf8.RuneCountInString(string(c.ContentJSON)) + utf8.RuneCountInString(string(mustJSON(item)))
+			utf8.RuneCountInString(string(c.ContentJSON)) + 32
 		if usedChars+itemLen > maxChars {
 			excluded++
 			continue
 		}
 		usedChars += itemLen
-		items = append(items, item)
+		items = append(items, retrieveItemFromClaim(c))
 		supplied = append(supplied, contracts.SuppliedRevisionRef{
 			MemoryID:       c.MemoryID,
 			ServerRevision: c.CurrentRevision,
 			DataClass:      c.DataClass,
 		})
-	}
-	if err := rows.Err(); err != nil {
-		return contracts.MemoryRetrieveResponse{}, err
 	}
 
 	now := time.Now().UTC()
@@ -1464,7 +1557,7 @@ func scanSharedClaimRow(r rowScanner) (contracts.SharedMemoryClaim, error) {
 		&c.ContentType, &contentBody, &contentJSON, &artifactsRaw,
 		&c.Actor, &c.SourceDeviceID, &c.SourceType, &c.SourceID, &c.Imported,
 		&sourceSent, &c.SourceTimezone, &eventAt, &validFrom, &validTo, &dueAt, &completedAt,
-		&c.RecordedAt, &c.SupersedesID, &c.CorrectionReason, &forgottenAt,
+		&c.RecordedAt, &c.SupersedesID, &c.CorrectionReason, &forgottenAt, &c.SearchTokens,
 	); err != nil {
 		return contracts.SharedMemoryClaim{}, err
 	}

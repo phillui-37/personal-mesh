@@ -739,6 +739,27 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 		typeFilter[rt] = struct{}{}
 	}
 	kw := strings.ToLower(strings.TrimSpace(req.Keyword))
+	queryTokens := TokenizeBilingual(req.Keyword)
+	termRank := func(c contracts.SharedMemoryClaim) int {
+		haystack := strings.ToLower(c.Scope + " " + c.Subject + " " + c.ContentBody + " " + strings.Join(c.Tags, " "))
+		if kw != "" && strings.Contains(haystack, kw) {
+			return 2
+		}
+		docTokens := c.SearchTokens
+		if docTokens == "" {
+			docTokens = FormatSearchTokens(c.Scope, c.Subject, c.ContentBody, c.Tags)
+		}
+		docSet := make(map[string]struct{})
+		for _, token := range strings.Fields(docTokens) {
+			docSet[token] = struct{}{}
+		}
+		for _, token := range queryTokens {
+			if _, ok := docSet[token]; ok {
+				return 1
+			}
+		}
+		return 0
+	}
 
 	candidates := make([]contracts.SharedMemoryClaim, 0)
 	excluded := 0
@@ -772,8 +793,7 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 			continue
 		}
 		if kw != "" {
-			haystack := strings.ToLower(c.Scope + "\n" + c.Subject + "\n" + c.ContentBody + "\n" + strings.Join(c.Tags, " "))
-			if !strings.Contains(haystack, kw) {
+			if termRank(*c) == 0 {
 				continue
 			}
 		}
@@ -785,9 +805,49 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 		candidates = append(candidates, cloneSharedClaim(*c))
 	}
 
+	docFreq := make(map[string]int)
+	totalDocLen := 0
+	totalDocs := 0
+	for _, claim := range m.claims {
+		if claim.OwnerID != req.OwnerID || claim.ForgottenAt != nil || claim.ClaimStatus == contracts.ClaimForgotten || claim.ClaimStatus == contracts.ClaimSuperseded {
+			continue
+		}
+		c := *claim
+		totalDocs++
+		tokens := strings.Fields(c.SearchTokens)
+		if len(tokens) == 0 {
+			tokens = TokenizeBilingual(c.Scope + " " + c.Subject + " " + c.ContentBody + " " + strings.Join(c.Tags, " "))
+		}
+		totalDocLen += len(tokens)
+		seen := make(map[string]struct{}, len(tokens))
+		for _, token := range tokens {
+			seen[token] = struct{}{}
+		}
+		for token := range seen {
+			docFreq[token]++
+		}
+	}
+	avgDocLen := 0.0
+	if totalDocs > 0 {
+		avgDocLen = float64(totalDocLen) / float64(totalDocs)
+	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].Pinned != candidates[j].Pinned {
 			return candidates[i].Pinned
+		}
+		if kw != "" {
+			tokensI, tokensJ := strings.Fields(candidates[i].SearchTokens), strings.Fields(candidates[j].SearchTokens)
+			if len(tokensI) == 0 {
+				tokensI = TokenizeBilingual(candidates[i].Scope + " " + candidates[i].Subject + " " + candidates[i].ContentBody + " " + strings.Join(candidates[i].Tags, " "))
+			}
+			if len(tokensJ) == 0 {
+				tokensJ = TokenizeBilingual(candidates[j].Scope + " " + candidates[j].Subject + " " + candidates[j].ContentBody + " " + strings.Join(candidates[j].Tags, " "))
+			}
+			scoreI := ScoreBilingualBM25(queryTokens, tokensI, docFreq, totalDocs, avgDocLen)
+			scoreJ := ScoreBilingualBM25(queryTokens, tokensJ, docFreq, totalDocs, avgDocLen)
+			if scoreI != scoreJ {
+				return scoreI > scoreJ
+			}
 		}
 		vi := verificationRank(candidates[i].VerificationState)
 		vj := verificationRank(candidates[j].VerificationState)
@@ -814,7 +874,7 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 		}
 		item := retrieveItemFromClaim(c)
 		itemLen := utf8.RuneCountInString(c.Subject) + utf8.RuneCountInString(c.ContentBody) +
-			utf8.RuneCountInString(string(c.ContentJSON)) + utf8.RuneCountInString(string(mustJSON(item)))
+			utf8.RuneCountInString(string(c.ContentJSON)) + 32
 		if usedChars+itemLen > maxChars {
 			excluded++
 			continue
@@ -1028,6 +1088,7 @@ func claimFromMutation(req contracts.MemoryMutationRequest, rev int64, recordedA
 		AllowedPurposes:   append([]string(nil), req.AllowedPurposes...),
 		PermittedRoutes:   append([]string(nil), req.PermittedRoutes...),
 		Tags:              append([]string(nil), req.Tags...),
+		SearchTokens:      FormatSearchTokens(req.Scope, req.Subject, req.ContentBody, req.Tags),
 		Pinned:            req.Pinned,
 		ContentType:       req.ContentType,
 		ContentBody:       req.ContentBody,

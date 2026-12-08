@@ -20,23 +20,23 @@ import (
 )
 
 type fakeLedgerState struct {
-	mu          sync.Mutex
-	nextRev     int64
-	nextOutbox  int64
-	ledgerEpoch string
-	claims      map[string]*fakeClaimRow
-	revisions   []fakeRevisionRow
-	tombstones  map[string]fakeTombstoneRow
-	conflicts   map[string]*fakeConflictRow
-	receipts    map[string]fakeReceiptRow
-	cursors     map[string]int64
-	audits      []fakeAuditRow
-	outbox      []fakeDeviceOutboxRow
-	outboxAcks  map[string]bool
-	sequenceLast int64
-	sequenceCalled bool
+	mu                  sync.Mutex
+	nextRev             int64
+	nextOutbox          int64
+	ledgerEpoch         string
+	claims              map[string]*fakeClaimRow
+	revisions           []fakeRevisionRow
+	tombstones          map[string]fakeTombstoneRow
+	conflicts           map[string]*fakeConflictRow
+	receipts            map[string]fakeReceiptRow
+	cursors             map[string]int64
+	audits              []fakeAuditRow
+	outbox              []fakeDeviceOutboxRow
+	outboxAcks          map[string]bool
+	sequenceLast        int64
+	sequenceCalled      bool
 	revisionInsertError error
-	syncLimit int64
+	syncLimit           int64
 }
 
 type fakeClaimRow struct {
@@ -55,28 +55,29 @@ type fakeClaimRow struct {
 	eventAt, validFrom, validTo, dueAt, completedAt              any
 	recordedAt                                                   time.Time
 	supersedesID, correctionReason                               string
+	searchTokens                                                 string
 	forgottenAt                                                  any
 }
 
 type fakeRevisionRow struct {
-	serverRevision                                               int64
-	memoryID, ownerID, schemaVersion, operation                  string
-	baseRevision                                                 int64
-	priorRevision                                                any
-	deviceID, clientMutationID, payloadSHA256                    string
-	recordType, scope, subject, claimStatus, verificationState   string
-	dataClass, allowedPurposes, permittedRoutes, tags            string
-	pinned                                                       bool
-	contentType                                                  string
-	contentBody, contentJSON                                     any
-	artifactRefs                                                 string
-	actor, sourceDeviceID, sourceType, sourceID                  string
-	imported                                                     bool
-	sourceSentAt                                                 any
-	sourceTimezone                                               string
-	eventAt, validFrom, validTo, dueAt, completedAt              any
-	recordedAt                                                   time.Time
-	supersedesID, correctionReason                               string
+	serverRevision                                             int64
+	memoryID, ownerID, schemaVersion, operation                string
+	baseRevision                                               int64
+	priorRevision                                              any
+	deviceID, clientMutationID, payloadSHA256                  string
+	recordType, scope, subject, claimStatus, verificationState string
+	dataClass, allowedPurposes, permittedRoutes, tags          string
+	pinned                                                     bool
+	contentType                                                string
+	contentBody, contentJSON                                   any
+	artifactRefs                                               string
+	actor, sourceDeviceID, sourceType, sourceID                string
+	imported                                                   bool
+	sourceSentAt                                               any
+	sourceTimezone                                             string
+	eventAt, validFrom, validTo, dueAt, completedAt            any
+	recordedAt                                                 time.Time
+	supersedesID, correctionReason                             string
 }
 
 type fakeTombstoneRow struct {
@@ -114,8 +115,8 @@ type fakeDeviceOutboxRow struct {
 
 type fakeLedgerDriver struct{ state *fakeLedgerState }
 type fakeLedgerConn struct {
-	state *fakeLedgerState
-	openCursor bool
+	state       *fakeLedgerState
+	openCursor  bool
 	epochLocked bool
 }
 
@@ -128,15 +129,18 @@ func (r *ledgerCursor) Close() error {
 	r.conn.openCursor = false
 	return r.Rows.Close()
 }
+
 type fakeLedgerTx struct{ conn *fakeLedgerConn }
 
 func (d *fakeLedgerDriver) Open(_ string) (driver.Conn, error) {
 	return &fakeLedgerConn{state: d.state}, nil
 }
 
-func (c *fakeLedgerConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not implemented") }
-func (c *fakeLedgerConn) Close() error                        { return nil }
-func (c *fakeLedgerConn) Begin() (driver.Tx, error)           { return &fakeLedgerTx{conn: c}, nil }
+func (c *fakeLedgerConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *fakeLedgerConn) Close() error              { return nil }
+func (c *fakeLedgerConn) Begin() (driver.Tx, error) { return &fakeLedgerTx{conn: c}, nil }
 func (c *fakeLedgerConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	return &fakeLedgerTx{conn: c}, nil
 }
@@ -179,29 +183,37 @@ func (c *fakeLedgerConn) query(query string, args []driver.NamedValue) (driver.R
 		}
 		return rows, nil
 	case strings.Contains(q, "SELECT last_value, is_called FROM memory_revisions_server_revision_seq"):
-		return &fakeRows{cols: []string{"last_value","is_called"},data: [][]driver.Value{{c.state.sequenceLast,c.state.sequenceCalled}}},nil
+		return &fakeRows{cols: []string{"last_value", "is_called"}, data: [][]driver.Value{{c.state.sequenceLast, c.state.sequenceCalled}}}, nil
 
 	case strings.Contains(q, "SELECT e.event_seq, e.event_id"):
-		rows:=make([][]driver.Value,0,len(c.state.outbox))
-		for _,ev:=range c.state.outbox { rows=append(rows,[]driver.Value{ev.eventSeq,ev.eventID,ev.ownerID,ev.targetDeviceID,ev.originKind,ev.sourceLabel,ev.relatedMemID,ev.relatedRev,ev.relatedTask,ev.payload,ev.createdAt,false}) }
-		return &fakeRows{cols: []string{"event_seq","event_id","owner_id","target_device_id","origin_kind","source_label","related_memory_id","related_revision","related_task_id","payload","created_at","acked"},data:rows},nil
+		rows := make([][]driver.Value, 0, len(c.state.outbox))
+		for _, ev := range c.state.outbox {
+			rows = append(rows, []driver.Value{ev.eventSeq, ev.eventID, ev.ownerID, ev.targetDeviceID, ev.originKind, ev.sourceLabel, ev.relatedMemID, ev.relatedRev, ev.relatedTask, ev.payload, ev.createdAt, false})
+		}
+		return &fakeRows{cols: []string{"event_seq", "event_id", "owner_id", "target_device_id", "origin_kind", "source_label", "related_memory_id", "related_revision", "related_task_id", "payload", "created_at", "acked"}, data: rows}, nil
 
 	case strings.Contains(q, "SELECT forgotten_at IS NOT NULL, claim_status, current_revision FROM memory_claims"):
-		id:=args[1].Value.(string)
-		cl,ok:=c.state.claims[id]
-		if !ok { return &fakeRows{cols:[]string{"forgotten","claim_status","current_revision"}},nil }
-		return &fakeRows{cols:[]string{"forgotten","claim_status","current_revision"},data:[][]driver.Value{{cl.forgottenAt!=nil,cl.claimStatus,cl.currentRevision}}},nil
+		id := args[1].Value.(string)
+		cl, ok := c.state.claims[id]
+		if !ok {
+			return &fakeRows{cols: []string{"forgotten", "claim_status", "current_revision"}}, nil
+		}
+		return &fakeRows{cols: []string{"forgotten", "claim_status", "current_revision"}, data: [][]driver.Value{{cl.forgottenAt != nil, cl.claimStatus, cl.currentRevision}}}, nil
 
 	case strings.Contains(q, "FROM memory_claims WHERE owner_id=$1 ORDER BY memory_id"):
-		rows:=make([][]driver.Value,0)
-		for _,cl:=range c.state.claims { if args[0].Value==cl.ownerID { rows=append(rows,claimToRowValues(*cl)) } }
-		return &fakeRows{cols:claimColumns(),data:rows},nil
+		rows := make([][]driver.Value, 0)
+		for _, cl := range c.state.claims {
+			if args[0].Value == cl.ownerID {
+				rows = append(rows, claimToRowValues(*cl))
+			}
+		}
+		return &fakeRows{cols: claimColumns(), data: rows}, nil
 	case strings.Contains(q, "FROM memory_revisions WHERE owner_id=$1 ORDER BY server_revision"):
-		return &fakeRows{cols:revisionColumns()},nil
+		return &fakeRows{cols: revisionColumns()}, nil
 	case strings.Contains(q, "FROM memory_tombstones WHERE owner_id=$1 ORDER BY memory_id"):
-		return &fakeRows{cols:[]string{"memory_id","owner_id","forget_revision","device_id","client_mutation_id","deleted_at"}},nil
+		return &fakeRows{cols: []string{"memory_id", "owner_id", "forget_revision", "device_id", "client_mutation_id", "deleted_at"}}, nil
 	case strings.Contains(q, "FROM memory_conflicts WHERE owner_id=$1 ORDER BY conflict_id"):
-		return &fakeRows{cols:[]string{"conflict_id","memory_id","owner_id","base_revision","current_revision","device_id","client_mutation_id","payload_sha256","proposed_payload","status","resolved_revision","resolution_note","created_at","resolved_at"}},nil
+		return &fakeRows{cols: []string{"conflict_id", "memory_id", "owner_id", "base_revision", "current_revision", "device_id", "client_mutation_id", "payload_sha256", "proposed_payload", "status", "resolved_revision", "resolution_note", "created_at", "resolved_at"}}, nil
 	case strings.Contains(q, "SELECT ledger_epoch FROM memory_ledger_meta"):
 		if c.state.ledgerEpoch == "" {
 			return &fakeRows{cols: []string{"ledger_epoch"}}, nil
@@ -400,7 +412,15 @@ func (c *fakeLedgerConn) query(query string, args []driver.NamedValue) (driver.R
 		ownerID := args[0].Value.(string)
 		scope := args[1].Value.(string)
 		pinnedOnly := args[2].Value.(bool)
-		kw := strings.ToLower(args[4].Value.(string))
+		kw := ""
+		if !strings.Contains(q, " AND ($5 = TRUE") && len(args) > 4 {
+			kw = strings.ToLower(args[4].Value.(string))
+		}
+		if strings.Contains(q, " AND ($5 = TRUE") && len(args) > 5 {
+			if rawKw, ok := args[5].Value.(string); ok {
+				kw = strings.Trim(strings.ToLower(rawKw), "%")
+			}
+		}
 		rows := make([][]driver.Value, 0)
 		for _, cl := range c.state.claims {
 			if cl.ownerID != ownerID || cl.forgottenAt != nil || cl.claimStatus == "superseded" || cl.claimStatus == "forgotten" {
@@ -414,7 +434,13 @@ func (c *fakeLedgerConn) query(query string, args []driver.NamedValue) (driver.R
 			}
 			if kw != "" {
 				body, _ := cl.contentBody.(string)
-				if !strings.Contains(strings.ToLower(cl.scope+" "+cl.subject+" "+body), kw) {
+				matched := strings.Contains(strings.ToLower(cl.scope+" "+cl.subject+" "+body), kw)
+				for _, token := range assistant.TokenizeBilingual(kw) {
+					if strings.Contains(" "+cl.searchTokens+" ", " "+token+" ") {
+						matched = true
+					}
+				}
+				if !matched {
 					continue
 				}
 			}
@@ -497,6 +523,7 @@ func (c *fakeLedgerConn) ExecContext(_ context.Context, query string, args []dri
 			recordedAt:        args[29].Value.(time.Time),
 			supersedesID:      args[30].Value.(string),
 			correctionReason:  args[31].Value.(string),
+			searchTokens:      args[32].Value.(string),
 		}
 		return driver.RowsAffected(1), nil
 
@@ -504,6 +531,13 @@ func (c *fakeLedgerConn) ExecContext(_ context.Context, query string, args []dri
 		rev := args[0].Value.(int64)
 		id := args[1].Value.(string)
 		c.state.claims[id].currentRevision = rev
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "UPDATE memory_claims SET") && strings.Contains(q, "search_tokens = $32"):
+		cl := c.state.claims[args[32].Value.(string)]
+		cl.searchTokens = args[31].Value.(string)
+		cl.scope = args[2].Value.(string)
+		cl.subject = args[3].Value.(string)
+		cl.contentBody = args[13].Value
 		return driver.RowsAffected(1), nil
 
 	case strings.HasPrefix(q, "UPDATE memory_claims") && strings.Contains(q, "claim_status = 'forgotten'"):
@@ -598,17 +632,17 @@ func (c *fakeLedgerConn) ExecContext(_ context.Context, query string, args []dri
 	case strings.HasPrefix(q, "INSERT INTO device_outbox_events"):
 		c.state.nextOutbox++
 		c.state.outbox = append(c.state.outbox, fakeDeviceOutboxRow{
-			eventSeq:     c.state.nextOutbox,
-			eventID:      args[0].Value.(string),
-			ownerID:      args[1].Value.(string),
+			eventSeq:       c.state.nextOutbox,
+			eventID:        args[0].Value.(string),
+			ownerID:        args[1].Value.(string),
 			targetDeviceID: args[2].Value.(string),
-			originKind:   args[3].Value.(string),
-			sourceLabel:  args[4].Value.(string),
-			relatedMemID: args[5].Value.(string),
-			relatedRev:   args[6].Value.(int64),
-			relatedTask:  args[7].Value.(string),
-			payload:      args[8].Value.(string),
-			createdAt:    args[9].Value.(time.Time),
+			originKind:     args[3].Value.(string),
+			sourceLabel:    args[4].Value.(string),
+			relatedMemID:   args[5].Value.(string),
+			relatedRev:     args[6].Value.(int64),
+			relatedTask:    args[7].Value.(string),
+			payload:        args[8].Value.(string),
+			createdAt:      args[9].Value.(time.Time),
 		})
 		return driver.RowsAffected(1), nil
 
@@ -647,7 +681,7 @@ func claimColumns() []string {
 		"content_type", "content_body", "content_json", "artifact_refs",
 		"actor", "source_device_id", "source_type", "source_id", "imported",
 		"source_sent_at", "source_timezone", "event_at", "valid_from", "valid_to", "due_at", "completed_at",
-		"recorded_at", "supersedes_id", "correction_reason", "forgotten_at",
+		"recorded_at", "supersedes_id", "correction_reason", "forgotten_at", "search_tokens",
 	}
 }
 
@@ -658,7 +692,7 @@ func claimToRowValues(cl fakeClaimRow) []driver.Value {
 		cl.contentType, cl.contentBody, cl.contentJSON, cl.artifactRefs,
 		cl.actor, cl.sourceDeviceID, cl.sourceType, cl.sourceID, cl.imported,
 		cl.sourceSentAt, cl.sourceTimezone, cl.eventAt, cl.validFrom, cl.validTo, cl.dueAt, cl.completedAt,
-		cl.recordedAt, cl.supersedesID, cl.correctionReason, cl.forgottenAt,
+		cl.recordedAt, cl.supersedesID, cl.correctionReason, cl.forgottenAt, cl.searchTokens,
 	}
 }
 
@@ -720,12 +754,12 @@ func TestMigration002SharedMemorySchemaCompleteness(t *testing.T) {
 func TestSQLLedgerTransactionalFlow(t *testing.T) {
 	state := &fakeLedgerState{
 		ledgerEpoch: "epoch-sql-test",
-		claims:     make(map[string]*fakeClaimRow),
-		tombstones: make(map[string]fakeTombstoneRow),
-		conflicts:  make(map[string]*fakeConflictRow),
-		receipts:   make(map[string]fakeReceiptRow),
-		cursors:    make(map[string]int64),
-		outboxAcks: make(map[string]bool),
+		claims:      make(map[string]*fakeClaimRow),
+		tombstones:  make(map[string]fakeTombstoneRow),
+		conflicts:   make(map[string]*fakeConflictRow),
+		receipts:    make(map[string]fakeReceiptRow),
+		cursors:     make(map[string]int64),
+		outboxAcks:  make(map[string]bool),
 	}
 	driverName := "fakepg_shared_memory_test"
 	sql.Register(driverName, &fakeLedgerDriver{state: state})
@@ -868,43 +902,78 @@ func TestSQLLedgerTransactionalFlow(t *testing.T) {
 }
 
 func TestSQLVerifyRestoreSequenceCalledAtHeadIsAhead(t *testing.T) {
-	state:=&fakeLedgerState{ledgerEpoch:"epoch-restore",claims:map[string]*fakeClaimRow{
-		"memory":{memoryID:"memory",ownerID:"owner-1",schemaVersion:"v1",recordType:"fact",scope:"private",
-			currentRevision:7,claimStatus:"active",verificationState:"supported",dataClass:"public",
-			allowedPurposes:"[]",permittedRoutes:"[]",artifactRefs:"[]",recordedAt:time.Now()},
-	},tombstones:map[string]fakeTombstoneRow{},conflicts:map[string]*fakeConflictRow{},
-		receipts:map[string]fakeReceiptRow{},cursors:map[string]int64{},sequenceLast:7,sequenceCalled:true}
-	driverName:="fakepg_restore_sequence_called"
-	sql.Register(driverName,&fakeLedgerDriver{state:state})
-	db,err:=sql.Open(driverName,"");if err!=nil{t.Fatal(err)};defer db.Close()
-	ledger,err:=assistant.NewSQLLedger(db);if err!=nil{t.Fatal(err)}
-	bundle,err:=ledger.ExportLedger(context.Background(),"owner-1");if err!=nil{t.Fatal(err)}
-	if bundle.HeadRevision!=7{t.Fatalf("head=%d",bundle.HeadRevision)}
-	if err:=ledger.VerifyRestore(context.Background(),bundle,nil);err!=nil{t.Fatalf("called sequence at head should advance next allocation: %v",err)}
-	state.sequenceCalled=false
-	if err:=ledger.VerifyRestore(context.Background(),bundle,nil);err==nil{t.Fatal("uncalled sequence at head must be rejected")}
+	state := &fakeLedgerState{ledgerEpoch: "epoch-restore", claims: map[string]*fakeClaimRow{
+		"memory": {memoryID: "memory", ownerID: "owner-1", schemaVersion: "v1", recordType: "fact", scope: "private",
+			currentRevision: 7, claimStatus: "active", verificationState: "supported", dataClass: "public",
+			allowedPurposes: "[]", permittedRoutes: "[]", artifactRefs: "[]", recordedAt: time.Now()},
+	}, tombstones: map[string]fakeTombstoneRow{}, conflicts: map[string]*fakeConflictRow{},
+		receipts: map[string]fakeReceiptRow{}, cursors: map[string]int64{}, sequenceLast: 7, sequenceCalled: true}
+	driverName := "fakepg_restore_sequence_called"
+	sql.Register(driverName, &fakeLedgerDriver{state: state})
+	db, err := sql.Open(driverName, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ledger, err := assistant.NewSQLLedger(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := ledger.ExportLedger(context.Background(), "owner-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bundle.HeadRevision != 7 {
+		t.Fatalf("head=%d", bundle.HeadRevision)
+	}
+	if err := ledger.VerifyRestore(context.Background(), bundle, nil); err != nil {
+		t.Fatalf("called sequence at head should advance next allocation: %v", err)
+	}
+	state.sequenceCalled = false
+	if err := ledger.VerifyRestore(context.Background(), bundle, nil); err == nil {
+		t.Fatal("uncalled sequence at head must be rejected")
+	}
 }
 
 func TestSQLPullDeviceOutboxRedactsForgottenSnapshotDiff(t *testing.T) {
-	digest:=contracts.SnapshotDigest{LedgerEpoch:"epoch",FromVersion:1,ToVersion:2,Changes:[]contracts.SnapshotChange{
-		{SlotID:"forgotten-slot",Change:"modified",SourceMemoryIDs:[]string{"forgotten-memory"}},
-		{SlotID:"public-slot",Change:"promoted",SourceMemoryIDs:[]string{}},
+	digest := contracts.SnapshotDigest{LedgerEpoch: "epoch", FromVersion: 1, ToVersion: 2, Changes: []contracts.SnapshotChange{
+		{SlotID: "forgotten-slot", Change: "modified", SourceMemoryIDs: []string{"forgotten-memory"}},
+		{SlotID: "public-slot", Change: "promoted", SourceMemoryIDs: []string{}},
 	}}
-	raw,err:=json.Marshal(digest);if err!=nil{t.Fatal(err)}
-	now:=time.Now()
-	state:=&fakeLedgerState{ledgerEpoch:"epoch",claims:map[string]*fakeClaimRow{
-		"forgotten-memory":{memoryID:"forgotten-memory",ownerID:"owner-1",claimStatus:"forgotten",currentRevision:2,forgottenAt:now},
-	},outbox:[]fakeDeviceOutboxRow{{eventSeq:1,eventID:"digest",ownerID:"owner-1",originKind:"snapshot_diff",payload:string(raw),createdAt:now}}}
-	driverName:="fakepg_snapshot_diff_redaction"
-	sql.Register(driverName,&fakeLedgerDriver{state:state})
-	db,err:=sql.Open(driverName,"");if err!=nil{t.Fatal(err)};defer db.Close()
-	ledger,err:=assistant.NewSQLLedger(db);if err!=nil{t.Fatal(err)}
+	raw, err := json.Marshal(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	state := &fakeLedgerState{ledgerEpoch: "epoch", claims: map[string]*fakeClaimRow{
+		"forgotten-memory": {memoryID: "forgotten-memory", ownerID: "owner-1", claimStatus: "forgotten", currentRevision: 2, forgottenAt: now},
+	}, outbox: []fakeDeviceOutboxRow{{eventSeq: 1, eventID: "digest", ownerID: "owner-1", originKind: "snapshot_diff", payload: string(raw), createdAt: now}}}
+	driverName := "fakepg_snapshot_diff_redaction"
+	sql.Register(driverName, &fakeLedgerDriver{state: state})
+	db, err := sql.Open(driverName, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ledger, err := assistant.NewSQLLedger(db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	db.SetMaxOpenConns(1)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	got,err:=ledger.PullDeviceOutbox(ctx,"owner-1","device",0,10,true);if err!=nil{t.Fatal(err)}
-	if len(got)!=1{t.Fatalf("events=%d",len(got))}
+	got, err := ledger.PullDeviceOutbox(ctx, "owner-1", "device", 0, 10, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("events=%d", len(got))
+	}
 	var redacted contracts.SnapshotDigest
-	if err:=json.Unmarshal(got[0].Payload,&redacted);err!=nil{t.Fatal(err)}
-	if len(redacted.Changes)!=1||redacted.Changes[0].SlotID!="public-slot"{t.Fatalf("changes=%+v",redacted.Changes)}
+	if err := json.Unmarshal(got[0].Payload, &redacted); err != nil {
+		t.Fatal(err)
+	}
+	if len(redacted.Changes) != 1 || redacted.Changes[0].SlotID != "public-slot" {
+		t.Fatalf("changes=%+v", redacted.Changes)
+	}
 }

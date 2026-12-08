@@ -3,6 +3,7 @@ package assistant_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -99,6 +100,49 @@ func TestBuildSharedMemoryContextNotesAndPolicyFiltering(t *testing.T) {
 	}
 	if strings.Contains(joined, "local_only_note") || strings.Contains(joined, "must stay off cloud routes") {
 		t.Fatalf("route-restricted claim leaked into cloud route notes:\n%s", joined)
+	}
+}
+
+func TestContextQueryExcludesExternalNoiseAndSkipsTrivialSearch(t *testing.T) {
+	ctx := context.Background()
+	ledger := assistant.NewMemoryLedger()
+	for i, seed := range []contracts.MemoryMutationRequest{
+		{MemoryID: "personal", Scope: "preferences", Subject: "weather preference", ContentBody: "I prefer cool weather in Hong Kong.", VerificationState: contracts.VerifyUserVerified},
+		{MemoryID: "rss", Scope: "info_source:rss", Subject: "Hong Kong weather", ContentBody: "A feed item about today's weather.", VerificationState: contracts.VerifyUserVerified},
+	} {
+		seed.OwnerID, seed.DeviceID, seed.Actor = "owner", "device", "owner"
+		seed.ClientMutationID = fmt.Sprintf("query-%d", i)
+		seed.Operation, seed.RecordType, seed.ClaimStatus = contracts.MutationCreate, contracts.ClaimRecordFact, contracts.ClaimSupported
+		seed.DataClass = contracts.DataClassPersonal
+		seed.SourceType = "companion_explicit"
+		if _, err := ledger.ApplyMutation(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := assistant.SharedMemoryContextConfig{Ledger: ledger, OwnerID: "owner", ModelRoute: "local"}
+	notes, err := assistant.BuildSharedMemoryContextNotesForQuery(ctx, cfg, "香港天氣偏好")
+	if err != nil || len(notes) != 1 || !strings.Contains(notes[0], "personal") || strings.Contains(notes[0], "rss") {
+		t.Fatalf("personal projection: %v, %v", notes, err)
+	}
+	notes, err = assistant.BuildSharedMemoryContextNotesForQuery(ctx, cfg, "收到")
+	if err != nil || len(notes) != 1 || strings.Contains(notes[0], "rss") {
+		t.Fatalf("trivial projection: %v, %v", notes, err)
+	}
+}
+
+func TestSQLiteSchemaHasSearchTokens(t *testing.T) {
+	ctx := context.Background()
+	db, _, err := assistant.OpenDatabase(ctx, filepath.Join(t.TempDir(), "schema.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var present int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('memory_claims') WHERE name = 'search_tokens'`).Scan(&present); err != nil {
+		t.Fatal(err)
+	}
+	if present != 1 {
+		t.Fatalf("search_tokens columns = %d", present)
 	}
 }
 
