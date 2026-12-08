@@ -117,6 +117,9 @@ func NewServer(daemon *Daemon) http.Handler {
 	mux.HandleFunc("GET /local/memory-candidates", server.proxyMemoryCandidates)
 	mux.HandleFunc("POST /local/memory-candidates/{id}/approve", server.proxyMemoryCandidates)
 	mux.HandleFunc("POST /local/memory-candidates/{id}/dismiss", server.proxyMemoryCandidates)
+	for _, pattern := range []string{"GET /local/memory/embeddings", "PUT /local/memory/embeddings/settings", "POST /local/memory/embeddings/reindex"} {
+		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyMemoryEmbeddings))
+	}
 	mux.HandleFunc("POST /local/candidates", server.addCandidate)
 	mux.HandleFunc("POST /local/candidates/{id}/confirm", server.confirm)
 	mux.HandleFunc("POST /local/candidates/{id}/dismiss", server.dismiss)
@@ -1017,6 +1020,27 @@ func (s *Server) proxyMemoryCandidates(w http.ResponseWriter, r *http.Request) {
 	code, raw, err := s.d.client.call(r.Context(), r.Method, path, nil)
 	if err != nil {
 		write(w, http.StatusBadGateway, map[string]string{"error": "memory candidates unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) proxyMemoryEmbeddings(w http.ResponseWriter, r *http.Request) {
+	path := strings.Replace(r.URL.Path, "/local/", "/v1/", 1)
+	var body any
+	if r.Method == http.MethodPut {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			write(w, http.StatusBadRequest, map[string]string{"error": "invalid embedding settings"})
+			return
+		}
+		body = payload
+	}
+	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
+	if err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"error": "memory embeddings unavailable"})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

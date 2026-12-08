@@ -126,6 +126,7 @@ const defaults = new Map([
     subject: "reply_style", statement: "Prefers clear concise replies",
     rationale: "Repeated direct requests", durability: "temporary", evidence_count: 3
   }] }],
+  ["/local/memory/embeddings", {settings:{enabled:false,model:"",min_similarity:0.35},indexed_count:0,active_model_indexed_count:0}],
   ["/local/conflicts", {}],
   ["/local/outbox", {}],
   ["/local/handoffs", { handoffs: [] }],
@@ -1198,6 +1199,35 @@ const run = async () => {
   }));
   await get("affect-reset-btn").dispatch("click");
   assert.ok(get("affect-meta").textContent.includes("calm"));
+
+  // Semantic Memory Embeddings opt-in UI checks
+  get("emb-enabled").checked = true;
+  get("emb-model").value = "pool/local-embed";
+  get("emb-min-sim").value = "0.4";
+  enqueue("PUT", "/local/memory/embeddings/settings", response(200, {
+    settings: { enabled: true, model: "pool/local-embed", min_similarity: 0.4 },
+    indexed_count: 0,
+    active_model_indexed_count: 0
+  }));
+  enqueue("GET", "/local/memory/embeddings", response(200, {
+    settings: { enabled: true, model: "pool/local-embed", min_similarity: 0.4 },
+    indexed_count: 0,
+    active_model_indexed_count: 0
+  }));
+  await get("emb-settings-form").dispatch("submit");
+  const embPut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/memory/embeddings/settings");
+  assert.deepEqual(JSON.parse(embPut.body), { enabled: true, model: "pool/local-embed", min_similarity: 0.4 });
+  assert.ok(get("emb-meta").textContent.includes("Enabled"));
+
+  enqueue("POST", "/local/memory/embeddings/reindex", response(200, { embedded: 3, skipped: 0, errors: 0 }));
+  enqueue("GET", "/local/memory/embeddings", response(200, {
+    settings: { enabled: true, model: "pool/local-embed", min_similarity: 0.4 },
+    indexed_count: 3,
+    active_model_indexed_count: 3
+  }));
+  await get("emb-reindex-btn").dispatch("click");
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/local/memory/embeddings/reindex"));
+  assert.ok(get("emb-meta").textContent.includes("3 indexed"));
 
   // Info Sources configurable per-source max_items (1-100)
   get("info-source-kind").value = "x";

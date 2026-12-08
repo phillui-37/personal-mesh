@@ -27,6 +27,7 @@ type authIdentityKey struct{}
 
 // Server exposes the authenticated HTTP ingress, task query, and shared-memory ledger API for assistant-core.
 type Server struct {
+	embeddingCfg         embeddingHTTPConfig
 	store                Store
 	ledger               SharedMemoryStore
 	authToken            string
@@ -161,6 +162,9 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	// Thin private API for B-owned shared long-term memory and A-device outbox events (D16/M1).
 	s.mux.HandleFunc("POST /v1/memory/mutations", s.requireAuth(s.requireUserRole(s.handlePostMemoryMutation)))
 	s.mux.HandleFunc("GET /v1/memory/candidates", s.requireAuth(s.requireUserRole(s.handleMemoryCandidates)))
+	s.mux.HandleFunc("GET /v1/memory/embeddings", s.requireAuth(s.requireUserRole(s.handleMemoryEmbeddings)))
+	s.mux.HandleFunc("PUT /v1/memory/embeddings/settings", s.requireAuth(s.requireUserRole(s.handleMemoryEmbeddings)))
+	s.mux.HandleFunc("POST /v1/memory/embeddings/reindex", s.requireAuth(s.requireUserRole(s.handleMemoryEmbeddings)))
 	s.mux.HandleFunc("POST /v1/memory/candidates/{id}/approve", s.requireAuth(s.requireUserRole(s.handleMemoryCandidateDecision)))
 	s.mux.HandleFunc("POST /v1/memory/candidates/{id}/dismiss", s.requireAuth(s.requireUserRole(s.handleMemoryCandidateDecision)))
 	s.mux.HandleFunc("GET /v1/memory/claims/{id}", s.requireAuth(s.requireUserRole(s.handleGetMemoryClaim)))
