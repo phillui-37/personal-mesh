@@ -147,26 +147,92 @@ func nextLane1MemoryRequestID(prefix string) string {
 // BuildSharedMemoryContextNotes retrieves a bounded, route- and purpose-scoped projection of
 // active shared memory claims and compiled user snapshot slots for Lane 1 context_notes.
 func BuildSharedMemoryContextNotes(ctx context.Context, cfg SharedMemoryContextConfig) ([]string, error) {
+	return BuildSharedMemoryContextNotesForQuery(ctx, cfg, "")
+}
+
+func BuildSharedMemoryContextNotesForQuery(ctx context.Context, cfg SharedMemoryContextConfig, rawUserText string) ([]string, error) {
 	cfg = cfg.normalized()
 	cfg.ModelRoute = cfg.effectiveRoute(ctx)
 	if cfg.Ledger == nil || cfg.OwnerID == "" {
 		return nil, nil
 	}
 
-	resp, err := cfg.Ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
+	query, meaningful := CleanRetrievalQuery(rawUserText)
+	pinnedReq := contracts.MemoryRetrieveRequest{
 		RequestID:         nextLane1MemoryRequestID("lane1-ctx"),
 		OwnerID:           cfg.OwnerID,
 		Actor:             "assistant:lane1",
 		DeviceID:          "assistant-core",
 		Purpose:           cfg.Purpose,
 		ModelRoute:        cfg.ModelRoute,
-		MaxItems:          cfg.MaxItems,
+		MaxItems:          min(cfg.MaxItems, 4),
 		MaxChars:          cfg.MaxChars,
 		IncludeUnverified: boolPointer(false),
-	})
+		PinnedOnly:        true,
+	}
+	resp, err := cfg.Ledger.Retrieve(ctx, pinnedReq)
 	if err != nil {
 		return nil, err
 	}
+	excludedCount := resp.ExcludedCount
+	claims := make([]contracts.MemoryRetrieveItem, 0, cfg.MaxItems)
+	seen := make(map[string]struct{})
+	add := func(items []contracts.MemoryRetrieveItem) {
+		for _, item := range items {
+			if IsExternalNoiseScope(item.Scope) {
+				continue
+			}
+			if _, ok := seen[item.MemoryID]; ok {
+				continue
+			}
+			seen[item.MemoryID] = struct{}{}
+			claims = append(claims, item)
+		}
+	}
+	add(resp.Items)
+	if meaningful {
+		matched, retrieveErr := cfg.Ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
+			RequestID: nextLane1MemoryRequestID("lane1-query"),
+			OwnerID:   cfg.OwnerID, Actor: "assistant:lane1", DeviceID: "assistant-core",
+			Purpose: cfg.Purpose, ModelRoute: cfg.ModelRoute, Keyword: query,
+			MaxItems: 8, MaxChars: cfg.MaxChars, IncludeUnverified: boolPointer(false),
+		})
+		if retrieveErr != nil {
+			return nil, retrieveErr
+		}
+		add(matched.Items)
+		excludedCount += matched.ExcludedCount
+		if len(claims) < 4 {
+			recent, recentErr := cfg.Ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
+				RequestID: nextLane1MemoryRequestID("lane1-recent"),
+				OwnerID:   cfg.OwnerID, Actor: "assistant:lane1", DeviceID: "assistant-core",
+				Purpose: cfg.Purpose, ModelRoute: cfg.ModelRoute,
+				MaxItems: 4 - len(claims), MaxChars: cfg.MaxChars, IncludeUnverified: boolPointer(false),
+			})
+			if recentErr != nil {
+				return nil, recentErr
+			}
+			add(recent.Items)
+			excludedCount += recent.ExcludedCount
+		}
+	} else if len(claims) == 0 {
+		recent, retrieveErr := cfg.Ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
+			RequestID: nextLane1MemoryRequestID("lane1-recent"),
+			OwnerID:   cfg.OwnerID, Actor: "assistant:lane1", DeviceID: "assistant-core",
+			Purpose: cfg.Purpose, ModelRoute: cfg.ModelRoute,
+			MaxItems: 4, MaxChars: cfg.MaxChars, IncludeUnverified: boolPointer(false),
+		})
+		if retrieveErr != nil {
+			return nil, retrieveErr
+		}
+		add(recent.Items)
+		excludedCount += recent.ExcludedCount
+	}
+	if len(claims) > cfg.MaxItems {
+		claims = claims[:cfg.MaxItems]
+	}
+	resp.Items = claims
+	resp.ExcludedCount = excludedCount
 
 	var snap *contracts.UserSnapshot
 	if cfg.Snapshots != nil {
@@ -247,13 +313,17 @@ func NewMemoryQuerySkill(cfg SharedMemoryContextConfig) *MemoryQuerySkill {
 
 // ContextNotes builds bounded shared-memory and user-snapshot context notes for Lane 1 prompts.
 func (s *MemoryQuerySkill) ContextNotes(ctx context.Context) ([]string, error) {
+	return s.ContextNotesForQuery(ctx, "")
+}
+
+func (s *MemoryQuerySkill) ContextNotesForQuery(ctx context.Context, rawUserText string) ([]string, error) {
 	if s == nil {
 		return nil, nil
 	}
 	if s.allowed != nil && !s.allowed(ctx) {
 		return nil, errors.New("memory access is restricted to a private owner conversation")
 	}
-	return BuildSharedMemoryContextNotes(ctx, s.cfg)
+	return BuildSharedMemoryContextNotesForQuery(ctx, s.cfg, rawUserText)
 }
 
 // Spec advertises memory_query in CapabilityRegistry (/tools and Lane 1 prompt).

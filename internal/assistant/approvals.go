@@ -300,7 +300,7 @@ func DefaultReceptionistWithOptions(
 		}
 		if opts.MemoryQuery != nil && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
 			mctx, mcancel := context.WithTimeout(turnCtx, 1500*time.Millisecond)
-			memNotes, merr := opts.MemoryQuery.ContextNotes(mctx)
+			memNotes, merr := opts.MemoryQuery.ContextNotesForQuery(mctx, body.Text)
 			mcancel()
 			if merr == nil && len(memNotes) > 0 {
 				notes = append(notes, memNotes...)

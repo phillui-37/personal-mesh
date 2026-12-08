@@ -75,6 +75,15 @@ func EnsureSQLiteSchema(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
+	var hasSearchTokens bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('memory_claims') WHERE name = 'search_tokens')`).Scan(&hasSearchTokens); err != nil {
+		return err
+	}
+	if !hasSearchTokens {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE memory_claims ADD COLUMN search_tokens TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -344,6 +353,7 @@ CREATE TABLE IF NOT EXISTS memory_claims (
     allowed_purposes   TEXT NOT NULL DEFAULT '[]',
     permitted_routes   TEXT NOT NULL DEFAULT '[]',
     tags               TEXT NOT NULL DEFAULT '[]',
+    search_tokens      TEXT NOT NULL DEFAULT '',
     pinned             BOOLEAN NOT NULL DEFAULT FALSE,
     content_type       TEXT NOT NULL DEFAULT 'text/plain',
     content_body       TEXT,

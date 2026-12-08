@@ -152,6 +152,7 @@ type SharedMemoryClaim struct {
 	AllowedPurposes   []string          `json:"allowed_purposes,omitempty"`
 	PermittedRoutes   []string          `json:"permitted_routes,omitempty"`
 	Tags              []string          `json:"tags,omitempty"`
+	SearchTokens      string            `json:"-"`
 	Pinned            bool              `json:"pinned,omitempty"`
 	ContentType       string            `json:"content_type"`
 	ContentBody       string            `json:"content_body,omitempty"`
@@ -220,57 +221,57 @@ type SharedMemoryRevision struct {
 
 // MemoryMutationRequest submits an idempotent mutation from an A device to B.
 type MemoryMutationRequest struct {
-	SchemaVersion     string            `json:"schema_version,omitempty"`
-	ExpectedLedgerEpoch string          `json:"expected_ledger_epoch,omitempty"`
-	OwnerID           string            `json:"owner_id"`
-	DeviceID          string            `json:"device_id"`
-	ClientMutationID  string            `json:"client_mutation_id"`
-	Operation         MutationOperation `json:"operation"`
-	MemoryID          string            `json:"memory_id,omitempty"`
-	BaseRevision      int64             `json:"base_revision,omitempty"`
-	TargetConflictID  string            `json:"target_conflict_id,omitempty"`
-	ResolutionNote    string            `json:"resolution_note,omitempty"`
-	RecordType        ClaimRecordType   `json:"record_type,omitempty"`
-	Scope             string            `json:"scope,omitempty"`
-	Subject           string            `json:"subject,omitempty"`
-	ClaimStatus       ClaimStatus       `json:"claim_status,omitempty"`
-	VerificationState VerificationState `json:"verification_state,omitempty"`
-	DataClass         DataClass         `json:"data_class,omitempty"`
-	AllowedPurposes   []string          `json:"allowed_purposes,omitempty"`
-	PermittedRoutes   []string          `json:"permitted_routes,omitempty"`
-	Tags              []string          `json:"tags,omitempty"`
-	Pinned            bool              `json:"pinned,omitempty"`
-	ContentType       string            `json:"content_type,omitempty"`
-	ContentBody       string            `json:"content_body,omitempty"`
-	ContentJSON       json.RawMessage   `json:"content_json,omitempty"`
-	ArtifactRefs      []ArtifactHashRef `json:"artifact_refs,omitempty"`
-	Actor             string            `json:"actor"`
-	SourceType        string            `json:"source_type,omitempty"`
-	SourceID          string            `json:"source_id,omitempty"`
-	Imported          bool              `json:"imported,omitempty"`
-	SourceSentAt      *time.Time        `json:"source_sent_at,omitempty"`
-	SourceTimezone    string            `json:"source_timezone,omitempty"`
-	EventAt           *time.Time        `json:"event_at,omitempty"`
-	ValidFrom         *time.Time        `json:"valid_from,omitempty"`
-	ValidTo           *time.Time        `json:"valid_to,omitempty"`
-	DueAt             *time.Time        `json:"due_at,omitempty"`
-	CompletedAt       *time.Time        `json:"completed_at,omitempty"`
-	SupersedesID      string            `json:"supersedes_id,omitempty"`
-	CorrectionReason  string            `json:"correction_reason,omitempty"`
+	SchemaVersion       string            `json:"schema_version,omitempty"`
+	ExpectedLedgerEpoch string            `json:"expected_ledger_epoch,omitempty"`
+	OwnerID             string            `json:"owner_id"`
+	DeviceID            string            `json:"device_id"`
+	ClientMutationID    string            `json:"client_mutation_id"`
+	Operation           MutationOperation `json:"operation"`
+	MemoryID            string            `json:"memory_id,omitempty"`
+	BaseRevision        int64             `json:"base_revision,omitempty"`
+	TargetConflictID    string            `json:"target_conflict_id,omitempty"`
+	ResolutionNote      string            `json:"resolution_note,omitempty"`
+	RecordType          ClaimRecordType   `json:"record_type,omitempty"`
+	Scope               string            `json:"scope,omitempty"`
+	Subject             string            `json:"subject,omitempty"`
+	ClaimStatus         ClaimStatus       `json:"claim_status,omitempty"`
+	VerificationState   VerificationState `json:"verification_state,omitempty"`
+	DataClass           DataClass         `json:"data_class,omitempty"`
+	AllowedPurposes     []string          `json:"allowed_purposes,omitempty"`
+	PermittedRoutes     []string          `json:"permitted_routes,omitempty"`
+	Tags                []string          `json:"tags,omitempty"`
+	Pinned              bool              `json:"pinned,omitempty"`
+	ContentType         string            `json:"content_type,omitempty"`
+	ContentBody         string            `json:"content_body,omitempty"`
+	ContentJSON         json.RawMessage   `json:"content_json,omitempty"`
+	ArtifactRefs        []ArtifactHashRef `json:"artifact_refs,omitempty"`
+	Actor               string            `json:"actor"`
+	SourceType          string            `json:"source_type,omitempty"`
+	SourceID            string            `json:"source_id,omitempty"`
+	Imported            bool              `json:"imported,omitempty"`
+	SourceSentAt        *time.Time        `json:"source_sent_at,omitempty"`
+	SourceTimezone      string            `json:"source_timezone,omitempty"`
+	EventAt             *time.Time        `json:"event_at,omitempty"`
+	ValidFrom           *time.Time        `json:"valid_from,omitempty"`
+	ValidTo             *time.Time        `json:"valid_to,omitempty"`
+	DueAt               *time.Time        `json:"due_at,omitempty"`
+	CompletedAt         *time.Time        `json:"completed_at,omitempty"`
+	SupersedesID        string            `json:"supersedes_id,omitempty"`
+	CorrectionReason    string            `json:"correction_reason,omitempty"`
 }
 
 // LedgerBundle captures the ledger portion of an owner-scoped backup.
 type LedgerBundle struct {
-	FormatVersion int                    `json:"format_version"`
-	OwnerID       string                 `json:"owner_id"`
-	LedgerEpoch   string                 `json:"ledger_epoch"`
-	HeadRevision  int64                  `json:"head_revision"`
-	Claims        []SharedMemoryClaim    `json:"claims"`
-	Revisions     []SharedMemoryRevision `json:"revisions"`
-	Tombstones    []MemoryTombstone      `json:"tombstones"`
+	FormatVersion int                     `json:"format_version"`
+	OwnerID       string                  `json:"owner_id"`
+	LedgerEpoch   string                  `json:"ledger_epoch"`
+	HeadRevision  int64                   `json:"head_revision"`
+	Claims        []SharedMemoryClaim     `json:"claims"`
+	Revisions     []SharedMemoryRevision  `json:"revisions"`
+	Tombstones    []MemoryTombstone       `json:"tombstones"`
 	Receipts      []MemoryMutationReceipt `json:"receipts"`
-	Conflicts     []MemoryConflict       `json:"conflicts"`
-	Artifacts     []ArtifactHashRef      `json:"artifacts"`
+	Conflicts     []MemoryConflict        `json:"conflicts"`
+	Artifacts     []ArtifactHashRef       `json:"artifacts"`
 }
 
 // MemoryMutationReceipt is returned only after B commits (or records a conflict) durably.
@@ -348,26 +349,26 @@ type MemoryRetrieveRequest struct {
 
 // MemoryRetrieveItem is a single bounded memory projection with provenance and sensitivity labels.
 type MemoryRetrieveItem struct {
-	MemoryID          string            `json:"memory_id"`
-	ServerRevision    int64             `json:"server_revision"`
-	RecordType        ClaimRecordType   `json:"record_type"`
-	Scope             string            `json:"scope"`
-	Subject           string            `json:"subject,omitempty"`
-	ClaimStatus       ClaimStatus       `json:"claim_status"`
-	VerificationState VerificationState `json:"verification_state"`
-	DataClass         DataClass         `json:"data_class"`
-	Tags              []string          `json:"tags,omitempty"`
-	Pinned            bool              `json:"pinned,omitempty"`
-	ContentBody       string            `json:"content_body,omitempty"`
-	ContentJSON       json.RawMessage   `json:"content_json,omitempty"`
-	ArtifactRefs      []ArtifactHashRef `json:"artifact_refs,omitempty"`
-	SourceType        string            `json:"source_type"`
-	SourceDeviceID    string            `json:"source_device_id"`
-	SourceSentAt      *time.Time        `json:"source_sent_at,omitempty"`
-	SourceTimezone    string            `json:"source_timezone,omitempty"`
-	EventAt           *time.Time        `json:"event_at,omitempty"`
-	DueAt             *time.Time        `json:"due_at,omitempty"`
-	CompletedAt       *time.Time        `json:"completed_at,omitempty"`
+	MemoryID          string              `json:"memory_id"`
+	ServerRevision    int64               `json:"server_revision"`
+	RecordType        ClaimRecordType     `json:"record_type"`
+	Scope             string              `json:"scope"`
+	Subject           string              `json:"subject,omitempty"`
+	ClaimStatus       ClaimStatus         `json:"claim_status"`
+	VerificationState VerificationState   `json:"verification_state"`
+	DataClass         DataClass           `json:"data_class"`
+	Tags              []string            `json:"tags,omitempty"`
+	Pinned            bool                `json:"pinned,omitempty"`
+	ContentBody       string              `json:"content_body,omitempty"`
+	ContentJSON       json.RawMessage     `json:"content_json,omitempty"`
+	ArtifactRefs      []ArtifactHashRef   `json:"artifact_refs,omitempty"`
+	SourceType        string              `json:"source_type"`
+	SourceDeviceID    string              `json:"source_device_id"`
+	SourceSentAt      *time.Time          `json:"source_sent_at,omitempty"`
+	SourceTimezone    string              `json:"source_timezone,omitempty"`
+	EventAt           *time.Time          `json:"event_at,omitempty"`
+	DueAt             *time.Time          `json:"due_at,omitempty"`
+	CompletedAt       *time.Time          `json:"completed_at,omitempty"`
 	Provenance        SuppliedRevisionRef `json:"provenance"`
 }
 
