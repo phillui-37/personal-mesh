@@ -98,6 +98,15 @@ func NewServer(daemon *Daemon) http.Handler {
 		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyGitHub))
 	}
 	for _, pattern := range []string{
+		"GET /local/cockpit/github/issue-templates",
+		"POST /local/cockpit/github/issue-templates",
+		"PUT /local/cockpit/github/issue-templates/{id}",
+		"DELETE /local/cockpit/github/issue-templates/{id}",
+		"POST /local/cockpit/github/issue-templates/reset-defaults",
+	} {
+		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyGitHubIssueTemplates))
+	}
+	for _, pattern := range []string{
 		"GET /local/settings",
 		"PUT /local/settings",
 		"POST /local/settings/reset",
@@ -1272,6 +1281,37 @@ func (s *Server) proxyGitHub(w http.ResponseWriter, r *http.Request) {
 	code, raw, err := s.d.client.call(r.Context(), r.Method, "/v1"+strings.TrimPrefix(r.URL.Path, "/local"), body)
 	if err != nil {
 		write(w, 502, map[string]string{"error": "GitHub integration unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	w.Write(raw)
+}
+
+func (s *Server) proxyGitHubIssueTemplates(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	path := "/v1" + strings.TrimPrefix(r.URL.Path, "/local")
+	if r.URL.RawQuery != "" {
+		path += "?" + r.URL.RawQuery
+	}
+	var body any
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<10))
+		if err != nil {
+			write(w, http.StatusBadRequest, map[string]string{"error": "invalid issue template payload"})
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if !json.Valid(raw) {
+				write(w, http.StatusBadRequest, map[string]string{"error": "invalid issue template JSON"})
+				return
+			}
+			body = json.RawMessage(raw)
+		}
+	}
+	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
+	if err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"error": "issue templates service unavailable"})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

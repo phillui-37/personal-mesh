@@ -65,6 +65,8 @@ type Server struct {
 	stickerGenEnq        StickerGenEnqueuer
 	ownerProfileStore    *OwnerProfileStore
 	ownerProfileOwnerID  string
+	issueTemplateStore   *IssueTemplateStore
+	issueTemplateOwnerID string
 	runtimeSettings      *RuntimeSettingsController
 }
 
@@ -134,6 +136,11 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("DELETE /v1/stickers/{id}", s.requireAuth(s.requireUserRole(s.handleDeleteSticker)))
 	s.mux.HandleFunc("DELETE /v1/stickers/packs/{pack}", s.requireAuth(s.requireUserRole(s.handleDeleteStickerPack)))
 	s.mux.HandleFunc("GET /v1/stickers/{id}/image", s.requireAuth(s.requireUserRole(s.handleGetStickerImage)))
+	s.mux.HandleFunc("GET /v1/cockpit/github/issue-templates", s.requireAuth(s.requireUserRole(s.handleListIssueTemplates)))
+	s.mux.HandleFunc("POST /v1/cockpit/github/issue-templates", s.requireAuth(s.requireUserRole(s.handleCreateIssueTemplate)))
+	s.mux.HandleFunc("PUT /v1/cockpit/github/issue-templates/{id}", s.requireAuth(s.requireUserRole(s.handleUpdateIssueTemplate)))
+	s.mux.HandleFunc("DELETE /v1/cockpit/github/issue-templates/{id}", s.requireAuth(s.requireUserRole(s.handleDeleteIssueTemplate)))
+	s.mux.HandleFunc("POST /v1/cockpit/github/issue-templates/reset-defaults", s.requireAuth(s.requireUserRole(s.handleResetIssueTemplateDefaults)))
 	s.mux.HandleFunc("GET /v1/cockpit/overview", s.requireAuth(s.requireUserRole(s.handleCockpitOverview)))
 	s.mux.HandleFunc("GET /v1/cockpit/logs", s.requireAuth(s.requireUserRole(s.handleCockpitLogs)))
 	s.mux.HandleFunc("GET /v1/settings", s.requireAuth(s.requireUserRole(s.handleGetRuntimeSettings)))
