@@ -156,6 +156,53 @@ func (s *Server) handleSelfEvolveRunSleep(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleSelfEvolveRunDiaryReview(w http.ResponseWriter, r *http.Request) {
+	eng, owner := s.getSelfEvolve()
+	if !s.authorizePersonaOwner(w, r, owner) {
+		return
+	}
+	if eng == nil || eng.Store() == nil || owner == "" {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"code": "self_evolve_disabled", "error": "self-evolve storage is not configured"})
+		return
+	}
+	var req struct {
+		PersonaID string `json:"persona_id,omitempty"`
+		Force     *bool  `json:"force,omitempty"`
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"code": "payload_too_large", "error": "diary review trigger payload exceeds size limit"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "failed to read diary review trigger payload"})
+		return
+	}
+	if len(strings.TrimSpace(string(body))) > 0 {
+		dec := json.NewDecoder(strings.NewReader(string(body)))
+		dec.DisallowUnknownFields()
+		if jerr := dec.Decode(&req); jerr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid diary review trigger payload"})
+			return
+		}
+	}
+	force := true
+	if req.Force != nil {
+		force = *req.Force
+	}
+	res, err := eng.RunDailyDiaryReview(r.Context(), RunDiaryReviewOptions{
+		OwnerID:   owner,
+		PersonaID: req.PersonaID,
+		Force:     force,
+	})
+	if err != nil {
+		writeSelfEvolveErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleSelfEvolveProposalDecision(w http.ResponseWriter, r *http.Request) {
 	eng, owner := s.getSelfEvolve()
 	if !s.authorizePersonaOwner(w, r, owner) {
