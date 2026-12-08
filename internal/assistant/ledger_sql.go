@@ -17,15 +17,20 @@ import (
 // SQLLedger implements SharedMemoryStore against PostgreSQL using standard database/sql
 // and the schema defined in migrations/002_shared_memory_ledger.sql.
 type SQLLedger struct {
-	db *sql.DB
-	routeResolver RouteEnvelopeResolver
+	db             *sql.DB
+	candidates     *MemoryCandidateStore
+	routeResolver  RouteEnvelopeResolver
 	daguReconciler DaguReconciler
 }
 
 func (s *SQLLedger) ExportLedger(ctx context.Context, ownerID string) (contracts.LedgerBundle, error) {
-	if ownerID == "" { return contracts.LedgerBundle{}, fmt.Errorf("%w: owner_id is required", ErrInvalidMutation) }
+	if ownerID == "" {
+		return contracts.LedgerBundle{}, fmt.Errorf("%w: owner_id is required", ErrInvalidMutation)
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
-	if err != nil { return contracts.LedgerBundle{}, fmt.Errorf("begin export snapshot: %w", err) }
+	if err != nil {
+		return contracts.LedgerBundle{}, fmt.Errorf("begin export snapshot: %w", err)
+	}
 	defer tx.Rollback()
 	var epoch string
 	if err := tx.QueryRowContext(ctx, `SELECT ledger_epoch FROM memory_ledger_meta WHERE singleton_id = 1`).Scan(&epoch); err != nil {
@@ -40,25 +45,71 @@ func (s *SQLLedger) ExportLedger(ctx context.Context, ownerID string) (contracts
 		content_json, artifact_refs, actor, source_device_id, source_type, source_id, imported, source_sent_at, source_timezone,
 		event_at, valid_from, valid_to, due_at, completed_at, recorded_at, supersedes_id, correction_reason, forgotten_at
 		FROM memory_claims WHERE owner_id=$1 ORDER BY memory_id`, ownerID)
-	if err != nil { return bundle, err }
-	for rows.Next() { claim, scanErr := scanSharedClaimRow(rows); if scanErr != nil { rows.Close(); return bundle, scanErr }; bundle.Claims = append(bundle.Claims, claim); bundle.HeadRevision = max(bundle.HeadRevision, claim.CurrentRevision); bundle.Artifacts = append(bundle.Artifacts, claim.ArtifactRefs...) }
-	if err := rows.Err(); err != nil { rows.Close(); return bundle, err }; rows.Close()
+	if err != nil {
+		return bundle, err
+	}
+	for rows.Next() {
+		claim, scanErr := scanSharedClaimRow(rows)
+		if scanErr != nil {
+			rows.Close()
+			return bundle, scanErr
+		}
+		bundle.Claims = append(bundle.Claims, claim)
+		bundle.HeadRevision = max(bundle.HeadRevision, claim.CurrentRevision)
+		bundle.Artifacts = append(bundle.Artifacts, claim.ArtifactRefs...)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return bundle, err
+	}
+	rows.Close()
 	revisionRows, err := tx.QueryContext(ctx, `SELECT server_revision, memory_id, owner_id, schema_version, operation, base_revision, prior_revision,
 		device_id, client_mutation_id, payload_sha256, record_type, scope, subject, claim_status, verification_state, data_class,
 		allowed_purposes, permitted_routes, tags, pinned, content_type, content_body, content_json, artifact_refs, actor, source_device_id,
 		source_type, source_id, imported, source_sent_at, source_timezone, event_at, valid_from, valid_to, due_at, completed_at,
 		recorded_at, supersedes_id, correction_reason FROM memory_revisions WHERE owner_id=$1 ORDER BY server_revision,memory_id`, ownerID)
-	if err != nil { return bundle, err }
-	for revisionRows.Next() { revision, scanErr := scanSharedRevisionRow(revisionRows); if scanErr != nil { revisionRows.Close(); return bundle, scanErr }; bundle.Revisions = append(bundle.Revisions, revision); bundle.HeadRevision = max(bundle.HeadRevision, revision.ServerRevision); bundle.Artifacts = append(bundle.Artifacts, revision.ArtifactRefs...) }
-	if err := revisionRows.Err(); err != nil { revisionRows.Close(); return bundle, err }; revisionRows.Close()
+	if err != nil {
+		return bundle, err
+	}
+	for revisionRows.Next() {
+		revision, scanErr := scanSharedRevisionRow(revisionRows)
+		if scanErr != nil {
+			revisionRows.Close()
+			return bundle, scanErr
+		}
+		bundle.Revisions = append(bundle.Revisions, revision)
+		bundle.HeadRevision = max(bundle.HeadRevision, revision.ServerRevision)
+		bundle.Artifacts = append(bundle.Artifacts, revision.ArtifactRefs...)
+	}
+	if err := revisionRows.Err(); err != nil {
+		revisionRows.Close()
+		return bundle, err
+	}
+	revisionRows.Close()
 	tombRows, err := tx.QueryContext(ctx, `SELECT memory_id, owner_id, forget_revision, device_id, client_mutation_id, deleted_at FROM memory_tombstones WHERE owner_id=$1 ORDER BY memory_id`, ownerID)
-	if err != nil { return bundle, err }
-	for tombRows.Next() { var tomb contracts.MemoryTombstone; if err := tombRows.Scan(&tomb.MemoryID,&tomb.OwnerID,&tomb.ForgetRevision,&tomb.DeviceID,&tomb.ClientMutationID,&tomb.DeletedAt); err != nil { tombRows.Close(); return bundle, err }; bundle.Tombstones=append(bundle.Tombstones,tomb); bundle.HeadRevision=max(bundle.HeadRevision,tomb.ForgetRevision) }
-	if err := tombRows.Err(); err != nil { tombRows.Close(); return bundle, err }; tombRows.Close()
+	if err != nil {
+		return bundle, err
+	}
+	for tombRows.Next() {
+		var tomb contracts.MemoryTombstone
+		if err := tombRows.Scan(&tomb.MemoryID, &tomb.OwnerID, &tomb.ForgetRevision, &tomb.DeviceID, &tomb.ClientMutationID, &tomb.DeletedAt); err != nil {
+			tombRows.Close()
+			return bundle, err
+		}
+		bundle.Tombstones = append(bundle.Tombstones, tomb)
+		bundle.HeadRevision = max(bundle.HeadRevision, tomb.ForgetRevision)
+	}
+	if err := tombRows.Err(); err != nil {
+		tombRows.Close()
+		return bundle, err
+	}
+	tombRows.Close()
 	conflictRows, err := tx.QueryContext(ctx, `SELECT conflict_id, memory_id, owner_id, base_revision, current_revision, device_id,
 		client_mutation_id, payload_sha256, proposed_payload, status, resolved_revision, resolution_note, created_at, resolved_at
 		FROM memory_conflicts WHERE owner_id=$1 ORDER BY conflict_id`, ownerID)
-	if err != nil { return bundle, err }
+	if err != nil {
+		return bundle, err
+	}
 	bundle.Conflicts = []contracts.MemoryConflict{}
 	for conflictRows.Next() {
 		var conflict contracts.MemoryConflict
@@ -73,19 +124,32 @@ func (s *SQLLedger) ExportLedger(ctx context.Context, ownerID string) (contracts
 			return bundle, err
 		}
 		conflict.ProposedPayload = json.RawMessage(proposed)
-		if resolvedRevision.Valid { value := resolvedRevision.Int64; conflict.ResolvedRevision = &value }
-		if resolvedAt.Valid { value := resolvedAt.Time; conflict.ResolvedAt = &value }
+		if resolvedRevision.Valid {
+			value := resolvedRevision.Int64
+			conflict.ResolvedRevision = &value
+		}
+		if resolvedAt.Valid {
+			value := resolvedAt.Time
+			conflict.ResolvedAt = &value
+		}
 		bundle.Conflicts = append(bundle.Conflicts, conflict)
 	}
-	if err := conflictRows.Err(); err != nil { conflictRows.Close(); return bundle, err }
-	if err := conflictRows.Close(); err != nil { return bundle, err }
+	if err := conflictRows.Err(); err != nil {
+		conflictRows.Close()
+		return bundle, err
+	}
+	if err := conflictRows.Close(); err != nil {
+		return bundle, err
+	}
 	for _, revision := range bundle.Revisions {
 		var receipt contracts.MemoryMutationReceipt
 		err := tx.QueryRowContext(ctx, `SELECT device_id, client_mutation_id, outcome, memory_id, server_revision, conflict_id, payload_sha256, recorded_at
 			FROM memory_mutation_receipts WHERE device_id=$1 AND client_mutation_id=$2 AND memory_id=$3`,
-			revision.DeviceID, revision.ClientMutationID, revision.MemoryID).Scan(&receipt.DeviceID,&receipt.ClientMutationID,&receipt.Status,&receipt.MemoryID,&receipt.ServerRevision,&receipt.ConflictID,&receipt.PayloadSHA256,&receipt.RecordedAt)
-		if err != nil { return bundle, fmt.Errorf("read mutation receipt: %w", err) }
-		bundle.Receipts=append(bundle.Receipts, receipt)
+			revision.DeviceID, revision.ClientMutationID, revision.MemoryID).Scan(&receipt.DeviceID, &receipt.ClientMutationID, &receipt.Status, &receipt.MemoryID, &receipt.ServerRevision, &receipt.ConflictID, &receipt.PayloadSHA256, &receipt.RecordedAt)
+		if err != nil {
+			return bundle, fmt.Errorf("read mutation receipt: %w", err)
+		}
+		bundle.Receipts = append(bundle.Receipts, receipt)
 	}
 	for _, conflict := range bundle.Conflicts {
 		found := false
@@ -95,40 +159,74 @@ func (s *SQLLedger) ExportLedger(ctx context.Context, ownerID string) (contracts
 				break
 			}
 		}
-		if found { continue }
+		if found {
+			continue
+		}
 		var receipt contracts.MemoryMutationReceipt
 		err := tx.QueryRowContext(ctx, `SELECT device_id, client_mutation_id, outcome, memory_id, server_revision, conflict_id, payload_sha256, recorded_at
 			FROM memory_mutation_receipts WHERE device_id=$1 AND client_mutation_id=$2 AND memory_id=$3`,
-			conflict.DeviceID, conflict.ClientMutationID, conflict.MemoryID).Scan(&receipt.DeviceID,&receipt.ClientMutationID,&receipt.Status,&receipt.MemoryID,&receipt.ServerRevision,&receipt.ConflictID,&receipt.PayloadSHA256,&receipt.RecordedAt)
-		if err != nil { return bundle, fmt.Errorf("read conflict receipt: %w", err) }
+			conflict.DeviceID, conflict.ClientMutationID, conflict.MemoryID).Scan(&receipt.DeviceID, &receipt.ClientMutationID, &receipt.Status, &receipt.MemoryID, &receipt.ServerRevision, &receipt.ConflictID, &receipt.PayloadSHA256, &receipt.RecordedAt)
+		if err != nil {
+			return bundle, fmt.Errorf("read conflict receipt: %w", err)
+		}
 		bundle.Receipts = append(bundle.Receipts, receipt)
 	}
-	sort.Slice(bundle.Receipts, func(i,j int) bool {
-		if bundle.Receipts[i].DeviceID == bundle.Receipts[j].DeviceID { return bundle.Receipts[i].ClientMutationID < bundle.Receipts[j].ClientMutationID }
+	sort.Slice(bundle.Receipts, func(i, j int) bool {
+		if bundle.Receipts[i].DeviceID == bundle.Receipts[j].DeviceID {
+			return bundle.Receipts[i].ClientMutationID < bundle.Receipts[j].ClientMutationID
+		}
 		return bundle.Receipts[i].DeviceID < bundle.Receipts[j].DeviceID
 	})
-	sort.Slice(bundle.Artifacts, func(i,j int) bool { if bundle.Artifacts[i].URI==bundle.Artifacts[j].URI { return bundle.Artifacts[i].SHA256<bundle.Artifacts[j].SHA256 }; return bundle.Artifacts[i].URI<bundle.Artifacts[j].URI })
-	if err := tx.Commit(); err != nil { return contracts.LedgerBundle{}, fmt.Errorf("commit export snapshot: %w", err) }
-	return bundle,nil
+	sort.Slice(bundle.Artifacts, func(i, j int) bool {
+		if bundle.Artifacts[i].URI == bundle.Artifacts[j].URI {
+			return bundle.Artifacts[i].SHA256 < bundle.Artifacts[j].SHA256
+		}
+		return bundle.Artifacts[i].URI < bundle.Artifacts[j].URI
+	})
+	if err := tx.Commit(); err != nil {
+		return contracts.LedgerBundle{}, fmt.Errorf("commit export snapshot: %w", err)
+	}
+	return bundle, nil
 }
 
 func (s *SQLLedger) VerifyRestore(ctx context.Context, bundle contracts.LedgerBundle, openArtifact ArtifactOpener) error {
-	target, err := s.ExportLedger(ctx, bundle.OwnerID); if err != nil { return err }
-	if err := verifyLedgerBundle(ctx,bundle,target,openArtifact); err != nil { return err }
+	target, err := s.ExportLedger(ctx, bundle.OwnerID)
+	if err != nil {
+		return err
+	}
+	if err := verifyLedgerBundle(ctx, bundle, target, openArtifact); err != nil {
+		return err
+	}
 	var lastValue int64
 	var isCalled bool
-	if err := s.db.QueryRowContext(ctx, `SELECT last_value, is_called FROM memory_revisions_server_revision_seq`).Scan(&lastValue, &isCalled); err != nil { return fmt.Errorf("read revision allocator: %w",err) }
+	if err := s.db.QueryRowContext(ctx, `SELECT last_value, is_called FROM memory_revisions_server_revision_seq`).Scan(&lastValue, &isCalled); err != nil {
+		return fmt.Errorf("read revision allocator: %w", err)
+	}
 	nextAlloc := lastValue
-	if isCalled { nextAlloc++ }
-	if nextAlloc <= bundle.HeadRevision { return fmt.Errorf("revision allocator next value %d is not ahead of restored head %d",nextAlloc,bundle.HeadRevision) }
+	if isCalled {
+		nextAlloc++
+	}
+	if nextAlloc <= bundle.HeadRevision {
+		return fmt.Errorf("revision allocator next value %d is not ahead of restored head %d", nextAlloc, bundle.HeadRevision)
+	}
 	return nil
 }
 
 func (s *SQLLedger) RotateLedgerEpoch(ctx context.Context, epoch string) error {
-	if strings.TrimSpace(epoch)=="" { return fmt.Errorf("%w: epoch is required",ErrInvalidMutation) }
-	tx,err:=s.db.BeginTx(ctx,nil); if err!=nil{return err}; defer tx.Rollback()
-	if _,err=tx.ExecContext(ctx,`UPDATE memory_ledger_meta SET ledger_epoch=$1 WHERE singleton_id=1`,epoch);err!=nil{return err}
-	if _,err=tx.ExecContext(ctx,`DELETE FROM device_sync_cursors`);err!=nil{return err}
+	if strings.TrimSpace(epoch) == "" {
+		return fmt.Errorf("%w: epoch is required", ErrInvalidMutation)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `UPDATE memory_ledger_meta SET ledger_epoch=$1 WHERE singleton_id=1`, epoch); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM device_sync_cursors`); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -137,8 +235,10 @@ func NewSQLLedger(db *sql.DB) (*SQLLedger, error) {
 	if db == nil {
 		return nil, errors.New("sql db is required")
 	}
-	return &SQLLedger{db: db}, nil
+	return &SQLLedger{db: db, candidates: NewMemoryCandidateStore(db)}, nil
 }
+
+func (s *SQLLedger) MemoryCandidateStore() *MemoryCandidateStore { return s.candidates }
 
 func (s *SQLLedger) ApplyMutation(ctx context.Context, rawReq contracts.MemoryMutationRequest) (contracts.MemoryMutationReceipt, error) {
 	req, err := validateMutationRequest(rawReq)
@@ -1274,7 +1374,9 @@ func (s *SQLLedger) PullDeviceOutbox(ctx context.Context, ownerID, deviceID stri
 		ev := &out[i]
 		if ev.OriginKind == contracts.OutboxOriginSnapshotDiff {
 			var digest contracts.SnapshotDigest
-			if err := json.Unmarshal(ev.Payload, &digest); err != nil { return nil, err }
+			if err := json.Unmarshal(ev.Payload, &digest); err != nil {
+				return nil, err
+			}
 			changes := digest.Changes[:0]
 			for _, change := range digest.Changes {
 				visible := true
@@ -1286,16 +1388,22 @@ func (s *SQLLedger) PullDeviceOutbox(ctx context.Context, ownerID, deviceID stri
 						FROM memory_claims WHERE owner_id=$1 AND memory_id=$2`, ownerID, memoryID).
 						Scan(&forgotten, &status, &current)
 					if err != nil || forgotten || status == "forgotten" || status == "superseded" {
-						if err != nil && !errors.Is(err, sql.ErrNoRows) { return nil, err }
+						if err != nil && !errors.Is(err, sql.ErrNoRows) {
+							return nil, err
+						}
 						visible = false
 						break
 					}
 				}
-				if visible { changes = append(changes, change) }
+				if visible {
+					changes = append(changes, change)
+				}
 			}
 			digest.Changes = changes
 			ev.Payload, err = json.Marshal(digest)
-			if err != nil { return nil, err }
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	return out, nil
@@ -1331,24 +1439,24 @@ type rowScanner interface {
 
 func scanSharedClaimRow(r rowScanner) (contracts.SharedMemoryClaim, error) {
 	var (
-		c           contracts.SharedMemoryClaim
-		recType     string
-		claimStatus string
-		verifyState string
-		dataClass   string
-		purposesRaw string
-		routesRaw   string
-		tagsRaw     string
-		contentBody sql.NullString
-		contentJSON sql.NullString
+		c            contracts.SharedMemoryClaim
+		recType      string
+		claimStatus  string
+		verifyState  string
+		dataClass    string
+		purposesRaw  string
+		routesRaw    string
+		tagsRaw      string
+		contentBody  sql.NullString
+		contentJSON  sql.NullString
 		artifactsRaw string
-		sourceSent  sql.NullTime
-		eventAt     sql.NullTime
-		validFrom   sql.NullTime
-		validTo     sql.NullTime
-		dueAt       sql.NullTime
-		completedAt sql.NullTime
-		forgottenAt sql.NullTime
+		sourceSent   sql.NullTime
+		eventAt      sql.NullTime
+		validFrom    sql.NullTime
+		validTo      sql.NullTime
+		dueAt        sql.NullTime
+		completedAt  sql.NullTime
+		forgottenAt  sql.NullTime
 	)
 	if err := r.Scan(
 		&c.MemoryID, &c.OwnerID, &c.SchemaVersion, &recType, &c.Scope, &c.Subject, &c.CurrentRevision,

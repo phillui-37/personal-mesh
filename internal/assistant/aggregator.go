@@ -167,8 +167,11 @@ func (a *MessageAggregator) normalizeMessage(msg contracts.ChannelMessage) (cont
 		ThreadID:       strings.TrimSpace(msg.ThreadID),
 		ReplyToID:      strings.TrimSpace(msg.ReplyToID),
 		EventKind:      evKind,
+		IsDirect:       boolPointer(msg.IsDirect),
 	}, nil
 }
+
+func boolPointer(value bool) *bool { return &value }
 
 func isUserInteractiveProvider(provider string) bool {
 	switch provider {
@@ -193,9 +196,9 @@ func defaultEventKindForProvider(provider string) string {
 }
 
 // classifyIngressLaneAndPriority enforces the V2 boundary deterministically before any LLM runs:
-// - Interactive owner channels enter Lane 1 (priority 0 for DM/approval/cancel, 1 for group/thread).
-// - Non-user events (GitHub, Dagu/agent replies, webhooks, cron) BYPASS Lane 1 completely
-//   and enter Lane 2 (priority 2 for events, 3 for background cron/dreaming).
+//   - Interactive owner channels enter Lane 1 (priority 0 for DM/approval/cancel, 1 for group/thread).
+//   - Non-user events (GitHub, Dagu/agent replies, webhooks, cron) BYPASS Lane 1 completely
+//     and enter Lane 2 (priority 2 for events, 3 for background cron/dreaming).
 func classifyIngressLaneAndPriority(provider, evKind string, isDirect bool, text string) (lane string, priority int) {
 	if !isUserInteractiveProvider(provider) ||
 		evKind == contracts.EventWebhook ||

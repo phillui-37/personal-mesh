@@ -540,11 +540,11 @@ func validateComposeHardening(document composeDocument, configExists func(string
 		"assistantctl":   {},
 	}
 	requiredSecretEnv := map[string]map[string]string{
-		"model-hub": {"HUB_CLUSTER_TOKEN_FILE": "hub_cluster_token", "HUB_CLIENT_TOKEN_FILE": "hub_client_token", "CLOUD_API_KEY_FILE": "cloud_api_key"},
-		"model-edge": {"HUB_CLUSTER_TOKEN_FILE": "hub_cluster_token", "EDGE_INGRESS_TOKEN_FILE": "edge_ingress_token"},
-		"postgres": {"POSTGRES_PASSWORD_FILE": "postgres_password"},
+		"model-hub":      {"HUB_CLUSTER_TOKEN_FILE": "hub_cluster_token", "HUB_CLIENT_TOKEN_FILE": "hub_client_token", "CLOUD_API_KEY_FILE": "cloud_api_key"},
+		"model-edge":     {"HUB_CLUSTER_TOKEN_FILE": "hub_cluster_token", "EDGE_INGRESS_TOKEN_FILE": "edge_ingress_token"},
+		"postgres":       {"POSTGRES_PASSWORD_FILE": "postgres_password"},
 		"assistant-core": {"ASSISTANT_API_TOKEN_FILE": "assistant_api_token", "HUB_CLIENT_TOKEN_FILE": "hub_client_token", "DATABASE_URL_FILE": "database_url", "DB_PASSWORD_FILE": "postgres_password", "TELEGRAM_BOT_TOKEN_FILE": "telegram_bot_token", "WEBHOOK_HMAC_SECRET_FILE": "webhook_hmac_secret"},
-		"assistantctl": {},
+		"assistantctl":   {},
 	}
 	interpolation := regexp.MustCompile(`^\$\{([A-Z][A-Z0-9_]*):-([0-9]+)\}$`)
 	usedSecrets := make(map[string]bool)
@@ -792,7 +792,7 @@ func validateShippedMigrations(mounts []string, names []string, contents map[str
 	if err := validateMigrations(mounts, names, contents); err != nil {
 		return err
 	}
-	want := []string{"001_init.sql", "002_shared_memory_ledger.sql", "003_snapshot_and_provenance.sql", "004_handoff_and_routines.sql", "005_priority_queue_and_aggregator.sql", "006_memory_tags.sql", "007_dream_observation.sql", "008_github_watches.sql", "009_self_evolve.sql", "010_runtime_settings.sql", "011_persona_affect.sql", "012_stickers.sql"}
+	want := []string{"001_init.sql", "002_shared_memory_ledger.sql", "003_snapshot_and_provenance.sql", "004_handoff_and_routines.sql", "005_priority_queue_and_aggregator.sql", "006_memory_tags.sql", "007_dream_observation.sql", "008_github_watches.sql", "009_self_evolve.sql", "010_runtime_settings.sql", "011_persona_affect.sql", "012_stickers.sql", "013_memory_candidates.sql"}
 	sorted := slices.Clone(names)
 	slices.Sort(sorted)
 	if !slices.Equal(sorted, want) {
@@ -1190,7 +1190,7 @@ func TestDeployValidationRejectsDrift(t *testing.T) {
 			t.Fatalf("validateDockerfile(EXPOSE /tcp): %v", err)
 		}
 	})
-	migrations := []string{"001_init.sql", "002_shared_memory_ledger.sql", "003_snapshot_and_provenance.sql", "004_handoff_and_routines.sql", "005_priority_queue_and_aggregator.sql", "006_memory_tags.sql", "007_dream_observation.sql", "008_github_watches.sql", "009_self_evolve.sql", "010_runtime_settings.sql", "011_persona_affect.sql", "012_stickers.sql"}
+	migrations := []string{"001_init.sql", "002_shared_memory_ledger.sql", "003_snapshot_and_provenance.sql", "004_handoff_and_routines.sql", "005_priority_queue_and_aggregator.sql", "006_memory_tags.sql", "007_dream_observation.sql", "008_github_watches.sql", "009_self_evolve.sql", "010_runtime_settings.sql", "011_persona_affect.sql", "012_stickers.sql", "013_memory_candidates.sql"}
 	migrationContents := make(map[string][]byte)
 	for _, name := range migrations {
 		migrationContents[name] = []byte("SELECT 1;\n")
@@ -1207,35 +1207,149 @@ func TestDeployValidationRejectsDrift(t *testing.T) {
 		{"non-loopback IP", func(d *composeDocument) { d.Services["model-hub"].Ports[0] = "0.0.0.0:14100:14100" }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "loopback-bound"},
 		{"bare published port", func(d *composeDocument) { d.Services["model-hub"].Ports[0] = "14100:14100" }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "loopback-bound"},
 		{"port without default", func(d *composeDocument) { d.Services["model-hub"].Ports[0] = "127.0.0.1:$HUB_PORT:14100" }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "${VAR:-default}"},
-		{"UDP port", func(d *composeDocument) { d.Services["postgres"].Ports[0] = "127.0.0.1:${POSTGRES_PORT:-5432}:5432/udp" }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "bare TCP or /tcp"},
-		{"missing postgres ports", func(d *composeDocument) { service := d.Services["postgres"]; service.Ports = nil; d.Services["postgres"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "postgres ports"},
-		{"writable root", func(d *composeDocument) { service := d.Services["model-hub"]; service.ReadOnly = false; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "read-only root"},
-		{"missing cap drop", func(d *composeDocument) { service := d.Services["model-hub"]; service.CapDrop = nil; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "cap_drop ALL"},
-		{"missing no new privileges", func(d *composeDocument) { service := d.Services["model-hub"]; service.SecurityOpt = nil; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "no-new-privileges"},
-		{"extra security option", func(d *composeDocument) { service := d.Services["model-hub"]; service.SecurityOpt = []string{"no-new-privileges:true", "seccomp:unconfined"}; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "security_opt must contain only"},
-		{"privileged", func(d *composeDocument) { service := d.Services["model-hub"]; service.Privileged = true; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "privileged access"},
-		{"network mode", func(d *composeDocument) { service := d.Services["model-hub"]; service.NetworkMode = "${MODE-host}"; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "network_mode"},
-		{"pid mode", func(d *composeDocument) { service := d.Services["model-hub"]; service.PID = "${PID-host}"; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "pid is forbidden"},
-		{"root user", func(d *composeDocument) { service := d.Services["model-hub"]; service.User = "0:0"; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "65532:65532"},
-		{"dangerous capability", func(d *composeDocument) { service := d.Services["model-hub"]; service.CapAdd = []string{"NET_ADMIN"}; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "without added capabilities"},
-		{"conflicting tmpfs options", func(d *composeDocument) { service := d.Services["model-hub"]; service.Tmpfs = []string{"/tmp:rw,noexec,nosuid,exec,suid"}; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "tmpfs"},
-		{"extra insecure tmpfs mount", func(d *composeDocument) { service := d.Services["model-hub"]; service.Tmpfs = append(service.Tmpfs, "/scratch:rw,exec,suid,dev"); d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "disallowed or malformed option"},
-		{"duplicate tmpfs destination", func(d *composeDocument) { service := d.Services["model-hub"]; service.Tmpfs = append(service.Tmpfs, "/tmp:rw,noexec,nosuid"); d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "duplicates destination"},
-		{"aliased duplicate tmpfs destination", func(d *composeDocument) { service := d.Services["model-hub"]; service.Tmpfs = append(service.Tmpfs, "/tmp/:rw,noexec,nosuid"); d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "duplicates destination"},
-		{"relative tmpfs destination", func(d *composeDocument) { service := d.Services["model-hub"]; service.Tmpfs = append(service.Tmpfs, "scratch:rw,noexec,nosuid"); d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "absolute container path"},
-		{"writable config mount", func(d *composeDocument) { service := d.Services["model-hub"]; service.Volumes[0] = "${HUB_CONFIG_FILE:-./config/hub.example.json}:/etc/framework/config.json:rw"; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "exact required mounts"},
-		{"missing required mount", func(d *composeDocument) { service := d.Services["model-hub"]; service.Volumes = nil; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "exact required mounts"},
+		{"UDP port", func(d *composeDocument) {
+			d.Services["postgres"].Ports[0] = "127.0.0.1:${POSTGRES_PORT:-5432}:5432/udp"
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "bare TCP or /tcp"},
+		{"missing postgres ports", func(d *composeDocument) {
+			service := d.Services["postgres"]
+			service.Ports = nil
+			d.Services["postgres"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "postgres ports"},
+		{"writable root", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.ReadOnly = false
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "read-only root"},
+		{"missing cap drop", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.CapDrop = nil
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "cap_drop ALL"},
+		{"missing no new privileges", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.SecurityOpt = nil
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "no-new-privileges"},
+		{"extra security option", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.SecurityOpt = []string{"no-new-privileges:true", "seccomp:unconfined"}
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "security_opt must contain only"},
+		{"privileged", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.Privileged = true
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "privileged access"},
+		{"network mode", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.NetworkMode = "${MODE-host}"
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "network_mode"},
+		{"pid mode", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.PID = "${PID-host}"
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "pid is forbidden"},
+		{"root user", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.User = "0:0"
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "65532:65532"},
+		{"dangerous capability", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.CapAdd = []string{"NET_ADMIN"}
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "without added capabilities"},
+		{"conflicting tmpfs options", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.Tmpfs = []string{"/tmp:rw,noexec,nosuid,exec,suid"}
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "tmpfs"},
+		{"extra insecure tmpfs mount", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.Tmpfs = append(service.Tmpfs, "/scratch:rw,exec,suid,dev")
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "disallowed or malformed option"},
+		{"duplicate tmpfs destination", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.Tmpfs = append(service.Tmpfs, "/tmp:rw,noexec,nosuid")
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "duplicates destination"},
+		{"aliased duplicate tmpfs destination", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.Tmpfs = append(service.Tmpfs, "/tmp/:rw,noexec,nosuid")
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "duplicates destination"},
+		{"relative tmpfs destination", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.Tmpfs = append(service.Tmpfs, "scratch:rw,noexec,nosuid")
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "absolute container path"},
+		{"writable config mount", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.Volumes[0] = "${HUB_CONFIG_FILE:-./config/hub.example.json}:/etc/framework/config.json:rw"
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "exact required mounts"},
+		{"missing required mount", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.Volumes = nil
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "exact required mounts"},
 		{"undeclared named volume", func(d *composeDocument) { d.Volumes["postgres_data"] = false }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "undeclared named volume"},
-		{"unmounted file secret", func(d *composeDocument) { service := d.Services["model-hub"]; service.Environment["HUB_CLUSTER_TOKEN_FILE"] = "/run/secrets/postgres_password"; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "must reference mounted secret"},
-		{"deleted secret environment key", func(d *composeDocument) { service := d.Services["model-hub"]; delete(service.Environment, "HUB_CLUSTER_TOKEN_FILE"); d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "HUB_CLUSTER_TOKEN_FILE"},
-		{"swapped mounted secret", func(d *composeDocument) { service := d.Services["model-hub"]; service.Environment["HUB_CLUSTER_TOKEN_FILE"] = "/run/secrets/hub_client_token"; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "must reference mounted secret"},
-		{"undeclared top-level secret", func(d *composeDocument) { service := d.Services["model-hub"]; service.Secrets = append(service.Secrets, "missing"); d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "model-hub secrets"},
-		{"missing assistant memory setting", func(d *composeDocument) { service := d.Services["assistantctl"]; delete(service.Environment, "ASSISTANT_MEMORY_DIR"); d.Services["assistantctl"] = service }, func(d composeDocument) error { return validateComposeProfiles(d, source) }, "ASSISTANT_MEMORY_DIR"},
-		{"wrong assistant memory directory", func(d *composeDocument) { service := d.Services["assistantctl"]; service.Environment["ASSISTANT_MEMORY_DIR"] = "/tmp"; d.Services["assistantctl"] = service }, func(d composeDocument) error { return validateComposeProfiles(d, source) }, "must match assistant_state destination"},
-		{"wrong postgres healthcheck", func(d *composeDocument) { service := d.Services["postgres"]; service.Healthcheck["test"] = []string{"CMD", "true"}; d.Services["postgres"] = service }, func(d composeDocument) error { return validateComposeProfiles(d, source) }, "healthcheck.test"},
-		{"disabled postgres healthcheck", func(d *composeDocument) { service := d.Services["postgres"]; service.Healthcheck["disable"] = "true"; d.Services["postgres"] = service }, func(d composeDocument) error { return validateComposeProfiles(d, source) }, "must not be disabled"},
-		{"bad Dockerfile directory", func(d *composeDocument) { service := d.Services["model-hub"]; service.Build.Dockerfile = "missing/Dockerfile.hub"; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeDockerfileBindings(d, []string{"Dockerfile.assistant", "Dockerfile.ctl", "Dockerfile.edge", "Dockerfile.hub"}) }, "build.dockerfile"},
-		{"traversal Dockerfile path", func(d *composeDocument) { service := d.Services["model-hub"]; service.Build.Dockerfile = "missing/../deploy/Dockerfile.hub"; d.Services["model-hub"] = service }, func(d composeDocument) error { return validateComposeDockerfileBindings(d, []string{"Dockerfile.assistant", "Dockerfile.ctl", "Dockerfile.edge", "Dockerfile.hub"}) }, "build.dockerfile"},
+		{"unmounted file secret", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.Environment["HUB_CLUSTER_TOKEN_FILE"] = "/run/secrets/postgres_password"
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "must reference mounted secret"},
+		{"deleted secret environment key", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			delete(service.Environment, "HUB_CLUSTER_TOKEN_FILE")
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "HUB_CLUSTER_TOKEN_FILE"},
+		{"swapped mounted secret", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.Environment["HUB_CLUSTER_TOKEN_FILE"] = "/run/secrets/hub_client_token"
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "must reference mounted secret"},
+		{"undeclared top-level secret", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.Secrets = append(service.Secrets, "missing")
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error { return validateComposeHardening(d, configExists) }, "model-hub secrets"},
+		{"missing assistant memory setting", func(d *composeDocument) {
+			service := d.Services["assistantctl"]
+			delete(service.Environment, "ASSISTANT_MEMORY_DIR")
+			d.Services["assistantctl"] = service
+		}, func(d composeDocument) error { return validateComposeProfiles(d, source) }, "ASSISTANT_MEMORY_DIR"},
+		{"wrong assistant memory directory", func(d *composeDocument) {
+			service := d.Services["assistantctl"]
+			service.Environment["ASSISTANT_MEMORY_DIR"] = "/tmp"
+			d.Services["assistantctl"] = service
+		}, func(d composeDocument) error { return validateComposeProfiles(d, source) }, "must match assistant_state destination"},
+		{"wrong postgres healthcheck", func(d *composeDocument) {
+			service := d.Services["postgres"]
+			service.Healthcheck["test"] = []string{"CMD", "true"}
+			d.Services["postgres"] = service
+		}, func(d composeDocument) error { return validateComposeProfiles(d, source) }, "healthcheck.test"},
+		{"disabled postgres healthcheck", func(d *composeDocument) {
+			service := d.Services["postgres"]
+			service.Healthcheck["disable"] = "true"
+			d.Services["postgres"] = service
+		}, func(d composeDocument) error { return validateComposeProfiles(d, source) }, "must not be disabled"},
+		{"bad Dockerfile directory", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.Build.Dockerfile = "missing/Dockerfile.hub"
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error {
+			return validateComposeDockerfileBindings(d, []string{"Dockerfile.assistant", "Dockerfile.ctl", "Dockerfile.edge", "Dockerfile.hub"})
+		}, "build.dockerfile"},
+		{"traversal Dockerfile path", func(d *composeDocument) {
+			service := d.Services["model-hub"]
+			service.Build.Dockerfile = "missing/../deploy/Dockerfile.hub"
+			d.Services["model-hub"] = service
+		}, func(d composeDocument) error {
+			return validateComposeDockerfileBindings(d, []string{"Dockerfile.assistant", "Dockerfile.ctl", "Dockerfile.edge", "Dockerfile.hub"})
+		}, "build.dockerfile"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			mutated := cloneCompose(document)

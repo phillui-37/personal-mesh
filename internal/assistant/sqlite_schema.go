@@ -66,6 +66,15 @@ func EnsureSQLiteSchema(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
+	var hasDirectAudience bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('signals') WHERE name = 'is_direct')`).Scan(&hasDirectAudience); err != nil {
+		return err
+	}
+	if !hasDirectAudience {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE signals ADD COLUMN is_direct BOOLEAN`); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -147,6 +156,7 @@ CREATE TABLE IF NOT EXISTS signals (
     thread_id        TEXT NOT NULL DEFAULT '',
     reply_to_id      TEXT NOT NULL DEFAULT '',
     event_kind       TEXT NOT NULL DEFAULT '',
+    is_direct        BOOLEAN,
     available_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     lease_owner      TEXT NOT NULL DEFAULT '',
     lease_expires_at TIMESTAMP,
@@ -242,6 +252,18 @@ CREATE INDEX IF NOT EXISTS idx_memories_fts
 
 CREATE INDEX IF NOT EXISTS idx_memories_scope_status
     ON memories (scope, status);
+
+CREATE TABLE IF NOT EXISTS memory_candidates (
+    id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'core',
+    record_type TEXT NOT NULL DEFAULT 'preference', subject TEXT NOT NULL, statement TEXT NOT NULL,
+    rationale TEXT NOT NULL DEFAULT '', durability TEXT NOT NULL DEFAULT 'permanent',
+    valid_to TIMESTAMP, status TEXT NOT NULL DEFAULT 'pending', evidence_count INTEGER NOT NULL DEFAULT 1,
+    normalized_key TEXT NOT NULL, source_signal_id TEXT NOT NULL DEFAULT '',
+    approved_memory_id TEXT NOT NULL DEFAULT '', created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, decided_at TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_memory_candidates_owner_status_updated
+    ON memory_candidates (owner_id, status, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS dream_runs (
     id              TEXT PRIMARY KEY,

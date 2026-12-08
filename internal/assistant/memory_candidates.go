@@ -1,0 +1,274 @@
+package assistant
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
+)
+
+type MemoryCandidate struct {
+	ID               string     `json:"id"`
+	OwnerID          string     `json:"owner_id"`
+	Scope            string     `json:"scope"`
+	RecordType       string     `json:"record_type"`
+	Subject          string     `json:"subject"`
+	Statement        string     `json:"statement"`
+	Rationale        string     `json:"rationale"`
+	Durability       string     `json:"durability"`
+	ValidTo          *time.Time `json:"valid_to,omitempty"`
+	Status           string     `json:"status"`
+	EvidenceCount    int        `json:"evidence_count"`
+	NormalizedKey    string     `json:"normalized_key"`
+	SourceSignalID   string     `json:"source_signal_id"`
+	ApprovedMemoryID string     `json:"approved_memory_id"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+	DecidedAt        *time.Time `json:"decided_at,omitempty"`
+}
+
+type MemoryCandidateStore struct {
+	db   *sql.DB
+	mu   sync.Mutex
+	rows map[string]MemoryCandidate
+}
+
+func NewMemoryCandidateStore(db *sql.DB) *MemoryCandidateStore {
+	return &MemoryCandidateStore{db: db, rows: make(map[string]MemoryCandidate)}
+}
+
+func memoryCandidateStoreFor(ledger SharedMemoryStore) *MemoryCandidateStore {
+	if provider, ok := ledger.(interface{ MemoryCandidateStore() *MemoryCandidateStore }); ok {
+		return provider.MemoryCandidateStore()
+	}
+	if provider, ok := ledger.(interface{ memoryCandidateStore() *MemoryCandidateStore }); ok {
+		return provider.memoryCandidateStore()
+	}
+	return NewMemoryCandidateStore(nil)
+}
+
+func (s *MemoryCandidateStore) Stage(ctx context.Context, candidate MemoryCandidate) (bool, error) {
+	if candidate.ID == "" || candidate.OwnerID == "" || candidate.NormalizedKey == "" {
+		return false, errors.New("candidate id, owner, and normalized key are required")
+	}
+	now := time.Now().UTC()
+	candidate.Status = "pending"
+	candidate.EvidenceCount = 1
+	candidate.CreatedAt, candidate.UpdatedAt = now, now
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return s.stageMemory(candidate), nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT id, normalized_key, subject, statement, evidence_count FROM memory_candidates WHERE owner_id=$1 AND status='pending'`, candidate.OwnerID)
+	if err != nil {
+		return false, err
+	}
+	for rows.Next() {
+		var id, key, subject, statement string
+		var evidence int
+		if err := rows.Scan(&id, &key, &subject, &statement, &evidence); err != nil {
+			rows.Close()
+			return false, err
+		}
+		if key == candidate.NormalizedKey || tokenJaccard(candidateTokens(subject+" "+statement), candidateTokens(candidate.Subject+" "+candidate.Statement)) >= .80 {
+			rows.Close()
+			if _, err := tx.ExecContext(ctx, `UPDATE memory_candidates SET evidence_count=evidence_count+1, rationale=$1, updated_at=$2 WHERE id=$3 AND owner_id=$4 AND status='pending'`, candidate.Rationale, now, id, candidate.OwnerID); err != nil {
+				return false, err
+			}
+			return false, tx.Commit()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, err
+	}
+	rows.Close()
+	_, err = tx.ExecContext(ctx, `INSERT INTO memory_candidates (id,owner_id,scope,record_type,subject,statement,rationale,durability,valid_to,status,evidence_count,normalized_key,source_signal_id,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',1,$10,$11,$12,$12)`,
+		candidate.ID, candidate.OwnerID, candidate.Scope, candidate.RecordType, candidate.Subject, candidate.Statement, candidate.Rationale, candidate.Durability, candidate.ValidTo, candidate.NormalizedKey, candidate.SourceSignalID, now)
+	if err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+func (s *MemoryCandidateStore) stageMemory(candidate MemoryCandidate) bool {
+	for id, existing := range s.rows {
+		if existing.OwnerID == candidate.OwnerID && existing.Status == "pending" &&
+			(existing.NormalizedKey == candidate.NormalizedKey || tokenJaccard(candidateTokens(existing.Subject+" "+existing.Statement), candidateTokens(candidate.Subject+" "+candidate.Statement)) >= .80) {
+			existing.EvidenceCount++
+			existing.Rationale = candidate.Rationale
+			existing.UpdatedAt = candidate.UpdatedAt
+			s.rows[id] = existing
+			return false
+		}
+	}
+	s.rows[candidate.ID] = candidate
+	return true
+}
+
+func (s *MemoryCandidateStore) ListPending(ctx context.Context, ownerID string) ([]MemoryCandidate, error) {
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		out := []MemoryCandidate{}
+		for _, row := range s.rows {
+			if row.OwnerID == ownerID && row.Status == "pending" {
+				out = append(out, row)
+			}
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+		return out, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,owner_id,scope,record_type,subject,statement,rationale,durability,valid_to,status,evidence_count,normalized_key,source_signal_id,approved_memory_id,created_at,updated_at,decided_at FROM memory_candidates WHERE owner_id=$1 AND status='pending' ORDER BY updated_at DESC`, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []MemoryCandidate{}
+	for rows.Next() {
+		var c MemoryCandidate
+		var validTo, decided sql.NullTime
+		if err := rows.Scan(&c.ID, &c.OwnerID, &c.Scope, &c.RecordType, &c.Subject, &c.Statement, &c.Rationale, &c.Durability, &validTo, &c.Status, &c.EvidenceCount, &c.NormalizedKey, &c.SourceSignalID, &c.ApprovedMemoryID, &c.CreatedAt, &c.UpdatedAt, &decided); err != nil {
+			return nil, err
+		}
+		if validTo.Valid {
+			c.ValidTo = &validTo.Time
+		}
+		if decided.Valid {
+			c.DecidedAt = &decided.Time
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *MemoryCandidateStore) Approve(ctx context.Context, ownerID, candidateID string, ledger SharedMemoryStore) (MemoryCandidate, error) {
+	if s.db == nil {
+		return s.approveMemory(ctx, ownerID, candidateID, ledger)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, err := scanMemoryCandidate(s.db.QueryRowContext(ctx, `SELECT id,owner_id,scope,record_type,subject,statement,rationale,durability,valid_to,status,evidence_count,normalized_key,source_signal_id,approved_memory_id,created_at,updated_at,decided_at FROM memory_candidates WHERE id=$1 AND owner_id=$2`, candidateID, ownerID))
+	if err != nil {
+		return MemoryCandidate{}, err
+	}
+	if c.Status != "pending" {
+		return MemoryCandidate{}, errors.New("candidate is no longer pending")
+	}
+	if ledger == nil {
+		return MemoryCandidate{}, errors.New("memory ledger is unavailable")
+	}
+	memoryID := deterministicID("memory", "candidate", c.ID)
+	// Apply ledger mutation outside any candidate transaction so SQLite's single connection
+	// cannot deadlock, relying on deterministic ClientMutationID for idempotency across retries/replicas.
+	_, err = ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{
+		OwnerID:           ownerID,
+		DeviceID:          "assistant-core",
+		ClientMutationID:  "candidate-approve-" + c.ID,
+		Actor:             "owner:cockpit",
+		Operation:         contracts.MutationCreate,
+		MemoryID:          memoryID,
+		RecordType:        contracts.ClaimRecordType(c.RecordType),
+		ClaimStatus:       contracts.ClaimSupported,
+		VerificationState: contracts.VerifyUserVerified,
+		DataClass:         contracts.DataClassPersonal,
+		Scope:             c.Scope,
+		Subject:           c.Subject,
+		ContentBody:       c.Statement,
+		SourceType:        "lane1_candidate_approved",
+		SourceID:          c.SourceSignalID,
+		ValidTo:           c.ValidTo,
+	})
+	if err != nil {
+		return MemoryCandidate{}, err
+	}
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='approved',approved_memory_id=$1,decided_at=$2,updated_at=$2 WHERE id=$3 AND owner_id=$4 AND status='pending'`, memoryID, now, c.ID, ownerID)
+	if err != nil {
+		return MemoryCandidate{}, err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return MemoryCandidate{}, errors.New("candidate is no longer pending")
+	}
+	c.Status = "approved"
+	c.ApprovedMemoryID = memoryID
+	c.DecidedAt = &now
+	c.UpdatedAt = now
+	return c, nil
+}
+
+func (s *MemoryCandidateStore) approveMemory(ctx context.Context, ownerID, candidateID string, ledger SharedMemoryStore) (MemoryCandidate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.rows[candidateID]
+	if !ok || c.OwnerID != ownerID || c.Status != "pending" {
+		return MemoryCandidate{}, errors.New("candidate is no longer pending")
+	}
+	if ledger == nil {
+		return MemoryCandidate{}, errors.New("memory ledger is unavailable")
+	}
+	memoryID := deterministicID("memory", "candidate", c.ID)
+	_, err := ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{OwnerID: ownerID, DeviceID: "assistant-core", ClientMutationID: "candidate-approve-" + c.ID, Actor: "owner:cockpit", Operation: contracts.MutationCreate, MemoryID: memoryID, RecordType: contracts.ClaimRecordType(c.RecordType), ClaimStatus: contracts.ClaimSupported, VerificationState: contracts.VerifyUserVerified, DataClass: contracts.DataClassPersonal, Scope: c.Scope, Subject: c.Subject, ContentBody: c.Statement, SourceType: "lane1_candidate_approved", SourceID: c.SourceSignalID, ValidTo: c.ValidTo})
+	if err != nil {
+		return MemoryCandidate{}, err
+	}
+	now := time.Now().UTC()
+	c.Status = "approved"
+	c.ApprovedMemoryID = memoryID
+	c.DecidedAt = &now
+	c.UpdatedAt = now
+	s.rows[c.ID] = c
+	return c, nil
+}
+
+func (s *MemoryCandidateStore) Dismiss(ctx context.Context, ownerID, candidateID string) (MemoryCandidate, error) {
+	now := time.Now().UTC()
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		c, ok := s.rows[candidateID]
+		if !ok || c.OwnerID != ownerID || c.Status != "pending" {
+			return MemoryCandidate{}, errors.New("candidate is no longer pending")
+		}
+		c.Status = "dismissed"
+		c.DecidedAt = &now
+		c.UpdatedAt = now
+		s.rows[c.ID] = c
+		return c, nil
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='dismissed',decided_at=$1,updated_at=$1 WHERE id=$2 AND owner_id=$3 AND status='pending'`, now, candidateID, ownerID)
+	if err != nil {
+		return MemoryCandidate{}, err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return MemoryCandidate{}, sql.ErrNoRows
+	}
+	return MemoryCandidate{ID: candidateID, OwnerID: ownerID, Status: "dismissed", DecidedAt: &now, UpdatedAt: now}, nil
+}
+
+type candidateRowScanner interface{ Scan(...any) error }
+
+func scanMemoryCandidate(row candidateRowScanner) (MemoryCandidate, error) {
+	var c MemoryCandidate
+	var validTo, decided sql.NullTime
+	err := row.Scan(&c.ID, &c.OwnerID, &c.Scope, &c.RecordType, &c.Subject, &c.Statement, &c.Rationale, &c.Durability, &validTo, &c.Status, &c.EvidenceCount, &c.NormalizedKey, &c.SourceSignalID, &c.ApprovedMemoryID, &c.CreatedAt, &c.UpdatedAt, &decided)
+	if validTo.Valid {
+		c.ValidTo = &validTo.Time
+	}
+	if decided.Valid {
+		c.DecidedAt = &decided.Time
+	}
+	return c, err
+}

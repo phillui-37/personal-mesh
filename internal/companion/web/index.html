@@ -2705,18 +2705,21 @@
           const card = element("article", "", "card");
           const head = element("div", "", "card-header");
           head.replaceChildren(
-            element("strong", `${candidate.record_type || "candidate"} · ${candidate.scope || "global"}`),
-            element("span", String(candidate.verification_state || "inferred"), "badge badge-warn")
+            element("strong", `${candidate.record_type || "candidate"} · ${candidate.scope || "core"}`),
+            element("span", `${candidate.durability || "permanent"} · evidence ${candidate.evidence_count || 1}`, "badge badge-warn")
           );
-          const body = element("p", String(candidate.content_body || ""));
-          const meta = element("div", `Source: ${candidate.source_type || "unknown"}`, "card-meta");
+          const body = element("p", `${candidate.subject || ""}: ${candidate.statement || ""}`);
+          const meta = element("div", String(candidate.rationale || ""), "card-meta");
           const bar = element("div", "", "toolbar");
-          const confirmBtn = element("button", "Confirm as user verified", "confirm-candidate");
+          const confirmBtn = element("button", "Approve", "confirm-candidate");
           confirmBtn.type = "button";
-          confirmBtn.dataset.id = String(candidate.candidate_id || "");
+          confirmBtn.dataset.id = String(candidate.id || candidate.candidate_id || "");
           confirmBtn.addEventListener("click", async () => {
             try {
-              await request(`/local/candidates/${encodeURIComponent(confirmBtn.dataset.id)}/confirm`, { method: "POST" });
+              const path = candidate.id
+                ? `/local/memory-candidates/${encodeURIComponent(confirmBtn.dataset.id)}/approve`
+                : `/local/candidates/${encodeURIComponent(confirmBtn.dataset.id)}/confirm`;
+              await request(path, { method: "POST" });
               await refresh();
             } catch (error) {
               showMessage(error.message, true);
@@ -2724,10 +2727,13 @@
           });
           const dismissBtn = element("button", "Dismiss", "secondary dismiss-candidate");
           dismissBtn.type = "button";
-          dismissBtn.dataset.id = String(candidate.candidate_id || "");
+          dismissBtn.dataset.id = String(candidate.id || candidate.candidate_id || "");
           dismissBtn.addEventListener("click", async () => {
             try {
-              await request(`/local/candidates/${encodeURIComponent(dismissBtn.dataset.id)}/dismiss`, { method: "POST" });
+              const path = candidate.id
+                ? `/local/memory-candidates/${encodeURIComponent(dismissBtn.dataset.id)}/dismiss`
+                : `/local/candidates/${encodeURIComponent(dismissBtn.dataset.id)}/dismiss`;
+              await request(path, { method: "POST" });
               await refresh();
             } catch (error) {
               showMessage(error.message, true);
@@ -6076,12 +6082,13 @@
       });
 
       const refresh = async () => {
-        const [status, memories, candidates, conflicts, outbox] = await Promise.all([
+        const [status, memories, candidates, conflicts, outbox, serverCandidates] = await Promise.all([
           request("/local/status"),
           request("/local/memories"),
           request("/local/candidates"),
           request("/local/conflicts"),
           request("/local/outbox"),
+          request("/local/memory-candidates"),
           refreshHandoffs(),
           refreshRoutines(),
           refreshTasks(),
@@ -6097,7 +6104,7 @@
         ]);
         renderStatus(status);
         renderMemories(memories.memories || []);
-        renderCandidates(candidates.candidates || []);
+        renderCandidates([...(candidates.candidates || []), ...(serverCandidates.candidates || [])]);
         renderConflicts(conflicts.conflicts || []);
         renderOutbox(outbox.events || []);
         renderMutations(outbox.mutations || []);

@@ -101,6 +101,8 @@ for dirpath, dirnames, filenames in os.walk(root):
     for fn in filenames:
         full = os.path.join(dirpath, fn)
         rel = os.path.relpath(full, root).replace(os.sep, "/")
+        if rel == ".git":
+            continue
         if ci_re.search(rel) and rel != ".github/workflows/ci.yml":
             fail(f"CI workflow file prohibited in public framework: {rel}")
         if (fn == ".env" or fn.startswith(".env.")) and fn != "env.example":

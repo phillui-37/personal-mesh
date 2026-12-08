@@ -4,8 +4,12 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -13,15 +17,14 @@ const (
 	maxMemoryProposalBytes    = 500
 )
 
-// MemoryProposalOp lets Lane 1 propose a durable user profile trait or memory candidate
-// when explicitly requested by the owner. Proposals are ALWAYS stored as unverified/inferred
-// candidates awaiting owner confirmation in Cockpit -> Knowledge (never auto-verified).
 type MemoryProposalOp struct {
-	Scope      string `json:"scope,omitempty"`       // e.g. "core", "work", "global"
-	RecordType string `json:"record_type,omitempty"` // "preference" | "fact" | "project" | "lesson"
-	Subject    string `json:"subject"`               // concise key or label
-	Statement  string `json:"statement"`             // proposed profile/memory content
+	Scope      string `json:"scope,omitempty"`
+	RecordType string `json:"record_type,omitempty"`
+	Subject    string `json:"subject"`
+	Statement  string `json:"statement"`
 	Rationale  string `json:"rationale,omitempty"`
+	Durability string `json:"durability,omitempty"`
+	TTLDays    int    `json:"ttl_days,omitempty"`
 }
 
 func normalizeProposedRecordType(raw string) contracts.ClaimRecordType {
@@ -45,54 +48,147 @@ func normalizeProposedScope(raw string) string {
 	return s
 }
 
-// SubmitLane1MemoryProposals validates and records up to maxMemoryProposalsPerTurn
-// unverified candidate claims in SharedMemoryStore for owner confirmation in Cockpit.
-// Secrets and prompt-injection payloads are silently rejected.
-func SubmitLane1MemoryProposals(
-	ctx context.Context,
-	ledger SharedMemoryStore,
-	ownerID string,
-	signalEventID string,
-	ops []MemoryProposalOp,
-) int {
+func SubmitLane1MemoryProposals(ctx context.Context, ledger SharedMemoryStore, ownerID, signalEventID string, ops []MemoryProposalOp) int {
 	owner := strings.TrimSpace(ownerID)
-	if ledger == nil || owner == "" || len(ops) == 0 {
+	if owner == "" || len(ops) == 0 {
 		return 0
 	}
 	applied := 0
-	for i, op := range ops {
+	for _, op := range ops {
 		if applied >= maxMemoryProposalsPerTurn {
 			break
 		}
-		subj, err := sanitizeSelfEvolveText(op.Subject, 120, true)
-		if err != nil || subj == "" {
+		subject, err := sanitizeSelfEvolveText(op.Subject, 120, true)
+		if err != nil || meaningfulRunes(subject) < 4 {
 			continue
 		}
-		stmt, err := sanitizeSelfEvolveText(op.Statement, maxMemoryProposalBytes, true)
-		if err != nil || stmt == "" {
+		statement, err := sanitizeSelfEvolveText(op.Statement, maxMemoryProposalBytes, true)
+		if err != nil || meaningfulRunes(statement) < 4 {
 			continue
 		}
-		mutID := fmt.Sprintf("lane1-propose-%s-%d", nonEmptyOr(strings.TrimSpace(signalEventID), "turn"), i)
-		_, merr := ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{
-			OwnerID:           owner,
-			DeviceID:          "assistant-core",
-			ClientMutationID:  mutID,
-			Actor:             "assistant:lane1",
-			Operation:         contracts.MutationCreate,
-			RecordType:        normalizeProposedRecordType(op.RecordType),
-			ClaimStatus:       contracts.ClaimInferred,
-			VerificationState: contracts.VerifyUnverified,
-			DataClass:         contracts.DataClassPersonal,
-			Scope:             normalizeProposedScope(op.Scope),
-			Subject:           subj,
-			ContentBody:       stmt,
-			SourceType:        "lane1_proposed",
-			SourceID:          strings.TrimSpace(signalEventID),
-			Tags:              []string{"lane1-proposal", "profile-candidate"},
-		})
-		if merr == nil {
+		rationale, err := sanitizeSelfEvolveText(op.Rationale, 400, true)
+		if err != nil {
+			continue
+		}
+		durability := strings.ToLower(strings.TrimSpace(op.Durability))
+		if durability == "" {
+			durability = "permanent"
+		}
+		if durability != "permanent" && durability != "temporary" {
+			continue
+		}
+		var validTo *time.Time
+		if durability == "temporary" {
+			days := op.TTLDays
+			if days <= 0 || days > 365 {
+				days = 7
+			}
+			expiry := time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour)
+			validTo = &expiry
+		}
+		candidate := MemoryCandidate{
+			ID: randomSelfEvolveID("candidate"), OwnerID: owner,
+			Scope: normalizeProposedScope(op.Scope), RecordType: string(normalizeProposedRecordType(op.RecordType)),
+			Subject: subject, Statement: statement, Rationale: rationale,
+			Durability: durability, ValidTo: validTo, SourceSignalID: strings.TrimSpace(signalEventID),
+			NormalizedKey: normalizeCandidateText(subject + " " + statement),
+		}
+		if candidate.NormalizedKey == "" {
+			continue
+		}
+		redundant, err := memoryCandidateAlreadyVerified(ctx, ledger, owner, subject, statement)
+		if err != nil || redundant {
+			continue
+		}
+		inserted, err := memoryCandidateStoreFor(ledger).Stage(ctx, candidate)
+		if err == nil && inserted {
 			applied++
 		}
 	}
 	return applied
+}
+
+func meaningfulRunes(value string) int {
+	count := 0
+	for _, r := range value {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			count++
+		}
+	}
+	return count
+}
+
+func normalizeCandidateText(value string) string {
+	value = norm.NFKC.String(strings.ToLower(strings.TrimSpace(value)))
+	return strings.Join(strings.Fields(value), " ")
+}
+
+func candidateTokens(value string) map[string]struct{} {
+	value = normalizeCandidateText(value)
+	runes := []rune(value)
+	tokens := make(map[string]struct{})
+	var ascii strings.Builder
+	flush := func() {
+		if ascii.Len() > 0 {
+			tokens[ascii.String()] = struct{}{}
+			ascii.Reset()
+		}
+	}
+	for i, r := range runes {
+		if r < utf8.RuneSelf && (unicode.IsLetter(r) || unicode.IsNumber(r)) {
+			ascii.WriteRune(r)
+			continue
+		}
+		flush()
+		if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+			if i+1 < len(runes) && unicode.In(runes[i+1], unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+				tokens[string(runes[i:i+2])] = struct{}{}
+			} else {
+				tokens[string(r)] = struct{}{}
+			}
+		}
+	}
+	flush()
+	return tokens
+}
+
+func tokenJaccard(a, b map[string]struct{}) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	intersection := 0
+	for token := range a {
+		if _, ok := b[token]; ok {
+			intersection++
+		}
+	}
+	return float64(intersection) / float64(len(a)+len(b)-intersection)
+}
+
+func memoryCandidateAlreadyVerified(ctx context.Context, ledger SharedMemoryStore, owner, subject, statement string) (bool, error) {
+	if ledger == nil {
+		return false, nil
+	}
+	resp, err := ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
+		RequestID: nextLane1MemoryRequestID("candidate-dedup"), OwnerID: owner, Actor: "assistant:lane1",
+		DeviceID: "assistant-core", Purpose: "assistant_context", ModelRoute: defaultLane1MemoryRoute,
+		Keyword: subject, IncludeUnverified: boolPointer(false), MaxItems: 30, MaxChars: 12000,
+	})
+	if err != nil {
+		return false, err
+	}
+	want := normalizeCandidateText(subject + " " + statement)
+	for _, item := range resp.Items {
+		if item.VerificationState != contracts.VerifyUserVerified {
+			continue
+		}
+		if normalizeCandidateText(item.Subject+" "+item.ContentBody) == want {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func memoryCandidateError(format string, args ...any) error {
+	return fmt.Errorf(format, args...)
 }

@@ -377,9 +377,9 @@ func (m *MemoryStore) RequestTaskCancel(_ context.Context, taskID string, now ti
 const insertPrioritySignalSQL = `
 INSERT INTO signals (
     schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload,
-    priority, lane, provider, account_id, conversation_id, thread_id, reply_to_id, event_kind
+    priority, lane, provider, account_id, conversation_id, thread_id, reply_to_id, event_kind, is_direct
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 ON CONFLICT (source, event_id) DO NOTHING
 RETURNING id`
 
@@ -398,6 +398,7 @@ func prioritySignalInsertArgs(sig contracts.Signal) ([]any, error) {
 		sig.ThreadID,
 		sig.ReplyToID,
 		sig.EventKind,
+		sig.IsDirect,
 	), nil
 }
 
@@ -465,7 +466,7 @@ WHERE lane = $1
 	const selectQ = `
 SELECT id, schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload,
        received_at, processed_at, decision_task_id,
-       priority, lane, provider, account_id, conversation_id, thread_id, reply_to_id, event_kind,
+       priority, lane, provider, account_id, conversation_id, thread_id, reply_to_id, event_kind, is_direct,
        available_at, lease_owner, lease_expires_at, attempts, max_attempts, last_error, dead_lettered_at
 FROM signals
 WHERE lane = $1
@@ -597,8 +598,8 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO signals (
     schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload,
-    priority, lane, provider, account_id, conversation_id, thread_id, reply_to_id, event_kind
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+    priority, lane, provider, account_id, conversation_id, thread_id, reply_to_id, event_kind, is_direct
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 ON CONFLICT (source, event_id) DO NOTHING`, fArgs...,
 		); err != nil {
 			return false, fmt.Errorf("insert follow-up signal: %w", err)
@@ -786,7 +787,7 @@ func (s *SQLStore) ListDeadLetterSignals(ctx context.Context, limit int) ([]Stor
 	const q = `
 SELECT id, schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload,
        received_at, processed_at, decision_task_id,
-       priority, lane, provider, account_id, conversation_id, thread_id, reply_to_id, event_kind,
+       priority, lane, provider, account_id, conversation_id, thread_id, reply_to_id, event_kind, is_direct,
        available_at, lease_owner, lease_expires_at, attempts, max_attempts, last_error, dead_lettered_at
 FROM signals
 WHERE dead_lettered_at IS NOT NULL
@@ -861,6 +862,7 @@ func scanPrioritySignalRow(row priorityRowScanner) (StoredSignal, error) {
 		processedAt    sql.NullTime
 		leaseExpiresAt sql.NullTime
 		deadLetteredAt sql.NullTime
+		isDirect       sql.NullBool
 	)
 	err := row.Scan(
 		&st.Seq,
@@ -883,6 +885,7 @@ func scanPrioritySignalRow(row priorityRowScanner) (StoredSignal, error) {
 		&st.Signal.ThreadID,
 		&st.Signal.ReplyToID,
 		&st.Signal.EventKind,
+		&isDirect,
 		&st.AvailableAt,
 		&st.LeaseOwner,
 		&leaseExpiresAt,
@@ -900,6 +903,9 @@ func scanPrioritySignalRow(row priorityRowScanner) (StoredSignal, error) {
 			return StoredSignal{}, fmt.Errorf("unmarshal signal reply_target: %w", err)
 		}
 		st.Signal.ReplyTarget = &rt
+	}
+	if isDirect.Valid {
+		st.Signal.IsDirect = &isDirect.Bool
 	}
 	st.Signal.Payload = json.RawMessage(payloadRaw)
 	p := st.Priority

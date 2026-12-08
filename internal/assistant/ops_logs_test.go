@@ -253,6 +253,7 @@ func TestOpsLogsLane1SecurityToggleAndLocalRoutePolicy(t *testing.T) {
 		Signal: contracts.Signal{
 			Source: "telegram:bot", Actor: "100001", EventID: "tg-logs-1",
 			ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "100001"},
+			IsDirect:    boolPointer(true),
 			Lane:        contracts.LaneInteractive,
 			Payload:     json.RawMessage(`{"text":"/logs"}`),
 		},
@@ -270,6 +271,7 @@ func TestOpsLogsLane1SecurityToggleAndLocalRoutePolicy(t *testing.T) {
 		Signal: contracts.Signal{
 			Source: "telegram:bot", Actor: "100001", EventID: "tg-ask-1",
 			ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "100001"},
+			IsDirect:    boolPointer(true),
 			Lane:        contracts.LaneInteractive,
 			Payload:     json.RawMessage(`{"text":"幫我睇下有冇 task fail"}`),
 		},
@@ -302,6 +304,7 @@ func TestOpsLogsLane1SecurityToggleAndLocalRoutePolicy(t *testing.T) {
 		Signal: contracts.Signal{
 			Source: "telegram:bot", Actor: "100001", EventID: "tg-cloud-block",
 			ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "100001"},
+			IsDirect:    boolPointer(true),
 			Lane:        contracts.LaneInteractive,
 			Payload:     json.RawMessage(`{"text":"睇 log"}`),
 		},

@@ -121,6 +121,11 @@ const defaults = new Map([
   ["/local/status", {}],
   ["/local/memories", {}],
   ["/local/candidates", {}],
+  ["/local/memory-candidates", { candidates: [{
+    id: "candidate-1", status: "pending", record_type: "preference", scope: "core",
+    subject: "reply_style", statement: "Prefers clear concise replies",
+    rationale: "Repeated direct requests", durability: "temporary", evidence_count: 3
+  }] }],
   ["/local/conflicts", {}],
   ["/local/outbox", {}],
   ["/local/handoffs", { handoffs: [] }],
@@ -292,6 +297,18 @@ const run = async () => {
   // Let the initial page refresh complete before arranging deferred responses.
   await new Promise(setImmediate);
   assert.equal(message.textContent, "");
+  await refresh("refresh");
+  const stagedCards = get("candidates");
+  assert.match(stagedCards.textContent, /Prefers clear concise replies/);
+  assert.match(stagedCards.textContent, /Repeated direct requests/);
+  assert.match(stagedCards.textContent, /temporary · evidence 3/);
+  const stagedActions = stagedCards.children[0].children[3].children;
+  enqueue("POST", "/local/memory-candidates/candidate-1/approve", response(200, {}));
+  await stagedActions[0].dispatch("click");
+  assert.ok(calls.some(({ method, url }) => method === "POST" && url === "/local/memory-candidates/candidate-1/approve"));
+  enqueue("POST", "/local/memory-candidates/candidate-1/dismiss", response(200, {}));
+  await stagedActions[1].dispatch("click");
+  assert.ok(calls.some(({ method, url }) => method === "POST" && url === "/local/memory-candidates/candidate-1/dismiss"));
 
   get("nav-knowledge").dispatch("click");
   assert.equal(get("view-operate").hidden, true);

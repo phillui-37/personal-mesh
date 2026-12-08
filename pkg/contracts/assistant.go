@@ -23,6 +23,7 @@ type Signal struct {
 	ThreadID       string          `json:"thread_id,omitempty"`
 	ReplyToID      string          `json:"reply_to_id,omitempty"`
 	EventKind      string          `json:"event_kind,omitempty"`
+	IsDirect       *bool           `json:"is_direct,omitempty"`
 }
 
 type ReplyTarget struct {

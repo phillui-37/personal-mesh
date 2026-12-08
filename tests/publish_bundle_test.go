@@ -115,6 +115,9 @@ func TestPublishGateRejectsMissingBundleFiles(t *testing.T) {
 				t.Fatal(err)
 			}
 			gitDir := filepath.Join(bundle, ".git")
+			if err := os.RemoveAll(gitDir); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.MkdirAll(gitDir, 0o700); err != nil {
 				t.Fatal(err)
 			}

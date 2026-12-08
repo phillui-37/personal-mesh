@@ -142,8 +142,11 @@ func TestWorkingMemoryLane1(t *testing.T) {
 	store := NewMemoryStore()
 	receptionist := DefaultReceptionistWithOptions(store, model, func(context.Context, contracts.Signal) ([]string, error) {
 		return []string{"curated note"}, nil
-	}, nil, ReceptionistOptions{WorkingMemory: w})
+	}, nil, ReceptionistOptions{WorkingMemory: w, AuthorizedOwnerID: "owner-1"})
 	sig := workingSignal("lane-one")
+	sig.Source = "web:cockpit"
+	sig.Actor = "owner-1"
+	sig.IsDirect = boolPointer(true)
 	orchestrator, err := NewTwoLaneOrchestrator(store, TwoLaneConfig{}, receptionist, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)

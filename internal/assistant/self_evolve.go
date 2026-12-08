@@ -37,7 +37,7 @@ var (
 	ErrSelfEvolveSecret      = errors.New("assistant: secret material prohibited in self-evolve diary or persona notes")
 	ErrSelfEvolveSafetyBlock = errors.New("assistant: self-evolve content violates core safety boundary")
 
-	validDiaryDateRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	validDiaryDateRe     = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 	promptInjectPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bignore\s+(all\s+)?(previous|prior|system)\s+instructions?\b`),
 		regexp.MustCompile(`(?i)\boverride\s+(system|core|safety|identity)\s+(prompt|rules?|boundaries?)\b`),
@@ -133,13 +133,13 @@ type SelfEvolveSleepResult struct {
 
 // SelfEvolveOverview is the Cockpit dashboard payload for GET /v1/persona/self-evolve.
 type SelfEvolveOverview struct {
-	Settings           SelfEvolveSettings         `json:"settings"`
-	State              SelfEvolvePersonaState     `json:"state"`
-	Versions           []SelfEvolvePersonaVersion `json:"versions"`
-	Proposals          []SelfEvolveProposal       `json:"proposals"`
-	RecentDiary        []SelfEvolveDiaryEntry     `json:"recent_diary"`
-	UnprocessedOlder   int                        `json:"unprocessed_older"`
-	TodayDate          string                     `json:"today_date"`
+	Settings         SelfEvolveSettings         `json:"settings"`
+	State            SelfEvolvePersonaState     `json:"state"`
+	Versions         []SelfEvolvePersonaVersion `json:"versions"`
+	Proposals        []SelfEvolveProposal       `json:"proposals"`
+	RecentDiary      []SelfEvolveDiaryEntry     `json:"recent_diary"`
+	UnprocessedOlder int                        `json:"unprocessed_older"`
+	TodayDate        string                     `json:"today_date"`
 }
 
 // SleepCandidateProposal is produced by a SleepConsolidator before safety validation and persistence.
@@ -1184,6 +1184,13 @@ type DiaryQuerySkill struct {
 	engine    *SelfEvolveEngine
 	ownerID   string
 	personaID string
+	allowed   func(context.Context) bool
+}
+
+func (s *DiaryQuerySkill) SetOwnerAccessCheck(check func(context.Context) bool) {
+	if s != nil {
+		s.allowed = check
+	}
 }
 
 func NewDiaryQuerySkill(engine *SelfEvolveEngine, ownerID, personaID string) *DiaryQuerySkill {
@@ -1208,6 +1215,9 @@ func (s *DiaryQuerySkill) Spec() CapabilitySpec {
 func (s *DiaryQuerySkill) Execute(ctx context.Context, input json.RawMessage) (string, error) {
 	if s == nil || s.engine == nil || s.engine.store == nil {
 		return "", errors.New("self-evolve diary is not configured")
+	}
+	if s.allowed != nil && !s.allowed(ctx) {
+		return "", errors.New("diary access is restricted to a private owner conversation")
 	}
 	settings, err := s.engine.store.GetSettings(ctx, s.ownerID)
 	if err != nil {

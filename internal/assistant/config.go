@@ -13,6 +13,13 @@ import (
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
+type PersonaDreamDigestConfig struct {
+	Enabled        bool   `json:"enabled,omitempty"`
+	OwnerID        string `json:"owner_id,omitempty"`
+	TelegramChatID string `json:"telegram_chat_id,omitempty"`
+	StateDir       string `json:"-"`
+}
+
 // CronJobConfig configures a scheduled signal emitted by assistant-core.
 type CronJobConfig struct {
 	Name            string          `json:"name"`
@@ -28,21 +35,21 @@ func (j CronJobConfig) IsEnabled() bool {
 
 // ConsumerEndpoints configures optional downstream consumer adapters wired into assistant-core.
 type ConsumerEndpoints struct {
-	DaguBaseURL       string `json:"dagu_base_url,omitempty"`
-	DaguTokenEnv      string `json:"dagu_token_env,omitempty"`
-	DaguPollSeconds   int    `json:"dagu_poll_seconds,omitempty"`
-	ComfyUIBaseURL    string `json:"comfyui_base_url,omitempty"`
-	ComfyUIGuardURL   string `json:"comfyui_guard_url,omitempty"`
-	ComfyUIWorkerID   string `json:"comfyui_worker_id,omitempty"`
-	ComfyUITokenEnv   string `json:"comfyui_token_env,omitempty"`
-	TelegramAPIBase   string `json:"telegram_api_base,omitempty"`
-	TelegramTokenEnv  string `json:"telegram_token_env,omitempty"`
+	DaguBaseURL          string `json:"dagu_base_url,omitempty"`
+	DaguTokenEnv         string `json:"dagu_token_env,omitempty"`
+	DaguPollSeconds      int    `json:"dagu_poll_seconds,omitempty"`
+	ComfyUIBaseURL       string `json:"comfyui_base_url,omitempty"`
+	ComfyUIGuardURL      string `json:"comfyui_guard_url,omitempty"`
+	ComfyUIWorkerID      string `json:"comfyui_worker_id,omitempty"`
+	ComfyUITokenEnv      string `json:"comfyui_token_env,omitempty"`
+	TelegramAPIBase      string `json:"telegram_api_base,omitempty"`
+	TelegramTokenEnv     string `json:"telegram_token_env,omitempty"`
 	ReplyEmailWebhookURL string `json:"reply_email_webhook_url,omitempty"`
 	ReplyEmailWebhookEnv string `json:"reply_email_webhook_token_env,omitempty"`
-	ReplyWebhookURL   string `json:"reply_webhook_url,omitempty"`
-	ReplyWebhookEnv   string `json:"reply_webhook_token_env,omitempty"`
-	QuietHoursStart   string `json:"quiet_hours_start,omitempty"`
-	QuietHoursEnd     string `json:"quiet_hours_end,omitempty"`
+	ReplyWebhookURL      string `json:"reply_webhook_url,omitempty"`
+	ReplyWebhookEnv      string `json:"reply_webhook_token_env,omitempty"`
+	QuietHoursStart      string `json:"quiet_hours_start,omitempty"`
+	QuietHoursEnd        string `json:"quiet_hours_end,omitempty"`
 }
 
 type DeviceTokenConfig struct {
@@ -143,47 +150,47 @@ type ImageGenConfig struct {
 
 // Config defines strict fail-fast configuration for assistant-core.
 type Config struct {
-	ListenAddr         string               `json:"listen_addr"`
-	AllowNonLoopback   bool                 `json:"allow_non_loopback,omitempty"`
-	AuthTokenEnv       string               `json:"auth_token_env,omitempty"`
-	ModelHubURL        string               `json:"model_hub_url"`
-	ModelHubTokenEnv   string               `json:"model_hub_token_env,omitempty"`
-	DreamModel         string               `json:"dream_model,omitempty"`
-	DreamMinIntervalSeconds int             `json:"dream_min_interval_seconds,omitempty"`
-	DreamMinSignals    int                  `json:"dream_min_signals,omitempty"`
-	DefaultModel       string               `json:"default_model,omitempty"`
-	TriageModel        string               `json:"triage_model,omitempty"`
-	DeepModel          string               `json:"deep_model,omitempty"`
-	IssueGuardModels   []string             `json:"issue_guard_models,omitempty"`
-	PersonaFile        string               `json:"persona_file,omitempty"`
-	TwoLaneEnabled     bool                     `json:"two_lane_enabled,omitempty"`
-	TelegramPoller     TelegramPollerConfig     `json:"telegram_poller,omitempty"`
-	GitHubWebhook      GitHubWebhookConfig      `json:"github_webhook,omitempty"`
-	GitHubPublisher    GitHubPublisherConfig    `json:"github_publisher,omitempty"`
-	InfoSources        InfoSourcesConfig        `json:"info_sources,omitempty"`
-	WebSearch          WebSearchConfig          `json:"web_search,omitempty"`
-	Vision             VisionConfig             `json:"vision,omitempty"`
-	ImageGen           ImageGenConfig           `json:"image_gen,omitempty"`
-	PersonaDigest      PersonaDreamDigestConfig `json:"persona_digest,omitempty"`
-	Notifications      NotificationsConfig      `json:"notifications,omitempty"`
-	Cockpit            CockpitConfig            `json:"cockpit,omitempty"`
-	Housekeep          HousekeepConfig          `json:"housekeep,omitempty"`
-	DatabaseURLEnv     string               `json:"database_url_env,omitempty"`
-	PollIntervalMS     int               `json:"poll_interval_ms,omitempty"`
-	DispatchIntervalMS int               `json:"dispatch_interval_ms,omitempty"`
-	MaxOutboxAttempts  int               `json:"max_outbox_attempts,omitempty"`
-	LogLevel           string            `json:"log_level,omitempty"`
-	DebugLogBodies     bool              `json:"debug_log_bodies,omitempty"`
-	Consumers          ConsumerEndpoints `json:"consumers,omitempty"`
-	CronJobs           []CronJobConfig   `json:"cron_jobs,omitempty"`
-	DeviceTokens       []DeviceTokenConfig  `json:"device_tokens,omitempty"`
-	StateDir           string               `json:"state_dir,omitempty"`
-	HandoffRoutes      []RoutePolicy        `json:"handoff_routes,omitempty"`
-	DaguBaseURL        string               `json:"dagu_base_url,omitempty"`
-	DaguTokenEnv       string               `json:"dagu_token_env,omitempty"`
-	RouteProbeURLs     map[string]string    `json:"route_probe_urls,omitempty"`
-	RouteProbeTokenEnvs map[string]string   `json:"route_probe_token_envs,omitempty"`
-	RoutineTickIntervalMs int                `json:"routine_tick_interval_ms,omitempty"`
+	ListenAddr              string                   `json:"listen_addr"`
+	AllowNonLoopback        bool                     `json:"allow_non_loopback,omitempty"`
+	AuthTokenEnv            string                   `json:"auth_token_env,omitempty"`
+	ModelHubURL             string                   `json:"model_hub_url"`
+	ModelHubTokenEnv        string                   `json:"model_hub_token_env,omitempty"`
+	DreamModel              string                   `json:"dream_model,omitempty"`
+	DreamMinIntervalSeconds int                      `json:"dream_min_interval_seconds,omitempty"`
+	DreamMinSignals         int                      `json:"dream_min_signals,omitempty"`
+	DefaultModel            string                   `json:"default_model,omitempty"`
+	TriageModel             string                   `json:"triage_model,omitempty"`
+	DeepModel               string                   `json:"deep_model,omitempty"`
+	IssueGuardModels        []string                 `json:"issue_guard_models,omitempty"`
+	PersonaFile             string                   `json:"persona_file,omitempty"`
+	TwoLaneEnabled          bool                     `json:"two_lane_enabled,omitempty"`
+	TelegramPoller          TelegramPollerConfig     `json:"telegram_poller,omitempty"`
+	GitHubWebhook           GitHubWebhookConfig      `json:"github_webhook,omitempty"`
+	GitHubPublisher         GitHubPublisherConfig    `json:"github_publisher,omitempty"`
+	InfoSources             InfoSourcesConfig        `json:"info_sources,omitempty"`
+	WebSearch               WebSearchConfig          `json:"web_search,omitempty"`
+	Vision                  VisionConfig             `json:"vision,omitempty"`
+	ImageGen                ImageGenConfig           `json:"image_gen,omitempty"`
+	PersonaDigest           PersonaDreamDigestConfig `json:"persona_digest,omitempty"`
+	Notifications           NotificationsConfig      `json:"notifications,omitempty"`
+	Cockpit                 CockpitConfig            `json:"cockpit,omitempty"`
+	Housekeep               HousekeepConfig          `json:"housekeep,omitempty"`
+	DatabaseURLEnv          string                   `json:"database_url_env,omitempty"`
+	PollIntervalMS          int                      `json:"poll_interval_ms,omitempty"`
+	DispatchIntervalMS      int                      `json:"dispatch_interval_ms,omitempty"`
+	MaxOutboxAttempts       int                      `json:"max_outbox_attempts,omitempty"`
+	LogLevel                string                   `json:"log_level,omitempty"`
+	DebugLogBodies          bool                     `json:"debug_log_bodies,omitempty"`
+	Consumers               ConsumerEndpoints        `json:"consumers,omitempty"`
+	CronJobs                []CronJobConfig          `json:"cron_jobs,omitempty"`
+	DeviceTokens            []DeviceTokenConfig      `json:"device_tokens,omitempty"`
+	StateDir                string                   `json:"state_dir,omitempty"`
+	HandoffRoutes           []RoutePolicy            `json:"handoff_routes,omitempty"`
+	DaguBaseURL             string                   `json:"dagu_base_url,omitempty"`
+	DaguTokenEnv            string                   `json:"dagu_token_env,omitempty"`
+	RouteProbeURLs          map[string]string        `json:"route_probe_urls,omitempty"`
+	RouteProbeTokenEnvs     map[string]string        `json:"route_probe_token_envs,omitempty"`
+	RoutineTickIntervalMs   int                      `json:"routine_tick_interval_ms,omitempty"`
 }
 
 // LoadConfig applies defaults and validates strict JSON without resolving secrets.
@@ -210,7 +217,9 @@ func (c *Config) ApplyDefaults() {
 	if strings.TrimSpace(c.ModelHubTokenEnv) == "" {
 		c.ModelHubTokenEnv = "HUB_TOKEN"
 	}
-	if strings.TrimSpace(c.DreamModel)=="" { c.DreamModel="pool/local-strong" }
+	if strings.TrimSpace(c.DreamModel) == "" {
+		c.DreamModel = "pool/local-strong"
+	}
 	if strings.TrimSpace(c.DefaultModel) == "" {
 		c.DefaultModel = "pool/local-fast"
 	}
