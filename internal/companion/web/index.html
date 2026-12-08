@@ -2176,7 +2176,7 @@
                 <form id="settings-github-form">
                   <label for="cfg-gh-events">Webhook Allowed Events (comma-separated)</label>
                   <input id="cfg-gh-events" name="allowed_events" placeholder="issues, issue_comment, pull_request, check_suite, release">
-                  <label for="cfg-gh-release-dags">Release DAG Mappings (JSON: {"owner/repo":{"dag":"...","extra_params":{}}})</label>
+                  <label for="cfg-gh-release-dags">Release DAG Mappings (JSON: {"owner/repo":{"dag":"...","extra_params":{},"trusted_actors":["github-actions[bot]"]}})</label>
                   <textarea id="cfg-gh-release-dags" name="release_dags" rows="3"></textarea>
                   <div class="toolbar">
                     <button id="settings-save-github" type="submit" style="margin: 0;">Save GitHub Settings</button>

@@ -519,8 +519,10 @@ func (g *githubIntegration) applyWatch(ctx context.Context, entry githubWatch, t
 	prevWatch, hadPrev := g.watches[entry.Repo]
 	hadHookID := g.hookIDs[entry.Repo] > 0
 	g.mu.RUnlock()
-	// Skip redundant upstream lookups/provisioning in bulk mode when the watch is already identical.
-	if skipUnchanged && hadPrev && prevWatch.Enabled == entry.Enabled && slices.Equal(prevWatch.Events, entry.Events) && prevWatch.Mode != "" {
+	// Skip redundant upstream lookups/provisioning in bulk mode when the watch is already identical,
+	// unless an enabled non-wildcard repo in polling mode can now upgrade to webhook.
+	canUpgradeWebhook := entry.Enabled && !wild && prevWatch.Mode == "polling" && g.hook != "" && g.secret != ""
+	if skipUnchanged && hadPrev && !canUpgradeWebhook && prevWatch.Enabled == entry.Enabled && slices.Equal(prevWatch.Events, entry.Events) && prevWatch.Mode != "" {
 		return g.effective(prevWatch, token), 200, ""
 	}
 	entry.Allowlisted = false

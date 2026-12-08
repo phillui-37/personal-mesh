@@ -1669,6 +1669,20 @@ func cloneReleaseDAGs(in map[string]GitHubReleaseDAGConfig) map[string]GitHubRel
 				cp.ExtraParams[strings.TrimSpace(pk)] = strings.TrimSpace(pv)
 			}
 		}
+		if len(v.TrustedActors) > 0 {
+			seenActors := make(map[string]struct{}, len(v.TrustedActors))
+			for _, a := range v.TrustedActors {
+				trimmed := strings.TrimSpace(a)
+				if trimmed != "" {
+					key := strings.ToLower(trimmed)
+					if _, dup := seenActors[key]; dup {
+						continue
+					}
+					seenActors[key] = struct{}{}
+				}
+				cp.TrustedActors = append(cp.TrustedActors, trimmed)
+			}
+		}
 		out[strings.ToLower(strings.TrimSpace(k))] = cp
 	}
 	return out

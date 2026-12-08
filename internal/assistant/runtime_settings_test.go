@@ -492,3 +492,68 @@ func TestSecurityAuditHardeningRegressions(t *testing.T) {
 		t.Fatalf("oversized sleep payload = %d, want 413 (%s)", rec.Code, rec.Body.String())
 	}
 }
+
+func TestReleaseDAGTrustedActorsValidationAndOverrides(t *testing.T) {
+	dir := t.TempDir()
+	base := newTestRuntimeSettingsBaseConfig(dir)
+	base.GitHubWebhook.ReleaseDAGs = map[string]GitHubReleaseDAGConfig{
+		"example/reader": {
+			DAG:           "xps-release-reader",
+			TrustedActors: []string{"github-actions[bot]"},
+		},
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("expected valid trusted_actors config, got: %v", err)
+	}
+
+	for _, badActor := range []string{"*", "", "bad/actor", "has space", "-leading", "trailing-", "[bot]"} {
+		badCfg := newTestRuntimeSettingsBaseConfig(dir)
+		badCfg.GitHubWebhook.ReleaseDAGs = map[string]GitHubReleaseDAGConfig{
+			"example/reader": {
+				DAG:           "xps-release-reader",
+				TrustedActors: []string{badActor},
+			},
+		}
+		if err := badCfg.Validate(); err == nil {
+			t.Fatalf("expected Config.Validate() to reject invalid trusted_actors %q", badActor)
+		}
+	}
+
+	ov := RuntimeSettingsOverride{
+		GitHubWebhook: &RuntimeGitHubWebhookOverride{
+			ReleaseDAGs: map[string]GitHubReleaseDAGConfig{
+				"Example/Reader": {
+					DAG:           "xps-release-reader",
+					ExtraParams:   map[string]string{"ABIS": "arm64"},
+					TrustedActors: []string{" github-actions[bot] ", "GITHUB-ACTIONS[bot]", "release-bot"},
+				},
+			},
+		},
+	}
+	eff, err := ValidateRuntimeSettingsOverride(newTestRuntimeSettingsBaseConfig(dir), ov, nil)
+	if err != nil {
+		t.Fatalf("ValidateRuntimeSettingsOverride failed: %v", err)
+	}
+	san := SanitizeEffectiveConfig(eff)
+	got, ok := san.GitHubWebhook.ReleaseDAGs["example/reader"]
+	if !ok {
+		t.Fatalf("expected normalized example/reader in sanitized release_dags, got %+v", san.GitHubWebhook.ReleaseDAGs)
+	}
+	if len(got.TrustedActors) != 2 || got.TrustedActors[0] != "github-actions[bot]" || got.TrustedActors[1] != "release-bot" {
+		t.Fatalf("expected deduplicated trimmed trusted_actors, got %+v", got.TrustedActors)
+	}
+
+	invalidOv := RuntimeSettingsOverride{
+		GitHubWebhook: &RuntimeGitHubWebhookOverride{
+			ReleaseDAGs: map[string]GitHubReleaseDAGConfig{
+				"example/reader": {
+					DAG:           "xps-release-reader",
+					TrustedActors: []string{"*"},
+				},
+			},
+		},
+	}
+	if _, err := ValidateRuntimeSettingsOverride(newTestRuntimeSettingsBaseConfig(dir), invalidOv, nil); err == nil {
+		t.Fatal("expected ValidateRuntimeSettingsOverride to reject wildcard trusted_actors")
+	}
+}

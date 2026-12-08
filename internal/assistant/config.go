@@ -75,8 +75,9 @@ type TelegramPollerConfig struct {
 // GitHubReleaseDAGConfig maps a published GitHub Release on an exact repository to a Dagu DAG
 // (for example, triggering a self-hosted signing/publishing pipeline without storing signing keys on GitHub).
 type GitHubReleaseDAGConfig struct {
-	DAG         string            `json:"dag"`
-	ExtraParams map[string]string `json:"extra_params,omitempty"`
+	DAG           string            `json:"dag"`
+	ExtraParams   map[string]string `json:"extra_params,omitempty"`
+	TrustedActors []string          `json:"trusted_actors,omitempty"`
 }
 
 // GitHubWebhookConfig configures fail-closed HMAC-SHA256 GitHub webhook ingress into Lane 2.
@@ -387,6 +388,11 @@ func (c Config) Validate() error {
 				return fmt.Errorf("github_webhook.release_dags[%q].extra_params[%q] contains unsafe characters", repoKey, k)
 			}
 		}
+		for _, actor := range rcfg.TrustedActors {
+			if !isSafeGitHubActor(actor) {
+				return fmt.Errorf("github_webhook.release_dags[%q].trusted_actors entry %q is invalid", repoKey, actor)
+			}
+		}
 	}
 	if c.GitHubPublisher.Enabled {
 		if strings.TrimSpace(c.GitHubPublisher.TokenEnv) == "" && staticGitHubRequired {
@@ -502,4 +508,26 @@ func (c Config) PollInterval() time.Duration {
 // DispatchInterval returns the outbox dispatch polling interval duration.
 func (c Config) DispatchInterval() time.Duration {
 	return time.Duration(c.DispatchIntervalMS) * time.Millisecond
+}
+
+func isSafeGitHubActor(actor string) bool {
+	a := strings.TrimSpace(actor)
+	if a == "" {
+		return false
+	}
+	base := strings.TrimSuffix(a, "[bot]")
+	if len(base) == 0 || len(base) > 39 {
+		return false
+	}
+	if base[0] == '-' || base[len(base)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(base); i++ {
+		ch := base[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !isAlphaNum && ch != '-' {
+			return false
+		}
+	}
+	return true
 }
