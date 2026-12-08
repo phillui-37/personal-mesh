@@ -261,6 +261,143 @@ func TestSelfEvolvePromptInjectionSecretAndWorldApprovalGuardrails(t *testing.T)
 	}
 }
 
+func TestSelfEvolveStaleProposalCASAndDailyCap(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openTestSelfEvolve(t)
+	if _, err := store.SaveSettings(ctx, assistant.SelfEvolveSettings{
+		OwnerID: "owner-cas", DiaryEnabled: true, SleepEnabled: true, Timezone: "UTC",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	day1 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	day3 := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+
+	engine := assistant.NewSelfEvolveEngine(store, nil, nil)
+	engine.SetClock(func() time.Time { return day1 })
+	if _, err := store.AppendDiary(ctx, "owner-cas", "", "First preference note.", "live summary must not overwrite state", ""); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := store.GetPersonaState(ctx, "owner-cas", ""); err != nil || st.DiarySummary != "" || st.Version != 0 {
+		t.Fatalf("AppendDiary unexpectedly mutated live persona state: %+v (%v)", st, err)
+	}
+	engine.SetClock(func() time.Time { return day2 })
+	res1, err := engine.RunSleep(ctx, assistant.RunSleepOptions{OwnerID: "owner-cas"})
+	if err != nil || len(res1.Proposals) != 1 || res1.Proposals[0].BaseVersion != 0 {
+		t.Fatalf("first sleep proposal: %+v (%v)", res1, err)
+	}
+	if _, err := store.AppendDiary(ctx, "owner-cas", "", "Second preference note.", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	engine.SetClock(func() time.Time { return day3 })
+	res2, err := engine.RunSleep(ctx, assistant.RunSleepOptions{OwnerID: "owner-cas"})
+	if err != nil || len(res2.Proposals) != 1 || res2.Proposals[0].BaseVersion != 0 {
+		t.Fatalf("second sleep proposal: %+v (%v)", res2, err)
+	}
+
+	if _, _, err := store.ApproveProposal(ctx, "owner-cas", res1.Proposals[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ApproveProposal(ctx, "owner-cas", res2.Proposals[0].ID); err != assistant.ErrSelfEvolveConflict {
+		t.Fatalf("expected stale proposal conflict, got %v", err)
+	}
+	state, err := store.GetPersonaState(ctx, "owner-cas", "")
+	if err != nil || state.Version != 1 || !strings.Contains(state.Observations, "First preference note.") || strings.Contains(state.Observations, "Second preference note.") {
+		t.Fatalf("stale proposal overwrote current persona state: %+v (%v)", state, err)
+	}
+
+	for i := 0; i < 12; i++ {
+		if _, err := store.AppendDiary(ctx, "owner-cap", "", "entry", "summary", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AppendDiary(ctx, "owner-cap", "", "entry", "", ""); err == nil {
+		t.Fatal("expected daily cap on entry 13")
+	}
+}
+
+func TestSelfEvolveHTTPStaleProposalReturnsConflict(t *testing.T) {
+	ctx := context.Background()
+	store, ledger := openTestSelfEvolve(t)
+	if _, err := store.SaveSettings(ctx, assistant.SelfEvolveSettings{
+		OwnerID: "owner-http", DiaryEnabled: true, SleepEnabled: true, Timezone: "UTC",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	day1 := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	day3 := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	engine := assistant.NewSelfEvolveEngine(store, nil, nil)
+	engine.SetClock(func() time.Time { return day1 })
+	if _, err := store.AppendDiary(ctx, "owner-http", "", "Entry one.", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	engine.SetClock(func() time.Time { return day2 })
+	res1, err := engine.RunSleep(ctx, assistant.RunSleepOptions{OwnerID: "owner-http"})
+	if err != nil || len(res1.Proposals) != 1 {
+		t.Fatalf("res1 = %+v (%v)", res1, err)
+	}
+	if _, err := store.AppendDiary(ctx, "owner-http", "", "Entry two.", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	engine.SetClock(func() time.Time { return day3 })
+	res2, err := engine.RunSleep(ctx, assistant.RunSleepOptions{OwnerID: "owner-http"})
+	if err != nil || len(res2.Proposals) != 1 {
+		t.Fatalf("res2 = %+v (%v)", res2, err)
+	}
+	if _, _, err := store.ApproveProposal(ctx, "owner-http", res1.Proposals[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := assistant.NewServerWithLedger(assistant.NewMemoryStore(), ledger, "tok", nil)
+	srv.SetSelfEvolveEngine(engine, "owner-http")
+	req := httptest.NewRequest(http.MethodPost, "/v1/persona/self-evolve/proposals/"+res2.Proposals[0].ID+"/approve", nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRunSleepExpiresTemporaryCandidates(t *testing.T) {
+	ctx := context.Background()
+	store, ledger := openTestSelfEvolve(t)
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	store.SetClock(func() time.Time { return now })
+	engine := assistant.NewSelfEvolveEngine(store, nil, nil)
+	engine.SetClock(func() time.Time { return now })
+	candStore := ledger.(*assistant.SQLLedger).MemoryCandidateStore()
+	if _, err := candStore.Stage(ctx, assistant.MemoryCandidate{
+		ID: "expired-candidate", OwnerID: "owner-expire", Scope: "work", RecordType: "fact",
+		Subject: "release_focus", Statement: "Release focus expires today.", Durability: "temporary",
+		ValidTo: func() *time.Time { value := now.Add(-time.Second); return &value }(), NormalizedKey: "release focus",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.RunSleep(ctx, assistant.RunSleepOptions{OwnerID: "owner-expire", ForceIdle: true}); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := candStore.ListPending(ctx, "owner-expire")
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("expired temporary candidate remains pending: %+v (%v)", pending, err)
+	}
+}
+
+func TestRuleSleepConsolidatorRetainsNewestBullets(t *testing.T) {
+	old := make([]string, 15)
+	for i := range old {
+		old[i] = "- old observation #" + string(rune('A'+i)) + " " + strings.Repeat("x", 180)
+	}
+	proposals, err := (assistant.RuleSleepConsolidator{}).Consolidate(context.Background(),
+		assistant.SelfEvolvePersonaState{Observations: strings.Join(old, "\n")},
+		[]assistant.SelfEvolveDiaryEntry{{ID: "diary-new", DiaryDate: "2026-12-07", Content: "New useful preference."}})
+	if err != nil || len(proposals) != 1 || !strings.Contains(proposals[0].ProposedObservations, "New useful preference.") ||
+		len(proposals[0].ProposedObservations) > 3200 || strings.Contains(proposals[0].ProposedObservations, old[0]) {
+		t.Fatalf("expected oldest observations pruned for newest bullet: %+v (%v)", proposals, err)
+	}
+}
+
 func TestSelfEvolveHTTPAndDiaryQuerySkill(t *testing.T) {
 	ctx := context.Background()
 	store, ledger := openTestSelfEvolve(t)
@@ -308,7 +445,7 @@ func TestSelfEvolveHTTPAndDiaryQuerySkill(t *testing.T) {
 		t.Fatalf("POST sleep HTTP %d: %s", sleepRec.Code, sleepRec.Body.String())
 	}
 	ovRec := call("GET", "/v1/persona/self-evolve", "")
-	if ovRec.Code != http.StatusOK || !strings.Contains(ovRec.Body.String(), "Dark UI fan") {
+	if ovRec.Code != http.StatusOK || !strings.Contains(ovRec.Body.String(), "Likes dark Cockpit themes") {
 		t.Fatalf("GET overview HTTP %d: %s", ovRec.Code, ovRec.Body.String())
 	}
 }

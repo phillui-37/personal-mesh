@@ -258,6 +258,27 @@ func (s *MemoryCandidateStore) Dismiss(ctx context.Context, ownerID, candidateID
 	return MemoryCandidate{ID: candidateID, OwnerID: ownerID, Status: "dismissed", DecidedAt: &now, UpdatedAt: now}, nil
 }
 
+func (s *MemoryCandidateStore) ExpirePendingCandidates(ctx context.Context, ownerID string, now time.Time) error {
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for id, candidate := range s.rows {
+			if candidate.OwnerID == ownerID && candidate.Status == "pending" && candidate.ValidTo != nil && candidate.ValidTo.Before(now) {
+				candidate.Status = "dismissed"
+				candidate.DecidedAt = &now
+				candidate.UpdatedAt = now
+				s.rows[id] = candidate
+			}
+		}
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE memory_candidates SET status='dismissed',decided_at=$1,updated_at=$1 WHERE owner_id=$2 AND status='pending' AND valid_to < $1`,
+		now, ownerID,
+	)
+	return err
+}
+
 type candidateRowScanner interface{ Scan(...any) error }
 
 func scanMemoryCandidate(row candidateRowScanner) (MemoryCandidate, error) {

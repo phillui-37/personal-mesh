@@ -1809,6 +1809,8 @@
                         <span>Auto-apply persona notes</span>
                       </label>
                       <input id="se-timezone" name="timezone" value="UTC" placeholder="Timezone (e.g. UTC, Asia/Hong_Kong)" style="width: 190px; margin: 0;">
+                      <label for="se-idle-cooldown">Idle cooldown (seconds)</label>
+                      <input id="se-idle-cooldown" name="idle_cooldown_seconds" type="number" min="0" max="3600" value="60" style="width: 120px; margin: 0;">
                       <button id="se-save-settings-btn" type="submit" style="margin: 0;">Save Self-Evolve Settings</button>
                       <button id="se-run-sleep-btn" class="secondary" type="button" style="margin: 0;">Run Sleep Now (N-1)</button>
                     </div>
@@ -4892,10 +4894,12 @@
         const sleepBox = document.getElementById("se-sleep-enabled");
         const autoBox = document.getElementById("se-auto-apply");
         const tzInput = document.getElementById("se-timezone");
+        const cooldownInput = document.getElementById("se-idle-cooldown");
         if (diaryBox) diaryBox.checked = Boolean(settings.diary_enabled);
         if (sleepBox) sleepBox.checked = Boolean(settings.sleep_enabled);
         if (autoBox) autoBox.checked = Boolean(settings.auto_apply_persona_notes);
         if (tzInput) tzInput.value = String(settings.timezone || "UTC");
+        if (cooldownInput) cooldownInput.value = String(Number(settings.idle_cooldown_seconds ?? 60));
         const pendingCount = (ov.proposals || []).filter((p) => p.status === "pending").length;
         meta.textContent = `v${Number(state.version || 0)} · ${Number(ov.unprocessed_older || 0)} unprocessed N-1 · ${pendingCount} pending`;
         document.getElementById("persona-overview-diary").textContent = `${settings.diary_enabled ? "Enabled" : "Disabled"} · ${Array.isArray(ov.recent_diary) ? ov.recent_diary.length : 0} entries · ${Number(ov.unprocessed_older || 0)} unprocessed`;
@@ -4924,9 +4928,13 @@
               const title = element("div", `[${String(p.target_layer || "")}] ${String(p.status || "")} · ${String(p.rationale || p.id || "")}`);
               const previewText = p.target_layer === "world_memory"
                 ? `[${String(p.world_scope || "core")}] ${String(p.world_subject || "")}: ${String(p.world_statement || "")}`
-                : String(p.proposed_observations || p.proposed_diary_summary || "");
+                : "";
               const body = element("pre", previewText);
               const children = [title, body];
+              if (p.target_layer !== "world_memory") {
+                if (p.proposed_observations) children.push(element("pre", `Observations:\n${String(p.proposed_observations)}`));
+                if (p.proposed_diary_summary) children.push(element("pre", `Diary summary:\n${String(p.proposed_diary_summary)}`));
+              }
               if (p.status === "pending") {
                 const bar = element("div", "", "toolbar");
                 const approveBtn = element("button", "Approve", "");
@@ -5003,7 +5011,7 @@
                 sleep_enabled: Boolean(document.getElementById("se-sleep-enabled")?.checked),
                 auto_apply_persona_notes: Boolean(document.getElementById("se-auto-apply")?.checked),
                 timezone: String(document.getElementById("se-timezone")?.value || "UTC").trim() || "UTC",
-                idle_cooldown_seconds: 60
+                idle_cooldown_seconds: Number(document.getElementById("se-idle-cooldown")?.value || 0)
               })
             });
             showMessage("Self-evolve settings saved.");

@@ -214,6 +214,10 @@ func writeSelfEvolveErr(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": err.Error()})
 	case errors.Is(err, ErrSelfEvolveNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]string{"code": "not_found", "error": err.Error()})
+	case errors.Is(err, ErrSelfEvolveConflict):
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "self_evolve_conflict", "error": err.Error()})
+	case errors.Is(err, ErrSelfEvolveDailyCap):
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"code": "daily_limit_reached", "error": err.Error()})
 	default:
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "self-evolve operation failed"})
 	}

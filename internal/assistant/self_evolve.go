@@ -31,6 +31,8 @@ const (
 	maxDiarySkillOutputBytes      = 4000
 	maxTodayDiaryTailBytes        = 2400
 	maxYesterdayDiaryTailBytes    = 1200
+	maxDiaryEntriesPerDay         = 12
+	maxSleepInputBytes            = 8 << 10
 )
 
 var (
@@ -38,6 +40,8 @@ var (
 	ErrSelfEvolveNotFound    = errors.New("assistant: self-evolve record not found")
 	ErrSelfEvolveSecret      = errors.New("assistant: secret material prohibited in self-evolve diary or persona notes")
 	ErrSelfEvolveSafetyBlock = errors.New("assistant: self-evolve content violates core safety boundary")
+	ErrSelfEvolveConflict    = errors.New("assistant: self-evolve persona state changed concurrently; regenerate proposal")
+	ErrSelfEvolveDailyCap    = errors.New("assistant: daily self-evolve diary entry limit reached")
 
 	validDiaryDateRe     = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 	promptInjectPatterns = []*regexp.Regexp{
@@ -369,8 +373,7 @@ func (s *SelfEvolveStore) ListPersonaVersions(ctx context.Context, ownerID, pers
 	return out, rows.Err()
 }
 
-// AppendDiary appends an immutable daily diary entry for the current date (in configured timezone)
-// and optionally updates the compact diary_summary. Past dates are never overwritten.
+// AppendDiary appends an immutable daily diary entry for the current date (in configured timezone).
 func (s *SelfEvolveStore) AppendDiary(ctx context.Context, ownerID, personaID, content, summary, sourceSignalID string) (SelfEvolveDiaryEntry, error) {
 	return s.appendDiaryAt(ctx, ownerID, personaID, "", content, summary, sourceSignalID)
 }
@@ -388,8 +391,7 @@ func (s *SelfEvolveStore) appendDiaryAt(ctx context.Context, ownerID, personaID,
 	if cleanContent == "" {
 		return SelfEvolveDiaryEntry{}, fmt.Errorf("%w: diary content is required", ErrSelfEvolveInvalid)
 	}
-	cleanSummary, err := sanitizeSelfEvolveText(summary, maxDiarySummaryBytes, true)
-	if err != nil {
+	if _, err := sanitizeSelfEvolveText(summary, maxDiarySummaryBytes, true); err != nil {
 		return SelfEvolveDiaryEntry{}, err
 	}
 
@@ -422,24 +424,22 @@ func (s *SelfEvolveStore) appendDiaryAt(ctx context.Context, ownerID, personaID,
 	}
 	defer tx.Rollback()
 
+	var dailyCount int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM self_evolve_diary_entries WHERE owner_id = $1 AND persona_id = $2 AND diary_date = $3`,
+		owner, persona, diaryDate,
+	).Scan(&dailyCount); err != nil {
+		return SelfEvolveDiaryEntry{}, err
+	}
+	if dailyCount >= maxDiaryEntriesPerDay {
+		return SelfEvolveDiaryEntry{}, ErrSelfEvolveDailyCap
+	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO self_evolve_diary_entries (id, owner_id, persona_id, diary_date, content, source_signal_id, created_at)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
 		entry.ID, entry.OwnerID, entry.PersonaID, entry.DiaryDate, entry.Content, entry.SourceSignalID, entry.CreatedAt,
 	); err != nil {
 		return SelfEvolveDiaryEntry{}, err
-	}
-	if cleanSummary != "" {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO self_evolve_persona_state (owner_id, persona_id, version, diary_summary, observations, updated_at)
-			 VALUES ($1, $2, 0, $3, '', $4)
-			 ON CONFLICT (owner_id, persona_id) DO UPDATE SET
-			   diary_summary = excluded.diary_summary,
-			   updated_at = excluded.updated_at`,
-			owner, persona, cleanSummary, now,
-		); err != nil {
-			return SelfEvolveDiaryEntry{}, err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return SelfEvolveDiaryEntry{}, err
@@ -642,6 +642,9 @@ func (s *SelfEvolveStore) ApproveProposal(ctx context.Context, ownerID, proposal
 	).Scan(&curVersion, &curSummary, &curObs)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
+	}
+	if p.TargetLayer == "persona_notes" && p.BaseVersion != curVersion {
+		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, ErrSelfEvolveConflict
 	}
 
 	nextVersion := curVersion
@@ -890,9 +893,15 @@ func (RuleSleepConsolidator) Consolidate(_ context.Context, state SelfEvolvePers
 	var bullets []string
 	var usedIDs []string
 	seen := make(map[string]bool)
+	usedBytes := 0
 	for _, e := range entries {
-		usedIDs = append(usedIDs, e.ID)
+		if usedBytes+len(e.Content) > maxSleepInputBytes {
+			break
+		}
+		usedBytes += len(e.Content)
+		entryConsidered := false
 		for _, rawLine := range strings.Split(e.Content, "\n") {
+			entryConsidered = true
 			line := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(rawLine, "-"), "*"))
 			line = strings.TrimSpace(line)
 			if line == "" || contracts.ContainsProhibitedSecret(line) || ContainsSelfEvolveInjection(line) {
@@ -904,23 +913,42 @@ func (RuleSleepConsolidator) Consolidate(_ context.Context, state SelfEvolvePers
 			}
 			seen[key] = true
 			bullets = append(bullets, fmt.Sprintf("- [%s] %s", e.DiaryDate, truncateSkillUTF8(line, 200)))
-			if len(bullets) >= 12 {
+			if len(bullets) >= 15 {
 				break
 			}
 		}
-		if len(bullets) >= 12 {
+		if entryConsidered {
+			usedIDs = append(usedIDs, e.ID)
+		}
+		if len(bullets) >= 15 {
 			break
 		}
 	}
 	if len(bullets) == 0 {
 		return nil, nil
 	}
-	var nextObs strings.Builder
-	if cur := strings.TrimSpace(state.Observations); cur != "" {
-		nextObs.WriteString(cur)
-		nextObs.WriteString("\n")
+	allBullets := append([]string(nil), strings.Split(strings.TrimSpace(state.Observations), "\n")...)
+	if len(allBullets) == 1 && allBullets[0] == "" {
+		allBullets = nil
 	}
-	nextObs.WriteString(strings.Join(bullets, "\n"))
+	allBullets = append(allBullets, bullets...)
+	var retained []string
+	totalBytes := 0
+	for i := len(allBullets) - 1; i >= 0 && len(retained) < 15; i-- {
+		candidate := allBullets[i]
+		additional := len(candidate)
+		if len(retained) > 0 {
+			additional++
+		}
+		if totalBytes+additional > maxPersonaObservationsBytes {
+			continue
+		}
+		retained = append(retained, candidate)
+		totalBytes += additional
+	}
+	for left, right := 0, len(retained)-1; left < right; left, right = left+1, right-1 {
+		retained[left], retained[right] = retained[right], retained[left]
+	}
 	summary := state.DiarySummary
 	if strings.TrimSpace(summary) == "" {
 		summary = bullets[len(bullets)-1]
@@ -931,7 +959,7 @@ func (RuleSleepConsolidator) Consolidate(_ context.Context, state SelfEvolvePers
 		{
 			TargetLayer:          "persona_notes",
 			ProposedDiarySummary: truncateSkillUTF8(summary, maxDiarySummaryBytes),
-			ProposedObservations: truncateSkillUTF8(nextObs.String(), maxPersonaObservationsBytes),
+			ProposedObservations: strings.Join(retained, "\n"),
 			Rationale:            fmt.Sprintf("Consolidated %d unprocessed diary entry(ies) from %s..%s", len(entries), entries[0].DiaryDate, entries[len(entries)-1].DiaryDate),
 			SourceDiaryIDs:       usedIDs,
 		},
@@ -1021,10 +1049,31 @@ func (e *SelfEvolveEngine) RunSleep(ctx context.Context, opts RunSleepOptions) (
 		return res, err
 	}
 	if len(entries) == 0 {
+		if e.store.ledger != nil {
+			if candidatesStore := memoryCandidateStoreFor(e.store.ledger); candidatesStore != nil {
+				if err := candidatesStore.ExpirePendingCandidates(ctx, owner, now); err != nil {
+					return res, err
+				}
+			}
+		}
 		res.Status = "idle_no_entries"
 		res.Message = fmt.Sprintf("no unprocessed diary entries older than %s", today)
 		return res, nil
 	}
+	batch := make([]SelfEvolveDiaryEntry, 0, len(entries))
+	batchBytes := 0
+	for _, entry := range entries {
+		if batchBytes+len(entry.Content) > maxSleepInputBytes {
+			break
+		}
+		batch = append(batch, entry)
+		batchBytes += len(entry.Content)
+	}
+	if len(batch) == 0 {
+		batch = append(batch, entries[0])
+		batch[0].Content = truncateSkillUTF8(batch[0].Content, maxSleepInputBytes)
+	}
+	entries = batch
 
 	state, err := e.store.GetPersonaState(ctx, owner, persona)
 	if err != nil {
@@ -1055,8 +1104,20 @@ func (e *SelfEvolveEngine) RunSleep(ctx context.Context, opts RunSleepOptions) (
 	}
 
 	var created []SelfEvolveProposal
+	consumed := make(map[string]bool)
 	for _, cand := range candidates {
 		layer := strings.TrimSpace(cand.TargetLayer)
+		if layer == "drop" {
+			for _, id := range cand.SourceDiaryIDs {
+				for _, en := range entries {
+					if id == en.ID {
+						consumed[id] = true
+						break
+					}
+				}
+			}
+			continue
+		}
 		if layer != "persona_notes" && layer != "world_memory" {
 			continue
 		}
@@ -1082,13 +1143,26 @@ func (e *SelfEvolveEngine) RunSleep(ctx context.Context, opts RunSleepOptions) (
 		if layer == "world_memory" && worldStmt == "" {
 			continue
 		}
-		ids := cand.SourceDiaryIDs
+		ids := append([]string(nil), cand.SourceDiaryIDs...)
 		if len(ids) == 0 {
 			for _, en := range entries {
 				ids = append(ids, en.ID)
 			}
 		}
-		rawIDs, _ := json.Marshal(ids)
+		validIDs := make([]string, 0, len(ids))
+		for _, id := range ids {
+			for _, en := range entries {
+				if id == en.ID {
+					validIDs = append(validIDs, id)
+					consumed[id] = true
+					break
+				}
+			}
+		}
+		ids = validIDs
+		if len(ids) == 0 {
+			continue
+		}
 		p := SelfEvolveProposal{
 			ID:                   randomSelfEvolveID("seprop"),
 			OwnerID:              owner,
@@ -1105,38 +1179,80 @@ func (e *SelfEvolveEngine) RunSleep(ctx context.Context, opts RunSleepOptions) (
 			SourceDiaryIDs:       ids,
 			CreatedAt:            now,
 		}
-		if _, err := e.store.db.ExecContext(ctx,
-			`INSERT INTO self_evolve_proposals
-			 (id, owner_id, persona_id, target_layer, status, base_version, proposed_diary_summary, proposed_observations,
-			  world_scope, world_subject, world_statement, rationale, source_diary_ids, applied_version, created_at)
-			 VALUES ($1,$2,$3,$4,'pending',$5,$6,$7,$8,$9,$10,$11,$12,0,$13)`,
-			p.ID, p.OwnerID, p.PersonaID, p.TargetLayer, p.BaseVersion, p.ProposedDiarySummary, p.ProposedObservations,
-			p.WorldScope, p.WorldSubject, p.WorldStatement, p.Rationale, string(rawIDs), p.CreatedAt,
-		); err != nil {
-			return res, err
-		}
-		// World memory promotions NEVER auto-apply; only persona_notes can auto-apply when explicitly opted in.
-		if layer == "persona_notes" && settings.AutoApplyPersonaNotes {
-			approved, _, aerr := e.store.ApproveProposal(ctx, owner, p.ID)
-			if aerr == nil {
-				p = approved
-				res.AutoApplied++
-			}
-		}
 		created = append(created, p)
 	}
-
-	// Mark processed entries idempotently while keeping raw diary text immutable.
-	for _, en := range entries {
-		if _, err := e.store.db.ExecContext(ctx,
-			`UPDATE self_evolve_diary_entries SET sleep_processed_at = $1 WHERE id = $2 AND sleep_processed_at IS NULL`,
-			now, en.ID,
+	if len(candidates) == 0 {
+		for _, entry := range entries {
+			consumed[entry.ID] = true
+		}
+	}
+	tx, err := e.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return res, err
+	}
+	defer tx.Rollback()
+	for i := range created {
+		p := created[i]
+		rawIDs, _ := json.Marshal(p.SourceDiaryIDs)
+		status := "pending"
+		appliedVersion := 0
+		var decidedAt any
+		if settings.AutoApplyPersonaNotes && p.TargetLayer == "persona_notes" {
+			status = "approved"
+			appliedVersion = state.Version + 1
+			decidedAt = now
+			created[i].Status = status
+			created[i].AppliedVersion = appliedVersion
+			created[i].DecidedAt = &now
+			created[i].ProposedObservations = nonEmptyOr(p.ProposedObservations, state.Observations)
+			created[i].ProposedDiarySummary = nonEmptyOr(p.ProposedDiarySummary, state.DiarySummary)
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO self_evolve_persona_state (owner_id, persona_id, version, diary_summary, observations, updated_at)
+				 VALUES ($1,$2,$3,$4,$5,$6)
+				 ON CONFLICT (owner_id, persona_id) DO UPDATE SET version=excluded.version,
+				   diary_summary=excluded.diary_summary, observations=excluded.observations, updated_at=excluded.updated_at`,
+				owner, persona, appliedVersion, created[i].ProposedDiarySummary, created[i].ProposedObservations, now,
+			); err != nil {
+				return res, err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO self_evolve_persona_versions (owner_id, persona_id, version, diary_summary, observations, reason, proposal_id, created_at)
+				 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+				owner, persona, appliedVersion, created[i].ProposedDiarySummary, created[i].ProposedObservations, nonEmptyOr(p.Rationale, "approved sleep proposal"), p.ID, now,
+			); err != nil {
+				return res, err
+			}
+			res.AutoApplied++
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO self_evolve_proposals
+			 (id, owner_id, persona_id, target_layer, status, base_version, proposed_diary_summary, proposed_observations,
+			  world_scope, world_subject, world_statement, rationale, source_diary_ids, applied_version, created_at, decided_at)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+			p.ID, p.OwnerID, p.PersonaID, p.TargetLayer, status, p.BaseVersion, created[i].ProposedDiarySummary, created[i].ProposedObservations,
+			p.WorldScope, p.WorldSubject, p.WorldStatement, p.Rationale, string(rawIDs), appliedVersion, p.CreatedAt, decidedAt,
 		); err != nil {
 			return res, err
 		}
 	}
-	note := fmt.Sprintf("processed %d entry(ies), created %d proposal(s)", len(entries), len(created))
-	_, _ = e.store.db.ExecContext(ctx,
+
+	processed := 0
+	for _, en := range entries {
+		if consumed[en.ID] {
+			result, err := tx.ExecContext(ctx,
+				`UPDATE self_evolve_diary_entries SET sleep_processed_at = $1 WHERE id = $2 AND sleep_processed_at IS NULL`,
+				now, en.ID,
+			)
+			if err != nil {
+				return res, err
+			}
+			if n, _ := result.RowsAffected(); n > 0 {
+				processed++
+			}
+		}
+	}
+	note := fmt.Sprintf("processed %d entry(ies), created %d proposal(s)", processed, len(created))
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO self_evolve_persona_state (owner_id, persona_id, version, diary_summary, observations, last_sleep_at, last_sleep_note, updated_at)
 		 VALUES ($1, $2, 0, '', '', $3, $4, $3)
 		 ON CONFLICT (owner_id, persona_id) DO UPDATE SET
@@ -1144,11 +1260,23 @@ func (e *SelfEvolveEngine) RunSleep(ctx context.Context, opts RunSleepOptions) (
 		   last_sleep_note = excluded.last_sleep_note,
 		   updated_at = excluded.updated_at`,
 		owner, persona, now, note,
-	)
+	); err != nil {
+		return res, err
+	}
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	if e.store.ledger != nil {
+		if candidatesStore := memoryCandidateStoreFor(e.store.ledger); candidatesStore != nil {
+			if err := candidatesStore.ExpirePendingCandidates(ctx, owner, now); err != nil {
+				return res, err
+			}
+		}
+	}
 
 	res.Status = "completed"
 	res.Message = note
-	res.ProcessedEntries = len(entries)
+	res.ProcessedEntries = processed
 	res.Proposals = created
 	return res, nil
 }
