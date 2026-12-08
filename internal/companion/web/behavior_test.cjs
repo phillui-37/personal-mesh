@@ -1102,6 +1102,14 @@ const run = async () => {
   assert.deepEqual(JSON.parse(reviewCall.body), { force: true });
   assert.ok(get("self-evolve-state").textContent.includes("Memorable launch milestone"));
 
+  // Verify timezone dropdown is populated with IANA zones and preserves custom/selected values.
+  const tzSelect = get("se-timezone");
+  const tzValues = (tzSelect.children || []).map((opt) => opt.value);
+  assert.ok(tzValues.includes("UTC"));
+  assert.ok(tzValues.includes("Asia/Hong_Kong"));
+  assert.ok(tzValues.includes("Asia/Tokyo"));
+  assert.equal(tzSelect.value, "Asia/Hong_Kong");
+
   const githubTokenPath = "/local/cockpit/github/token";
   const githubReposPath = "/local/cockpit/github/repos";
   const credential = "synthetic-picker-input";

@@ -2387,27 +2387,40 @@
                   </div>
                   <form id="self-evolve-settings-form">
                     <div class="toolbar" style="flex-wrap: wrap; gap: 12px;">
-                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0; white-space: nowrap;">
                         <input id="se-diary-enabled" name="diary_enabled" type="checkbox">
                         <span>Daily Diary (append-only)</span>
                       </label>
-                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0; white-space: nowrap;">
                         <input id="se-sleep-enabled" name="sleep_enabled" type="checkbox">
                         <span>Sleep Consolidation (N-1 idle)</span>
                       </label>
-                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0; white-space: nowrap;">
                         <input id="se-auto-apply" name="auto_apply_persona_notes" type="checkbox">
                         <span>Auto-apply persona notes</span>
                       </label>
-                      <input id="se-timezone" name="timezone" value="UTC" placeholder="Timezone (e.g. UTC, Asia/Hong_Kong)" style="width: 190px; margin: 0;">
-                      <label for="se-idle-cooldown">Idle cooldown (seconds)</label>
-                      <input id="se-idle-cooldown" name="idle_cooldown_seconds" type="number" min="0" max="3600" value="60" style="width: 120px; margin: 0;">
-                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0; white-space: nowrap;">
                         <input id="se-diary-review-enabled" name="diary_review_enabled" type="checkbox">
                         <span>Scheduled Daily Review (non-forced)</span>
                       </label>
-                      <label for="se-diary-review-time">Review time</label>
-                      <input id="se-diary-review-time" name="diary_review_time" type="time" value="04:00" style="width: 120px; margin: 0;">
+                    </div>
+                    <div class="toolbar" style="flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-top: 8px;">
+                      <div style="display: inline-flex; flex-direction: column; gap: 4px;">
+                        <label for="se-timezone">Timezone</label>
+                        <select id="se-timezone" name="timezone" style="min-width: 220px; margin: 0;">
+                          <option value="UTC">UTC</option>
+                        </select>
+                      </div>
+                      <div style="display: inline-flex; flex-direction: column; gap: 4px;">
+                        <label for="se-diary-review-time">Review time</label>
+                        <input id="se-diary-review-time" name="diary_review_time" type="time" value="04:00" style="width: 130px; margin: 0;">
+                      </div>
+                      <div style="display: inline-flex; flex-direction: column; gap: 4px;">
+                        <label for="se-idle-cooldown">Idle cooldown (seconds)</label>
+                        <input id="se-idle-cooldown" name="idle_cooldown_seconds" type="number" min="0" max="3600" value="60" style="width: 130px; margin: 0;">
+                      </div>
+                    </div>
+                    <div class="toolbar" style="flex-wrap: wrap; gap: 8px; margin-top: 8px;">
                       <button id="se-save-settings-btn" type="submit" style="margin: 0;">Save Self-Evolve Settings</button>
                       <button id="se-run-diary-review-btn" class="secondary" type="button" style="margin: 0;">Review Today Now</button>
                       <button id="se-run-sleep-btn" class="secondary" type="button" style="margin: 0;">Run Sleep Now (N-1)</button>
@@ -5976,6 +5989,54 @@
         }));
       };
 
+      const populateSelfEvolveTimezones = (selectEl, currentValue) => {
+        if (!selectEl) return;
+        const selected = String(currentValue || "").trim() || "UTC";
+        const seen = new Set();
+        const zones = [];
+        const addZone = (z) => {
+          const v = String(z || "").trim();
+          if (!v || seen.has(v)) return;
+          seen.add(v);
+          zones.push(v);
+        };
+        addZone("UTC");
+        try {
+          const localTZ = Intl?.DateTimeFormat?.().resolvedOptions?.().timeZone;
+          addZone(localTZ);
+        } catch {}
+        for (const tz of [
+          "Asia/Hong_Kong",
+          "Asia/Tokyo",
+          "Asia/Taipei",
+          "Asia/Singapore",
+          "Asia/Shanghai",
+          "Asia/Seoul",
+          "Australia/Sydney",
+          "Europe/London",
+          "Europe/Berlin",
+          "America/New_York",
+          "America/Chicago",
+          "America/Denver",
+          "America/Los_Angeles"
+        ]) addZone(tz);
+        try {
+          if (typeof Intl !== "undefined" && typeof Intl.supportedValuesOf === "function") {
+            for (const tz of Intl.supportedValuesOf("timeZone")) addZone(tz);
+          }
+        } catch {}
+        addZone(selected);
+        const opts = zones.map((tz) => {
+          const opt = document.createElement("option");
+          opt.value = tz;
+          opt.textContent = tz;
+          return opt;
+        });
+        selectEl.replaceChildren(...opts);
+        selectEl.value = selected;
+      };
+      populateSelfEvolveTimezones(document.getElementById("se-timezone"), "UTC");
+
       const renderSelfEvolve = (ov) => {
         const meta = document.getElementById("self-evolve-meta");
         const stateEl = document.getElementById("self-evolve-state");
@@ -5994,7 +6055,7 @@
         if (diaryBox) diaryBox.checked = Boolean(settings.diary_enabled);
         if (sleepBox) sleepBox.checked = Boolean(settings.sleep_enabled);
         if (autoBox) autoBox.checked = Boolean(settings.auto_apply_persona_notes);
-        if (tzInput) tzInput.value = String(settings.timezone || "UTC");
+        if (tzInput) populateSelfEvolveTimezones(tzInput, String(settings.timezone || "UTC"));
         if (cooldownInput) cooldownInput.value = String(Number(settings.idle_cooldown_seconds ?? 60));
         if (reviewBox) reviewBox.checked = Boolean(settings.diary_review_enabled);
         if (reviewTimeInput) reviewTimeInput.value = String(settings.diary_review_time || "04:00");
