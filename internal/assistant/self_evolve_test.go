@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/phillui-37/personal-mesh/internal/assistant"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
@@ -125,6 +126,62 @@ func TestSelfEvolveDiaryNMinusOneSleepIdleAbortAndRollback(t *testing.T) {
 	stateRestore, err := store.RollbackPersonaVersion(ctx, "owner-1", "", 1)
 	if err != nil || stateRestore.Version != 3 || !strings.Contains(stateRestore.Observations, "Cantonese") {
 		t.Fatalf("RollbackPersonaVersion(1) failed: %+v (%v)", stateRestore, err)
+	}
+}
+
+func TestSelfEvolveContextNotesIncludeBoundedTodayAndYesterdayOnly(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openTestSelfEvolve(t)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	if _, err := store.SaveSettings(ctx, assistant.SelfEvolveSettings{OwnerID: "owner-tail", DiaryEnabled: true, Timezone: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
+	store.SetClock(func() time.Time { return now.AddDate(0, 0, -2) })
+	if _, err := store.AppendDiary(ctx, "owner-tail", "", "OLD_ENTRY_MARKER", "", "old"); err != nil {
+		t.Fatal(err)
+	}
+	store.SetClock(func() time.Time { return now.Add(-2 * time.Hour) })
+	if _, err := store.AppendDiary(ctx, "owner-tail", "", "TODAY_ENTRY_MARKER\n"+strings.Repeat("界", 550), "", "today-1"); err != nil {
+		t.Fatal(err)
+	}
+	store.SetClock(func() time.Time { return now.Add(-1 * time.Hour) })
+	if _, err := store.AppendDiary(ctx, "owner-tail", "", strings.Repeat("界", 550), "", "today-2"); err != nil {
+		t.Fatal(err)
+	}
+	store.SetClock(func() time.Time { return now.AddDate(0, 0, -1) })
+	if _, err := store.AppendDiary(ctx, "owner-tail", "", "YESTERDAY_ENTRY_MARKER", "", "yesterday"); err != nil {
+		t.Fatal(err)
+	}
+	engine := assistant.NewSelfEvolveEngine(store, nil, nil)
+	engine.SetClock(func() time.Time { return now })
+	notes, enabled, err := engine.ContextNotes(ctx, "owner-tail", "")
+	if err != nil || !enabled || len(notes) != 1 {
+		t.Fatalf("ContextNotes = %v, %v, %v", notes, enabled, err)
+	}
+	if !strings.Contains(notes[0], "YESTERDAY_ENTRY_MARKER") ||
+		!strings.Contains(notes[0], "Earlier entries (") ||
+		!strings.Contains(notes[0], "diary_query skill with date=2026-12-08") ||
+		strings.Contains(notes[0], "OLD_ENTRY_MARKER") {
+		t.Fatalf("unexpected bounded diary context: %s", notes[0])
+	}
+	if !utf8.ValidString(notes[0]) || !strings.Contains(notes[0], "界") || strings.Contains(notes[0], "TODAY_ENTRY_MARKER") {
+		t.Fatalf("today tail is missing or invalid UTF-8: %s", notes[0])
+	}
+	todayStart := strings.Index(notes[0], "Today diary tail")
+	yesterdayStart := strings.Index(notes[0], "Yesterday diary tail")
+	if todayStart < 0 || yesterdayStart <= todayStart {
+		t.Fatalf("diary days are not presented in order: %s", notes[0])
+	}
+	todaySection := notes[0][todayStart:yesterdayStart]
+	if len(todaySection) > 2400+128 {
+		t.Fatalf("today tail exceeded its budget: %d bytes", len(todaySection))
+	}
+	yesterdaySection := notes[0][yesterdayStart:]
+	if len(yesterdaySection) > 1200+128 {
+		t.Fatalf("yesterday tail exceeded its budget: %d bytes", len(yesterdaySection))
+	}
+	if len(notes[0]) > 3200+1200+2400+1200+400 {
+		t.Fatalf("total self-evolve context note exceeded bound: %d bytes", len(notes[0]))
 	}
 }
 

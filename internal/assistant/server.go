@@ -62,6 +62,8 @@ type Server struct {
 	stickerStore         *StickerStore
 	stickerOwnerID       string
 	stickerGenEnq        StickerGenEnqueuer
+	ownerProfileStore    *OwnerProfileStore
+	ownerProfileOwnerID  string
 	runtimeSettings      *RuntimeSettingsController
 }
 
@@ -109,6 +111,8 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	}
 	s.mux.HandleFunc("GET /v1/persona/base", s.requireAuth(s.requireUserRole(s.handleGetPersonaBase)))
 	s.mux.HandleFunc("PUT /v1/persona/base", s.requireAuth(s.requireUserRole(s.handlePutPersonaBase)))
+	s.mux.HandleFunc("GET /v1/persona/owner-profile", s.requireAuth(s.requireUserRole(s.handleGetOwnerProfile)))
+	s.mux.HandleFunc("PUT /v1/persona/owner-profile", s.requireAuth(s.requireUserRole(s.handlePutOwnerProfile)))
 	s.mux.HandleFunc("GET /v1/persona/self-evolve", s.requireAuth(s.requireUserRole(s.handleSelfEvolveOverview)))
 	s.mux.HandleFunc("PUT /v1/persona/self-evolve/settings", s.requireAuth(s.requireUserRole(s.handleSelfEvolvePutSettings)))
 	s.mux.HandleFunc("GET /v1/persona/self-evolve/diary", s.requireAuth(s.requireUserRole(s.handleSelfEvolveDiary)))
@@ -197,6 +201,78 @@ func (s *Server) SetPersonaStore(path, ownerID string, onUpdate func(string)) {
 	s.personaOwnerID = strings.TrimSpace(ownerID)
 	s.personaOnUpdate = onUpdate
 	s.personaMu.Unlock()
+}
+
+func (s *Server) SetOwnerProfileStore(store *OwnerProfileStore, ownerID string) {
+	s.personaMu.Lock()
+	s.ownerProfileStore = store
+	s.ownerProfileOwnerID = strings.TrimSpace(ownerID)
+	s.personaMu.Unlock()
+}
+
+func (s *Server) ownerProfileAccess(w http.ResponseWriter, r *http.Request) (*OwnerProfileStore, string, bool) {
+	s.personaMu.Lock()
+	store, owner := s.ownerProfileStore, s.ownerProfileOwnerID
+	s.personaMu.Unlock()
+	if store == nil || owner == "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "unavailable", "error": "owner profile unavailable"})
+		return nil, "", false
+	}
+	if identity, bound := r.Context().Value(authIdentityKey{}).(DeviceIdentity); bound && (identity.Role != "user" || identity.OwnerID != owner) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "forbidden", "error": "owner profile access restricted to owning principal"})
+		return nil, "", false
+	}
+	return store, owner, true
+}
+
+func (s *Server) handleGetOwnerProfile(w http.ResponseWriter, r *http.Request) {
+	store, owner, ok := s.ownerProfileAccess(w, r)
+	if !ok {
+		return
+	}
+	profile, err := store.Get(r.Context(), owner)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to read owner profile"})
+		return
+	}
+	writeJSON(w, http.StatusOK, profile)
+}
+
+func (s *Server) handlePutOwnerProfile(w http.ResponseWriter, r *http.Request) {
+	store, owner, ok := s.ownerProfileAccess(w, r)
+	if !ok {
+		return
+	}
+	var request struct {
+		DisplayName     string `json:"display_name"`
+		ProfileMarkdown string `json:"profile_markdown"`
+		ExpectedVersion int    `json:"expected_version"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 10<<10))
+	if err := decoder.Decode(&request); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid owner profile JSON payload"})
+		return
+	}
+	if request.ExpectedVersion < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "expected_version must be non-negative"})
+		return
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid owner profile JSON payload"})
+		return
+	}
+	profile, err := store.Save(r.Context(), owner, request.DisplayName, request.ProfileMarkdown, request.ExpectedVersion)
+	switch {
+	case errors.Is(err, ErrOwnerProfileConflict):
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "version_conflict", "error": err.Error()})
+	case errors.Is(err, ErrOwnerProfileInvalid), errors.Is(err, ErrOwnerProfileSecret), errors.Is(err, ErrOwnerProfileSafety):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": err.Error()})
+	case err != nil:
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to save owner profile"})
+	default:
+		writeJSON(w, http.StatusOK, profile)
+	}
 }
 
 // SetWebReplyFeed attaches the durable feed for reply.web outbox deliveries.

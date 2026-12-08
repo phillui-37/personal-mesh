@@ -119,7 +119,7 @@ const calls = [];
 const planned = [];
 const defaults = new Map([
   ["/local/status", {}],
-  ["/local/memories", {}],
+  ["/local/memories", { memories: [] }],
   ["/local/candidates", {}],
   ["/local/memory-candidates", { candidates: [{
     id: "candidate-1", status: "pending", record_type: "preference", scope: "core",
@@ -139,6 +139,7 @@ const defaults = new Map([
   }],
   ["/local/chat/replies", { replies: [] }],
   ["/local/persona/base", { editable: true, content: "Initial base persona", sha256: "abc123def456", bytes: 20 }],
+  ["/local/persona/owner-profile", { owner_id: "owner", display_name: "Owner", profile_markdown: "Profile notes", version: 2, bytes: 13 }],
   ["/local/persona/templates", {}],
   ["/local/persona/self-evolve", { settings: { diary_enabled: false, sleep_enabled: false, auto_apply_persona_notes: false, timezone: "UTC" }, state: { version: 0, diary_summary: "", observations: "" }, versions: [], proposals: [], recent_diary: [], unprocessed_older: 0 }],
   ["/local/persona/affect", { settings: { enabled: false, mode: "companion" }, state: { mood: "calm", mood_intensity: 40, desire: 35, restraint: 55, desire_focus: "none", want: "", open_thread: "", turns_since_event: 0 }, expression_tier: "fresh" }],
@@ -465,6 +466,7 @@ const run = async () => {
     memories: [
       {
         memory_id: "mem-1",
+        verification_state: "user_verified",
         scope: "infra",
         subject: "GPU Pool",
         record_type: "fact",
@@ -475,6 +477,7 @@ const run = async () => {
       },
       {
         memory_id: "mem-2",
+        verification_state: "inferred",
         scope: "daily",
         subject: "Coffee",
         record_type: "preference",
@@ -490,6 +493,7 @@ const run = async () => {
   const memPost = calls.findLast(({ method, url }) => method === "POST" && url === "/local/memories");
   assert.deepEqual(JSON.parse(memPost.body).tags, ["gpu", "infra"]);
   assert.equal(get("memories-summary").textContent, "Memories (2)");
+  assert.equal(get("persona-overview-memory").textContent, "1 verified memories · 1 pending");
   assert.ok(get("memories").textContent.includes("#gpu"));
   assert.ok(get("memories-tag-filters").textContent.includes(hostile));
 
@@ -565,8 +569,28 @@ const run = async () => {
   assert.equal(get("message").textContent, "Acknowledged tasks: 1. 1 failed.");
   assert.equal(get("message").className, "error");
   assert.equal(planned.length, 0);
+  assert.equal(get("persona-overview-memory").textContent, "1 verified memories · 1 pending");
+  assert.equal(get("persona-overview-diary").textContent, "Disabled · 0 entries · 0 unprocessed");
+  assert.match(get("persona-overview-base").textContent, /Ready · 20 bytes/);
 
   const highlight = get("persona-highlight");
+  assert.ok(calls.some((c) => c.method === "GET" && c.url === "/local/persona/owner-profile"));
+  assert.equal(get("owner-profile-meta").textContent, "v2 · 13 bytes");
+  assert.equal(get("persona-overview-owner").textContent, "v2 · 13 bytes");
+  get("owner-profile-display-name").value = "Updated owner";
+  get("owner-profile-markdown").value = "Updated private context";
+  enqueue("PUT", "/local/persona/owner-profile", response(200, {
+    owner_id: "owner", display_name: "Updated owner", profile_markdown: "Updated private context", version: 3, bytes: 24
+  }));
+  await get("owner-profile-form").dispatch("submit");
+  const ownerProfilePut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/persona/owner-profile");
+  assert.deepEqual(JSON.parse(ownerProfilePut.body), {
+    display_name: "Updated owner", profile_markdown: "Updated private context", expected_version: 2
+  });
+  assert.equal(get("owner-profile-meta").textContent, "v3 · 24 bytes");
+  assert.equal(get("persona-overview-owner").textContent, "v3 · 24 bytes");
+  get("owner-profile-reload-btn").dispatch("click");
+  await Promise.resolve();
   assert.equal(highlight.textContent, "Initial base persona");
   const brackets = "[".repeat(100_000);
   get("persona-content").value = brackets + "\n[label](target)";

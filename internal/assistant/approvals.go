@@ -210,6 +210,8 @@ type ReceptionistOptions struct {
 	StickerMediaFetcher   MediaFetcher
 	MemoryLedger          SharedMemoryStore
 	MemoryOwnerID         string
+	OwnerProfileStore     *OwnerProfileStore
+	OwnerProfileOwnerID   string
 	DiaryRouteAllowed     func(route string) bool
 	AllowedTelegramActors []string
 }
@@ -277,6 +279,20 @@ func DefaultReceptionistWithOptions(
 				notes = append(notes, n...)
 			}
 		}
+		profileOwner := strings.TrimSpace(opts.OwnerProfileOwnerID)
+		if profileOwner == "" {
+			profileOwner = strings.TrimSpace(opts.AuthorizedOwnerID)
+		}
+		if opts.OwnerProfileStore != nil && profileOwner != "" && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
+			pctx, cancel := context.WithTimeout(turnCtx, 1500*time.Millisecond)
+			profile, perr := opts.OwnerProfileStore.Get(pctx, profileOwner)
+			cancel()
+			if perr == nil {
+				if note := FormatContextNote(profile); note != "" {
+					notes = append(notes, note)
+				}
+			}
+		}
 		if opts.GitHubMonitoring != nil && canReadFleetStatus(sig, opts) {
 			if ghNote := strings.TrimSpace(opts.GitHubMonitoring()); ghNote != "" {
 				notes = append(notes, ghNote)
@@ -292,7 +308,7 @@ func DefaultReceptionistWithOptions(
 		}
 		if opts.Capabilities != nil && canReadFleetStatus(sig, opts) {
 			if manifest := opts.Capabilities.FormatForPromptContext(ctx); manifest != "" {
-				notes = append(notes, manifest)
+				notes = append(notes, "CAPABILITY MANIFEST\n"+manifest)
 			}
 		}
 		liveFleetSummary := ""
@@ -412,7 +428,7 @@ func DefaultReceptionistWithOptions(
 		if !decision.Decision.Valid() {
 			return TriageOutcome{}, fmt.Errorf("invalid lane1 triage decision %q", decision.Decision)
 		}
-		if diaryEnabled && decision.Decision != DecisionToolCall && decision.DiaryAppend != nil && strings.TrimSpace(decision.DiaryAppend.Entry) != "" {
+		if diaryEnabled && decision.Decision != DecisionToolCall && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) && decision.DiaryAppend != nil && strings.TrimSpace(decision.DiaryAppend.Entry) != "" {
 			dctx, dcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 			_, _ = opts.SelfEvolve.Store().AppendDiary(dctx, selfEvolveOwner, "", decision.DiaryAppend.Entry, decision.DiaryAppend.Summary, sig.EventID)
 			dcancel()
@@ -496,12 +512,10 @@ func DefaultReceptionistWithOptions(
 			var turn1Affect *AffectEvent
 			var turn1MemoryProps []MemoryProposalOp
 			var turn1WMOps []WorkingMemoryOp
-			if isStickerSearch {
-				turn1Diary = decision.DiaryAppend
-				turn1Affect = decision.AffectEvent
-				turn1MemoryProps = slices.Clone(decision.MemoryProposals)
-				turn1WMOps = slices.Clone(decision.WorkingMemoryOps)
-			}
+			turn1Diary = decision.DiaryAppend
+			turn1Affect = decision.AffectEvent
+			turn1MemoryProps = slices.Clone(decision.MemoryProposals)
+			turn1WMOps = slices.Clone(decision.WorkingMemoryOps)
 
 			synthNotes := slices.Clone(notes)
 			toolOut, toolErr := skill.Execute(turnCtx, skillInput)
@@ -560,8 +574,8 @@ func DefaultReceptionistWithOptions(
 				return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Lookup result"), fallback, "fenced post-tool decision in lane1"), nil
 			}
 			// Apply Turn 1's pre-tool state updates (produced strictly before reading sticker metadata).
-			if isStickerSearch {
-				if diaryEnabled && turn1Diary != nil && strings.TrimSpace(turn1Diary.Entry) != "" {
+			{
+				if diaryEnabled && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) && turn1Diary != nil && strings.TrimSpace(turn1Diary.Entry) != "" {
 					dctx, dcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 					_, _ = opts.SelfEvolve.Store().AppendDiary(dctx, selfEvolveOwner, "", turn1Diary.Entry, turn1Diary.Summary, sig.EventID)
 					dcancel()
@@ -571,7 +585,7 @@ func DefaultReceptionistWithOptions(
 					_, _ = opts.AffectStore.ApplyTurn(actx, affectOwner, "", turn1Affect)
 					acancel()
 				}
-				if memoryProposeEnabled && len(turn1MemoryProps) > 0 {
+				if memoryProposeEnabled && canReadOwnerMemory(sig, opts) && len(turn1MemoryProps) > 0 {
 					pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
 					_ = SubmitLane1MemoryProposals(pctx, opts.MemoryLedger, memoryProposeOwner, sig.EventID, turn1MemoryProps)
 					pcancel()

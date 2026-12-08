@@ -50,6 +50,8 @@ func NewServer(daemon *Daemon) http.Handler {
 	mux.HandleFunc("GET /local/capabilities", server.requireLocalGuard(server.getCapabilities))
 	mux.HandleFunc("GET /local/persona/base", server.requireLocalGuard(server.getPersonaBase))
 	mux.HandleFunc("PUT /local/persona/base", server.requireLocalGuard(server.putPersonaBase))
+	mux.HandleFunc("GET /local/persona/owner-profile", server.requireLocalGuard(server.proxyOwnerProfile))
+	mux.HandleFunc("PUT /local/persona/owner-profile", server.requireLocalGuard(server.proxyOwnerProfile))
 	for _, pattern := range []string{
 		"GET /local/persona/templates",
 		"POST /local/persona/templates",
@@ -968,6 +970,26 @@ func (s *Server) proxySelfEvolve(w http.ResponseWriter, r *http.Request) {
 	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
 	if err != nil {
 		write(w, http.StatusBadGateway, map[string]string{"code": "offline", "error": "self-evolve unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) proxyOwnerProfile(w http.ResponseWriter, r *http.Request) {
+	var body any
+	if r.Method == http.MethodPut {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<10))
+		if err != nil || !json.Valid(raw) {
+			write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid owner profile payload"})
+			return
+		}
+		body = json.RawMessage(raw)
+	}
+	code, raw, err := s.d.client.call(r.Context(), r.Method, "/v1/persona/owner-profile", body)
+	if err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"code": "offline", "error": "owner profile unavailable"})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
