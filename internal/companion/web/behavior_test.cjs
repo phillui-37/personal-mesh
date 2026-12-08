@@ -43,7 +43,7 @@ class Element {
 
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "stickers-meta", "stickers-feedback", "stickers-list", "github-issue-templates-list", "github-issue-templates-status", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
+    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "stickers-meta", "stickers-feedback", "stickers-list", "github-issue-templates-list", "github-issue-templates-status", "status-summary-text", "inbox-approvals-summary", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
     assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
     this.textContent = "";
   }
@@ -91,6 +91,7 @@ for (const [, id, attrs] of html.matchAll(/<[\w-]+[^>]*\bid="([^"]+)"([^>]*)>/g)
   node.id = id;
   node.value = attrs.match(/\bvalue="([^"]*)"/)?.[1] ?? "";
   node.disabled = /\bdisabled=/.test(attrs);
+  node.hidden = /\bhidden(?:\s*=|\s|$)/.test(attrs);
   ids.set(id, node);
 }
 const get = (id) => {
@@ -222,9 +223,14 @@ const fetch = async (url, options) => {
   return response(200, defaults.get(url));
 };
 
+const storageMap = new Map();
 let createdElements = 0;
 let nextID = 0;
 const context = vm.createContext({
+  localStorage: {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)); }
+  },
   document: {
     getElementById: get,
     createDocumentFragment: () => new DocumentFragment(),
@@ -1387,6 +1393,69 @@ const run = async () => {
   assert.equal(chatCards.length, 2);
   assert.equal(chatCards[0].children.some((n) => n.src === "/local/stickers/stk_0123456789abcdef/image"), true);
   assert.equal(chatCards[1].children.some((n) => Boolean(n.src)), false);
+
+  // Plan B+C UX redesign checks (workspace/sub-tab nav, status drawer, palettes, Day-Night Shift, Unified Inbox)
+  get("nav-companion").dispatch("click");
+  assert.equal(get("view-companion").hidden, false);
+  assert.equal(get("view-operate").hidden, true);
+  get("subtab-companion-stickers").dispatch("click");
+  assert.equal(get("panel-companion-stickers").hidden, false);
+  assert.equal(get("panel-companion-overview").hidden, true);
+
+  get("subtab-operate-inbox").dispatch("click");
+  assert.equal(get("view-operate").hidden, false);
+  assert.equal(get("panel-operate-inbox").hidden, false);
+  assert.equal(get("panel-operate-desk").hidden, true);
+
+  get("subtab-mesh-github").dispatch("click");
+  assert.equal(get("view-infra").hidden, false);
+  assert.equal(get("panel-mesh-github").hidden, false);
+
+  get("settings-nav-appearance").dispatch("click");
+  assert.equal(get("settings-cat-appearance").hidden, false);
+  assert.equal(get("settings-cat-models").hidden, true);
+
+  get("cockpit-home").dispatch("click");
+  assert.equal(get("view-operate").hidden, false);
+  assert.equal(get("panel-operate-desk").hidden, false);
+
+  assert.equal(get("kpi-ledger-drawer").hidden, true);
+  get("status-strip-toggle").dispatch("click");
+  assert.equal(get("kpi-ledger-drawer").hidden, false);
+  get("status-strip-toggle").dispatch("click");
+  assert.equal(get("kpi-ledger-drawer").hidden, true);
+
+  get("cfg-appearance-palette").value = "moss-celadon";
+  get("cfg-appearance-palette").dispatch("change");
+  assert.equal(get("cockpit-shell").dataset.palette, "moss-celadon");
+  get("cfg-appearance-shift").value = "night";
+  get("cfg-appearance-shift").dispatch("change");
+  assert.equal(get("cockpit-shell").dataset.theme, "dark");
+  get("cfg-appearance-shift").value = "day";
+  get("cfg-appearance-shift").dispatch("change");
+  assert.equal(get("cockpit-shell").dataset.theme, "light");
+  get("cfg-appearance-shift").value = "auto";
+  get("cfg-appearance-shift").dispatch("change");
+  assert.ok(["light", "dark"].includes(get("cockpit-shell").dataset.theme));
+  assert.equal(JSON.parse(storageMap.get("assistant-cockpit-appearance")).palette, "moss-celadon");
+
+  defaults.set("/local/status", { online: true, device_id: "vps-core", cursor_revision: 42, latest_revision: 42 });
+  defaults.set("/local/tasks", { tasks: [{ id: "t-wait-1", title: "Draft issue", status: "waiting_approval" }] });
+  defaults.set("/local/conflicts", { conflicts: [{ conflict: { conflict_id: "c-1" }, server_claim: {}, proposed_payload: {} }] });
+  defaults.set("/local/candidates", { candidates: [{ candidate_id: "cand-1", status: "pending", subject: "s", statement: "b" }] });
+  defaults.set("/local/memory-candidates", { candidates: [] });
+  defaults.set("/local/outbox", { events: [], mutations: [{ local_id: "m-1", state: "epoch_review", request: {} }] });
+  enqueue("POST", "/local/sync/now", response(200, { ok: true }));
+  await get("sync-now").dispatch("click");
+  assert.equal(get("nav-approvals-badge").textContent, "1");
+  assert.equal(get("nav-approvals-badge").hidden, false);
+  const nonApprovalCount = Number(get("nav-inbox-badge").textContent);
+  assert.ok(nonApprovalCount >= 3);
+  assert.equal(get("nav-inbox-badge").hidden, false);
+  assert.equal(get("subtab-inbox-badge").textContent, String(nonApprovalCount + 1));
+  assert.equal(get("subtab-inbox-badge").hidden, false);
+  assert.ok(get("inbox-approvals-summary").textContent.includes("1 pending task approval"));
+  assert.ok(get("status-summary-text").textContent.includes("Online"));
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");
