@@ -6,107 +6,202 @@
     <title>Assistant Cockpit</title>
     <style>
       :root {
-        --radius-lg: 14px;
-        --radius-md: 10px;
-        --radius-sm: 8px;
-        --radius-xs: 6px;
-        --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif;
-        --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+        --radius-lg: 4px;
+        --radius-md: 4px;
+        --radius-sm: 3px;
+        --radius-xs: 3px;
+        --font-serif: "Noto Serif TC", "Noto Serif JP", "Songti SC", Georgia, serif;
+        --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif;
+        --font-mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
         --space-1: 4px;
         --space-2: 8px;
         --space-3: 12px;
         --space-4: 16px;
         --space-5: 20px;
         --space-6: 24px;
+        --shift-tr: 260ms ease;
       }
 
+      /* Default: Washi Clay Light */
       #cockpit-shell {
-        color-scheme: dark;
-        --bg: #09090b;
-        --bg-subtle: #0e0e11;
-        --surface: #121215;
-        --surface-elevated: #18181b;
-        --surface-hover: #202024;
-        --input-bg: #0c0c0f;
-        --terminal-bg: #050507;
-        --terminal-bar: #111114;
-        --terminal-text: #d4d4d8;
-        --border: rgba(255, 255, 255, 0.08);
-        --border-strong: rgba(255, 255, 255, 0.14);
-        --text: #fafafa;
-        --text-secondary: #a1a1aa;
-        --text-muted: #71717a;
-        --accent: #818cf8;
-        --accent-solid: #6366f1;
-        --accent-solid-hover: #4f46e5;
-        --accent-soft: rgba(129, 140, 248, 0.14);
-        --accent-border: rgba(129, 140, 248, 0.32);
-        --ok: #10b981;
-        --ok-text: #6ee7b7;
-        --ok-bg: rgba(16, 185, 129, 0.12);
-        --ok-border: rgba(16, 185, 129, 0.30);
-        --warn: #f59e0b;
-        --warn-text: #fcd34d;
-        --warn-bg: rgba(245, 158, 11, 0.12);
-        --warn-border: rgba(245, 158, 11, 0.32);
-        --err: #f43f5e;
-        --err-text: #fda4af;
-        --err-bg: rgba(244, 63, 94, 0.12);
-        --err-border: rgba(244, 63, 94, 0.32);
-        --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.45);
-        --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35);
-        --header-glass: rgba(12, 12, 15, 0.84);
+        color-scheme: light;
+        --bg: #F8F4EA;
+        --bg-subtle: #EFE9DC;
+        --surface: #FFFCF5;
+        --surface-elevated: #EFE9DC;
+        --surface-hover: #E6DFCF;
+        --input-bg: #FFFCF5;
+        --terminal-bg: #1D1C19;
+        --terminal-bar: #282622;
+        --terminal-text: #DFDDD5;
+        --border: #D6CEBD;
+        --border-strong: #9E9482;
+        --text: #242B2C;
+        --text-secondary: #565B56;
+        --text-muted: #7A796E;
+        --accent: #82422F;
+        --accent-solid: #82422F;
+        --accent-solid-hover: #6D3525;
+        --on-accent: #FFFCF5;
+        --accent-soft: rgba(130, 66, 47, 0.10);
+        --accent-border: rgba(130, 66, 47, 0.34);
+        --ok: #435B43;
+        --ok-text: #435B43;
+        --ok-bg: rgba(67, 91, 67, 0.12);
+        --ok-border: rgba(67, 91, 67, 0.34);
+        --warn: #8A6420;
+        --warn-text: #8A6420;
+        --warn-bg: rgba(138, 100, 32, 0.13);
+        --warn-border: rgba(138, 100, 32, 0.36);
+        --err: #9B2C24;
+        --err-text: #9B2C24;
+        --err-bg: rgba(155, 44, 36, 0.12);
+        --err-border: rgba(155, 44, 36, 0.36);
+        --shadow-float: 0 12px 32px rgba(24, 21, 16, 0.18);
+        --shadow-card: none;
+        --header-glass: var(--bg);
+        --temp-tint: rgba(255, 195, 130, 0);
         min-height: 100vh;
-        background:
-          radial-gradient(ellipse 80% 45% at 50% -12%, rgba(99, 102, 241, 0.11), transparent 65%),
-          var(--bg);
+        position: relative;
+        background: var(--bg);
         color: var(--text);
         font-family: var(--font-sans);
         font-size: 14px;
         line-height: 1.5;
         -webkit-font-smoothing: antialiased;
         -moz-osx-font-smoothing: grayscale;
+        transition: background-color var(--shift-tr), color var(--shift-tr), border-color var(--shift-tr);
       }
 
-      #cockpit-shell[data-theme="light"] {
-        color-scheme: light;
-        --bg: #fafafa;
-        --bg-subtle: #f4f4f5;
-        --surface: #ffffff;
-        --surface-elevated: #f8f8fa;
-        --surface-hover: #f1f1f4;
-        --input-bg: #ffffff;
-        --terminal-bg: #111114;
-        --terminal-bar: #1c1c21;
-        --terminal-text: #e4e4e7;
-        --border: rgba(24, 24, 27, 0.09);
-        --border-strong: rgba(24, 24, 27, 0.16);
-        --text: #18181b;
-        --text-secondary: #52525b;
-        --text-muted: #71717a;
-        --accent: #4338ca;
-        --accent-solid: #4f46e5;
-        --accent-solid-hover: #4338ca;
-        --accent-soft: rgba(79, 70, 229, 0.09);
-        --accent-border: rgba(79, 70, 229, 0.25);
-        --ok: #059669;
-        --ok-text: #047857;
-        --ok-bg: rgba(5, 150, 105, 0.10);
-        --ok-border: rgba(5, 150, 105, 0.28);
-        --warn: #d97706;
-        --warn-text: #b45309;
-        --warn-bg: rgba(217, 119, 6, 0.10);
-        --warn-border: rgba(217, 119, 6, 0.30);
-        --err: #e11d48;
-        --err-text: #be123c;
-        --err-bg: rgba(225, 29, 72, 0.10);
-        --err-border: rgba(225, 29, 72, 0.28);
-        --shadow-float: 0 10px 28px rgba(24, 24, 27, 0.09);
-        --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.05);
-        --header-glass: rgba(255, 255, 255, 0.86);
-        background:
-          radial-gradient(ellipse 80% 45% at 50% -12%, rgba(79, 70, 229, 0.06), transparent 65%),
-          var(--bg);
+      #cockpit-shell::after {
+        content: "";
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        background: var(--temp-tint);
+        z-index: 90;
+        transition: background-color var(--shift-tr);
+      }
+
+      #cockpit-shell[data-shift-phase="dawn"] { --temp-tint: rgba(232, 165, 108, 0.06); }
+      #cockpit-shell[data-shift-phase="dusk"] { --temp-tint: rgba(214, 136, 88, 0.07); }
+
+      /* Palette 1: Washi Clay Dark */
+      #cockpit-shell[data-theme="dark"] {
+        color-scheme: dark;
+        --bg: #24221E;
+        --bg-subtle: #2D2A25;
+        --surface: #2D2A25;
+        --surface-elevated: #36332D;
+        --surface-hover: #403C35;
+        --input-bg: #1E1C18;
+        --terminal-bg: #171512;
+        --terminal-bar: #24211D;
+        --terminal-text: #DDDAD0;
+        --border: #4B463D;
+        --border-strong: #6B6458;
+        --text: #EAE8E1;
+        --text-secondary: #B5B2A8;
+        --text-muted: #87847A;
+        --accent: #E8AD94;
+        --accent-solid: #C87C61;
+        --accent-solid-hover: #D68D73;
+        --on-accent: #1F1B17;
+        --accent-soft: rgba(232, 173, 148, 0.14);
+        --accent-border: rgba(232, 173, 148, 0.36);
+        --ok: #9EC08D;
+        --ok-text: #9EC08D;
+        --ok-bg: rgba(158, 192, 141, 0.14);
+        --ok-border: rgba(158, 192, 141, 0.34);
+        --warn: #E0BE79;
+        --warn-text: #E0BE79;
+        --warn-bg: rgba(224, 190, 121, 0.15);
+        --warn-border: rgba(224, 190, 121, 0.36);
+        --err: #E58A7E;
+        --err-text: #E58A7E;
+        --err-bg: rgba(229, 138, 126, 0.15);
+        --err-border: rgba(229, 138, 126, 0.36);
+        --shadow-float: 0 12px 36px rgba(0, 0, 0, 0.48);
+      }
+
+      /* Palette 2: Moss Celadon */
+      #cockpit-shell[data-palette="moss-celadon"][data-theme="light"] {
+        --bg: #F4F5F0; --bg-subtle: #E8ECE3; --surface: #FCFDF9; --surface-elevated: #E8ECE3; --surface-hover: #DFE5D9; --input-bg: #FCFDF9;
+        --border: #CCD3C6; --border-strong: #8A9684; --text: #212A24; --text-secondary: #4F5D53; --text-muted: #728075;
+        --accent: #3B5944; --accent-solid: #3B5944; --accent-solid-hover: #2D4735; --on-accent: #FCFDF9;
+        --accent-soft: rgba(59, 89, 68, 0.10); --accent-border: rgba(59, 89, 68, 0.34);
+        --ok: #3B5944; --ok-text: #3B5944; --warn: #8A6526; --warn-text: #8A6526; --err: #9A3B31; --err-text: #9A3B31;
+      }
+      #cockpit-shell[data-palette="moss-celadon"][data-theme="dark"] {
+        --bg: #1D221F; --bg-subtle: #252B27; --surface: #252B27; --surface-elevated: #2E3530; --surface-hover: #37403A; --input-bg: #181C19;
+        --border: #434D46; --border-strong: #637067; --text: #E6ECE7; --text-secondary: #AEBAB1; --text-muted: #7F8D82;
+        --accent: #9EC4A3; --accent-solid: #7BA882; --accent-solid-hover: #8FB995; --on-accent: #162018;
+        --accent-soft: rgba(158, 196, 163, 0.14); --accent-border: rgba(158, 196, 163, 0.36);
+        --ok: #9EC4A3; --ok-text: #9EC4A3; --warn: #DFC07D; --warn-text: #DFC07D; --err: #E38E84; --err-text: #E38E84;
+      }
+
+      /* Palette 3: Aizome Indigo */
+      #cockpit-shell[data-palette="aizome-indigo"][data-theme="light"] {
+        --bg: #F5F4F0; --bg-subtle: #EAE9E2; --surface: #FDFCF9; --surface-elevated: #EAE9E2; --surface-hover: #E0DFD6; --input-bg: #FDFCF9;
+        --border: #CFCFC7; --border-strong: #8B8E94; --text: #1F262E; --text-secondary: #505863; --text-muted: #747C87;
+        --accent: #2E4A66; --accent-solid: #2E4A66; --accent-solid-hover: #22384F; --on-accent: #FDFCF9;
+        --accent-soft: rgba(46, 74, 102, 0.10); --accent-border: rgba(46, 74, 102, 0.34);
+        --ok: #3F6148; --ok-text: #3F6148; --warn: #8A6420; --warn-text: #8A6420; --err: #943B32; --err-text: #943B32;
+      }
+      #cockpit-shell[data-palette="aizome-indigo"][data-theme="dark"] {
+        --bg: #1B1F24; --bg-subtle: #23282F; --surface: #23282F; --surface-elevated: #2C323B; --surface-hover: #353C47; --input-bg: #171A1F;
+        --border: #414954; --border-strong: #626C7A; --text: #E6E9ED; --text-secondary: #ACB4BE; --text-muted: #7E8794;
+        --accent: #97B7D8; --accent-solid: #779BC0; --accent-solid-hover: #8AAAD0; --on-accent: #141C24;
+        --accent-soft: rgba(151, 183, 216, 0.15); --accent-border: rgba(151, 183, 216, 0.36);
+        --ok: #9CC29B; --ok-text: #9CC29B; --warn: #E1BF7D; --warn-text: #E1BF7D; --err: #E48F84; --err-text: #E48F84;
+      }
+
+      /* Palette 4: Karesansui Stone */
+      #cockpit-shell[data-palette="karesansui-stone"][data-theme="light"] {
+        --bg: #F6F3EC; --bg-subtle: #EBE6DC; --surface: #FDFBF7; --surface-elevated: #EBE6DC; --surface-hover: #E2DDD1; --input-bg: #FDFBF7;
+        --border: #D4CEC2; --border-strong: #8E887C; --text: #252320; --text-secondary: #59554E; --text-muted: #7D786F;
+        --accent: #4E473D; --accent-solid: #4E473D; --accent-solid-hover: #38332C; --on-accent: #FDFBF7;
+        --accent-soft: rgba(78, 71, 61, 0.10); --accent-border: rgba(78, 71, 61, 0.34);
+        --ok: #465C45; --ok-text: #465C45; --warn: #8A6420; --warn-text: #8A6420; --err: #8D3E32; --err-text: #8D3E32;
+      }
+      #cockpit-shell[data-palette="karesansui-stone"][data-theme="dark"] {
+        --bg: #21201E; --bg-subtle: #2A2926; --surface: #2A2926; --surface-elevated: #34322E; --surface-hover: #3E3C37; --input-bg: #1B1A18;
+        --border: #4A4741; --border-strong: #6B675E; --text: #EAE7E0; --text-secondary: #B4B0A6; --text-muted: #858178;
+        --accent: #C9BFA9; --accent-solid: #A89E89; --accent-solid-hover: #B8AE99; --on-accent: #1C1B18;
+        --accent-soft: rgba(201, 191, 169, 0.14); --accent-border: rgba(201, 191, 169, 0.36);
+        --ok: #9BB98E; --ok-text: #9BB98E; --warn: #DFBD7A; --warn-text: #DFBD7A; --err: #E39485; --err-text: #E39485;
+      }
+
+      /* Palette 5: Matcha Walnut */
+      #cockpit-shell[data-palette="matcha-walnut"][data-theme="light"] {
+        --bg: #F5F3EA; --bg-subtle: #EAE6D9; --surface: #FCFBF4; --surface-elevated: #EAE6D9; --surface-hover: #E0DBCC; --input-bg: #FCFBF4;
+        --border: #CFC9B8; --border-strong: #8E8774; --text: #27251E; --text-secondary: #595547; --text-muted: #7C7768;
+        --accent: #5A4A35; --accent-solid: #5A4A35; --accent-solid-hover: #463928; --on-accent: #FCFBF4;
+        --accent-soft: rgba(90, 74, 53, 0.10); --accent-border: rgba(90, 74, 53, 0.34);
+        --ok: #4A6641; --ok-text: #4A6641; --warn: #8A6420; --warn-text: #8A6420; --err: #943A2F; --err-text: #943A2F;
+      }
+      #cockpit-shell[data-palette="matcha-walnut"][data-theme="dark"] {
+        --bg: #22211B; --bg-subtle: #2B2922; --surface: #2B2922; --surface-elevated: #35332A; --surface-hover: #403D33; --input-bg: #1C1B16;
+        --border: #4A463B; --border-strong: #6D6859; --text: #EAE7DD; --text-secondary: #B5B0A2; --text-muted: #878273;
+        --accent: #C9B28F; --accent-solid: #A8906E; --accent-solid-hover: #B9A280; --on-accent: #1C1A15;
+        --accent-soft: rgba(201, 178, 143, 0.14); --accent-border: rgba(201, 178, 143, 0.36);
+        --ok: #A3C18D; --ok-text: #A3C18D; --warn: #E0BE79; --warn-text: #E0BE79; --err: #E48F84; --err-text: #E48F84;
+      }
+
+      /* Palette 6: Sakura Sumi */
+      #cockpit-shell[data-palette="sakura-sumi"][data-theme="light"] {
+        --bg: #F8F3F1; --bg-subtle: #EDE5E2; --surface: #FFFDFC; --surface-elevated: #EDE5E2; --surface-hover: #E3D9D5; --input-bg: #FFFDFC;
+        --border: #D5C9C5; --border-strong: #968782; --text: #292324; --text-secondary: #5B5052; --text-muted: #7E7274;
+        --accent: #8A4E55; --accent-solid: #8A4E55; --accent-solid-hover: #713D43; --on-accent: #FFFDFC;
+        --accent-soft: rgba(138, 78, 85, 0.10); --accent-border: rgba(138, 78, 85, 0.34);
+        --ok: #49624A; --ok-text: #49624A; --warn: #8A6420; --warn-text: #8A6420; --err: #9B2C24; --err-text: #9B2C24;
+      }
+      #cockpit-shell[data-palette="sakura-sumi"][data-theme="dark"] {
+        --bg: #241F21; --bg-subtle: #2D2729; --surface: #2D2729; --surface-elevated: #373033; --surface-hover: #423A3D; --input-bg: #1D191A;
+        --border: #4E4447; --border-strong: #706266; --text: #ECE6E7; --text-secondary: #B8AEB0; --text-muted: #8A7F82;
+        --accent: #DFA7AE; --accent-solid: #BE8088; --accent-solid-hover: #CE9199; --on-accent: #22191B;
+        --accent-soft: rgba(223, 167, 174, 0.14); --accent-border: rgba(223, 167, 174, 0.36);
+        --ok: #9EC096; --ok-text: #9EC096; --warn: #E0BE79; --warn-text: #E0BE79; --err: #E68F88; --err-text: #E68F88;
       }
 
       *,
@@ -119,30 +214,48 @@
       body {
         margin: 0;
         padding: 0;
-        background: #09090b;
+        background: var(--bg);
       }
 
       .app-container {
-        max-width: 1320px;
+        max-width: 1400px;
         margin: 0 auto;
-        padding: var(--space-4) var(--space-6) 64px;
+        padding: 0 var(--space-5) 56px;
       }
 
-      /* Sticky Topbar */
+      .shell-body {
+        display: grid;
+        grid-template-columns: 224px minmax(0, 1fr);
+        gap: 0;
+        align-items: start;
+        min-height: calc(100vh - 96px);
+      }
+
+      .left-rail {
+        border-right: 1px solid var(--border);
+        padding: var(--space-4) var(--space-3) var(--space-4) 0;
+        position: sticky;
+        top: 64px;
+      }
+
+      .main-pane {
+        padding: var(--space-5) 0 var(--space-6) var(--space-6);
+        min-width: 0;
+      }
+
+      /* Quiet Sticky Topbar */
       header.topbar {
         position: sticky;
         top: 0;
         z-index: 30;
-        background: var(--header-glass);
-        backdrop-filter: blur(14px);
-        -webkit-backdrop-filter: blur(14px);
+        background: var(--bg);
         border-bottom: 1px solid var(--border);
       }
 
       .topbar-inner {
-        max-width: 1320px;
+        max-width: 1400px;
         margin: 0 auto;
-        padding: 12px var(--space-6);
+        padding: 10px var(--space-5);
         display: flex;
         flex-wrap: wrap;
         align-items: center;
@@ -153,9 +266,10 @@
       .topbar-left {
         display: flex;
         align-items: center;
-        gap: var(--space-5);
+        gap: var(--space-4);
         min-width: 0;
         flex: 1 1 auto;
+        flex-wrap: wrap;
       }
 
       .brand {
@@ -166,23 +280,22 @@
       }
 
       .brand-dot {
-        width: 9px;
-        height: 9px;
+        width: 8px;
+        height: 8px;
         border-radius: 50%;
         background: var(--ok);
-        box-shadow: 0 0 0 3px var(--ok-bg);
       }
 
       .brand-dot.offline {
         background: var(--err);
-        box-shadow: 0 0 0 3px var(--err-bg);
       }
 
       h1 {
         margin: 0;
-        font-size: 0.96rem;
-        font-weight: 650;
-        letter-spacing: -0.02em;
+        font-family: var(--font-serif);
+        font-size: 1.05rem;
+        font-weight: 600;
+        letter-spacing: 0.03em;
         color: var(--text);
         white-space: nowrap;
       }
@@ -190,6 +303,7 @@
       #cockpit-home {
         margin: 0;
         padding: 0;
+        min-height: 0;
         border: 0;
         background: transparent;
         color: inherit;
@@ -198,55 +312,91 @@
       }
 
       #cockpit-home:hover {
-        text-decoration: underline;
+        background: transparent;
+        color: var(--accent);
       }
 
-      /* Workspace Navigation */
+      .status-strip-btn {
+        margin: 0;
+        padding: 4px 10px;
+        min-height: 28px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--surface);
+        color: var(--text-secondary);
+        font-family: var(--font-mono);
+        font-size: 0.76rem;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .status-strip-btn:hover:not(:disabled) {
+        background: var(--surface-elevated);
+        color: var(--text);
+      }
+
+      /* Left Workspace Rail */
       nav.workspace-nav {
         display: flex;
-        align-items: center;
-        gap: 4px;
-        overflow-x: auto;
-        scrollbar-width: none;
-        padding: 2px;
-        background: var(--surface-elevated);
-        border: 1px solid var(--border);
-        border-radius: var(--radius-md);
+        flex-direction: column;
+        gap: 14px;
       }
 
-      nav.workspace-nav::-webkit-scrollbar {
-        display: none;
+      .rail-band {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      .rail-band-label {
+        font-size: 0.7rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+        color: var(--text-muted);
+        padding: 0 10px 4px;
       }
 
       .nav-tab {
         margin: 0;
-        padding: 6px 12px;
-        min-height: 32px;
+        padding: 7px 10px;
+        min-height: 34px;
+        width: 100%;
         border: 1px solid transparent;
         border-radius: var(--radius-sm);
         background: transparent;
         color: var(--text-secondary);
-        font-size: 0.84rem;
-        font-weight: 550;
+        font-size: 0.86rem;
+        font-weight: 500;
         display: inline-flex;
         align-items: center;
+        justify-content: space-between;
         gap: 6px;
         white-space: nowrap;
         cursor: pointer;
+        text-align: left;
         transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
       }
 
       .nav-tab:hover:not(:disabled) {
         color: var(--text);
-        background: var(--surface-hover);
-        opacity: 1;
+        background: var(--surface-elevated);
       }
 
       .nav-tab[aria-current="page"] {
         background: var(--surface);
-        border-color: var(--border-strong);
+        border-color: var(--border);
+        border-left: 3px solid var(--accent);
         color: var(--text);
-        box-shadow: var(--shadow-card);
+        font-weight: 600;
+      }
+
+      .nav-tab-badges {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
       }
 
       .nav-count {
@@ -256,7 +406,7 @@
         min-width: 18px;
         height: 18px;
         padding: 0 5px;
-        border-radius: 999px;
+        border-radius: var(--radius-xs);
         font-family: var(--font-mono);
         font-size: 0.72rem;
         font-weight: 600;
@@ -264,6 +414,12 @@
         background: var(--warn-bg);
         border: 1px solid var(--warn-border);
         color: var(--warn-text);
+      }
+
+      .nav-count.urgent {
+        background: var(--accent-solid);
+        border-color: var(--accent-solid);
+        color: var(--on-accent);
       }
 
       .nav-count[hidden] {
@@ -275,16 +431,43 @@
         align-items: center;
         gap: 8px;
         flex-wrap: wrap;
+        position: relative;
       }
 
-      /* KPI Strip */
+      .appearance-popover {
+        position: absolute;
+        top: calc(100% + 6px);
+        right: 0;
+        width: 280px;
+        background: var(--surface);
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-md);
+        box-shadow: var(--shadow-float);
+        padding: 12px;
+        z-index: 50;
+        display: grid;
+        gap: 8px;
+      }
+
+      .appearance-popover[hidden] {
+        display: none;
+      }
+
+      /* Expandable KPI Ledger Drawer */
       .kpi-bar {
+        padding: 10px 0 0;
+      }
+
+      #kpi-ledger-drawer[hidden] {
+        display: none;
+      }
+
+      #kpi-ledger-drawer {
         background: var(--surface);
         border: 1px solid var(--border);
-        border-radius: var(--radius-lg);
+        border-radius: var(--radius-md);
         padding: 12px 14px;
-        margin-bottom: var(--space-5);
-        box-shadow: var(--shadow-card);
+        margin-bottom: var(--space-3);
       }
 
       .status-grid {
@@ -295,26 +478,26 @@
 
       .kpi-cell {
         min-width: 0;
-        background: var(--surface-elevated);
+        background: var(--bg);
         border: 1px solid var(--border);
-        border-radius: var(--radius-md);
-        padding: 10px 12px;
+        border-radius: var(--radius-sm);
+        padding: 8px 10px;
         display: flex;
         flex-direction: column;
         gap: 4px;
       }
 
       .kpi-cell.kpi-warn {
-        border-color: var(--warn-border);
+        border-left: 3px solid var(--warn);
         background: var(--warn-bg);
       }
 
       .kpi-cell.kpi-ok {
-        border-color: var(--ok-border);
+        border-left: 3px solid var(--ok);
       }
 
       .kpi-label {
-        font-size: 0.72rem;
+        font-size: 0.7rem;
         font-weight: 600;
         text-transform: uppercase;
         letter-spacing: 0.05em;
@@ -331,7 +514,7 @@
 
       .kpi-value {
         min-width: 0;
-        font-size: 0.92rem;
+        font-size: 0.9rem;
         font-weight: 600;
         color: var(--text);
         font-variant-numeric: tabular-nums;
@@ -342,7 +525,7 @@
 
       .kpi-value.mono {
         font-family: var(--font-mono);
-        font-size: 0.82rem;
+        font-size: 0.8rem;
         font-weight: 500;
       }
 
@@ -378,8 +561,8 @@
         align-items: center;
         justify-content: space-between;
         gap: 10px;
-        margin-top: 8px;
         min-height: 20px;
+        margin-bottom: var(--space-2);
       }
 
       #message {
@@ -392,6 +575,53 @@
         color: var(--err-text);
       }
 
+      /* Subtabs */
+      .subtabs {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        border-bottom: 1px solid var(--border);
+        margin-bottom: var(--space-5);
+        overflow-x: auto;
+        scrollbar-width: none;
+      }
+
+      .subtabs::-webkit-scrollbar {
+        display: none;
+      }
+
+      .subtab-btn {
+        margin: 0;
+        padding: 8px 2px;
+        min-height: 36px;
+        border: 0;
+        border-bottom: 2px solid transparent;
+        border-radius: 0;
+        background: transparent;
+        color: var(--text-muted);
+        font-size: 0.88rem;
+        font-weight: 500;
+        white-space: nowrap;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .subtab-btn:hover:not(:disabled) {
+        background: transparent;
+        color: var(--text);
+      }
+
+      .subtab-btn[aria-selected="true"] {
+        color: var(--accent);
+        border-bottom-color: var(--accent);
+        font-weight: 600;
+      }
+
+      .subview-panel[hidden] {
+        display: none;
+      }
+
       /* Workspace Views */
       .workspace-view[hidden] {
         display: none;
@@ -400,7 +630,7 @@
       .view-stack {
         display: flex;
         flex-direction: column;
-        gap: var(--space-5);
+        gap: var(--space-6);
       }
 
       .operate-grid {
@@ -423,27 +653,94 @@
         gap: var(--space-3);
       }
 
-      /* Sections and Cards */
+      .settings-layout {
+        display: grid;
+        grid-template-columns: 210px minmax(0, 1fr);
+        gap: var(--space-5);
+        align-items: start;
+      }
+
+      .settings-cat-nav {
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        background: var(--surface);
+        padding: 6px;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        position: sticky;
+        top: 68px;
+      }
+
+      .settings-cat-panel[hidden] {
+        display: none;
+      }
+
+      .inbox-divider {
+        border-top: 1px solid var(--border);
+        padding-top: var(--space-5);
+        margin-top: var(--space-4);
+      }
+
+      .sticker-action-bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: 10px 0 12px;
+      }
+
+      .sticker-action-pane[hidden] {
+        display: none;
+      }
+
+      .wabi-json-disclosure {
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--bg);
+        padding: 8px 12px;
+        margin: 8px 0;
+      }
+
+      .wabi-json-disclosure > summary {
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 0.84rem;
+        color: var(--text);
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .wabi-json-disclosure > div,
+      .wabi-json-disclosure > textarea {
+        margin-top: 8px;
+      }
+
+      /* Sections and Cards (Wabi-Sabi hairline discipline) */
       section {
         background: var(--surface);
         border: 1px solid var(--border);
         border-radius: var(--radius-lg);
         padding: var(--space-5);
-        box-shadow: var(--shadow-card);
         min-width: 0;
       }
 
       h2 {
         margin: 0 0 var(--space-4);
-        font-size: 0.98rem;
-        font-weight: 630;
-        letter-spacing: -0.015em;
+        font-family: var(--font-serif);
+        font-size: 1.15rem;
+        font-weight: 600;
+        letter-spacing: 0.015em;
         color: var(--text);
         display: flex;
         flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
         gap: var(--space-2);
+        padding-bottom: 10px;
+        border-bottom: 1px solid var(--border);
       }
 
       h3 {
@@ -474,7 +771,7 @@
 
       .card,
       form {
-        background: var(--surface-elevated);
+        background: var(--bg);
         border: 1px solid var(--border);
         border-radius: var(--radius-md);
         padding: var(--space-4);
@@ -489,7 +786,7 @@
 
       .card.approval-card {
         border-left: 3px solid var(--warn);
-        background: linear-gradient(90deg, var(--warn-bg), var(--surface-elevated) 38%);
+        background: var(--surface);
       }
 
       .card-header {
@@ -509,11 +806,11 @@
       }
 
       .empty-state {
-        padding: 20px 16px;
-        border: 1px dashed var(--border-strong);
-        border-radius: var(--radius-md);
-        color: var(--text-secondary);
-        font-size: 0.86rem;
+        padding: 18px 14px;
+        border-top: 1px solid var(--border);
+        border-bottom: 1px solid var(--border);
+        color: var(--text-muted);
+        font-size: 0.85rem;
         text-align: center;
       }
 
@@ -681,16 +978,16 @@
 
       .terminal-bar label {
         margin: 0;
-        color: #a1a1aa;
+        color: #c8c4b8;
       }
 
       .terminal-bar select {
         width: auto;
         min-width: 190px;
         padding: 6px 10px;
-        background: #09090b;
-        color: #fafafa;
-        border-color: rgba(255, 255, 255, 0.16);
+        background: #2f2d28;
+        color: #ebe8df;
+        border-color: #524d43;
       }
 
       #cockpit-log-output {
@@ -871,7 +1168,7 @@
         border: 1px solid transparent;
         border-radius: var(--radius-sm);
         background: var(--accent-solid);
-        color: #ffffff;
+        color: var(--on-accent);
         font-size: 0.84rem;
         font-weight: 560;
         cursor: pointer;
@@ -925,9 +1222,9 @@
         display: inline-flex;
         align-items: center;
         gap: 5px;
-        padding: 2px 9px;
-        border-radius: 999px;
-        background: var(--surface);
+        padding: 2px 7px;
+        border-radius: var(--radius-xs);
+        background: var(--surface-elevated);
         border: 1px solid var(--border-strong);
         color: var(--text-secondary);
         font-family: var(--font-mono);
@@ -1080,9 +1377,9 @@
 
       .tag-chip {
         margin: 0;
-        padding: 2px 9px;
+        padding: 2px 8px;
         min-height: 24px;
-        border-radius: 999px;
+        border-radius: var(--radius-xs);
         font-family: var(--font-mono);
         font-size: 0.74rem;
         font-weight: 550;
@@ -1240,7 +1537,42 @@
         border-left-color: var(--ok);
       }
 
-      @media (max-width: 1024px) {
+      @media (max-width: 960px) {
+        .shell-body {
+          grid-template-columns: 1fr;
+        }
+        .left-rail {
+          position: static;
+          border-right: 0;
+          border-bottom: 1px solid var(--border);
+          padding: 10px 0;
+        }
+        nav.workspace-nav {
+          flex-direction: row;
+          overflow-x: auto;
+          gap: 12px;
+        }
+        .rail-band {
+          flex-direction: row;
+          align-items: center;
+        }
+        .rail-band-label {
+          display: none;
+        }
+        .nav-tab {
+          width: auto;
+        }
+        .main-pane {
+          padding: var(--space-4) 0 var(--space-6);
+        }
+        .settings-layout {
+          grid-template-columns: 1fr;
+        }
+        .settings-cat-nav {
+          position: static;
+          flex-direction: row;
+          overflow-x: auto;
+        }
         .status-grid {
           grid-template-columns: repeat(2, minmax(0, 1fr));
         }
@@ -1255,7 +1587,7 @@
 
       @media (max-width: 640px) {
         .app-container {
-          padding: var(--space-3) var(--space-3) 48px;
+          padding: 0 var(--space-3) 48px;
         }
         .topbar-inner {
           padding: 10px var(--space-3);
@@ -1266,8 +1598,60 @@
         }
         .nav-tab,
         button {
-          min-height: 40px;
+          min-height: 38px;
         }
+      }
+
+      .quick-jump-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 75;
+        background: rgba(20, 18, 15, 0.48);
+        display: grid;
+        place-items: start center;
+        padding-top: 12vh;
+      }
+      .quick-jump-backdrop[hidden] { display: none; }
+      .quick-jump-modal {
+        width: min(520px, 94vw);
+        background: var(--surface);
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-md);
+        box-shadow: var(--shadow-float);
+        overflow: hidden;
+      }
+      .quick-jump-results {
+        max-height: 320px;
+        overflow-y: auto;
+        border-top: 1px solid var(--border);
+      }
+      .quick-jump-row {
+        width: 100%;
+        margin: 0;
+        border: 0;
+        border-bottom: 1px solid var(--border);
+        border-radius: 0;
+        background: transparent;
+        color: var(--text);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 9px 14px;
+        text-align: left;
+      }
+      .quick-jump-row:hover { background: var(--surface-elevated); }
+
+      #device-editor fieldset {
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        padding: 10px 12px;
+        margin: 8px 0;
+      }
+      #device-editor legend {
+        font-size: 0.78rem;
+        font-weight: 600;
+        color: var(--text-secondary);
+        padding: 0 6px;
       }
 
       .github-controls-bar {
@@ -1347,7 +1731,7 @@
     </style>
   </head>
   <body>
-    <div id="cockpit-shell" data-theme="dark">
+    <div id="cockpit-shell" data-palette="washi-clay" data-theme="light" data-shift-phase="day">
       <header class="topbar">
         <div class="topbar-inner">
           <div class="topbar-left">
@@ -1355,217 +1739,527 @@
               <span id="brand-dot" class="brand-dot" aria-hidden="true"></span>
               <h1><button id="cockpit-home" type="button">Assistant Cockpit</button></h1>
             </div>
-            <nav class="workspace-nav" aria-label="Cockpit workspaces">
-              <button id="nav-operate" class="nav-tab" type="button" aria-current="page">
-                <span>Operate</span>
-                <span id="nav-approvals-badge" class="nav-count" hidden>0</span>
-              </button>
-              <button id="nav-infra" class="nav-tab" type="button">
-                <span>Infrastructure</span>
-              </button>
-              <button id="nav-workflows" class="nav-tab" type="button">
-                <span>Workflows</span>
-              </button>
-              <button id="nav-knowledge" class="nav-tab" type="button">
-                <span>Knowledge</span>
-                <span id="nav-conflicts-badge" class="nav-count" hidden>0</span>
-              </button>
-              <button id="nav-settings" class="nav-tab" type="button">
-                <span>Settings</span>
-              </button>
-            </nav>
+            <button id="status-strip-toggle" class="status-strip-btn" type="button" aria-expanded="false" aria-controls="kpi-ledger-drawer">
+              <span id="status-summary-text">Loading status…</span>
+              <span aria-hidden="true">▾</span>
+            </button>
           </div>
           <div class="topbar-actions">
             <span id="cockpit-monitor-slot"></span>
-            <button id="theme-toggle" class="ghost" type="button">Use light theme</button>
+            <button id="quick-jump-btn" class="secondary" type="button" style="margin: 0;">Jump <span class="badge" style="padding: 0 5px;">Ctrl+K</span></button>
+            <button id="appearance-pop-btn" class="ghost" type="button" aria-expanded="false" aria-controls="appearance-popover">Palette &amp; Shift</button>
+            <button id="theme-toggle" class="ghost" type="button">Use dark theme</button>
             <button id="sync-now" type="button" style="margin: 0;">Sync Now</button>
+            <div id="appearance-popover" class="appearance-popover" hidden>
+              <div class="card-header" style="margin-bottom: 4px;">
+                <strong>Wabi-Sabi Appearance</strong>
+                <button id="appearance-pop-close" class="ghost" type="button" style="margin: 0; min-height: 24px; padding: 2px 6px;">✕</button>
+              </div>
+              <label for="pop-palette-select">Color Palette
+                <select id="pop-palette-select"></select>
+              </label>
+              <label for="pop-shift-select">Day–Night Shift
+                <select id="pop-shift-select">
+                  <option value="day">Always Day (Washi)</option>
+                  <option value="auto">Auto Shift (Solar / OS)</option>
+                  <option value="night">Always Night (Sumi)</option>
+                </select>
+              </label>
+              <small>Configure schedule hours under System → Appearance.</small>
+            </div>
           </div>
         </div>
       </header>
 
       <div class="app-container">
         <div class="kpi-bar" aria-label="Device status summary">
-          <div id="status" class="status-grid">Loading status…</div>
+          <div id="kpi-ledger-drawer" hidden>
+            <div id="status" class="status-grid">Loading status…</div>
+          </div>
           <div class="status-banner">
             <span id="message" role="status" aria-live="polite"></span>
           </div>
         </div>
 
-        <main>
-          <!-- VIEW 1: OPERATE (Chat + Tasks & Approvals) -->
-          <div id="view-operate" class="workspace-view">
-            <div class="mobile-approval-shortcut">
-              <button id="mobile-jump-approvals" class="secondary" type="button" style="width: 100%; margin: 0;">Jump to Tasks &amp; Approvals</button>
-            </div>
-            <div class="operate-grid">
-              <section id="chat-section">
-                <h2>
-                  <span>Assistant Chat</span>
-                  <div class="toolbar" style="margin: 0;">
-                    <button id="chat-status-btn" class="secondary" type="button" style="margin: 0;">Quick /status</button>
-                    <button id="chat-dismiss-all" class="secondary" type="button" style="margin: 0;">Dismiss all replies</button>
-                    <button id="chat-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh</button>
-                  </div>
-                </h2>
-                <div id="chat-feed" class="chat-transcript"></div>
-                <details id="chat-cheatsheet" class="panel-collapse cmd-cheatsheet">
-                  <summary>Command Cheatsheet (click to insert)</summary>
-                  <div id="chat-commands-list" class="cmd-grid"></div>
-                </details>
-                <form id="chat-form">
-                  <label for="chat-input">Message or command (e.g. /status, /approve &lt;task_id&gt;)</label>
-                  <textarea id="chat-input" name="text" required placeholder="Message your assistant…"></textarea>
-                  <div class="toolbar">
-                    <button id="chat-send-btn" type="submit">Send</button>
-                  </div>
-                </form>
-              </section>
+        <div class="shell-body">
+          <aside class="left-rail">
+            <nav class="workspace-nav" aria-label="Cockpit workspaces">
+              <div class="rail-band">
+                <div class="rail-band-label">Daily Cadence</div>
+                <button id="nav-operate" class="nav-tab" type="button" aria-current="page">
+                  <span>Operate</span>
+                  <span class="nav-tab-badges">
+                    <span id="nav-approvals-badge" class="nav-count urgent" hidden>0</span>
+                    <span id="nav-inbox-badge" class="nav-count" hidden>0</span>
+                  </span>
+                </button>
+              </div>
+              <div class="rail-band">
+                <div class="rail-band-label">Companion &amp; Memory</div>
+                <button id="nav-companion" class="nav-tab" type="button">
+                  <span>Companion</span>
+                </button>
+                <button id="nav-knowledge" class="nav-tab" type="button">
+                  <span>Memory</span>
+                  <span id="nav-conflicts-badge" class="nav-count" hidden>0</span>
+                </button>
+              </div>
+              <div class="rail-band">
+                <div class="rail-band-label">Mesh &amp; System</div>
+                <button id="nav-infra" class="nav-tab" type="button">
+                  <span>Mesh</span>
+                </button>
+                <button id="nav-settings" class="nav-tab" type="button">
+                  <span>System</span>
+                </button>
+              </div>
+            </nav>
+          </aside>
 
-              <section id="tasks-section">
-                <h2>
-                  <span>Tasks &amp; Approvals</span>
-                  <div class="toolbar" style="margin: 0;">
-                    <select id="tasks-node-filter" aria-label="Filter tasks by mesh node" style="width: auto; margin: 0;">
-                      <option value="">All nodes</option>
-                    </select>
-                    <button id="tasks-filter-active" class="nav-tab" type="button" aria-current="page">Active &amp; Pending</button>
-                    <button id="tasks-filter-all" class="nav-tab" type="button">All</button>
-                    <button id="tasks-open-mesh-btn" class="ghost" type="button" style="margin: 0;">Mesh Flow</button>
-                    <button id="tasks-ack-all" class="secondary" type="button" style="margin: 0;">Ack all completed/cancelled</button>
-                    <button id="tasks-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh</button>
+          <main class="main-pane">
+          <!-- VIEW 1: OPERATE (Desk + Unified Inbox + Workflows) -->
+          <div id="view-operate" class="workspace-view">
+            <div id="subnav-operate" class="subtabs" role="tablist" aria-label="Operate views">
+              <button id="subtab-operate-desk" class="subtab-btn" type="button" role="tab" aria-selected="true">Desk</button>
+              <button id="subtab-operate-inbox" class="subtab-btn" type="button" role="tab" aria-selected="false">
+                <span>Unified Inbox</span>
+                <span id="subtab-inbox-badge" class="nav-count" hidden>0</span>
+              </button>
+              <button id="subtab-operate-workflows" class="subtab-btn" type="button" role="tab" aria-selected="false">Workflows</button>
+            </div>
+
+            <div id="panel-operate-desk" class="subview-panel">
+              <div class="mobile-approval-shortcut">
+                <button id="mobile-jump-approvals" class="secondary" type="button" style="width: 100%; margin: 0;">Jump to Tasks &amp; Approvals</button>
+              </div>
+              <div class="operate-grid">
+                <section id="chat-section">
+                  <h2>
+                    <span>Assistant Chat</span>
+                    <div class="toolbar" style="margin: 0;">
+                      <button id="chat-status-btn" class="secondary" type="button" style="margin: 0;">Quick /status</button>
+                      <button id="chat-dismiss-all" class="secondary" type="button" style="margin: 0;">Dismiss all replies</button>
+                      <button id="chat-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh</button>
+                    </div>
+                  </h2>
+                  <div id="chat-feed" class="chat-transcript"></div>
+                  <details id="chat-cheatsheet" class="panel-collapse cmd-cheatsheet">
+                    <summary>Command Cheatsheet (click to insert)</summary>
+                    <div id="chat-commands-list" class="cmd-grid"></div>
+                  </details>
+                  <form id="chat-form">
+                    <label for="chat-input">Message or command (e.g. /status, /issue, /approve &lt;task_id&gt;)</label>
+                    <textarea id="chat-input" name="text" required placeholder="Message your assistant…"></textarea>
+                    <div class="toolbar">
+                      <button id="chat-send-btn" type="submit">Send</button>
+                    </div>
+                  </form>
+                </section>
+
+                <section id="tasks-section">
+                  <h2>
+                    <span>Tasks &amp; Approvals</span>
+                    <div class="toolbar" style="margin: 0;">
+                      <select id="tasks-node-filter" aria-label="Filter tasks by mesh node" style="width: auto; margin: 0;">
+                        <option value="">All nodes</option>
+                      </select>
+                      <button id="tasks-filter-active" class="nav-tab" type="button" aria-current="page" style="width: auto;">Active &amp; Pending</button>
+                      <button id="tasks-filter-all" class="nav-tab" type="button" style="width: auto;">All</button>
+                      <button id="tasks-open-mesh-btn" class="ghost" type="button" style="margin: 0;">Mesh Flow</button>
+                      <button id="tasks-ack-all" class="secondary" type="button" style="margin: 0;">Ack all completed/cancelled</button>
+                      <button id="tasks-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh</button>
+                    </div>
+                  </h2>
+                  <div id="tasks-list"></div>
+                </section>
+              </div>
+            </div>
+
+            <div id="panel-operate-inbox" class="subview-panel" hidden>
+              <div class="view-stack">
+                <section id="inbox-needs-decision">
+                  <div class="card-header">
+                    <div>
+                      <h2 style="margin: 0; border: 0; padding: 0;">Needs Decision</h2>
+                      <p class="muted" style="margin: 4px 0 0;">Blocking approvals, sync conflicts, candidate memories, mutations, and aspect proposals.</p>
+                    </div>
+                    <button id="inbox-jump-desk-btn" class="secondary" type="button" style="margin: 0;">Review Task Approvals in Desk</button>
                   </div>
-                </h2>
-                <div id="tasks-list"></div>
-              </section>
+                  <div id="inbox-approvals-summary" class="muted" style="margin-top: 8px;">0 pending task approvals.</div>
+                </section>
+
+                <div class="two-col-grid">
+                  <section id="conflicts-section">
+                    <h2>Sync Conflicts</h2>
+                    <div id="conflicts"></div>
+                  </section>
+
+                  <section id="candidates-section">
+                    <h2>Candidate Confirmations</h2>
+                    <div id="candidates"></div>
+                  </section>
+                </div>
+
+                <div class="two-col-grid">
+                  <section id="mutations-section">
+                    <h2>Mutation Epoch Review</h2>
+                    <div id="mutations"></div>
+                  </section>
+
+                  <section id="aspect-proposals-section">
+                    <h2>Pending Aspect Proposals</h2>
+                    <div id="aspect-proposals"></div>
+                  </section>
+                </div>
+
+                <section id="outbox-unread-section" class="inbox-divider">
+                  <div class="card-header">
+                    <div>
+                      <h2 style="margin: 0; border: 0; padding: 0;">Unread Events</h2>
+                      <p class="muted" style="margin: 4px 0 0;">Informational outbox events — acknowledging events never clears pending decisions above.</p>
+                    </div>
+                    <button id="outbox-ack-all" class="secondary" type="button" style="margin: 0;" disabled="disabled">Ack All Unread</button>
+                  </div>
+                  <div id="outbox"></div>
+                </section>
+              </div>
+            </div>
+
+            <div id="panel-operate-workflows" class="subview-panel" hidden>
+              <div class="view-stack">
+                <section id="handoffs-section">
+                  <h2>Handoffs</h2>
+                  <form id="handoff-lookup-form">
+                    <label for="handoff-lookup-id">Look up by client request ID or handoff ID</label>
+                    <div class="toolbar" style="margin-top: 6px;">
+                      <input id="handoff-lookup-id" type="text" style="flex: 1 1 260px;">
+                      <button class="secondary" type="submit" style="margin: 0;">Look up / Refresh</button>
+                    </div>
+                  </form>
+
+                  <article id="handoff-detail-panel" class="card" hidden>
+                    <h3>Handoff Detail</h3>
+                    <div id="handoff-detail" aria-live="polite"></div>
+                  </article>
+
+                  <div id="handoffs"></div>
+
+                  <details class="panel-collapse">
+                    <summary>Submit new handoff</summary>
+                    <form id="handoff-form">
+                      <div class="form-grid">
+                        <div class="form-field">
+                          <label for="handoff-request">Client request ID</label>
+                          <input id="handoff-request" name="client_request_id" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" aria-describedby="handoff-retry">
+                          <small id="handoff-retry">Keep this ID and the same fields when retrying.</small>
+                        </div>
+                        <div class="form-field" style="display: flex; align-items: flex-end;">
+                          <button id="new-handoff-request" class="secondary" type="button">Generate new request ID</button>
+                        </div>
+                        <div class="form-field">
+                          <label for="handoff-task">Task ID (required if no promise ID)</label>
+                          <input id="handoff-task" name="task_id" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
+                        </div>
+                        <div class="form-field">
+                          <label for="handoff-promise">Promise ID (required if no task ID)</label>
+                          <input id="handoff-promise" name="promise_id" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
+                        </div>
+                        <div class="form-field">
+                          <label for="handoff-deadline">Deadline (UTC, YYYY-MM-DDTHH:MM:SSZ)</label>
+                          <input id="handoff-deadline" name="deadline" required placeholder="YYYY-MM-DDTHH:MM:SSZ">
+                        </div>
+                        <div class="form-field">
+                          <label for="handoff-dag">Workflow DAG</label>
+                          <input id="handoff-dag" name="dagu_dag" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
+                        </div>
+                        <div class="form-field">
+                          <label for="handoff-tools">Allowed tools (comma-separated)</label>
+                          <input id="handoff-tools" name="allowed_tools">
+                        </div>
+                        <div class="form-field">
+                          <label for="handoff-destinations">Allowed destinations (comma-separated)</label>
+                          <input id="handoff-destinations" name="allowed_destinations">
+                        </div>
+                        <div class="form-field full">
+                          <label for="handoff-checks">Acceptance checks (comma-separated)</label>
+                          <input id="handoff-checks" name="acceptance_checks" required>
+                        </div>
+                        <div class="form-field">
+                          <label for="handoff-inputs">Input references (JSON array with uri and sha256)</label>
+                          <textarea id="handoff-inputs" name="input_refs" placeholder="[]"></textarea>
+                        </div>
+                        <div class="form-field">
+                          <label for="handoff-revisions">Supplied memory revisions (JSON array with memory_id and server_revision)</label>
+                          <textarea id="handoff-revisions" name="supplied_memory_revisions" placeholder="[]"></textarea>
+                        </div>
+                      </div>
+                      <div class="toolbar">
+                        <button type="submit">Submit handoff</button>
+                        <button id="retry-handoff-request" class="secondary" type="button" disabled="disabled">Retry last request</button>
+                      </div>
+                    </form>
+                  </details>
+                </section>
+
+                <section id="routines-section">
+                  <h2>Routines</h2>
+                  <div id="routines"></div>
+
+                  <details class="panel-collapse">
+                    <summary>Create new routine</summary>
+                    <form id="routine-form">
+                      <div class="form-grid">
+                        <div class="form-field">
+                          <label for="routine-schedule">Schedule (daily HH:MM)</label>
+                          <input id="routine-schedule" name="schedule" required pattern="daily ([01][0-9]|2[0-3]):[0-5][0-9]" placeholder="daily 09:00">
+                        </div>
+                        <div class="form-field">
+                          <label for="routine-timezone">Timezone (UTC or IANA name)</label>
+                          <input id="routine-timezone" name="timezone" required value="UTC">
+                        </div>
+                        <div class="form-field">
+                          <label for="routine-deadline">Deadline in seconds</label>
+                          <input id="routine-deadline" name="deadline_seconds" type="number" min="1" max="604800" step="1" required>
+                        </div>
+                        <div class="form-field">
+                          <label for="routine-dag">Workflow DAG</label>
+                          <input id="routine-dag" name="dagu_dag" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
+                        </div>
+                        <div class="form-field">
+                          <label for="routine-overlap">Overlap policy</label>
+                          <select id="routine-overlap" name="overlap_policy">
+                            <option value="skip">skip</option>
+                            <option value="queue">queue</option>
+                            <option value="cancel_previous">cancel previous</option>
+                          </select>
+                        </div>
+                        <div class="form-field">
+                          <label for="routine-missed">Missed run policy</label>
+                          <select id="routine-missed" name="missed_run_policy">
+                            <option value="skip">skip</option>
+                            <option value="run_once">run once</option>
+                            <option value="catch_up">catch up</option>
+                          </select>
+                        </div>
+                        <div class="form-field">
+                          <label for="routine-unavailable">Worker unavailable policy</label>
+                          <select id="routine-unavailable" name="worker_unavailable_policy">
+                            <option value="defer">defer</option>
+                            <option value="fail">fail</option>
+                            <option value="fallback">fallback</option>
+                          </select>
+                        </div>
+                        <div class="form-field">
+                          <label for="routine-fallback">Permitted fallback (required for fallback policy)</label>
+                          <input id="routine-fallback" name="permitted_fallback" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
+                        </div>
+                        <div class="form-field">
+                          <label for="routine-tools">Allowed tools (comma-separated)</label>
+                          <input id="routine-tools" name="allowed_tools">
+                        </div>
+                        <div class="form-field">
+                          <label for="routine-destinations">Allowed destinations (comma-separated)</label>
+                          <input id="routine-destinations" name="allowed_destinations">
+                        </div>
+                        <div class="form-field full">
+                          <label for="routine-checks">Acceptance checks (comma-separated)</label>
+                          <input id="routine-checks" name="acceptance_checks" required>
+                        </div>
+                      </div>
+                      <div class="toolbar">
+                        <button type="submit">Create routine</button>
+                      </div>
+                    </form>
+                  </details>
+                </section>
+              </div>
             </div>
           </div>
 
-          <!-- VIEW 2: INFRASTRUCTURE (Live Mesh Flow + Service Telemetry + Log Viewer) -->
+          <!-- VIEW 2 (Plan B+C Mesh): MESH (Topology + Devices + GitHub & Templates + Observe) -->
           <div id="view-infra" class="workspace-view" hidden>
-            <div class="view-stack">
-              <section id="mesh-flow-section">
-                <h2>
-                  <span>Live Mesh Topology &amp; Task Flow</span>
-                  <div class="toolbar" style="margin: 0;">
-                    <span id="mesh-flow-summary" class="badge">Loading mesh…</span>
-                    <button id="mesh-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh Mesh</button>
-                  </div>
-                </h2>
-                <div id="mesh-flow-stage" class="mesh-stage">
-                  <div id="mesh-flow-canvas"></div>
-                  <div id="mesh-tooltip" class="mesh-tooltip" hidden></div>
-                </div>
-              </section>
+            <div id="subnav-mesh" class="subtabs" role="tablist" aria-label="Mesh views">
+              <button id="subtab-mesh-topology" class="subtab-btn" type="button" role="tab" aria-selected="true">Topology &amp; Workers</button>
+              <button id="subtab-mesh-devices" class="subtab-btn" type="button" role="tab" aria-selected="false">Devices</button>
+              <button id="subtab-mesh-github" class="subtab-btn" type="button" role="tab" aria-selected="false">GitHub &amp; Templates</button>
+              <button id="subtab-mesh-observe" class="subtab-btn" type="button" role="tab" aria-selected="false">Observe &amp; Logs</button>
+            </div>
 
+            <div id="panel-mesh-topology" class="subview-panel">
+              <div class="view-stack">
+                <section id="mesh-flow-section">
+                  <h2>
+                    <span>Live Mesh Topology &amp; Task Flow</span>
+                    <div class="toolbar" style="margin: 0;">
+                      <span id="mesh-flow-summary" class="badge">Loading mesh…</span>
+                      <button id="mesh-refresh-btn" class="secondary" type="button" style="margin: 0;">Refresh Mesh</button>
+                    </div>
+                  </h2>
+                  <div id="mesh-flow-stage" class="mesh-stage">
+                    <div id="mesh-flow-canvas"></div>
+                    <div id="mesh-tooltip" class="mesh-tooltip" hidden></div>
+                  </div>
+                </section>
+
+                <section id="code-workers-section">
+                  <h2>
+                    <span>Code Workers Status</span>
+                    <span id="code-workers-summary" class="badge">Loading workers…</span>
+                  </h2>
+                  <div id="cockpit-code-workers" class="svc-list">Loading code workers…</div>
+                </section>
+              </div>
+            </div>
+
+            <div id="panel-mesh-devices" class="subview-panel" hidden>
               <section>
                 <h2>Manage Devices <button id="device-add" type="button">Add device</button></h2>
                 <div id="managed-device-list" class="svc-list"></div>
                 <form id="device-editor" hidden>
-                  <label id="device-field-id">Device ID<input id="device-id" required></label>
-                  <label id="device-field-name">Display name<input id="device-name"></label>
-                  <label id="device-field-ip">IP address or hostname<input id="device-ip"></label>
-                  <label id="device-field-os">Operating system<select id="device-os"><option value="">Unspecified</option><option>linux</option><option>macos</option><option>windows</option></select></label>
-                  <label id="device-field-linux_distro">Linux distribution<input id="device-linux_distro"></label>
-                  <fieldset><legend>Package managers</legend><div id="device-presets"></div></fieldset>
-                  <label id="device-field-package_managers">Additional package managers (comma-separated)<input id="device-package_managers"></label>
-                  <label id="device-field-aur_helpers">AUR helpers (comma-separated)<input id="device-aur_helpers"></label>
-                  <label id="device-field-model_providers">Model providers (comma-separated)<input id="device-model_providers"></label>
-                  <label id="device-field-headless_clients">Headless clients (comma-separated)<input id="device-headless_clients"></label>
-                  <label id="device-field-code_worker">Coding worker capability<input id="device-code_worker" type="checkbox"></label>
-                  <label id="device-field-sandbox_runtime">Sandbox runtime<select id="device-sandbox_runtime"><option value="">Unspecified</option><option>podman</option><option>docker</option><option>none</option></select></label>
-                  <label id="device-field-layerfs_available">LayerFS available<input id="device-layerfs_available" type="checkbox"></label>
-                  <label id="device-field-git_workspace_mode">Git workspace mode<select id="device-git_workspace_mode"><option value="">Unspecified</option><option>worktree</option><option>clone-branch-push-prune</option></select></label>
-                  <label id="device-field-max_active_runs">Maximum active runs<input id="device-max_active_runs" type="number" min="0" max="65535"></label>
-                  <label id="device-field-notes">Notes<input id="device-notes"></label>
-                  <button type="submit">Save device</button>
-                  <button id="device-cancel" type="button">Cancel</button>
+                  <fieldset>
+                    <legend>1. Identity &amp; Network</legend>
+                    <div class="form-grid">
+                      <label id="device-field-id">Device ID<input id="device-id" required></label>
+                      <label id="device-field-name">Display name<input id="device-name"></label>
+                      <label id="device-field-ip" class="form-field full">IP address or hostname<input id="device-ip"></label>
+                    </div>
+                  </fieldset>
+                  <fieldset>
+                    <legend>2. OS &amp; Tooling</legend>
+                    <div class="form-grid">
+                      <label id="device-field-os">Operating system<select id="device-os"><option value="">Unspecified</option><option>linux</option><option>macos</option><option>windows</option></select></label>
+                      <label id="device-field-linux_distro">Linux distribution<input id="device-linux_distro"></label>
+                      <div class="form-field full"><label>Package manager presets</label><div id="device-presets"></div></div>
+                      <label id="device-field-package_managers">Additional package managers (comma-separated)<input id="device-package_managers"></label>
+                      <label id="device-field-aur_helpers">AUR helpers (comma-separated)<input id="device-aur_helpers"></label>
+                      <label id="device-field-model_providers">Model providers (comma-separated)<input id="device-model_providers"></label>
+                      <label id="device-field-headless_clients">Headless clients (comma-separated)<input id="device-headless_clients"></label>
+                    </div>
+                  </fieldset>
+                  <fieldset>
+                    <legend>3. Worker Sandbox</legend>
+                    <div class="form-grid">
+                      <label id="device-field-code_worker">Coding worker capability<input id="device-code_worker" type="checkbox"></label>
+                      <label id="device-field-layerfs_available">LayerFS available<input id="device-layerfs_available" type="checkbox"></label>
+                      <label id="device-field-sandbox_runtime">Sandbox runtime<select id="device-sandbox_runtime"><option value="">Unspecified</option><option>podman</option><option>docker</option><option>none</option></select></label>
+                      <label id="device-field-git_workspace_mode">Git workspace mode<select id="device-git_workspace_mode"><option value="">Unspecified</option><option>worktree</option><option>clone-branch-push-prune</option></select></label>
+                      <label id="device-field-max_active_runs">Maximum active runs<input id="device-max_active_runs" type="number" min="0" max="65535"></label>
+                      <label id="device-field-notes" class="form-field full">Notes<input id="device-notes"></label>
+                    </div>
+                  </fieldset>
+                  <div class="toolbar">
+                    <button type="submit">Save device</button>
+                    <button id="device-cancel" class="secondary" type="button">Cancel</button>
+                  </div>
                 </form>
                 <div id="device-error" role="alert"></div>
               </section>
+            </div>
 
-              <section id="code-workers-section">
-                <h2>
-                  <span>Code Workers Status</span>
-                  <span id="code-workers-summary" class="badge">Loading workers…</span>
-                </h2>
-                <div id="cockpit-code-workers" class="svc-list">Loading code workers…</div>
-              </section>
-
-              <section>
-                <h2>GitHub integration</h2>
-                <label>Personal access token<input id="github-pat" type="password" autocomplete="off"></label>
-                <div class="toolbar">
-                  <button id="github-save" type="button" style="margin: 0;">Save token</button>
-                  <button id="github-clear" class="secondary" type="button" style="margin: 0;">Clear token</button>
-                  <button id="github-refresh" class="secondary" type="button" style="margin: 0;">Load repositories</button>
-                </div>
-                <div id="github-status" role="status"></div>
-                <div class="toolbar" style="margin-top: 8px;">
-                  <label style="flex: 1 1 200px; margin: 0;">Owner allowlist (optional)<input id="github-owner" placeholder="owner/*"></label>
-                  <button id="github-owner-save" class="secondary" type="button" style="margin: 0;">Allow owner pattern</button>
-                </div>
-                <div id="github-controls" class="github-controls-bar">
-                  <div class="github-controls-row">
-                    <input id="github-filter-query" placeholder="Filter repositories by name…" style="flex: 1 1 200px; margin: 0;">
-                    <select id="github-filter-state" style="width: auto; margin: 0;">
-                      <option value="all">All states</option>
-                      <option value="watched">Watched only</option>
-                      <option value="unwatched">Unwatched only</option>
-                    </select>
-                    <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
-                      <input id="github-show-archived" type="checkbox">
-                      <span id="github-archived-label">Show archived (0)</span>
-                    </label>
-                    <span id="github-filter-count" class="badge">0 repos</span>
-                  </div>
-                  <div class="github-controls-row">
-                    <span class="muted" style="font-size: 0.78rem;">Bulk events:</span>
-                    <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-issues" type="checkbox" checked="checked"><span>issues</span></label>
-                    <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-issue_comment" type="checkbox" checked="checked"><span>issue_comment</span></label>
-                    <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-pull_request" type="checkbox" checked="checked"><span>pull_request</span></label>
-                    <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-check_suite" type="checkbox" checked="checked"><span>check_suite</span></label>
-                    <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-release" type="checkbox" checked="checked"><span>release</span></label>
-                    <button id="github-bulk-enable" type="button" style="margin: 0;">Watch &amp; Apply to Filtered (0)</button>
-                    <button id="github-bulk-disable" class="secondary" type="button" style="margin: 0;">Unwatch Filtered (0)</button>
-                  </div>
-                </div>
-                <div id="github-repos" class="github-repos-scroll"></div>
-                <div id="github-issue-templates-section" style="margin-top: 16px; border-top: 1px solid var(--line, #e2e8f0); padding-top: 12px;">
-                  <h3>Issue Templates</h3>
-                  <p class="muted" style="font-size: 0.85rem;">Cockpit-editable templates used by the assistant when drafting GitHub issues via <code>/issue</code> or chat (always held for <code>/approve</code> before posting).</p>
+            <div id="panel-mesh-github" class="subview-panel" hidden>
+              <div class="view-stack">
+                <section id="github-integration-section">
+                  <h2>GitHub Integration &amp; Issue Templates</h2>
+                  <label>Personal access token<input id="github-pat" type="password" autocomplete="off"></label>
                   <div class="toolbar">
-                    <button id="github-tpl-new" type="button" style="margin: 0;">New Template</button>
-                    <button id="github-tpl-reset" class="secondary" type="button" style="margin: 0;">Restore Built-in Defaults</button>
-                    <button id="github-tpl-refresh" class="secondary" type="button" style="margin: 0;">Refresh Templates</button>
+                    <button id="github-save" type="button" style="margin: 0;">Save token</button>
+                    <button id="github-clear" class="secondary" type="button" style="margin: 0;">Clear token</button>
+                    <button id="github-refresh" class="secondary" type="button" style="margin: 0;">Load repositories</button>
                   </div>
-                  <div id="github-issue-templates-status" role="status" class="muted" style="margin: 6px 0;"></div>
-                  <div id="github-tpl-editor" class="card" hidden="hidden" style="margin: 10px 0;">
-                    <h4 id="github-tpl-editor-title">New Issue Template</h4>
-                    <div class="toolbar">
-                      <label style="flex: 1 1 180px; margin: 0;">Name<input id="github-tpl-name" placeholder="Bug Report"></label>
-                      <label style="flex: 1 1 160px; margin: 0;">Slug<input id="github-tpl-slug" placeholder="bug-report"></label>
-                      <label style="flex: 1 1 180px; margin: 0;">Repo scope (blank = Global)<input id="github-tpl-scope" list="github-tpl-repos-datalist" placeholder="owner/repo or blank"></label>
-                      <datalist id="github-tpl-repos-datalist"></datalist>
+                  <div id="github-status" role="status"></div>
+                  <div class="toolbar" style="margin-top: 8px;">
+                    <label style="flex: 1 1 200px; margin: 0;">Owner allowlist (optional)<input id="github-owner" placeholder="owner/*"></label>
+                    <button id="github-owner-save" class="secondary" type="button" style="margin: 0;">Allow owner pattern</button>
+                  </div>
+                  <div id="github-controls" class="github-controls-bar">
+                    <div class="github-controls-row">
+                      <input id="github-filter-query" placeholder="Filter repositories by name…" style="flex: 1 1 200px; margin: 0;">
+                      <select id="github-filter-state" style="width: auto; margin: 0;">
+                        <option value="all">All states</option>
+                        <option value="watched">Watched only</option>
+                        <option value="unwatched">Unwatched only</option>
+                      </select>
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <input id="github-show-archived" type="checkbox">
+                        <span id="github-archived-label">Show archived (0)</span>
+                      </label>
+                      <span id="github-filter-count" class="badge">0 repos</span>
                     </div>
-                    <div class="toolbar" style="margin-top: 8px;">
-                      <label style="flex: 1 1 180px; margin: 0;">Title prefix<input id="github-tpl-prefix" placeholder="fix(area): "></label>
-                      <label style="flex: 1 1 180px; margin: 0;">Default labels (comma-separated)<input id="github-tpl-labels" placeholder="bug, triage"></label>
-                      <label style="flex: 0 1 100px; margin: 0;">Order<input id="github-tpl-order" type="number" value="10"></label>
-                    </div>
-                    <label style="margin-top: 8px;">Description (helps assistant pick the right template)<input id="github-tpl-desc" placeholder="Report a reproducible defect or crash"></label>
-                    <label style="margin-top: 8px;">Body template (Markdown)<textarea id="github-tpl-body" rows="6" style="font-family: monospace;"></textarea></label>
-                    <label style="display: inline-flex; align-items: center; gap: 6px; margin: 8px 0;">
-                      <input id="github-tpl-enabled" type="checkbox" checked="checked">
-                      <span>Enabled</span>
-                    </label>
-                    <div class="toolbar">
-                      <button id="github-tpl-save" type="button" style="margin: 0;">Save Template</button>
-                      <button id="github-tpl-cancel" class="secondary" type="button" style="margin: 0;">Cancel</button>
+                    <div class="github-controls-row">
+                      <span class="muted" style="font-size: 0.78rem;">Bulk events:</span>
+                      <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-issues" type="checkbox" checked="checked"><span>issues</span></label>
+                      <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-issue_comment" type="checkbox" checked="checked"><span>issue_comment</span></label>
+                      <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-pull_request" type="checkbox" checked="checked"><span>pull_request</span></label>
+                      <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-check_suite" type="checkbox" checked="checked"><span>check_suite</span></label>
+                      <label style="display: inline-flex; align-items: center; gap: 4px; margin: 0;"><input id="github-bulk-ev-release" type="checkbox" checked="checked"><span>release</span></label>
+                      <button id="github-bulk-enable" type="button" style="margin: 0;">Watch &amp; Apply to Filtered (0)</button>
+                      <button id="github-bulk-disable" class="secondary" type="button" style="margin: 0;">Unwatch Filtered (0)</button>
                     </div>
                   </div>
-                  <div id="github-issue-templates-list"></div>
-                </div>
-              </section>
+                  <div id="github-repos" class="github-repos-scroll"></div>
+                  <div id="github-issue-templates-section" style="margin-top: 18px; border-top: 1px solid var(--border); padding-top: 14px;">
+                    <h3>Issue Templates</h3>
+                    <p class="muted" style="font-size: 0.85rem;">Cockpit-editable templates used by the assistant when drafting GitHub issues via <code>/issue</code> or chat (always held for <code>/approve</code> before posting).</p>
+                    <div class="toolbar">
+                      <button id="github-tpl-new" type="button" style="margin: 0;">New Template</button>
+                      <button id="github-tpl-reset" class="secondary" type="button" style="margin: 0;">Restore Built-in Defaults</button>
+                      <button id="github-tpl-refresh" class="secondary" type="button" style="margin: 0;">Refresh Templates</button>
+                    </div>
+                    <div id="github-issue-templates-status" role="status" class="muted" style="margin: 6px 0;"></div>
+                    <div id="github-tpl-editor" class="card" hidden="hidden" style="margin: 10px 0;">
+                      <h4 id="github-tpl-editor-title">New Issue Template</h4>
+                      <div class="toolbar">
+                        <label style="flex: 1 1 180px; margin: 0;">Name<input id="github-tpl-name" placeholder="Bug Report"></label>
+                        <label style="flex: 1 1 160px; margin: 0;">Slug<input id="github-tpl-slug" placeholder="bug-report"></label>
+                        <label style="flex: 1 1 180px; margin: 0;">Repo scope (blank = Global)<input id="github-tpl-scope" list="github-tpl-repos-datalist" placeholder="owner/repo or blank"></label>
+                        <datalist id="github-tpl-repos-datalist"></datalist>
+                      </div>
+                      <div class="toolbar" style="margin-top: 8px;">
+                        <label style="flex: 1 1 180px; margin: 0;">Title prefix<input id="github-tpl-prefix" placeholder="fix(area): "></label>
+                        <label style="flex: 1 1 180px; margin: 0;">Default labels (comma-separated)<input id="github-tpl-labels" placeholder="bug, triage"></label>
+                        <label style="flex: 0 1 100px; margin: 0;">Order<input id="github-tpl-order" type="number" value="10"></label>
+                      </div>
+                      <label style="margin-top: 8px;">Description (helps assistant pick the right template)<input id="github-tpl-desc" placeholder="Report a reproducible defect or crash"></label>
+                      <label style="margin-top: 8px;">Body template (Markdown)<textarea id="github-tpl-body" rows="6" style="font-family: var(--font-mono);"></textarea></label>
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 8px 0;">
+                        <input id="github-tpl-enabled" type="checkbox" checked="checked">
+                        <span>Enabled</span>
+                      </label>
+                      <div class="toolbar">
+                        <button id="github-tpl-save" type="button" style="margin: 0;">Save Template</button>
+                        <button id="github-tpl-cancel" class="secondary" type="button" style="margin: 0;">Cancel</button>
+                      </div>
+                    </div>
+                    <div id="github-issue-templates-list"></div>
+                  </div>
+                </section>
+
+                <!-- Co-located GitHub Webhooks & Release DAGs (unified from Settings) -->
+                <section id="settings-cat-github">
+                  <div class="card-header">
+                    <h3 style="margin: 0;">Webhook Events &amp; Release DAG Mappings</h3>
+                    <button id="settings-jump-github-picker" class="ghost" type="button" style="margin: 0;">Back to Repo Picker ↑</button>
+                  </div>
+                  <p class="muted" style="margin-top: 4px;">Unified GitHub webhook event allowlist and per-repo Release DAG mappings.</p>
+                  <form id="settings-github-form">
+                    <label for="cfg-gh-events">Webhook Allowed Events (comma-separated)</label>
+                    <input id="cfg-gh-events" name="allowed_events" placeholder="issues, issue_comment, pull_request, check_suite, release">
+                    <details class="wabi-json-disclosure">
+                      <summary>
+                        <span>Release DAG Mappings (JSON)</span>
+                        <span id="json-badge-cfg-gh-release-dags" class="badge">JSON</span>
+                      </summary>
+                      <textarea id="cfg-gh-release-dags" name="release_dags" rows="3"></textarea>
+                    </details>
+                    <div class="toolbar">
+                      <button id="settings-save-github" type="submit" style="margin: 0;">Save GitHub Settings</button>
+                    </div>
+                  </form>
+                </section>
+              </div>
+            </div>
+
+            <div id="panel-mesh-observe" class="subview-panel" hidden>
               <section id="cockpit-section">
                 <h2>
                   <span>Service Telemetry &amp; Probes</span>
@@ -1593,221 +2287,64 @@
             </div>
           </div>
 
-          <!-- VIEW 3: WORKFLOWS (Handoffs + Routines + Outbox) -->
-          <div id="view-workflows" class="workspace-view" hidden>
-            <div class="view-stack">
-              <section>
-                <h2>Routine / Handoff Outbox &amp; Epoch Review</h2>
-                <h3>Mutation review</h3>
-                <div id="mutations"></div>
-                <div class="card-header">
-                  <h3 style="margin: 0;">Unread events</h3>
-                  <button id="outbox-ack-all" class="secondary" type="button" style="margin: 0;" disabled="disabled">Ack All Unread</button>
-                </div>
-                <div id="outbox"></div>
-              </section>
+          <!-- VIEW 3 (Plan B+C Companion): COMPANION (Overview + Persona + Evolution & Dreaming + Stickers) -->
+          <div id="view-companion" class="workspace-view" hidden>
+            <div id="subnav-companion" class="subtabs" role="tablist" aria-label="Companion views">
+              <button id="subtab-companion-overview" class="subtab-btn" type="button" role="tab" aria-selected="true">Overview</button>
+              <button id="subtab-companion-persona" class="subtab-btn" type="button" role="tab" aria-selected="false">Persona</button>
+              <button id="subtab-companion-evolve" class="subtab-btn" type="button" role="tab" aria-selected="false">Evolution &amp; Dreaming</button>
+              <button id="subtab-companion-stickers" class="subtab-btn" type="button" role="tab" aria-selected="false">Stickers</button>
+            </div>
 
-              <section>
-                <h2>Handoffs</h2>
-                <form id="handoff-lookup-form">
-                  <label for="handoff-lookup-id">Look up by client request ID or handoff ID</label>
-                  <div class="toolbar" style="margin-top: 6px;">
-                    <input id="handoff-lookup-id" type="text" style="flex: 1 1 260px;">
-                    <button class="secondary" type="submit" style="margin: 0;">Look up / Refresh</button>
+            <div id="panel-companion-overview" class="subview-panel">
+              <section id="persona-memory-overview">
+                <h2>Companion &amp; Memory Overview</h2>
+                <div class="two-col-grid">
+                  <div class="card">
+                    <div class="card-header"><strong>Base Persona (base.md)</strong><span id="persona-overview-base" class="badge">Loading…</span></div>
+                    <button id="persona-jump-base" type="button" class="secondary">Open Persona</button>
                   </div>
-                </form>
-
-                <article id="handoff-detail-panel" class="card" hidden>
-                  <h3>Handoff Detail</h3>
-                  <div id="handoff-detail" aria-live="polite"></div>
-                </article>
-
-                <div id="handoffs"></div>
-
-                <details class="panel-collapse">
-                  <summary>Submit new handoff</summary>
-                  <form id="handoff-form">
-                    <div class="form-grid">
-                      <div class="form-field">
-                        <label for="handoff-request">Client request ID</label>
-                        <input id="handoff-request" name="client_request_id" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" aria-describedby="handoff-retry">
-                        <small id="handoff-retry">Keep this ID and the same fields when retrying.</small>
-                      </div>
-                      <div class="form-field" style="display: flex; align-items: flex-end;">
-                        <button id="new-handoff-request" class="secondary" type="button">Generate new request ID</button>
-                      </div>
-                      <div class="form-field">
-                        <label for="handoff-task">Task ID (required if no promise ID)</label>
-                        <input id="handoff-task" name="task_id" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
-                      </div>
-                      <div class="form-field">
-                        <label for="handoff-promise">Promise ID (required if no task ID)</label>
-                        <input id="handoff-promise" name="promise_id" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
-                      </div>
-                      <div class="form-field">
-                        <label for="handoff-deadline">Deadline (UTC, YYYY-MM-DDTHH:MM:SSZ)</label>
-                        <input id="handoff-deadline" name="deadline" required placeholder="YYYY-MM-DDTHH:MM:SSZ">
-                      </div>
-                      <div class="form-field">
-                        <label for="handoff-dag">Workflow DAG</label>
-                        <input id="handoff-dag" name="dagu_dag" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
-                      </div>
-                      <div class="form-field">
-                        <label for="handoff-tools">Allowed tools (comma-separated)</label>
-                        <input id="handoff-tools" name="allowed_tools">
-                      </div>
-                      <div class="form-field">
-                        <label for="handoff-destinations">Allowed destinations (comma-separated)</label>
-                        <input id="handoff-destinations" name="allowed_destinations">
-                      </div>
-                      <div class="form-field full">
-                        <label for="handoff-checks">Acceptance checks (comma-separated)</label>
-                        <input id="handoff-checks" name="acceptance_checks" required>
-                      </div>
-                      <div class="form-field">
-                        <label for="handoff-inputs">Input references (JSON array with uri and sha256)</label>
-                        <textarea id="handoff-inputs" name="input_refs" placeholder="[]"></textarea>
-                      </div>
-                      <div class="form-field">
-                        <label for="handoff-revisions">Supplied memory revisions (JSON array with memory_id and server_revision)</label>
-                        <textarea id="handoff-revisions" name="supplied_memory_revisions" placeholder="[]"></textarea>
-                      </div>
-                    </div>
-                    <div class="toolbar">
-                      <button type="submit">Submit handoff</button>
-                      <button id="retry-handoff-request" class="secondary" type="button" disabled="disabled">Retry last request</button>
-                    </div>
-                  </form>
-                </details>
-              </section>
-
-              <section>
-                <h2>Routines</h2>
-                <div id="routines"></div>
-
-                <details class="panel-collapse">
-                  <summary>Create new routine</summary>
-                  <form id="routine-form">
-                    <div class="form-grid">
-                      <div class="form-field">
-                        <label for="routine-schedule">Schedule (daily HH:MM)</label>
-                        <input id="routine-schedule" name="schedule" required pattern="daily ([01][0-9]|2[0-3]):[0-5][0-9]" placeholder="daily 09:00">
-                      </div>
-                      <div class="form-field">
-                        <label for="routine-timezone">Timezone (UTC or IANA name)</label>
-                        <input id="routine-timezone" name="timezone" required value="UTC">
-                      </div>
-                      <div class="form-field">
-                        <label for="routine-deadline">Deadline in seconds</label>
-                        <input id="routine-deadline" name="deadline_seconds" type="number" min="1" max="604800" step="1" required>
-                      </div>
-                      <div class="form-field">
-                        <label for="routine-dag">Workflow DAG</label>
-                        <input id="routine-dag" name="dagu_dag" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
-                      </div>
-                      <div class="form-field">
-                        <label for="routine-overlap">Overlap policy</label>
-                        <select id="routine-overlap" name="overlap_policy">
-                          <option value="skip">skip</option>
-                          <option value="queue">queue</option>
-                          <option value="cancel_previous">cancel previous</option>
-                        </select>
-                      </div>
-                      <div class="form-field">
-                        <label for="routine-missed">Missed run policy</label>
-                        <select id="routine-missed" name="missed_run_policy">
-                          <option value="skip">skip</option>
-                          <option value="run_once">run once</option>
-                          <option value="catch_up">catch up</option>
-                        </select>
-                      </div>
-                      <div class="form-field">
-                        <label for="routine-unavailable">Worker unavailable policy</label>
-                        <select id="routine-unavailable" name="worker_unavailable_policy">
-                          <option value="defer">defer</option>
-                          <option value="fail">fail</option>
-                          <option value="fallback">fallback</option>
-                        </select>
-                      </div>
-                      <div class="form-field">
-                        <label for="routine-fallback">Permitted fallback (required for fallback policy)</label>
-                        <input id="routine-fallback" name="permitted_fallback" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}">
-                      </div>
-                      <div class="form-field">
-                        <label for="routine-tools">Allowed tools (comma-separated)</label>
-                        <input id="routine-tools" name="allowed_tools">
-                      </div>
-                      <div class="form-field">
-                        <label for="routine-destinations">Allowed destinations (comma-separated)</label>
-                        <input id="routine-destinations" name="allowed_destinations">
-                      </div>
-                      <div class="form-field full">
-                        <label for="routine-checks">Acceptance checks (comma-separated)</label>
-                        <input id="routine-checks" name="acceptance_checks" required>
-                      </div>
-                    </div>
-                    <div class="toolbar">
-                      <button type="submit">Create routine</button>
-                    </div>
-                  </form>
-                </details>
+                  <div class="card">
+                    <div class="card-header"><strong>Owner Profile (USER.md)</strong><span id="persona-overview-owner" class="badge">Loading…</span></div>
+                    <button id="persona-jump-owner" type="button" class="secondary">Open Profile</button>
+                  </div>
+                  <div class="card">
+                    <div class="card-header"><strong>Long-Term Memory &amp; Proposals</strong><span id="persona-overview-memory" class="badge">Loading…</span></div>
+                    <button id="persona-jump-memory" type="button" class="secondary">Open Memory</button>
+                  </div>
+                  <div class="card">
+                    <div class="card-header"><strong>Daily Diary (self-evolve)</strong><span id="persona-overview-diary" class="badge">Loading…</span></div>
+                    <button id="persona-jump-diary" type="button" class="secondary">Open Evolution</button>
+                  </div>
+                </div>
               </section>
             </div>
-          </div>
 
-          <!-- VIEW 4: KNOWLEDGE (Conflicts + Candidates + Persona + Memory + Governance) -->
-          <div id="view-knowledge" class="workspace-view" hidden>
-            <div class="view-stack">
-              <section id="persona-memory-overview">
-                <h2>Persona &amp; Memory</h2>
-                <div class="two-col-grid">
-                  <div class="item"><strong>Base Persona (base.md)</strong><span id="persona-overview-base" class="badge">Loading…</span><button type="button" data-scroll-target="persona-section">Open</button></div>
-                  <div class="item"><strong>Owner Profile (USER.md)</strong><span id="persona-overview-owner" class="badge">Loading…</span><button type="button" data-scroll-target="owner-profile-section">Open</button></div>
-                  <div class="item"><strong>Long-Term Memory &amp; Proposals</strong><span id="persona-overview-memory" class="badge">Loading…</span><button type="button" data-scroll-target="candidates-section">Open</button></div>
-                  <div class="item"><strong>Daily Diary (self-evolve)</strong><span id="persona-overview-diary" class="badge">Loading…</span><button type="button" data-scroll-target="self-evolve-panel">Open</button></div>
-                </div>
-              </section>
-              <section id="memory-embeddings-panel">
-                <h2>Semantic Memory</h2>
-                <span id="emb-meta" class="badge">Loading…</span>
-                <form id="emb-settings-form">
-                  <label><input id="emb-enabled" type="checkbox"> Enable embedding search</label>
-                  <label for="emb-model">Model</label><input id="emb-model" placeholder="pool/local-embed">
-                  <label for="emb-min-sim">Minimum similarity</label><input id="emb-min-sim" type="number" min="0" max="1" step="0.05" value="0.35">
-                  <button type="submit">Save</button><button id="emb-reindex-btn" type="button">Backfill / Reindex</button>
-                </form>
-              </section>
-              <div class="two-col-grid">
-                <section id="conflicts-section">
-                  <h2>Sync Conflicts</h2>
-                  <div id="conflicts"></div>
+            <div id="panel-companion-persona" class="subview-panel" hidden>
+              <div class="view-stack">
+                <section id="persona-section">
+                  <h2>
+                    <span>Private Base Persona (Lane 1 only)</span>
+                    <span id="persona-meta" class="badge">Loading base persona…</span>
+                  </h2>
+                  <form id="persona-form">
+                    <label for="persona-content">Base Persona Markdown (hot-reloads Lane 1 replies; never enters Lane 2 workers or Git)</label>
+                    <div class="persona-editor">
+                      <pre id="persona-highlight" aria-hidden="true"></pre>
+                      <textarea id="persona-content" name="content"></textarea>
+                    </div>
+                    <div class="toolbar">
+                      <button id="persona-save-btn" type="submit" disabled="disabled">Save &amp; Hot-Reload</button>
+                      <button id="persona-reload-btn" class="secondary" type="button">Reload from server</button>
+                    </div>
+                  </form>
                 </section>
 
-                <section id="candidates-section">
-                  <h2>Candidate Confirmations</h2>
-                  <div id="candidates"></div>
-                </section>
-              </div>
-
-              <section id="persona-section">
-                <h2>
-                  <span>Private Base Persona (Lane 1 only)</span>
-                  <span id="persona-meta" class="badge">Loading base persona…</span>
-                </h2>
-                <form id="persona-form">
-                  <label for="persona-content">Base Persona Markdown (hot-reloads Lane 1 replies; never enters Lane 2 workers or Git)</label>
-                  <div class="persona-editor">
-                    <pre id="persona-highlight" aria-hidden="true"></pre>
-                    <textarea id="persona-content" name="content"></textarea>
+                <section id="owner-profile-section">
+                  <div class="card-header">
+                    <h2 style="margin: 0; border: 0; padding: 0;">Private Owner Profile (USER.md)</h2>
+                    <span id="owner-profile-meta" class="badge">Loading owner profile…</span>
                   </div>
-                  <div class="toolbar">
-                    <button id="persona-save-btn" type="submit" disabled="disabled">Save &amp; Hot-Reload</button>
-                    <button id="persona-reload-btn" class="secondary" type="button">Reload from server</button>
-                  </div>
-                </form>
-                <section id="owner-profile-section" class="persona-templates-panel" style="margin-top: 16px;">
-                  <h3>Private Owner Profile (USER.md)</h3>
-                  <span id="owner-profile-meta" class="badge">Loading owner profile…</span>
                   <form id="owner-profile-form">
                     <label for="owner-profile-display-name">Display name</label>
                     <input id="owner-profile-display-name" name="display_name" maxlength="80">
@@ -1819,9 +2356,10 @@
                     </div>
                   </form>
                 </section>
-                <div id="persona-templates-panel" class="persona-templates-panel">
+
+                <section id="persona-templates-panel">
                   <div class="card-header">
-                    <h3 style="margin: 0;">Persona Templates &amp; Versions</h3>
+                    <h2 style="margin: 0; border: 0; padding: 0;">Persona Templates &amp; Versions</h2>
                     <span id="persona-templates-meta" class="badge">Loading templates…</span>
                   </div>
                   <form id="persona-template-form">
@@ -1833,11 +2371,19 @@
                     </div>
                   </form>
                   <div id="persona-templates-list"></div>
-                </div>
-                <div id="self-evolve-panel" class="persona-templates-panel" style="margin-top: 16px;">
+                </section>
+              </div>
+            </div>
+
+            <div id="panel-companion-evolve" class="subview-panel" hidden>
+              <div class="view-stack">
+                <section id="self-evolve-panel">
                   <div class="card-header">
-                    <h3 style="margin: 0;">Self-Evolve (Daily Diary &amp; Sleep Consolidation)</h3>
-                    <span id="self-evolve-meta" class="badge">Loading self-evolve…</span>
+                    <h2 style="margin: 0; border: 0; padding: 0;">Self-Evolve (Daily Diary &amp; Sleep Consolidation)</h2>
+                    <div class="toolbar" style="margin: 0;">
+                      <span id="self-evolve-meta" class="badge">Loading self-evolve…</span>
+                      <button id="evolve-jump-dreaming-btn" class="ghost" type="button" style="margin: 0;">Dreaming Cadence (System) →</button>
+                    </div>
                   </div>
                   <form id="self-evolve-settings-form">
                     <div class="toolbar" style="flex-wrap: wrap; gap: 12px;">
@@ -1871,11 +2417,11 @@
                     </div>
                   </form>
                   <div id="self-evolve-diary-list" style="margin-top: 8px;"></div>
-                </div>
+                </section>
 
-                <div id="affect-engine-panel" class="persona-templates-panel" style="margin-top: 16px;">
+                <section id="affect-engine-panel">
                   <div class="card-header">
-                    <h3 style="margin: 0;">Persona Affect Engine (Decaying Mood State)</h3>
+                    <h2 style="margin: 0; border: 0; padding: 0;">Persona Affect Engine (Decaying Mood State)</h2>
                     <span id="affect-meta" class="badge">Loading affect…</span>
                   </div>
                   <p class="muted" style="margin: 4px 0 8px;">Server-settled decaying mood state for Lane 1 replies (zero extra LLM calls, opt-in; never affects Lane 2 or code workers).</p>
@@ -1897,14 +2443,72 @@
                     </div>
                   </form>
                   <div id="affect-state-view" style="margin-top: 8px;"></div>
+                </section>
+              </div>
+            </div>
+
+            <div id="panel-companion-stickers" class="subview-panel" hidden>
+              <section id="stickers-panel">
+                <div class="card-header">
+                  <h2 style="margin: 0; border: 0; padding: 0;">Sticker Library</h2>
+                  <span id="stickers-meta" class="badge">Loading stickers…</span>
+                </div>
+                <p class="muted" style="margin: 4px 0 10px;">Fixed-size PNG sticker library searchable on demand via Lane 1 <code>sticker_search</code> (zero idle prompt overhead).</p>
+
+                <!-- Grid-First Action Bar -->
+                <div class="sticker-action-bar">
+                  <button id="stickers-tab-import" class="secondary" type="button" style="margin: 0;">Import Image</button>
+                  <button id="stickers-tab-zip" class="secondary" type="button" style="margin: 0;">Import ZIP Pack</button>
+                  <button id="stickers-tab-gen" class="secondary" type="button" style="margin: 0;">Generate (Lane 2)</button>
+                  <button id="stickers-tab-settings" class="secondary" type="button" style="margin: 0;">Sticker Settings</button>
                 </div>
 
-                <div id="stickers-panel" class="persona-templates-panel" style="margin-top: 16px;">
-                  <div class="card-header">
-                    <h3 style="margin: 0;">Sticker Library (Import &amp; Self-Generate)</h3>
-                    <span id="stickers-meta" class="badge">Loading stickers…</span>
-                  </div>
-                  <p class="muted" style="margin: 4px 0 8px;">Fixed-size PNG sticker library searchable on demand via Lane 1 <code>sticker_search</code> (zero idle prompt overhead). Supports single image upload, ZIP pack import, Telegram <code>/sticker save</code>, and optional Lane 2 self-generation.</p>
+                <div id="stickers-pane-import" class="sticker-action-pane" hidden>
+                  <form id="stickers-import-form">
+                    <h4 style="margin: 0 0 6px;">Import Single Image</h4>
+                    <label for="sticker-import-file">Image (PNG/JPEG/WebP/GIF)</label>
+                    <input id="sticker-import-file" name="file" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
+                    <label for="sticker-import-pack">Pack</label>
+                    <input id="sticker-import-pack" name="pack" placeholder="default">
+                    <label for="sticker-import-tags">Tags (comma-separated, optional)</label>
+                    <input id="sticker-import-tags" name="tags" placeholder="shocked, 无语, cat">
+                    <label for="sticker-import-desc">Short Description (optional)</label>
+                    <input id="sticker-import-desc" name="short_desc" placeholder="Leave blank for filename / Vision auto-tag">
+                    <button id="sticker-import-btn" type="submit">Import Image</button>
+                  </form>
+                </div>
+
+                <div id="stickers-pane-zip" class="sticker-action-pane" hidden>
+                  <form id="stickers-import-zip-form">
+                    <h4 style="margin: 0 0 6px;">Import ZIP Pack</h4>
+                    <label for="sticker-zip-file">ZIP Archive (up to 60 MiB, 100 images)</label>
+                    <input id="sticker-zip-file" name="file" type="file" accept=".zip,application/zip">
+                    <label for="sticker-zip-pack">Pack Name (optional, defaults to ZIP name)</label>
+                    <input id="sticker-zip-pack" name="pack" placeholder="gemini / claude / qwen">
+                    <label style="display: inline-flex; align-items: center; gap: 6px; margin: 6px 0;">
+                      <input id="sticker-zip-skip-ref" name="skip_reference" type="checkbox" checked="checked">
+                      <span>Skip character reference sheets (参考 / reference)</span>
+                    </label>
+                    <div>
+                      <button id="sticker-zip-btn" type="submit">Import ZIP Pack</button>
+                    </div>
+                  </form>
+                </div>
+
+                <div id="stickers-pane-gen" class="sticker-action-pane" hidden>
+                  <form id="stickers-generate-form" style="margin-top: 10px;">
+                    <h4 style="margin: 0 0 6px;">Generate New Sticker (Lane 2)</h4>
+                    <div class="toolbar" style="flex-wrap: wrap; gap: 8px;">
+                      <input id="sticker-gen-prompt" name="prompt" placeholder="Prompt (e.g. cute cat holding coffee looking sleepy)" style="flex: 2 1 220px; margin: 0;">
+                      <input id="sticker-gen-pack" name="pack" placeholder="generated" style="flex: 1 1 110px; margin: 0;">
+                      <input id="sticker-gen-tags" name="tags" placeholder="tags (comma-separated)" style="flex: 1 1 140px; margin: 0;">
+                      <input id="sticker-gen-desc" name="short_desc" placeholder="short description" style="flex: 1 1 160px; margin: 0;">
+                      <button id="sticker-gen-btn" type="submit" style="margin: 0;">Generate Sticker</button>
+                    </div>
+                  </form>
+                </div>
+
+                <div id="stickers-pane-settings" class="sticker-action-pane" hidden>
                   <form id="stickers-settings-form">
                     <div class="toolbar" style="flex-wrap: wrap; gap: 12px;">
                       <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
@@ -1938,65 +2542,111 @@
                       <button id="stickers-settings-save-btn" type="submit" style="margin: 0;">Save Sticker Settings</button>
                     </div>
                   </form>
+                </div>
 
-                  <div class="two-col-grid" style="margin-top: 10px;">
-                    <form id="stickers-import-form">
-                      <h4 style="margin: 0 0 6px;">Import Single Image</h4>
-                      <label for="sticker-import-file">Image (PNG/JPEG/WebP/GIF)</label>
-                      <input id="sticker-import-file" name="file" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
-                      <label for="sticker-import-pack">Pack</label>
-                      <input id="sticker-import-pack" name="pack" placeholder="default">
-                      <label for="sticker-import-tags">Tags (comma-separated, optional)</label>
-                      <input id="sticker-import-tags" name="tags" placeholder="shocked, 无语, cat">
-                      <label for="sticker-import-desc">Short Description (optional)</label>
-                      <input id="sticker-import-desc" name="short_desc" placeholder="Leave blank for filename / Vision auto-tag">
-                      <button id="sticker-import-btn" type="submit">Import Image</button>
-                    </form>
+                <div class="toolbar" style="flex-wrap: wrap; gap: 8px; margin-top: 8px;">
+                  <select id="stickers-filter-pack" aria-label="Filter stickers by pack" style="width: auto; margin: 0;">
+                    <option value="">All packs</option>
+                  </select>
+                  <input id="stickers-filter-q" placeholder="Search tags or short_desc…" style="flex: 1 1 180px; margin: 0;">
+                  <button id="stickers-refresh-btn" class="secondary" type="button" style="margin: 0;">Search / Refresh</button>
+                  <button id="stickers-delete-pack-btn" class="secondary" type="button" style="margin: 0;">Delete Selected Pack</button>
+                </div>
+                <div id="stickers-feedback" class="muted" style="margin-top: 6px;"></div>
+                <div id="stickers-list" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-top: 10px;"></div>
+              </section>
+            </div>
+          </div>
 
-                    <form id="stickers-import-zip-form">
-                      <h4 style="margin: 0 0 6px;">Import ZIP Pack</h4>
-                      <label for="sticker-zip-file">ZIP Archive (up to 60 MiB, 100 images)</label>
-                      <input id="sticker-zip-file" name="file" type="file" accept=".zip,application/zip">
-                      <label for="sticker-zip-pack">Pack Name (optional, defaults to ZIP name)</label>
-                      <input id="sticker-zip-pack" name="pack" placeholder="gemini / claude / qwen">
-                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 6px 0;">
-                        <input id="sticker-zip-skip-ref" name="skip_reference" type="checkbox" checked="checked">
-                        <span>Skip character reference sheets (参考 / reference)</span>
-                      </label>
-                      <div>
-                        <button id="sticker-zip-btn" type="submit">Import ZIP Pack</button>
-                      </div>
-                    </form>
-                  </div>
+          <!-- VIEW 4 (Plan B+C Memory): MEMORY (Recall & Embeddings + Sources + History & Trace) -->
+          <div id="view-knowledge" class="workspace-view" hidden>
+            <div id="subnav-memory" class="subtabs" role="tablist" aria-label="Memory views">
+              <button id="subtab-memory-recall" class="subtab-btn" type="button" role="tab" aria-selected="true">Recall &amp; Embeddings</button>
+              <button id="subtab-memory-sources" class="subtab-btn" type="button" role="tab" aria-selected="false">Info Sources</button>
+              <button id="subtab-memory-trace" class="subtab-btn" type="button" role="tab" aria-selected="false">History &amp; Trace</button>
+            </div>
 
-                  <form id="stickers-generate-form" style="margin-top: 10px;">
-                    <h4 style="margin: 0 0 6px;">Generate New Sticker (Lane 2)</h4>
-                    <div class="toolbar" style="flex-wrap: wrap; gap: 8px;">
-                      <input id="sticker-gen-prompt" name="prompt" placeholder="Prompt (e.g. cute cat holding coffee looking sleepy)" style="flex: 2 1 220px; margin: 0;">
-                      <input id="sticker-gen-pack" name="pack" placeholder="generated" style="flex: 1 1 110px; margin: 0;">
-                      <input id="sticker-gen-tags" name="tags" placeholder="tags (comma-separated)" style="flex: 1 1 140px; margin: 0;">
-                      <input id="sticker-gen-desc" name="short_desc" placeholder="short description" style="flex: 1 1 160px; margin: 0;">
-                      <button id="sticker-gen-btn" type="submit" style="margin: 0;">Generate Sticker</button>
+            <div id="panel-memory-recall" class="subview-panel">
+              <div class="view-stack">
+                <section id="memory-embeddings-panel">
+                  <h2>
+                    <span>Semantic Memory</span>
+                    <span id="emb-meta" class="badge">Loading…</span>
+                  </h2>
+                  <form id="emb-settings-form">
+                    <div class="toolbar" style="margin-top: 0;">
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;"><input id="emb-enabled" type="checkbox"><span>Enable embedding search</span></label>
+                      <label style="flex: 1 1 180px; margin: 0;">Model<input id="emb-model" placeholder="pool/local-embed"></label>
+                      <label style="width: 140px; margin: 0;">Min similarity<input id="emb-min-sim" type="number" min="0" max="1" step="0.05" value="0.35"></label>
+                      <button type="submit" style="margin: 0;">Save</button>
+                      <button id="emb-reindex-btn" class="secondary" type="button" style="margin: 0;">Backfill / Reindex</button>
                     </div>
                   </form>
+                </section>
 
-                  <div class="toolbar" style="flex-wrap: wrap; gap: 8px; margin-top: 12px;">
-                    <select id="stickers-filter-pack" aria-label="Filter stickers by pack" style="width: auto; margin: 0;">
-                      <option value="">All packs</option>
-                    </select>
-                    <input id="stickers-filter-q" placeholder="Search tags or short_desc…" style="flex: 1 1 180px; margin: 0;">
-                    <button id="stickers-refresh-btn" class="secondary" type="button" style="margin: 0;">Search / Refresh</button>
-                    <button id="stickers-delete-pack-btn" class="secondary" type="button" style="margin: 0;">Delete Selected Pack</button>
+                <section>
+                  <h2>Memory Store</h2>
+                  <div class="two-col-grid">
+                    <div>
+                      <h3>Remember</h3>
+                      <form id="remember-form">
+                        <label for="scope">Scope</label>
+                        <input id="scope" name="scope" required>
+                        <label for="subject">Subject</label>
+                        <input id="subject" name="subject">
+                        <label for="record-type">Record type</label>
+                        <select id="record-type" name="record_type">
+                          <option value="fact">Fact</option>
+                          <option value="preference">Preference</option>
+                          <option value="project">Project</option>
+                          <option value="lesson">Lesson</option>
+                          <option value="promise">Promise</option>
+                          <option value="event">Event</option>
+                          <option value="import">Import</option>
+                        </select>
+                        <label for="tags">Tags (comma-separated, optional)</label>
+                        <input id="tags" name="tags" placeholder="e.g. infra, gpu, preference">
+                        <label for="content-body">Remember</label>
+                        <textarea id="content-body" name="content_body" required></textarea>
+                        <div class="toolbar">
+                          <button type="submit">Save locally</button>
+                        </div>
+                      </form>
+                    </div>
+                    <div>
+                      <details id="memories-collapse" class="panel-collapse" style="margin-top: 0;" open="open">
+                        <summary id="memories-summary">Memories (0)</summary>
+                        <div class="memory-filter-bar">
+                          <input id="memories-search" type="search" placeholder="Search memories (subject, scope, body, tags)…">
+                          <select id="memories-type-filter" aria-label="Filter memories by type">
+                            <option value="">All types</option>
+                            <option value="fact">Fact</option>
+                            <option value="preference">Preference</option>
+                            <option value="project">Project</option>
+                            <option value="lesson">Lesson</option>
+                            <option value="promise">Promise</option>
+                            <option value="event">Event</option>
+                            <option value="import">Import</option>
+                          </select>
+                          <button id="memories-clear-filters" class="ghost" type="button" hidden>Clear filters</button>
+                        </div>
+                        <div id="memories-tag-filters" class="tag-filter-bar"></div>
+                        <div id="memories" style="margin-top: 8px;"></div>
+                      </details>
+                    </div>
                   </div>
-                  <div id="stickers-feedback" class="muted" style="margin-top: 6px;"></div>
-                  <div id="stickers-list" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-top: 10px;"></div>
-                </div>
-              </section>
+                </section>
+              </div>
+            </div>
 
+            <div id="panel-memory-sources" class="subview-panel" hidden>
               <section id="info-sources-section">
                 <h2>
                   <span>Daily Personal Info Sources (Public Blog / RSS / X → Memory)</span>
-                  <span id="info-sources-meta" class="badge">Loading sources…</span>
+                  <div class="toolbar" style="margin: 0;">
+                    <span id="info-sources-meta" class="badge">Loading sources…</span>
+                    <button id="sources-jump-settings-btn" class="ghost" type="button" style="margin: 0;">Global Crawl Defaults (System) →</button>
+                  </div>
                 </h2>
                 <form id="info-sources-form">
                   <div class="two-col-grid">
@@ -2037,60 +2687,9 @@
                 </form>
                 <div id="info-sources-list" class="svc-list" style="margin-top: 12px;"></div>
               </section>
+            </div>
 
-              <section>
-                <h2>Memory Store</h2>
-                <div class="two-col-grid">
-                  <div>
-                    <h3>Remember</h3>
-                    <form id="remember-form">
-                      <label for="scope">Scope</label>
-                      <input id="scope" name="scope" required>
-                      <label for="subject">Subject</label>
-                      <input id="subject" name="subject">
-                      <label for="record-type">Record type</label>
-                      <select id="record-type" name="record_type">
-                        <option value="fact">Fact</option>
-                        <option value="preference">Preference</option>
-                        <option value="project">Project</option>
-                        <option value="lesson">Lesson</option>
-                        <option value="promise">Promise</option>
-                        <option value="event">Event</option>
-                        <option value="import">Import</option>
-                      </select>
-                      <label for="tags">Tags (comma-separated, optional)</label>
-                      <input id="tags" name="tags" placeholder="e.g. infra, gpu, preference">
-                      <label for="content-body">Remember</label>
-                      <textarea id="content-body" name="content_body" required></textarea>
-                      <div class="toolbar">
-                        <button type="submit">Save locally</button>
-                      </div>
-                    </form>
-                  </div>
-                  <div>
-                    <details id="memories-collapse" class="panel-collapse" style="margin-top: 0;">
-                      <summary id="memories-summary">Memories (0)</summary>
-                      <div class="memory-filter-bar">
-                        <input id="memories-search" type="search" placeholder="Search memories (subject, scope, body, tags)…">
-                        <select id="memories-type-filter" aria-label="Filter memories by type">
-                          <option value="">All types</option>
-                          <option value="fact">Fact</option>
-                          <option value="preference">Preference</option>
-                          <option value="project">Project</option>
-                          <option value="lesson">Lesson</option>
-                          <option value="promise">Promise</option>
-                          <option value="event">Event</option>
-                          <option value="import">Import</option>
-                        </select>
-                        <button id="memories-clear-filters" class="ghost" type="button" hidden>Clear filters</button>
-                      </div>
-                      <div id="memories-tag-filters" class="tag-filter-bar"></div>
-                      <div id="memories" style="margin-top: 8px;"></div>
-                    </details>
-                  </div>
-                </div>
-              </section>
-
+            <div id="panel-memory-trace" class="subview-panel" hidden>
               <div class="two-col-grid">
                 <section>
                   <h2>Snapshot</h2>
@@ -2111,10 +2710,9 @@
                   </div>
                   <div class="toolbar">
                     <button id="load-snapshot" type="button">Load live snapshot</button>
+                    <button id="trace-jump-inbox-btn" class="ghost" type="button">Aspect Proposals (Inbox) →</button>
                   </div>
                   <div id="snapshot-slots" style="margin-top: 12px;"></div>
-                  <h3>Pending aspect proposals</h3>
-                  <div id="aspect-proposals"></div>
                 </section>
 
                 <section>
@@ -2147,12 +2745,12 @@
             </div>
           </div>
 
-          <!-- VIEW 5: SETTINGS (Whole-Mesh Cockpit Settings Control Plane) -->
+          <!-- VIEW 5 (Plan B+C System): SYSTEM (Master-Detail Control Plane) -->
           <div id="view-settings" class="workspace-view" hidden>
-            <section id="settings-header-section">
+            <section id="settings-header-section" style="margin-bottom: 16px;">
               <div class="card-header">
                 <div>
-                  <h2 style="margin: 0;">Runtime Settings Control Plane</h2>
+                  <h2 style="margin: 0; border: 0; padding: 0;">System Control Plane</h2>
                   <p id="settings-meta" class="muted" style="margin: 4px 0 0;">Loading runtime settings…</p>
                 </div>
                 <div class="toolbar" style="margin: 0;">
@@ -2165,214 +2763,277 @@
               <datalist id="settings-discovered-models"></datalist>
             </section>
 
-            <div class="workspace-grid" style="margin-top: 14px;">
-              <!-- Category 1: GitHub Integration & Repo Monitoring -->
-              <section id="settings-cat-github">
-                <div class="card-header">
-                  <h3 style="margin: 0;">1. GitHub Integration &amp; Repo Monitoring</h3>
-                  <button id="settings-jump-github-picker" class="ghost" type="button" style="margin: 0;">Open Token &amp; Repo Picker</button>
-                </div>
-                <p class="muted" style="margin-top: 4px;">GitHub PAT &amp; watched repository toggles live in Infrastructure → GitHub integration; configure webhook events &amp; release DAG mappings here.</p>
-                <form id="settings-github-form">
-                  <label for="cfg-gh-events">Webhook Allowed Events (comma-separated)</label>
-                  <input id="cfg-gh-events" name="allowed_events" placeholder="issues, issue_comment, pull_request, check_suite, release">
-                  <label for="cfg-gh-release-dags">Release DAG Mappings (JSON: {"owner/repo":{"dag":"...","extra_params":{},"trusted_actors":["github-actions[bot]"]}})</label>
-                  <textarea id="cfg-gh-release-dags" name="release_dags" rows="3"></textarea>
-                  <div class="toolbar">
-                    <button id="settings-save-github" type="submit" style="margin: 0;">Save GitHub Settings</button>
-                  </div>
-                </form>
-              </section>
+            <div class="settings-layout">
+              <nav id="settings-cat-nav" class="settings-cat-nav" aria-label="System setting categories">
+                <button id="settings-nav-models" class="nav-tab" type="button" aria-current="page">Models &amp; Capabilities</button>
+                <button id="settings-nav-channels" class="nav-tab" type="button">Channels &amp; Quiet Hours</button>
+                <button id="settings-nav-schedules" class="nav-tab" type="button">Schedules &amp; Housekeeping</button>
+                <button id="settings-nav-cockpit" class="nav-tab" type="button">Cockpit &amp; Tuning</button>
+                <button id="settings-nav-secrets" class="nav-tab" type="button">Write-Only Secrets</button>
+                <button id="settings-nav-audit" class="nav-tab" type="button">Audit &amp; Boundary</button>
+                <button id="settings-nav-appearance" class="nav-tab" type="button">Appearance &amp; Shift</button>
+              </nav>
 
-              <!-- Category 2: Model Routing & Capabilities -->
-              <section id="settings-cat-models">
-                <h3>2. Model Routing &amp; Capabilities</h3>
-                <form id="settings-models-form">
-                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
-                    <label style="flex: 1 1 180px;">Default Model<input id="cfg-default-model" name="default_model" list="settings-discovered-models"></label>
-                    <label style="flex: 1 1 180px;">Triage Model (Lane 1)<input id="cfg-triage-model" name="triage_model" list="settings-discovered-models"></label>
-                    <label style="flex: 1 1 180px;">Deep Model (Lane 2)<input id="cfg-deep-model" name="deep_model" list="settings-discovered-models"></label>
-                    <label style="flex: 1 1 180px;">Dream Model<input id="cfg-dream-model" name="dream_model" list="settings-discovered-models"></label>
-                  </div>
-                  <label for="cfg-issue-guard-models">Issue Guard Models (comma-separated)</label>
-                  <input id="cfg-issue-guard-models" name="issue_guard_models" placeholder="group/judge">
+              <div class="view-stack">
+                <!-- Category: Model Routing & Capabilities -->
+                <section id="settings-cat-models" class="settings-cat-panel">
+                  <h3>Model Routing &amp; Capabilities</h3>
+                  <form id="settings-models-form">
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 180px;">Default Model<input id="cfg-default-model" name="default_model" list="settings-discovered-models"></label>
+                      <label style="flex: 1 1 180px;">Triage Model (Lane 1)<input id="cfg-triage-model" name="triage_model" list="settings-discovered-models"></label>
+                      <label style="flex: 1 1 180px;">Deep Model (Lane 2)<input id="cfg-deep-model" name="deep_model" list="settings-discovered-models"></label>
+                      <label style="flex: 1 1 180px;">Dream Model<input id="cfg-dream-model" name="dream_model" list="settings-discovered-models"></label>
+                    </div>
+                    <label for="cfg-issue-guard-models">Issue Guard Models (comma-separated)</label>
+                    <input id="cfg-issue-guard-models" name="issue_guard_models" placeholder="group/judge">
 
-                  <h4>Vision</h4>
-                  <label><input id="cfg-vision-enabled" name="vision_enabled" type="checkbox"> Enable Vision Recognition</label>
-                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
-                    <label style="flex: 2 1 220px;">Vision Models (comma-separated)<input id="cfg-vision-models" name="vision_models" list="settings-discovered-models"></label>
-                    <label style="flex: 1 1 100px;">Timeout (s)<input id="cfg-vision-timeout" name="vision_timeout" type="number" min="1" max="45"></label>
-                    <label style="flex: 1 1 120px;">Max Image Bytes<input id="cfg-vision-max-img" name="vision_max_img" type="number" min="1024"></label>
-                    <label style="flex: 1 1 120px;">Max Output Bytes<input id="cfg-vision-max-out" name="vision_max_out" type="number" min="256"></label>
-                  </div>
+                    <h4>Vision</h4>
+                    <label><input id="cfg-vision-enabled" name="vision_enabled" type="checkbox"> Enable Vision Recognition</label>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 2 1 220px;">Vision Models (comma-separated)<input id="cfg-vision-models" name="vision_models" list="settings-discovered-models"></label>
+                      <label style="flex: 1 1 100px;">Timeout (s)<input id="cfg-vision-timeout" name="vision_timeout" type="number" min="1" max="45"></label>
+                      <label style="flex: 1 1 120px;">Max Image Bytes<input id="cfg-vision-max-img" name="vision_max_img" type="number" min="1024"></label>
+                      <label style="flex: 1 1 120px;">Max Output Bytes<input id="cfg-vision-max-out" name="vision_max_out" type="number" min="256"></label>
+                    </div>
 
-                  <h4>Image Generation</h4>
-                  <div class="toolbar" style="gap: 14px; flex-wrap: wrap;">
-                    <label><input id="cfg-img-enabled" name="img_enabled" type="checkbox"> Enable Image Gen</label>
-                    <label><input id="cfg-img-magpie-fallback" name="img_magpie_fallback" type="checkbox"> Magpie Fallback</label>
-                  </div>
-                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
-                    <label style="flex: 1 1 200px;">ComfyUI Gateway URL<input id="cfg-img-gateway-url" name="img_gateway_url"></label>
-                    <label style="flex: 1 1 200px;">ComfyUI URL<input id="cfg-img-comfy-url" name="img_comfy_url"></label>
-                    <label style="flex: 1 1 200px;">ComfyUI Guard URL<input id="cfg-img-guard-url" name="img_guard_url"></label>
-                    <label style="flex: 1 1 140px;">Magpie Model<input id="cfg-img-magpie-model" name="img_magpie_model" list="settings-discovered-models"></label>
-                    <label style="flex: 1 1 100px;">Timeout (s)<input id="cfg-img-timeout" name="img_timeout" type="number" min="1"></label>
-                  </div>
+                    <h4>Image Generation</h4>
+                    <div class="toolbar" style="gap: 14px; flex-wrap: wrap;">
+                      <label><input id="cfg-img-enabled" name="img_enabled" type="checkbox"> Enable Image Gen</label>
+                      <label><input id="cfg-img-magpie-fallback" name="img_magpie_fallback" type="checkbox"> Magpie Fallback</label>
+                    </div>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 200px;">ComfyUI Gateway URL<input id="cfg-img-gateway-url" name="img_gateway_url"></label>
+                      <label style="flex: 1 1 200px;">ComfyUI URL<input id="cfg-img-comfy-url" name="img_comfy_url"></label>
+                      <label style="flex: 1 1 200px;">ComfyUI Guard URL<input id="cfg-img-guard-url" name="img_guard_url"></label>
+                      <label style="flex: 1 1 140px;">Magpie Model<input id="cfg-img-magpie-model" name="img_magpie_model" list="settings-discovered-models"></label>
+                      <label style="flex: 1 1 100px;">Timeout (s)<input id="cfg-img-timeout" name="img_timeout" type="number" min="1"></label>
+                    </div>
 
-                  <h4>Web Search</h4>
-                  <label><input id="cfg-ws-enabled" name="ws_enabled" type="checkbox"> Enable Web Search Skill</label>
-                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
-                    <label style="flex: 1 1 100px;">Default Count<input id="cfg-ws-count" name="ws_count" type="number" min="1" max="10"></label>
-                    <label style="flex: 1 1 100px;">Timeout (s)<input id="cfg-ws-timeout" name="ws_timeout" type="number" min="1" max="30"></label>
-                    <label style="flex: 1 1 120px;">Max Result Bytes<input id="cfg-ws-max-bytes" name="ws_max_bytes" type="number" min="256" max="12000"></label>
-                  </div>
-                  <div class="toolbar">
-                    <button id="settings-save-models" type="submit" style="margin: 0;">Save Model &amp; Capability Settings</button>
-                  </div>
-                </form>
-              </section>
+                    <h4>Web Search</h4>
+                    <label><input id="cfg-ws-enabled" name="ws_enabled" type="checkbox"> Enable Web Search Skill</label>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 100px;">Default Count<input id="cfg-ws-count" name="ws_count" type="number" min="1" max="10"></label>
+                      <label style="flex: 1 1 100px;">Timeout (s)<input id="cfg-ws-timeout" name="ws_timeout" type="number" min="1" max="30"></label>
+                      <label style="flex: 1 1 120px;">Max Result Bytes<input id="cfg-ws-max-bytes" name="ws_max_bytes" type="number" min="256" max="12000"></label>
+                    </div>
+                    <div class="toolbar">
+                      <button id="settings-save-models" type="submit" style="margin: 0;">Save Model &amp; Capability Settings</button>
+                    </div>
+                  </form>
+                </section>
 
-              <!-- Category 3: Channels, Notifications & Quiet Hours -->
-              <section id="settings-cat-channels">
-                <h3>3. Channels, Notifications &amp; Quiet Hours</h3>
-                <form id="settings-channels-form">
-                  <h4>Telegram Poller</h4>
-                  <label><input id="cfg-tg-enabled" name="tg_enabled" type="checkbox"> Enable Telegram Poller</label>
-                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
-                    <label style="flex: 1 1 140px;">Account ID<input id="cfg-tg-account" name="tg_account"></label>
-                    <label style="flex: 2 1 200px;">Allowed User IDs (comma-separated)<input id="cfg-tg-users" name="tg_users"></label>
-                    <label style="flex: 1 1 120px;">Poll Timeout (s)<input id="cfg-tg-timeout" name="tg_timeout" type="number" min="0" max="120"></label>
-                  </div>
+                <!-- Category: Channels, Notifications & Quiet Hours -->
+                <section id="settings-cat-channels" class="settings-cat-panel" hidden>
+                  <h3>Channels, Notifications &amp; Quiet Hours</h3>
+                  <form id="settings-channels-form">
+                    <h4>Telegram Poller</h4>
+                    <label><input id="cfg-tg-enabled" name="tg_enabled" type="checkbox"> Enable Telegram Poller</label>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 140px;">Account ID<input id="cfg-tg-account" name="tg_account"></label>
+                      <label style="flex: 2 1 200px;">Allowed User IDs (comma-separated)<input id="cfg-tg-users" name="tg_users"></label>
+                      <label style="flex: 1 1 120px;">Poll Timeout (s)<input id="cfg-tg-timeout" name="tg_timeout" type="number" min="0" max="120"></label>
+                    </div>
 
-                  <h4>Lifecycle Notifications</h4>
-                  <label><input id="cfg-notif-enabled" name="notif_enabled" type="checkbox"> Enable Notifications</label>
-                  <label for="cfg-notif-events">Subscribed Events (comma-separated)</label>
-                  <input id="cfg-notif-events" name="notif_events" placeholder="code_work_done, pr_merged">
-                  <label for="cfg-notif-targets">Targets (JSON array: [{"channel":"telegram","address":"..."}])</label>
-                  <textarea id="cfg-notif-targets" name="notif_targets" rows="2"></textarea>
+                    <h4>Lifecycle Notifications</h4>
+                    <label><input id="cfg-notif-enabled" name="notif_enabled" type="checkbox"> Enable Notifications</label>
+                    <label for="cfg-notif-events">Subscribed Events (comma-separated)</label>
+                    <input id="cfg-notif-events" name="notif_events" placeholder="code_work_done, pr_merged">
+                    <details class="wabi-json-disclosure">
+                      <summary>
+                        <span>Notification Targets (JSON array)</span>
+                        <span id="json-badge-cfg-notif-targets" class="badge">JSON</span>
+                      </summary>
+                      <textarea id="cfg-notif-targets" name="notif_targets" rows="2"></textarea>
+                    </details>
 
-                  <h4>Quiet Hours &amp; Reply Webhooks</h4>
-                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
-                    <label style="flex: 1 1 120px;">Quiet Hours Start (HH:MM)<input id="cfg-quiet-start" name="quiet_start" placeholder="23:00"></label>
-                    <label style="flex: 1 1 120px;">Quiet Hours End (HH:MM)<input id="cfg-quiet-end" name="quiet_end" placeholder="08:00"></label>
-                  </div>
-                  <p class="muted" style="margin: 4px 0 8px;">Capability-bearing reply webhook URLs (<code>reply_webhook_url</code>, <code>reply_email_webhook_url</code>) are managed below in Write-Only Integration Secrets so they are never returned in plaintext.</p>
+                    <h4>Quiet Hours &amp; Reply Webhooks</h4>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 120px;">Quiet Hours Start (HH:MM)<input id="cfg-quiet-start" name="quiet_start" placeholder="23:00"></label>
+                      <label style="flex: 1 1 120px;">Quiet Hours End (HH:MM)<input id="cfg-quiet-end" name="quiet_end" placeholder="08:00"></label>
+                    </div>
+                    <p class="muted" style="margin: 4px 0 8px;">Capability-bearing reply webhook URLs (<code>reply_webhook_url</code>, <code>reply_email_webhook_url</code>) are managed in Write-Only Integration Secrets so they are never returned in plaintext.</p>
 
-                  <h4>Nightly Persona Digest</h4>
-                  <label><input id="cfg-pdigest-enabled" name="pdigest_enabled" type="checkbox"> Enable Persona Digest</label>
-                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
-                    <label style="flex: 1 1 140px;">Owner ID<input id="cfg-pdigest-owner" name="pdigest_owner"></label>
-                    <label style="flex: 1 1 160px;">Telegram Chat ID<input id="cfg-pdigest-chat" name="pdigest_chat"></label>
-                  </div>
-                  <div class="toolbar">
-                    <button id="settings-save-channels" type="submit" style="margin: 0;">Save Channel &amp; Notification Settings</button>
-                  </div>
-                </form>
-              </section>
+                    <h4>Nightly Persona Digest</h4>
+                    <label><input id="cfg-pdigest-enabled" name="pdigest_enabled" type="checkbox"> Enable Persona Digest</label>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 140px;">Owner ID<input id="cfg-pdigest-owner" name="pdigest_owner"></label>
+                      <label style="flex: 1 1 160px;">Telegram Chat ID<input id="cfg-pdigest-chat" name="pdigest_chat"></label>
+                    </div>
+                    <div class="toolbar">
+                      <button id="settings-save-channels" type="submit" style="margin: 0;">Save Channel &amp; Notification Settings</button>
+                    </div>
+                  </form>
+                </section>
 
-              <!-- Category 4: Schedules, Dreaming, Info Sources & Housekeeping -->
-              <section id="settings-cat-schedules">
-                <h3>4. Schedules, Dreaming, Info Sources &amp; Housekeeping</h3>
-                <div id="settings-cron-list" class="svc-list" style="margin-bottom: 10px;"></div>
-                <form id="settings-schedules-form">
-                  <label for="cfg-cron-jobs">Cron Jobs (JSON array: [{"name":"...","interval_seconds":3600,"enabled":true}])</label>
-                  <textarea id="cfg-cron-jobs" name="cron_jobs" rows="3"></textarea>
-                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
-                    <label style="flex: 1 1 150px;">Dream Min Interval (s)<input id="cfg-dream-interval" name="dream_interval" type="number" min="0"></label>
-                    <label style="flex: 1 1 130px;">Dream Min Signals<input id="cfg-dream-signals" name="dream_signals" type="number" min="0"></label>
-                  </div>
+                <!-- Category: Schedules, Dreaming, Info Sources & Housekeeping -->
+                <section id="settings-cat-schedules" class="settings-cat-panel" hidden>
+                  <h3>Schedules, Dreaming, Info Sources &amp; Housekeeping</h3>
+                  <div id="settings-cron-list" class="svc-list" style="margin-bottom: 10px;"></div>
+                  <form id="settings-schedules-form">
+                    <details class="wabi-json-disclosure">
+                      <summary>
+                        <span>Cron Jobs (JSON array)</span>
+                        <span id="json-badge-cfg-cron-jobs" class="badge">JSON</span>
+                      </summary>
+                      <textarea id="cfg-cron-jobs" name="cron_jobs" rows="3"></textarea>
+                    </details>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 150px;">Dream Min Interval (s)<input id="cfg-dream-interval" name="dream_interval" type="number" min="0"></label>
+                      <label style="flex: 1 1 130px;">Dream Min Signals<input id="cfg-dream-signals" name="dream_signals" type="number" min="0"></label>
+                    </div>
 
-                  <h4>Info Sources</h4>
-                  <label><input id="cfg-info-enabled" name="info_enabled" type="checkbox"> Enable Info Sources Crawl</label>
-                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
-                    <label style="flex: 2 1 200px;">X Feed Base URL<input id="cfg-info-xfeed" name="info_xfeed"></label>
-                    <label style="flex: 1 1 140px;">Default Scope<input id="cfg-info-scope" name="info_scope"></label>
-                    <label style="flex: 1 1 120px;">Max Items/Source<input id="cfg-info-max" name="info_max" type="number" min="0" max="200"></label>
-                  </div>
+                    <h4>Info Sources</h4>
+                    <label><input id="cfg-info-enabled" name="info_enabled" type="checkbox"> Enable Info Sources Crawl</label>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 2 1 200px;">X Feed Base URL<input id="cfg-info-xfeed" name="info_xfeed"></label>
+                      <label style="flex: 1 1 140px;">Default Scope<input id="cfg-info-scope" name="info_scope"></label>
+                      <label style="flex: 1 1 120px;">Max Items/Source<input id="cfg-info-max" name="info_max" type="number" min="0" max="200"></label>
+                    </div>
 
-                  <h4>Database Housekeeping</h4>
-                  <div class="toolbar" style="gap: 14px; flex-wrap: wrap;">
-                    <label><input id="cfg-hk-enabled" name="hk_enabled" type="checkbox"> Enable Scheduled Housekeep</label>
-                    <label><input id="cfg-hk-vacuum" name="hk_vacuum" type="checkbox"> Run Vacuum</label>
-                  </div>
-                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
-                    <label style="flex: 1 1 100px;">Interval (h)<input id="cfg-hk-interval" name="hk_interval" type="number" min="1" max="720"></label>
-                    <label style="flex: 1 1 100px;">Signals (d)<input id="cfg-hk-signals" name="hk_signals" type="number" min="1"></label>
-                    <label style="flex: 1 1 100px;">DLQ (d)<input id="cfg-hk-dlq" name="hk_dlq" type="number" min="1"></label>
-                    <label style="flex: 1 1 100px;">Outbox (d)<input id="cfg-hk-outbox" name="hk_outbox" type="number" min="1"></label>
-                    <label style="flex: 1 1 100px;">Tasks (d)<input id="cfg-hk-tasks" name="hk_tasks" type="number" min="1"></label>
-                    <label style="flex: 1 1 100px;">Audit (d)<input id="cfg-hk-audit" name="hk_audit" type="number" min="1"></label>
-                    <label style="flex: 1 1 100px;">Dev Outbox (d)<input id="cfg-hk-devout" name="hk_devout" type="number" min="1"></label>
-                  </div>
-                  <div class="toolbar">
-                    <button id="settings-save-schedules" type="submit" style="margin: 0;">Save Schedule &amp; Housekeeping Settings</button>
-                  </div>
-                </form>
-              </section>
+                    <h4>Database Housekeeping</h4>
+                    <div class="toolbar" style="gap: 14px; flex-wrap: wrap;">
+                      <label><input id="cfg-hk-enabled" name="hk_enabled" type="checkbox"> Enable Scheduled Housekeep</label>
+                      <label><input id="cfg-hk-vacuum" name="hk_vacuum" type="checkbox"> Run Vacuum</label>
+                    </div>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 100px;">Interval (h)<input id="cfg-hk-interval" name="hk_interval" type="number" min="1" max="720"></label>
+                      <label style="flex: 1 1 100px;">Signals (d)<input id="cfg-hk-signals" name="hk_signals" type="number" min="1"></label>
+                      <label style="flex: 1 1 100px;">DLQ (d)<input id="cfg-hk-dlq" name="hk_dlq" type="number" min="1"></label>
+                      <label style="flex: 1 1 100px;">Outbox (d)<input id="cfg-hk-outbox" name="hk_outbox" type="number" min="1"></label>
+                      <label style="flex: 1 1 100px;">Tasks (d)<input id="cfg-hk-tasks" name="hk_tasks" type="number" min="1"></label>
+                      <label style="flex: 1 1 100px;">Audit (d)<input id="cfg-hk-audit" name="hk_audit" type="number" min="1"></label>
+                      <label style="flex: 1 1 100px;">Dev Outbox (d)<input id="cfg-hk-devout" name="hk_devout" type="number" min="1"></label>
+                    </div>
+                    <div class="toolbar">
+                      <button id="settings-save-schedules" type="submit" style="margin: 0;">Save Schedule &amp; Housekeeping Settings</button>
+                    </div>
+                  </form>
+                </section>
 
-              <!-- Category 5: Cockpit, Workflows & Runtime Tuning -->
-              <section id="settings-cat-cockpit">
-                <h3>5. Cockpit, Workflows &amp; Runtime Tuning</h3>
-                <form id="settings-cockpit-form">
-                  <label for="cfg-cockpit-dags">Allowed Dagu DAGs (comma-separated; or pick discovered DAGs below)</label>
-                  <input id="cfg-cockpit-dags" name="allowed_dagu_dags">
-                  <div id="settings-dags-picker" class="toolbar" style="flex-wrap: wrap; gap: 8px; margin: 6px 0;"></div>
+                <!-- Category: Cockpit, Workflows & Runtime Tuning -->
+                <section id="settings-cat-cockpit" class="settings-cat-panel" hidden>
+                  <h3>Cockpit, Workflows &amp; Runtime Tuning</h3>
+                  <form id="settings-cockpit-form">
+                    <label for="cfg-cockpit-dags">Allowed Dagu DAGs (comma-separated; or pick discovered DAGs below)</label>
+                    <input id="cfg-cockpit-dags" name="allowed_dagu_dags">
+                    <div id="settings-dags-picker" class="toolbar" style="flex-wrap: wrap; gap: 8px; margin: 6px 0;"></div>
 
-                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
-                    <label style="flex: 1 1 160px;">Monitor Label<input id="cfg-cockpit-mon-label" name="monitor_label"></label>
-                    <label style="flex: 2 1 220px;">Monitor URL<input id="cfg-cockpit-mon-url" name="monitor_url"></label>
-                  </div>
-                  <label for="cfg-cockpit-probes">Service Probes (JSON map, loopback URLs only)</label>
-                  <textarea id="cfg-cockpit-probes" name="service_probes" rows="2"></textarea>
-                  <label for="cfg-cockpit-log-files">Allowed Log Files (JSON map of service to filename inside server log_dir)</label>
-                  <textarea id="cfg-cockpit-log-files" name="log_files" rows="2"></textarea>
-                  <label for="cfg-handoff-routes">Handoff Routes (JSON array)</label>
-                  <textarea id="cfg-handoff-routes" name="handoff_routes" rows="2"></textarea>
-                  <label for="cfg-route-probes">Route Probe URLs (JSON map)</label>
-                  <textarea id="cfg-route-probes" name="route_probe_urls" rows="2"></textarea>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 160px;">Monitor Label<input id="cfg-cockpit-mon-label" name="monitor_label"></label>
+                      <label style="flex: 2 1 220px;">Monitor URL<input id="cfg-cockpit-mon-url" name="monitor_url"></label>
+                    </div>
+                    <details class="wabi-json-disclosure">
+                      <summary>
+                        <span>Service Probes (JSON map, loopback URLs only)</span>
+                        <span id="json-badge-cfg-cockpit-probes" class="badge">JSON</span>
+                      </summary>
+                      <textarea id="cfg-cockpit-probes" name="service_probes" rows="2"></textarea>
+                    </details>
+                    <details class="wabi-json-disclosure">
+                      <summary>
+                        <span>Allowed Log Files (JSON map)</span>
+                        <span id="json-badge-cfg-cockpit-log-files" class="badge">JSON</span>
+                      </summary>
+                      <textarea id="cfg-cockpit-log-files" name="log_files" rows="2"></textarea>
+                    </details>
+                    <details class="wabi-json-disclosure">
+                      <summary>
+                        <span>Handoff Routes (JSON array)</span>
+                        <span id="json-badge-cfg-handoff-routes" class="badge">JSON</span>
+                      </summary>
+                      <textarea id="cfg-handoff-routes" name="handoff_routes" rows="2"></textarea>
+                    </details>
+                    <details class="wabi-json-disclosure">
+                      <summary>
+                        <span>Route Probe URLs (JSON map)</span>
+                        <span id="json-badge-cfg-route-probes" class="badge">JSON</span>
+                      </summary>
+                      <textarea id="cfg-route-probes" name="route_probe_urls" rows="2"></textarea>
+                    </details>
 
-                  <h4>Runtime Tuning</h4>
-                  <label><input id="cfg-diary-local-only" name="diary_local_only" type="checkbox"> Restrict Self-Evolve diary context &amp; queries to local model routes only (hot-reload)</label>
-                  <label><input id="cfg-ops-logs-enabled" name="ops_logs_enabled" type="checkbox"> Enable read-only ops/Dagu/dispatch log inspection (<code>ops_logs</code> skill &amp; <code>/logs</code>, hot-reload)</label>
-                  <label><input id="cfg-ops-logs-local-only" name="ops_logs_local_only" type="checkbox"> Restrict Lane 1 <code>ops_logs</code> summaries to local model routes only (hot-reload)</label>
-                  <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
-                    <label style="flex: 1 1 120px;">Log Level (hot-reload)
-                      <select id="cfg-log-level" name="log_level">
-                        <option value="debug">debug</option>
-                        <option value="info">info</option>
-                        <option value="warn">warn</option>
-                        <option value="error">error</option>
+                    <h4>Runtime Tuning</h4>
+                    <label><input id="cfg-diary-local-only" name="diary_local_only" type="checkbox"> Restrict Self-Evolve diary context &amp; queries to local model routes only (hot-reload)</label>
+                    <label><input id="cfg-ops-logs-enabled" name="ops_logs_enabled" type="checkbox"> Enable read-only ops/Dagu/dispatch log inspection (<code>ops_logs</code> skill &amp; <code>/logs</code>, hot-reload)</label>
+                    <label><input id="cfg-ops-logs-local-only" name="ops_logs_local_only" type="checkbox"> Restrict Lane 1 <code>ops_logs</code> summaries to local model routes only (hot-reload)</label>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 120px;">Log Level (hot-reload)
+                        <select id="cfg-log-level" name="log_level">
+                          <option value="debug">debug</option>
+                          <option value="info">info</option>
+                          <option value="warn">warn</option>
+                          <option value="error">error</option>
+                        </select>
+                      </label>
+                      <label style="flex: 1 1 110px;">Poll (ms)<input id="cfg-poll-ms" name="poll_ms" type="number" min="50" max="60000"></label>
+                      <label style="flex: 1 1 110px;">Dispatch (ms)<input id="cfg-dispatch-ms" name="dispatch_ms" type="number" min="50" max="60000"></label>
+                      <label style="flex: 1 1 110px;">Max Outbox Attempts<input id="cfg-max-attempts" name="max_attempts" type="number" min="1" max="50"></label>
+                      <label style="flex: 1 1 120px;">Routine Tick (ms)<input id="cfg-routine-tick" name="routine_tick" type="number" min="0" max="300000"></label>
+                    </div>
+                    <div class="toolbar">
+                      <button id="settings-save-cockpit" type="submit" style="margin: 0;">Save Cockpit &amp; Runtime Settings</button>
+                    </div>
+                  </form>
+                </section>
+
+                <!-- Write-Only Secrets -->
+                <section id="settings-secrets-section" class="settings-cat-panel" hidden>
+                  <h3>Write-Only Integration Secrets</h3>
+                  <p class="muted" style="margin-top: 4px;">Stored server-side with owner-only file permissions (<code>0600</code> / protected DACL). Plaintext values are never returned to the browser or written to audit logs.</p>
+                  <div id="settings-secrets-list" class="svc-list">Loading secret slots…</div>
+                </section>
+
+                <!-- Audit Log & Server-Only Boundary -->
+                <section id="settings-audit-section" class="settings-cat-panel" hidden>
+                  <h3>Settings Audit Log &amp; Server-Only Security Boundary</h3>
+                  <p class="muted" style="margin-top: 4px;">Protected bootstrap fields (SSH / <code>config.json</code> only — rejected by API if mutated from Cockpit):</p>
+                  <div id="settings-server-only-list" class="toolbar" style="flex-wrap: wrap; gap: 6px; margin-bottom: 10px;"></div>
+                  <h4>Recent Changes</h4>
+                  <div id="settings-audit-list" class="svc-list">No runtime changes recorded yet.</div>
+                </section>
+
+                <!-- Appearance & Day-Night Shift -->
+                <section id="settings-cat-appearance" class="settings-cat-panel" hidden>
+                  <h3>Wabi-Sabi Palette &amp; Day–Night Shift</h3>
+                  <p class="muted" style="margin-top: 4px;">User-selectable Wabi-Sabi palettes and Day–Night shift stored locally in your browser.</p>
+                  <div class="form-grid" style="margin-top: 10px;">
+                    <label>Color Palette
+                      <select id="cfg-appearance-palette"></select>
+                    </label>
+                    <label>Day–Night Shift Mode
+                      <select id="cfg-appearance-shift">
+                        <option value="day">Always Day (Washi)</option>
+                        <option value="auto">Auto Day–Night Shift</option>
+                        <option value="night">Always Night (Sumi)</option>
                       </select>
                     </label>
-                    <label style="flex: 1 1 110px;">Poll (ms)<input id="cfg-poll-ms" name="poll_ms" type="number" min="50" max="60000"></label>
-                    <label style="flex: 1 1 110px;">Dispatch (ms)<input id="cfg-dispatch-ms" name="dispatch_ms" type="number" min="50" max="60000"></label>
-                    <label style="flex: 1 1 110px;">Max Outbox Attempts<input id="cfg-max-attempts" name="max_attempts" type="number" min="1" max="50"></label>
-                    <label style="flex: 1 1 120px;">Routine Tick (ms)<input id="cfg-routine-tick" name="routine_tick" type="number" min="0" max="300000"></label>
+                    <label>Auto Shift Source
+                      <select id="cfg-appearance-source">
+                        <option value="solar">Solar Schedule</option>
+                        <option value="os">Follow OS Preference</option>
+                      </select>
+                    </label>
+                    <div class="toolbar" style="margin: 0; align-items: end;">
+                      <label style="flex: 1 1 100px; margin: 0;">Day Start (HH:MM)<input id="cfg-appearance-day-start" type="text" value="06:30"></label>
+                      <label style="flex: 1 1 100px; margin: 0;">Night Start (HH:MM)<input id="cfg-appearance-night-start" type="text" value="18:30"></label>
+                    </div>
                   </div>
-                  <div class="toolbar">
-                    <button id="settings-save-cockpit" type="submit" style="margin: 0;">Save Cockpit &amp; Runtime Settings</button>
-                  </div>
-                </form>
-              </section>
-
-              <!-- Write-Only Secrets -->
-              <section id="settings-secrets-section">
-                <h3>Write-Only Integration Secrets</h3>
-                <p class="muted" style="margin-top: 4px;">Stored server-side with owner-only file permissions (<code>0600</code> / protected DACL). Plaintext values are never returned to the browser or written to audit logs.</p>
-                <div id="settings-secrets-list" class="svc-list">Loading secret slots…</div>
-              </section>
-
-              <!-- Audit Log & Server-Only Boundary -->
-              <section id="settings-audit-section">
-                <h3>Settings Audit Log &amp; Server-Only Security Boundary</h3>
-                <p class="muted" style="margin-top: 4px;">Protected bootstrap fields (SSH / <code>config.json</code> only — rejected by API if mutated from Cockpit):</p>
-                <div id="settings-server-only-list" class="toolbar" style="flex-wrap: wrap; gap: 6px; margin-bottom: 10px;"></div>
-                <h4>Recent Changes</h4>
-                <div id="settings-audit-list" class="svc-list">No runtime changes recorded yet.</div>
-              </section>
+                </section>
+              </div>
             </div>
           </div>
         </main>
+        </div>
+      </div>
+
+      <!-- Quick Jump Modal (Ctrl/Cmd+K) -->
+      <div id="quick-jump-modal" class="quick-jump-backdrop" role="dialog" aria-modal="true" aria-label="Quick Jump" hidden>
+        <div class="quick-jump-modal">
+          <div style="padding: 10px 12px;">
+            <input id="quick-jump-input" type="search" placeholder="Jump to workspace, sub-view, GitHub templates, or switch palette…">
+          </div>
+          <div id="quick-jump-results" class="quick-jump-results"></div>
+        </div>
       </div>
 
       <!-- Click-to-Inspect Task Audit Trace Drawer -->
@@ -2432,52 +3093,408 @@
         return false;
       };
 
-      // Theme management (safely guarded for non-browser test runners)
+      // Extensible Wabi-Sabi Palette Registry & Day-Night Shift Engine
+      const COCKPIT_PALETTES = [
+        { id: "washi-clay", label: "Washi Clay · 和紙赭陶" },
+        { id: "moss-celadon", label: "Moss Celadon · 苔庭青磁" },
+        { id: "aizome-indigo", label: "Aizome Indigo · 藍染白練" },
+        { id: "karesansui-stone", label: "Karesansui Stone · 枯山水砂石" },
+        { id: "matcha-walnut", label: "Matcha Walnut · 抹茶胡桃" },
+        { id: "sakura-sumi", label: "Sakura Sumi · 櫻鼠炭墨" }
+      ];
       const shellEl = document.getElementById("cockpit-shell");
       const themeToggleBtn = document.getElementById("theme-toggle");
-      const applyTheme = (theme) => {
-        const next = theme === "light" ? "light" : "dark";
-        if (shellEl && shellEl.dataset) shellEl.dataset.theme = next;
-        if (themeToggleBtn) {
-          themeToggleBtn.textContent = next === "dark" ? "Use light theme" : "Use dark theme";
+      const appearanceState = {
+        palette: "washi-clay",
+        shiftMode: "day",
+        autoSource: "solar",
+        dayStart: "06:30",
+        nightStart: "18:30"
+      };
+      const parseHHMM = (raw, fallbackMinutes) => {
+        const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(raw || "").trim());
+        return m ? Number(m[1]) * 60 + Number(m[2]) : fallbackMinutes;
+      };
+      const computeSolarShift = (nowMinutes, dayStartStr, nightStartStr) => {
+        const dayStart = parseHHMM(dayStartStr, 390);
+        const nightStart = parseHHMM(nightStartStr, 1110);
+        const isDay = dayStart < nightStart
+          ? (nowMinutes >= dayStart && nowMinutes < nightStart)
+          : (nowMinutes >= dayStart || nowMinutes < nightStart);
+        let phase = isDay ? "day" : "night";
+        if (Math.abs(nowMinutes - dayStart) <= 45) phase = "dawn";
+        else if (Math.abs(nowMinutes - nightStart) <= 45) phase = "dusk";
+        return { polarity: isDay ? "light" : "dark", phase };
+      };
+      const syncAppearanceControls = () => {
+        const opts = (sel) => {
+          if (!sel) return;
+          if (!sel.children || sel.children.length !== COCKPIT_PALETTES.length) {
+            sel.replaceChildren(...COCKPIT_PALETTES.map((p) => {
+              const o = document.createElement("option");
+              o.value = p.id;
+              o.textContent = p.label;
+              return o;
+            }));
+          }
+          sel.value = appearanceState.palette;
+        };
+        opts(document.getElementById("pop-palette-select"));
+        opts(document.getElementById("cfg-appearance-palette"));
+        const popShift = document.getElementById("pop-shift-select");
+        if (popShift) popShift.value = appearanceState.shiftMode;
+        const cfgShift = document.getElementById("cfg-appearance-shift");
+        if (cfgShift) cfgShift.value = appearanceState.shiftMode;
+        const cfgSource = document.getElementById("cfg-appearance-source");
+        if (cfgSource) cfgSource.value = appearanceState.autoSource;
+        const cfgDay = document.getElementById("cfg-appearance-day-start");
+        if (cfgDay) cfgDay.value = appearanceState.dayStart;
+        const cfgNight = document.getElementById("cfg-appearance-night-start");
+        if (cfgNight) cfgNight.value = appearanceState.nightStart;
+      };
+      const applyAppearance = (patch = {}) => {
+        if (patch.palette && COCKPIT_PALETTES.some((p) => p.id === patch.palette)) appearanceState.palette = patch.palette;
+        if (["day", "auto", "night"].includes(patch.shiftMode)) appearanceState.shiftMode = patch.shiftMode;
+        if (["solar", "os"].includes(patch.autoSource)) appearanceState.autoSource = patch.autoSource;
+        if (typeof patch.dayStart === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(patch.dayStart.trim())) appearanceState.dayStart = patch.dayStart.trim();
+        if (typeof patch.nightStart === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(patch.nightStart.trim())) appearanceState.nightStart = patch.nightStart.trim();
+
+        let polarity = "light";
+        let phase = "day";
+        if (appearanceState.shiftMode === "night") {
+          polarity = "dark";
+          phase = "night";
+        } else if (appearanceState.shiftMode === "auto") {
+          if (appearanceState.autoSource === "os" && typeof window !== "undefined" && typeof window.matchMedia === "function") {
+            const osDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+            polarity = osDark ? "dark" : "light";
+            phase = polarity === "dark" ? "night" : "day";
+          } else {
+            const now = new Date();
+            const res = computeSolarShift(now.getHours() * 60 + now.getMinutes(), appearanceState.dayStart, appearanceState.nightStart);
+            polarity = res.polarity;
+            phase = res.phase;
+          }
         }
+        if (shellEl && shellEl.dataset) {
+          shellEl.dataset.palette = appearanceState.palette;
+          shellEl.dataset.theme = polarity;
+          shellEl.dataset.shiftPhase = phase;
+        }
+        if (themeToggleBtn) {
+          themeToggleBtn.textContent = polarity === "dark" ? "Use light theme" : "Use dark theme";
+        }
+        syncAppearanceControls();
         try {
           if (typeof localStorage !== "undefined" && localStorage) {
-            localStorage.setItem("assistant-cockpit-theme", next);
+            localStorage.setItem("assistant-cockpit-theme", polarity);
+            localStorage.setItem("assistant-cockpit-appearance", JSON.stringify(appearanceState));
           }
         } catch {}
       };
+      const applyTheme = (theme) => {
+        applyAppearance({ shiftMode: theme === "dark" ? "night" : "day" });
+      };
       try {
         if (typeof localStorage !== "undefined" && localStorage) {
-          const savedTheme = localStorage.getItem("assistant-cockpit-theme");
-          if (savedTheme === "light" || savedTheme === "dark") applyTheme(savedTheme);
+          const rawApp = localStorage.getItem("assistant-cockpit-appearance");
+          if (rawApp) {
+            applyAppearance(JSON.parse(rawApp));
+          } else {
+            const savedTheme = localStorage.getItem("assistant-cockpit-theme");
+            if (savedTheme === "light" || savedTheme === "dark") applyTheme(savedTheme);
+            else applyAppearance({});
+          }
+        } else {
+          applyAppearance({});
         }
-      } catch {}
+      } catch {
+        applyAppearance({});
+      }
       themeToggleBtn.addEventListener("click", () => {
-        const current = shellEl?.dataset?.theme === "light" ? "light" : "dark";
+        const current = shellEl?.dataset?.theme === "dark" ? "dark" : "light";
         applyTheme(current === "dark" ? "light" : "dark");
       });
+      document.getElementById("appearance-pop-btn")?.addEventListener("click", () => {
+        const pop = document.getElementById("appearance-popover");
+        if (!pop) return;
+        const nextHidden = !pop.hidden;
+        pop.hidden = nextHidden;
+        setAttr(document.getElementById("appearance-pop-btn"), "aria-expanded", String(!nextHidden));
+      });
+      document.getElementById("appearance-pop-close")?.addEventListener("click", () => {
+        const pop = document.getElementById("appearance-popover");
+        if (pop) pop.hidden = true;
+        setAttr(document.getElementById("appearance-pop-btn"), "aria-expanded", "false");
+      });
+      document.getElementById("pop-palette-select")?.addEventListener("change", (e) => applyAppearance({ palette: e.currentTarget.value }));
+      document.getElementById("pop-shift-select")?.addEventListener("change", (e) => applyAppearance({ shiftMode: e.currentTarget.value }));
+      document.getElementById("cfg-appearance-palette")?.addEventListener("change", (e) => applyAppearance({ palette: e.currentTarget.value }));
+      document.getElementById("cfg-appearance-shift")?.addEventListener("change", (e) => applyAppearance({ shiftMode: e.currentTarget.value }));
+      document.getElementById("cfg-appearance-source")?.addEventListener("change", (e) => applyAppearance({ autoSource: e.currentTarget.value }));
+      document.getElementById("cfg-appearance-day-start")?.addEventListener("change", (e) => applyAppearance({ dayStart: e.currentTarget.value }));
+      document.getElementById("cfg-appearance-night-start")?.addEventListener("change", (e) => applyAppearance({ nightStart: e.currentTarget.value }));
+      if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+        try {
+          window.matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => {
+            if (appearanceState.shiftMode === "auto" && appearanceState.autoSource === "os") applyAppearance({});
+          });
+        } catch {}
+        if (typeof setInterval === "function") {
+          setInterval(() => {
+            if (appearanceState.shiftMode === "auto" && appearanceState.autoSource === "solar") applyAppearance({});
+          }, 60000);
+        }
+      }
 
-      // Workspace view navigation (keeps all DOM nodes mounted for state & test preservation)
+      // Plan B+C Workspace & Sub-View Navigation (all DOM nodes stay mounted)
       const views = {
-        operate: { tab: document.getElementById("nav-operate"), panel: document.getElementById("view-operate") },
-        infra: { tab: document.getElementById("nav-infra"), panel: document.getElementById("view-infra") },
-        workflows: { tab: document.getElementById("nav-workflows"), panel: document.getElementById("view-workflows") },
-        knowledge: { tab: document.getElementById("nav-knowledge"), panel: document.getElementById("view-knowledge") },
-        settings: { tab: document.getElementById("nav-settings"), panel: document.getElementById("view-settings") }
+        operate: {
+          tab: document.getElementById("nav-operate"),
+          panel: document.getElementById("view-operate"),
+          subtabs: {
+            desk: { btn: document.getElementById("subtab-operate-desk"), panel: document.getElementById("panel-operate-desk") },
+            inbox: { btn: document.getElementById("subtab-operate-inbox"), panel: document.getElementById("panel-operate-inbox") },
+            workflows: { btn: document.getElementById("subtab-operate-workflows"), panel: document.getElementById("panel-operate-workflows") }
+          }
+        },
+        companion: {
+          tab: document.getElementById("nav-companion"),
+          panel: document.getElementById("view-companion"),
+          subtabs: {
+            overview: { btn: document.getElementById("subtab-companion-overview"), panel: document.getElementById("panel-companion-overview") },
+            persona: { btn: document.getElementById("subtab-companion-persona"), panel: document.getElementById("panel-companion-persona") },
+            evolve: { btn: document.getElementById("subtab-companion-evolve"), panel: document.getElementById("panel-companion-evolve") },
+            stickers: { btn: document.getElementById("subtab-companion-stickers"), panel: document.getElementById("panel-companion-stickers") }
+          }
+        },
+        knowledge: {
+          tab: document.getElementById("nav-knowledge"),
+          panel: document.getElementById("view-knowledge"),
+          subtabs: {
+            recall: { btn: document.getElementById("subtab-memory-recall"), panel: document.getElementById("panel-memory-recall") },
+            sources: { btn: document.getElementById("subtab-memory-sources"), panel: document.getElementById("panel-memory-sources") },
+            trace: { btn: document.getElementById("subtab-memory-trace"), panel: document.getElementById("panel-memory-trace") }
+          }
+        },
+        infra: {
+          tab: document.getElementById("nav-infra"),
+          panel: document.getElementById("view-infra"),
+          subtabs: {
+            topology: { btn: document.getElementById("subtab-mesh-topology"), panel: document.getElementById("panel-mesh-topology") },
+            devices: { btn: document.getElementById("subtab-mesh-devices"), panel: document.getElementById("panel-mesh-devices") },
+            github: { btn: document.getElementById("subtab-mesh-github"), panel: document.getElementById("panel-mesh-github") },
+            observe: { btn: document.getElementById("subtab-mesh-observe"), panel: document.getElementById("panel-mesh-observe") }
+          }
+        },
+        settings: {
+          tab: document.getElementById("nav-settings"),
+          panel: document.getElementById("view-settings")
+        }
       };
-      const switchView = (name) => {
+      const switchSubView = (name, subName) => {
+        const entry = views[name];
+        if (!entry || !entry.subtabs) return;
+        const keys = Object.keys(entry.subtabs);
+        const targetKey = subName && entry.subtabs[subName] ? subName : keys[0];
+        keys.forEach((sk) => {
+          const st = entry.subtabs[sk];
+          const active = sk === targetKey;
+          if (st.panel) st.panel.hidden = !active;
+          if (st.btn) setAttr(st.btn, "aria-selected", String(active));
+        });
+      };
+      const switchView = (name, subName) => {
         if (!views[name]) return;
         Object.entries(views).forEach(([key, entry]) => {
           const active = key === name;
-          entry.panel.hidden = !active;
+          if (entry.panel) entry.panel.hidden = !active;
           if (active) setAttr(entry.tab, "aria-current", "page");
           else removeAttr(entry.tab, "aria-current");
         });
+        if (subName) switchSubView(name, subName);
       };
-      document.getElementById("cockpit-home").addEventListener("click", () => switchView("operate"));
+      document.getElementById("cockpit-home").addEventListener("click", () => switchView("operate", "desk"));
       Object.entries(views).forEach(([key, entry]) => {
-        entry.tab.addEventListener("click", () => switchView(key));
+        if (entry.tab) entry.tab.addEventListener("click", () => switchView(key));
+        if (entry.subtabs) {
+          Object.entries(entry.subtabs).forEach(([subKey, st]) => {
+            if (st.btn) st.btn.addEventListener("click", () => switchView(key, subKey));
+          });
+        }
+      });
+
+      const settingsCategories = {
+        models: { nav: document.getElementById("settings-nav-models"), panel: document.getElementById("settings-cat-models") },
+        channels: { nav: document.getElementById("settings-nav-channels"), panel: document.getElementById("settings-cat-channels") },
+        schedules: { nav: document.getElementById("settings-nav-schedules"), panel: document.getElementById("settings-cat-schedules") },
+        cockpit: { nav: document.getElementById("settings-nav-cockpit"), panel: document.getElementById("settings-cat-cockpit") },
+        secrets: { nav: document.getElementById("settings-nav-secrets"), panel: document.getElementById("settings-secrets-section") },
+        audit: { nav: document.getElementById("settings-nav-audit"), panel: document.getElementById("settings-audit-section") },
+        appearance: { nav: document.getElementById("settings-nav-appearance"), panel: document.getElementById("settings-cat-appearance") }
+      };
+      const switchSettingsCategory = (catKey) => {
+        const key = settingsCategories[catKey] ? catKey : "models";
+        Object.entries(settingsCategories).forEach(([k, c]) => {
+          const active = k === key;
+          if (c.panel) c.panel.hidden = !active;
+          if (c.nav) {
+            if (active) setAttr(c.nav, "aria-current", "page");
+            else removeAttr(c.nav, "aria-current");
+          }
+        });
+      };
+      Object.entries(settingsCategories).forEach(([k, c]) => {
+        if (c.nav) c.nav.addEventListener("click", () => switchSettingsCategory(k));
+      });
+
+      const stickerPanes = {
+        import: { btn: document.getElementById("stickers-tab-import"), pane: document.getElementById("stickers-pane-import") },
+        zip: { btn: document.getElementById("stickers-tab-zip"), pane: document.getElementById("stickers-pane-zip") },
+        gen: { btn: document.getElementById("stickers-tab-gen"), pane: document.getElementById("stickers-pane-gen") },
+        settings: { btn: document.getElementById("stickers-tab-settings"), pane: document.getElementById("stickers-pane-settings") }
+      };
+      let activeStickerPane = "";
+      const toggleStickerPane = (key) => {
+        activeStickerPane = activeStickerPane === key ? "" : key;
+        Object.entries(stickerPanes).forEach(([k, entry]) => {
+          const open = k === activeStickerPane;
+          if (entry.pane) entry.pane.hidden = !open;
+          if (entry.btn) entry.btn.className = open ? "" : "secondary";
+        });
+      };
+      Object.entries(stickerPanes).forEach(([k, entry]) => {
+        if (entry.btn) entry.btn.addEventListener("click", () => toggleStickerPane(k));
+      });
+
+      document.getElementById("status-strip-toggle")?.addEventListener("click", () => {
+        const drawer = document.getElementById("kpi-ledger-drawer");
+        if (!drawer) return;
+        const nextHidden = !drawer.hidden;
+        drawer.hidden = nextHidden;
+        setAttr(document.getElementById("status-strip-toggle"), "aria-expanded", String(!nextHidden));
+      });
+      document.getElementById("inbox-jump-desk-btn")?.addEventListener("click", () => switchView("operate", "desk"));
+      document.getElementById("persona-jump-base")?.addEventListener("click", () => switchView("companion", "persona"));
+      document.getElementById("persona-jump-owner")?.addEventListener("click", () => switchView("companion", "persona"));
+      document.getElementById("persona-jump-memory")?.addEventListener("click", () => switchView("knowledge", "recall"));
+      document.getElementById("persona-jump-diary")?.addEventListener("click", () => switchView("companion", "evolve"));
+      document.getElementById("evolve-jump-dreaming-btn")?.addEventListener("click", () => { switchView("settings"); switchSettingsCategory("schedules"); });
+      document.getElementById("sources-jump-settings-btn")?.addEventListener("click", () => { switchView("settings"); switchSettingsCategory("schedules"); });
+      document.getElementById("trace-jump-inbox-btn")?.addEventListener("click", () => switchView("operate", "inbox"));
+
+      const inboxDecisionCounts = { approvals: 0, conflicts: 0, candidates: 0, mutations: 0, aspects: 0 };
+      const updateUnifiedInboxCounts = () => {
+        const nonApprovalTotal = inboxDecisionCounts.conflicts + inboxDecisionCounts.candidates + inboxDecisionCounts.mutations + inboxDecisionCounts.aspects;
+        const total = inboxDecisionCounts.approvals + nonApprovalTotal;
+        const navBadge = document.getElementById("nav-inbox-badge");
+        if (navBadge) {
+          navBadge.textContent = String(nonApprovalTotal);
+          navBadge.hidden = nonApprovalTotal <= 0;
+        }
+        const subBadge = document.getElementById("subtab-inbox-badge");
+        if (subBadge) {
+          subBadge.textContent = String(total);
+          subBadge.hidden = total <= 0;
+        }
+        const appSum = document.getElementById("inbox-approvals-summary");
+        if (appSum) {
+          appSum.textContent = `${inboxDecisionCounts.approvals} pending task approval${inboxDecisionCounts.approvals === 1 ? "" : "s"} in Desk · ${nonApprovalTotal} other decision${nonApprovalTotal === 1 ? "" : "s"} below.`;
+        }
+      };
+
+      const jsonDisclosureIDs = [
+        ["cfg-gh-release-dags", "repos"],
+        ["cfg-notif-targets", "targets"],
+        ["cfg-cron-jobs", "jobs"],
+        ["cfg-cockpit-probes", "probes"],
+        ["cfg-cockpit-log-files", "files"],
+        ["cfg-handoff-routes", "routes"],
+        ["cfg-route-probes", "probes"]
+      ];
+      const syncJsonDisclosureBadges = () => {
+        for (const [id, unit] of jsonDisclosureIDs) {
+          const area = document.getElementById(id);
+          const badge = document.getElementById("json-badge-" + id);
+          if (!area || !badge) continue;
+          const raw = String(area.value || "").trim();
+          if (!raw) {
+            badge.textContent = "empty";
+            badge.className = "badge";
+            continue;
+          }
+          try {
+            const parsed = JSON.parse(raw);
+            const count = Array.isArray(parsed) ? parsed.length : (parsed && typeof parsed === "object" ? Object.keys(parsed).length : 1);
+            badge.textContent = `${count} ${unit} · valid`;
+            badge.className = "badge badge-ok";
+          } catch {
+            badge.textContent = "invalid JSON";
+            badge.className = "badge badge-down";
+          }
+        }
+      };
+      for (const [id] of jsonDisclosureIDs) {
+        document.getElementById(id)?.addEventListener("input", () => syncJsonDisclosureBadges());
+      }
+
+      const quickJumpTargets = [
+        { label: "Operate → Desk (Chat & Approvals)", run: () => switchView("operate", "desk") },
+        { label: "Operate → Unified Inbox", run: () => switchView("operate", "inbox") },
+        { label: "Operate → Workflows (Handoffs & Routines)", run: () => switchView("operate", "workflows") },
+        { label: "Companion → Overview", run: () => switchView("companion", "overview") },
+        { label: "Companion → Persona & Profile", run: () => switchView("companion", "persona") },
+        { label: "Companion → Evolution & Dreaming", run: () => switchView("companion", "evolve") },
+        { label: "Companion → Sticker Library", run: () => switchView("companion", "stickers") },
+        { label: "Memory → Recall & Embeddings", run: () => switchView("knowledge", "recall") },
+        { label: "Memory → Info Sources", run: () => switchView("knowledge", "sources") },
+        { label: "Memory → History & Turn Trace", run: () => switchView("knowledge", "trace") },
+        { label: "Mesh → Topology & Workers", run: () => switchView("infra", "topology") },
+        { label: "Mesh → Devices", run: () => switchView("infra", "devices") },
+        { label: "Mesh → GitHub & Issue Templates", run: () => switchView("infra", "github") },
+        { label: "Mesh → Observe & Logs", run: () => switchView("infra", "observe") },
+        { label: "System → Models & Capabilities", run: () => { switchView("settings"); switchSettingsCategory("models"); } },
+        { label: "System → Channels & Quiet Hours", run: () => { switchView("settings"); switchSettingsCategory("channels"); } },
+        { label: "System → Schedules & Housekeeping", run: () => { switchView("settings"); switchSettingsCategory("schedules"); } },
+        { label: "System → Cockpit & Tuning", run: () => { switchView("settings"); switchSettingsCategory("cockpit"); } },
+        { label: "System → Write-Only Secrets", run: () => { switchView("settings"); switchSettingsCategory("secrets"); } },
+        { label: "System → Appearance & Day-Night Shift", run: () => { switchView("settings"); switchSettingsCategory("appearance"); } }
+      ];
+      const renderQuickJumpList = (q) => {
+        const box = document.getElementById("quick-jump-results");
+        if (!box) return;
+        const term = String(q || "").trim().toLowerCase();
+        const items = [
+          ...quickJumpTargets,
+          ...COCKPIT_PALETTES.map((p) => ({ label: `Palette → ${p.label}`, run: () => applyAppearance({ palette: p.id }) }))
+        ].filter((it) => !term || it.label.toLowerCase().includes(term));
+        box.replaceChildren(...items.slice(0, 12).map((it) => {
+          const btn = element("button", "", "quick-jump-row");
+          btn.type = "button";
+          btn.replaceChildren(element("span", it.label), element("span", "Go", "badge"));
+          btn.addEventListener("click", () => {
+            const modal = document.getElementById("quick-jump-modal");
+            if (modal) modal.hidden = true;
+            it.run();
+          });
+          return btn;
+        }));
+      };
+      const openQuickJump = () => {
+        const modal = document.getElementById("quick-jump-modal");
+        const input = document.getElementById("quick-jump-input");
+        if (!modal) return;
+        modal.hidden = false;
+        if (input) {
+          input.value = "";
+          renderQuickJumpList("");
+          input.focus?.();
+        }
+      };
+      document.getElementById("quick-jump-btn")?.addEventListener("click", openQuickJump);
+      document.getElementById("quick-jump-input")?.addEventListener("input", (e) => renderQuickJumpList(e.currentTarget.value));
+      document.getElementById("quick-jump-modal")?.addEventListener("click", (e) => {
+        if ((e.target || e.currentTarget)?.id === "quick-jump-modal") (e.target || e.currentTarget).hidden = true;
       });
       document.getElementById("mobile-jump-approvals").addEventListener("click", () => {
         const tasksEl = document.getElementById("tasks-section");
@@ -2594,6 +3611,11 @@
           conflictsBadge.textContent = String(conflicts);
           conflictsBadge.hidden = conflicts <= 0;
         }
+        const summaryTextEl = document.getElementById("status-summary-text");
+        if (summaryTextEl) {
+          const triageTotal = conflicts + candidates;
+          summaryTextEl.textContent = `${online ? "Online" : "Offline"} · ${status?.device_id || "unknown"} · rev ${status?.cursor_revision ?? 0}/${status?.latest_revision ?? 0} · ${pending} outbox · ${triageTotal} triage`;
+        }
 
         const cells = [
           makeKpiCell("Device", status?.device_id || "unknown", { mono: true, title: status?.device_id || "" }),
@@ -2604,7 +3626,7 @@
           makeKpiCell("Conflicts", conflicts, {
             variant: conflicts > 0 ? "kpi-warn" : "",
             actionLabel: conflicts > 0 ? "Review" : "",
-            onAction: conflicts > 0 ? () => switchView("knowledge") : null
+            onAction: conflicts > 0 ? () => switchView("operate", "inbox") : null
           }),
           makeKpiCell("Candidates", candidates, { variant: candidates > 0 ? "kpi-warn" : "" }),
           makeKpiCell("Unread Events", unread)
@@ -2787,6 +3809,8 @@
       const renderCandidates = (candidates) => {
         const target = document.getElementById("candidates");
         const pending = candidates.filter((candidate) => candidate.status === "pending");
+        inboxDecisionCounts.candidates = pending.length;
+        updateUnifiedInboxCounts();
         const verifiedCount = cachedMemories.filter((memory) => memory.verification_state === "user_verified").length;
         document.getElementById("persona-overview-memory").textContent = `${verifiedCount} verified memories · ${pending.length} pending`;
         if (!pending.length) {
@@ -2840,6 +3864,8 @@
 
       const renderConflicts = (conflicts) => {
         const target = document.getElementById("conflicts");
+        inboxDecisionCounts.conflicts = Array.isArray(conflicts) ? conflicts.length : 0;
+        updateUnifiedInboxCounts();
         if (!conflicts.length) {
           target.replaceChildren(emptyBox("No open sync conflicts."));
           return;
@@ -3281,6 +4307,8 @@
       const renderMutations = (items) => {
         const target = document.getElementById("mutations");
         const review = items.filter((item) => item.state === "epoch_review");
+        inboxDecisionCounts.mutations = review.length;
+        updateUnifiedInboxCounts();
         if (!review.length) {
           target.replaceChildren(emptyBox("No mutations require epoch review."));
           return;
@@ -3651,10 +4679,10 @@
           renderTasks(cachedTasks);
         });
       }
-      const openMeshBtn = document.getElementById("tasks-open-mesh-btn");
+        const openMeshBtn = document.getElementById("tasks-open-mesh-btn");
       if (openMeshBtn) {
         openMeshBtn.addEventListener("click", () => {
-          switchView("infra");
+          switchView("infra", "topology");
           refreshDevices();
         });
       }
@@ -3869,7 +4897,7 @@
         const hubGroup = svgEl("g", { class: "mesh-node-group" });
         hubGroup.replaceChildren(
           svgEl("rect", {
-            x: hubX - 88, y: hubY - 36, width: 176, height: 72, rx: 12,
+            x: hubX - 88, y: hubY - 36, width: 176, height: 72, rx: 4,
             fill: "var(--surface)", stroke: "var(--accent)", "stroke-width": 2
           }),
           svgEl("text", { x: hubX, y: hubY - 8, "text-anchor": "middle", fill: "var(--text)", "font-size": 13, "font-weight": 650 }, "Control Plane Hub"),
@@ -3931,7 +4959,7 @@
           const subLabel = `${String(dev.status || "idle")}${dev.health && dev.health !== "healthy" ? " · " + String(dev.health) : ""} · w:${Number(dev.working || 0)} p:${Number(dev.pending || 0)}`;
           nodeGroup.replaceChildren(
             svgEl("rect", {
-              x: nodeX - 96, y: cy - 30, width: 192, height: 60, rx: 10,
+              x: nodeX - 96, y: cy - 30, width: 192, height: 60, rx: 3,
               fill: "var(--surface)", stroke: strokeColor, "stroke-width": isBusy ? 2.25 : 1.5
             }),
             svgEl("circle", { cx: nodeX - 78, cy: cy - 8, r: 5, fill: strokeColor }),
@@ -3969,7 +4997,7 @@
             const label = String(t.title || t.id || "task").slice(0, 26);
             pillGroup.replaceChildren(
               svgEl("rect", {
-                x: taskColX, y: ty - 13, width: 224, height: 26, rx: 13,
+                x: taskColX, y: ty - 13, width: 224, height: 26, rx: 3,
                 fill: "var(--surface)", stroke: pillStroke, "stroke-width": 1.5
               }),
               svgEl("text", { x: taskColX + 12, y: ty + 4, fill: "var(--text)", "font-size": 11 }, label)
@@ -4084,6 +5112,8 @@
         const target = document.getElementById("tasks-list");
         const terminalStates = ["completed", "failed", "cancelled"];
         const waitingCount = cachedTasks.filter((task) => task.status === "waiting_approval").length;
+        inboxDecisionCounts.approvals = waitingCount;
+        updateUnifiedInboxCounts();
         const activeCount = cachedTasks.filter((task) => !terminalStates.includes(String(task.status || ""))).length;
         const approvalsBadge = document.getElementById("nav-approvals-badge");
         if (approvalsBadge) {
@@ -4298,11 +5328,6 @@
         }
       });
       document.getElementById("owner-profile-reload-btn").addEventListener("click", loadOwnerProfile);
-      document.querySelectorAll("[data-scroll-target]").forEach((button) => button.addEventListener("click", () => {
-        const target = document.getElementById(button.dataset.scrollTarget);
-        target?.scrollIntoView({ behavior: "smooth", block: "start" });
-        target?.focus?.();
-      }));
 
       const applyPersonaDocState = (doc) => {
         const meta = document.getElementById("persona-meta");
@@ -5687,6 +6712,7 @@
 
         renderSettingsSecrets(data?.secrets || {});
         renderSettingsAudit(data?.audit || [], data?.server_only_fields || []);
+        syncJsonDisclosureBadges();
       };
 
       const loadRuntimeSettings = async () => {
@@ -5735,7 +6761,10 @@
 
       document.getElementById("settings-refresh-btn")?.addEventListener("click", () => loadRuntimeSettings());
       document.getElementById("settings-discover-btn")?.addEventListener("click", () => discoverSettingsOptions());
-      document.getElementById("settings-jump-github-picker")?.addEventListener("click", () => { switchView("infra"); });
+      document.getElementById("settings-jump-github-picker")?.addEventListener("click", () => {
+        switchView("infra", "github");
+        document.getElementById("github-integration-section")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      });
       document.getElementById("settings-reset-btn")?.addEventListener("click", async () => {
         try {
           const updated = await request("/local/settings/reset", { method: "POST" });
@@ -6503,6 +7532,8 @@
 
         const proposals = await request("/local/snapshot/aspect-proposals");
         const pending = (proposals.proposals || []).filter((proposal) => proposal.status === "pending");
+        inboxDecisionCounts.aspects = pending.length;
+        updateUnifiedInboxCounts();
         const propEl = document.getElementById("aspect-proposals");
         if (!pending.length) {
           propEl.replaceChildren(emptyBox("No pending aspect proposals."));
@@ -6641,7 +7672,18 @@
 
       if (typeof window !== "undefined") {
         window.addEventListener("keydown", (ev) => {
-          if (ev.key === "Escape") closeTaskTrace();
+          if ((ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "k") {
+            ev.preventDefault?.();
+            openQuickJump();
+            return;
+          }
+          if (ev.key === "Escape") {
+            closeTaskTrace();
+            const modal = document.getElementById("quick-jump-modal");
+            if (modal) modal.hidden = true;
+            const pop = document.getElementById("appearance-popover");
+            if (pop) pop.hidden = true;
+          }
         });
         if (typeof setInterval === "function") {
           setInterval(() => {
