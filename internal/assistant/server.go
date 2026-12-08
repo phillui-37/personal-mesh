@@ -120,6 +120,7 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("PUT /v1/persona/self-evolve/settings", s.requireAuth(s.requireUserRole(s.handleSelfEvolvePutSettings)))
 	s.mux.HandleFunc("GET /v1/persona/self-evolve/diary", s.requireAuth(s.requireUserRole(s.handleSelfEvolveDiary)))
 	s.mux.HandleFunc("POST /v1/persona/self-evolve/diary", s.requireAuth(s.requireUserRole(s.handleSelfEvolveDiary)))
+	s.mux.HandleFunc("POST /v1/persona/self-evolve/diary/review", s.requireAuth(s.requireUserRole(s.handleSelfEvolveRunDiaryReview)))
 	s.mux.HandleFunc("POST /v1/persona/self-evolve/sleep", s.requireAuth(s.requireUserRole(s.handleSelfEvolveRunSleep)))
 	s.mux.HandleFunc("POST /v1/persona/self-evolve/proposals/{id}/approve", s.requireAuth(s.requireUserRole(s.handleSelfEvolveProposalDecision)))
 	s.mux.HandleFunc("POST /v1/persona/self-evolve/proposals/{id}/reject", s.requireAuth(s.requireUserRole(s.handleSelfEvolveProposalDecision)))

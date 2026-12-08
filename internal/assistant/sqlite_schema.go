@@ -84,6 +84,26 @@ func EnsureSQLiteSchema(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"diary_review_enabled", `ALTER TABLE self_evolve_settings ADD COLUMN diary_review_enabled BOOLEAN NOT NULL DEFAULT FALSE`},
+		{"diary_review_time", `ALTER TABLE self_evolve_settings ADD COLUMN diary_review_time TEXT NOT NULL DEFAULT '04:00'`},
+		{"last_diary_review_date", `ALTER TABLE self_evolve_settings ADD COLUMN last_diary_review_date TEXT NOT NULL DEFAULT ''`},
+		{"last_diary_review_status", `ALTER TABLE self_evolve_settings ADD COLUMN last_diary_review_status TEXT NOT NULL DEFAULT ''`},
+		{"last_diary_review_note", `ALTER TABLE self_evolve_settings ADD COLUMN last_diary_review_note TEXT NOT NULL DEFAULT ''`},
+	} {
+		var present bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('self_evolve_settings') WHERE name = ?)`, col.name).Scan(&present); err != nil {
+			return err
+		}
+		if !present {
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return err
+			}
+		}
+	}
 	return tx.Commit()
 }
 
@@ -729,6 +749,11 @@ CREATE TABLE IF NOT EXISTS self_evolve_settings (
     auto_apply_persona_notes BOOLEAN NOT NULL DEFAULT FALSE,
     timezone                 TEXT NOT NULL DEFAULT 'UTC',
     idle_cooldown_seconds    INTEGER NOT NULL DEFAULT 60 CHECK (idle_cooldown_seconds BETWEEN 0 AND 3600),
+    diary_review_enabled     BOOLEAN NOT NULL DEFAULT FALSE,
+    diary_review_time        TEXT NOT NULL DEFAULT '04:00',
+    last_diary_review_date   TEXT NOT NULL DEFAULT '',
+    last_diary_review_status TEXT NOT NULL DEFAULT '',
+    last_diary_review_note   TEXT NOT NULL DEFAULT '',
     updated_at               TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 

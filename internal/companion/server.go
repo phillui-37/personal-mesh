@@ -68,6 +68,7 @@ func NewServer(daemon *Daemon) http.Handler {
 		"PUT /local/persona/self-evolve/settings",
 		"GET /local/persona/self-evolve/diary",
 		"POST /local/persona/self-evolve/diary",
+		"POST /local/persona/self-evolve/diary/review",
 		"POST /local/persona/self-evolve/sleep",
 		"POST /local/persona/self-evolve/proposals/{id}/approve",
 		"POST /local/persona/self-evolve/proposals/{id}/reject",

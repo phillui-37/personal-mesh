@@ -987,15 +987,30 @@ const run = async () => {
   get("se-auto-apply").checked = false;
   get("se-timezone").value = "Asia/Hong_Kong";
   get("se-idle-cooldown").value = "123";
+  get("se-diary-review-enabled").checked = true;
+  get("se-diary-review-time").value = "04:00";
   enqueue("PUT", "/local/persona/self-evolve/settings", response(200, {
     diary_enabled: true,
     sleep_enabled: true,
     auto_apply_persona_notes: false,
     timezone: "Asia/Hong_Kong",
-    idle_cooldown_seconds: 60
+    idle_cooldown_seconds: 123,
+    diary_review_enabled: true,
+    diary_review_time: "04:00"
   }));
   enqueue("GET", "/local/persona/self-evolve", response(200, {
-    settings: { diary_enabled: true, sleep_enabled: true, auto_apply_persona_notes: false, timezone: "Asia/Hong_Kong", idle_cooldown_seconds: 123 },
+    settings: {
+      diary_enabled: true,
+      sleep_enabled: true,
+      auto_apply_persona_notes: false,
+      timezone: "Asia/Hong_Kong",
+      idle_cooldown_seconds: 123,
+      diary_review_enabled: true,
+      diary_review_time: "04:00",
+      last_diary_review_date: "2026-12-09",
+      last_diary_review_status: "skipped_unremarkable",
+      last_diary_review_note: "Routine day " + hostile
+    },
     state: { version: 1, diary_summary: "Summary " + hostile, observations: "Obs " + hostile },
     versions: [{ version: 1, reason: "initial " + hostile }],
     proposals: [{
@@ -1013,8 +1028,12 @@ const run = async () => {
   const sePut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/persona/self-evolve/settings");
   assert.equal(JSON.parse(sePut.body).diary_enabled, true);
   assert.equal(JSON.parse(sePut.body).idle_cooldown_seconds, 123);
+  assert.equal(JSON.parse(sePut.body).diary_review_enabled, true);
+  assert.equal(JSON.parse(sePut.body).diary_review_time, "04:00");
   assert.ok(get("self-evolve-meta").textContent.includes("1 pending"));
   assert.ok(get("self-evolve-state").textContent.includes(hostile));
+  assert.ok(get("self-evolve-state").textContent.includes("04:00"));
+  assert.ok(get("self-evolve-state").textContent.includes("skipped_unremarkable"));
   assert.ok(get("self-evolve-diary-list").textContent.includes(hostile));
   assert.ok(get("self-evolve-proposals").textContent.includes("Observations:"));
   assert.ok(get("self-evolve-proposals").textContent.includes("Summary diff"));
@@ -1053,6 +1072,35 @@ const run = async () => {
   await findSEButtons(get("self-evolve-versions"), "Rollback to v1")[0].dispatch("click");
   const rbCall = calls.findLast((c) => c.method === "POST" && c.url === "/local/persona/self-evolve/rollback");
   assert.deepEqual(JSON.parse(rbCall.body), { target_version: 1 });
+
+  enqueue("POST", "/local/persona/self-evolve/diary/review", response(200, {
+    status: "written",
+    review_date: "2026-12-09",
+    turns_reviewed: 3,
+    rationale: "Memorable launch milestone"
+  }));
+  enqueue("GET", "/local/persona/self-evolve", response(200, {
+    settings: {
+      diary_enabled: true,
+      sleep_enabled: true,
+      auto_apply_persona_notes: false,
+      timezone: "Asia/Hong_Kong",
+      diary_review_enabled: true,
+      diary_review_time: "04:00",
+      last_diary_review_date: "2026-12-09",
+      last_diary_review_status: "written",
+      last_diary_review_note: "Memorable launch milestone"
+    },
+    state: { version: 3, diary_summary: "Summary", observations: "Obs" },
+    versions: [],
+    proposals: [],
+    recent_diary: [{ id: "diary-2", diary_date: "2026-12-09", content: "Shipped scheduled diary review" }],
+    unprocessed_older: 1
+  }));
+  await get("se-run-diary-review-btn").dispatch("click");
+  const reviewCall = calls.findLast((c) => c.method === "POST" && c.url === "/local/persona/self-evolve/diary/review");
+  assert.deepEqual(JSON.parse(reviewCall.body), { force: true });
+  assert.ok(get("self-evolve-state").textContent.includes("Memorable launch milestone"));
 
   const githubTokenPath = "/local/cockpit/github/token";
   const githubReposPath = "/local/cockpit/github/repos";

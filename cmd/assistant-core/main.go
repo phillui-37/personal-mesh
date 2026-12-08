@@ -527,6 +527,7 @@ func runContext(ctx context.Context, args []string) error {
 		defaultRepo = integration.defaultRepo
 		dispatchAllowed = integration.dispatchAllowed
 	}
+	var extraLoops []func(context.Context)
 	var ghPublisher *ghpub.Publisher
 	if cfg.GitHubPublisher.Enabled || integration != nil {
 		pubRepos := cfg.GitHubPublisher.AllowedRepos
@@ -1023,6 +1024,36 @@ func runContext(ctx context.Context, args []string) error {
 				tgAllowedActors = append(tgAllowedActors, strconv.FormatInt(uid, 10))
 			}
 		}
+		if selfEvolveEngine != nil && memoryOwner != "" && cfg.ModelHubURL != "" {
+			diaryModel := strings.TrimSpace(cfg.DreamModel)
+			diaryReviewer := assistant.NewLLMDiaryReviewer(
+				cfg.ModelHubURL,
+				hubToken,
+				func() string {
+					if diaryModel != "" && diaryModel != "rules" {
+						return diaryModel
+					}
+					if m := strings.TrimSpace(triageClient.CurrentModel()); m != "" {
+						return m
+					}
+					return strings.TrimSpace(cfg.DefaultModel)
+				},
+				func() bool {
+					diaryLocalOnlyMu.RLock()
+					defer diaryLocalOnlyMu.RUnlock()
+					return diaryLocalOnly
+				},
+				nil,
+			)
+			selfEvolveEngine.SetDiaryReviewer(diaryReviewer, func(fctx context.Context, since, until time.Time, maxTurns int) ([]assistant.DiaryConversationTurn, error) {
+				return assistant.FetchDailyOwnerConversations(fctx, sqlDB, memoryOwner, tgAllowedActors, since, until, maxTurns)
+			})
+			seEng := selfEvolveEngine
+			seOwner := memoryOwner
+			extraLoops = append(extraLoops, func(lctx context.Context) {
+				seEng.RunDiaryReviewScheduler(lctx, seOwner, time.Minute, logger)
+			})
+		}
 		interactiveTimeout := 20 * time.Second
 		if (skillRegistry != nil && skillRegistry.Len() > 0) || visionAnalyzer != nil {
 			interactiveTimeout = 45 * time.Second
@@ -1175,7 +1206,7 @@ func runContext(ctx context.Context, args []string) error {
 		return fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
 	}
 
-	return serveDaemonFull(ctx, httpSrv, ln, engine, twoLane, tgPoller, dispatcher, cronEmitter, cfg, logger, scheduler, routineOwners(deviceTokens))
+	return serveDaemonFull(ctx, httpSrv, ln, engine, twoLane, tgPoller, dispatcher, cronEmitter, cfg, logger, scheduler, routineOwners(deviceTokens), extraLoops...)
 }
 
 func importHybridMemory(ctx context.Context, source *memory.HybridStore, ledger assistant.SharedMemoryStore, ownerID string) error {
@@ -1440,8 +1471,9 @@ func serveDaemonWithScheduler(
 	},
 	scheduler *assistant.RoutineScheduler,
 	owners func() []assistant.DeviceIdentity,
+	extraLoops ...func(context.Context),
 ) error {
-	return serveDaemonFull(ctx, httpSrv, ln, engine, nil, nil, dispatcher, cronEmitter, cfg, logger, scheduler, owners)
+	return serveDaemonFull(ctx, httpSrv, ln, engine, nil, nil, dispatcher, cronEmitter, cfg, logger, scheduler, owners, extraLoops...)
 }
 
 func serveDaemonFull(
@@ -1460,6 +1492,7 @@ func serveDaemonFull(
 	},
 	scheduler *assistant.RoutineScheduler,
 	owners func() []assistant.DeviceIdentity,
+	extraLoops ...func(context.Context),
 ) error {
 	var wg sync.WaitGroup
 	errCh := make(chan error, 1)
@@ -1506,6 +1539,17 @@ func serveDaemonFull(
 		go func() {
 			defer wg.Done()
 			scheduler.Run(ctx, interval, owners)
+		}()
+	}
+	for _, loopFn := range extraLoops {
+		if loopFn == nil {
+			continue
+		}
+		fn := loopFn
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn(ctx)
 		}()
 	}
 

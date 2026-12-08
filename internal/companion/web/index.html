@@ -2402,7 +2402,14 @@
                       <input id="se-timezone" name="timezone" value="UTC" placeholder="Timezone (e.g. UTC, Asia/Hong_Kong)" style="width: 190px; margin: 0;">
                       <label for="se-idle-cooldown">Idle cooldown (seconds)</label>
                       <input id="se-idle-cooldown" name="idle_cooldown_seconds" type="number" min="0" max="3600" value="60" style="width: 120px; margin: 0;">
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <input id="se-diary-review-enabled" name="diary_review_enabled" type="checkbox">
+                        <span>Scheduled Daily Review (non-forced)</span>
+                      </label>
+                      <label for="se-diary-review-time">Review time</label>
+                      <input id="se-diary-review-time" name="diary_review_time" type="time" value="04:00" style="width: 120px; margin: 0;">
                       <button id="se-save-settings-btn" type="submit" style="margin: 0;">Save Self-Evolve Settings</button>
+                      <button id="se-run-diary-review-btn" class="secondary" type="button" style="margin: 0;">Review Today Now</button>
                       <button id="se-run-sleep-btn" class="secondary" type="button" style="margin: 0;">Run Sleep Now (N-1)</button>
                     </div>
                   </form>
@@ -5982,11 +5989,15 @@
         const autoBox = document.getElementById("se-auto-apply");
         const tzInput = document.getElementById("se-timezone");
         const cooldownInput = document.getElementById("se-idle-cooldown");
+        const reviewBox = document.getElementById("se-diary-review-enabled");
+        const reviewTimeInput = document.getElementById("se-diary-review-time");
         if (diaryBox) diaryBox.checked = Boolean(settings.diary_enabled);
         if (sleepBox) sleepBox.checked = Boolean(settings.sleep_enabled);
         if (autoBox) autoBox.checked = Boolean(settings.auto_apply_persona_notes);
         if (tzInput) tzInput.value = String(settings.timezone || "UTC");
         if (cooldownInput) cooldownInput.value = String(Number(settings.idle_cooldown_seconds ?? 60));
+        if (reviewBox) reviewBox.checked = Boolean(settings.diary_review_enabled);
+        if (reviewTimeInput) reviewTimeInput.value = String(settings.diary_review_time || "04:00");
         const pendingCount = (ov.proposals || []).filter((p) => p.status === "pending").length;
         meta.textContent = `v${Number(state.version || 0)} · ${Number(ov.unprocessed_older || 0)} unprocessed N-1 · ${pendingCount} pending`;
         document.getElementById("persona-overview-diary").textContent = `${settings.diary_enabled ? "Enabled" : "Disabled"} · ${Array.isArray(ov.recent_diary) ? ov.recent_diary.length : 0} entries · ${Number(ov.unprocessed_older || 0)} unprocessed`;
@@ -6002,7 +6013,18 @@
             element("strong", `Evolving Persona Observations (v${Number(state.version || 0)}): `),
             element("div", String(state.observations || "(none yet)"))
           );
-          stateEl.replaceChildren(sumBox, obsBox);
+          const reviewBox = element("div", "", "item");
+          const schedLabel = `${settings.diary_review_enabled ? "On" : "Off"} · ${String(settings.diary_review_time || "04:00")} (${String(settings.timezone || "UTC")})`;
+          const lastRunParts = [];
+          if (settings.last_diary_review_date) lastRunParts.push(String(settings.last_diary_review_date));
+          if (settings.last_diary_review_status) lastRunParts.push(String(settings.last_diary_review_status));
+          if (settings.last_diary_review_note) lastRunParts.push(String(settings.last_diary_review_note));
+          const reviewSummary = lastRunParts.length ? `${schedLabel} — Last: ${lastRunParts.join(" · ")}` : `${schedLabel} — Not run yet`;
+          reviewBox.replaceChildren(
+            element("strong", "Daily Review Schedule: "),
+            element("span", reviewSummary)
+          );
+          stateEl.replaceChildren(sumBox, obsBox, reviewBox);
         }
 
         if (propEl) {
@@ -6098,10 +6120,29 @@
                 sleep_enabled: Boolean(document.getElementById("se-sleep-enabled")?.checked),
                 auto_apply_persona_notes: Boolean(document.getElementById("se-auto-apply")?.checked),
                 timezone: String(document.getElementById("se-timezone")?.value || "UTC").trim() || "UTC",
-                idle_cooldown_seconds: Number(document.getElementById("se-idle-cooldown")?.value || 0)
+                idle_cooldown_seconds: Number(document.getElementById("se-idle-cooldown")?.value || 0),
+                diary_review_enabled: Boolean(document.getElementById("se-diary-review-enabled")?.checked),
+                diary_review_time: String(document.getElementById("se-diary-review-time")?.value || "04:00").trim() || "04:00"
               })
             });
             showMessage("Self-evolve settings saved.");
+            await loadSelfEvolve();
+          } catch (error) {
+            showMessage(error.message, true);
+          }
+        });
+      }
+
+      const seRunDiaryReviewBtn = document.getElementById("se-run-diary-review-btn");
+      if (seRunDiaryReviewBtn) {
+        seRunDiaryReviewBtn.addEventListener("click", async () => {
+          try {
+            const res = await request("/local/persona/self-evolve/diary/review", {
+              method: "POST",
+              body: JSON.stringify({ force: true })
+            });
+            const detail = res.rationale || res.message || "";
+            showMessage(`Daily diary review: ${String(res.status || "done")}${detail ? " (" + String(detail) + ")" : ""}.`);
             await loadSelfEvolve();
           } catch (error) {
             showMessage(error.message, true);

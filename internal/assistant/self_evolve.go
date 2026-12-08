@@ -33,6 +33,10 @@ const (
 	maxYesterdayDiaryTailBytes    = 1200
 	maxDiaryEntriesPerDay         = 12
 	maxSleepInputBytes            = 8 << 10
+	defaultDiaryReviewTime        = "04:00"
+	maxDiaryReviewNoteBytes       = 300
+	maxDiaryReviewTurns           = 40
+	maxDiaryReviewInputBytes      = 10 << 10
 )
 
 var (
@@ -44,6 +48,7 @@ var (
 	ErrSelfEvolveDailyCap    = errors.New("assistant: daily self-evolve diary entry limit reached")
 
 	validDiaryDateRe     = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	validClockHHMMRe     = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
 	promptInjectPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bignore\s+(all\s+)?(previous|prior|system)\s+instructions?\b`),
 		regexp.MustCompile(`(?i)\boverride\s+(system|core|safety|identity)\s+(prompt|rules?|boundaries?)\b`),
@@ -62,6 +67,11 @@ type SelfEvolveSettings struct {
 	AutoApplyPersonaNotes bool      `json:"auto_apply_persona_notes"`
 	Timezone              string    `json:"timezone"`
 	IdleCooldownSeconds   int       `json:"idle_cooldown_seconds"`
+	DiaryReviewEnabled    bool      `json:"diary_review_enabled"`
+	DiaryReviewTime       string    `json:"diary_review_time"`
+	LastDiaryReviewDate   string    `json:"last_diary_review_date,omitempty"`
+	LastDiaryReviewStatus string    `json:"last_diary_review_status,omitempty"`
+	LastDiaryReviewNote   string    `json:"last_diary_review_note,omitempty"`
 	UpdatedAt             time.Time `json:"updated_at,omitempty"`
 }
 
@@ -266,12 +276,19 @@ func (s *SelfEvolveStore) GetSettings(ctx context.Context, ownerID string) (Self
 		OwnerID:             owner,
 		Timezone:            defaultSelfEvolveTimezone,
 		IdleCooldownSeconds: defaultSelfEvolveIdleCooldown,
+		DiaryReviewTime:     defaultDiaryReviewTime,
 	}
 	err := s.db.QueryRowContext(ctx,
-		`SELECT diary_enabled, sleep_enabled, auto_apply_persona_notes, timezone, idle_cooldown_seconds, updated_at
+		`SELECT diary_enabled, sleep_enabled, auto_apply_persona_notes, timezone, idle_cooldown_seconds,
+		        diary_review_enabled, diary_review_time, last_diary_review_date, last_diary_review_status, last_diary_review_note,
+		        updated_at
 		 FROM self_evolve_settings WHERE owner_id = $1`,
 		owner,
-	).Scan(&out.DiaryEnabled, &out.SleepEnabled, &out.AutoApplyPersonaNotes, &out.Timezone, &out.IdleCooldownSeconds, &out.UpdatedAt)
+	).Scan(
+		&out.DiaryEnabled, &out.SleepEnabled, &out.AutoApplyPersonaNotes, &out.Timezone, &out.IdleCooldownSeconds,
+		&out.DiaryReviewEnabled, &out.DiaryReviewTime, &out.LastDiaryReviewDate, &out.LastDiaryReviewStatus, &out.LastDiaryReviewNote,
+		&out.UpdatedAt,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, nil
 	}
@@ -280,6 +297,9 @@ func (s *SelfEvolveStore) GetSettings(ctx context.Context, ownerID string) (Self
 	}
 	if strings.TrimSpace(out.Timezone) == "" {
 		out.Timezone = defaultSelfEvolveTimezone
+	}
+	if strings.TrimSpace(out.DiaryReviewTime) == "" {
+		out.DiaryReviewTime = defaultDiaryReviewTime
 	}
 	return out, nil
 }
@@ -297,26 +317,71 @@ func (s *SelfEvolveStore) SaveSettings(ctx context.Context, in SelfEvolveSetting
 	if cooldown < 0 || cooldown > maxSelfEvolveIdleCooldown {
 		return SelfEvolveSettings{}, fmt.Errorf("%w: idle_cooldown_seconds must be between 0 and %d", ErrSelfEvolveInvalid, maxSelfEvolveIdleCooldown)
 	}
+	reviewTime := strings.TrimSpace(in.DiaryReviewTime)
+	if reviewTime == "" {
+		reviewTime = defaultDiaryReviewTime
+	}
+	if !validClockHHMMRe.MatchString(reviewTime) {
+		return SelfEvolveSettings{}, fmt.Errorf("%w: diary_review_time must be HH:MM (00:00-23:59)", ErrSelfEvolveInvalid)
+	}
 	now := s.nowFn().UTC()
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO self_evolve_settings (owner_id, diary_enabled, sleep_enabled, auto_apply_persona_notes, timezone, idle_cooldown_seconds, updated_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		`INSERT INTO self_evolve_settings (
+		   owner_id, diary_enabled, sleep_enabled, auto_apply_persona_notes, timezone, idle_cooldown_seconds,
+		   diary_review_enabled, diary_review_time, updated_at
+		 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		 ON CONFLICT (owner_id) DO UPDATE SET
 		   diary_enabled = excluded.diary_enabled,
 		   sleep_enabled = excluded.sleep_enabled,
 		   auto_apply_persona_notes = excluded.auto_apply_persona_notes,
 		   timezone = excluded.timezone,
 		   idle_cooldown_seconds = excluded.idle_cooldown_seconds,
+		   diary_review_enabled = excluded.diary_review_enabled,
+		   diary_review_time = excluded.diary_review_time,
 		   updated_at = excluded.updated_at`,
-		owner, in.DiaryEnabled, in.SleepEnabled, in.AutoApplyPersonaNotes, tzName, cooldown, now,
+		owner, in.DiaryEnabled, in.SleepEnabled, in.AutoApplyPersonaNotes, tzName, cooldown,
+		in.DiaryReviewEnabled, reviewTime, now,
 	)
 	if err != nil {
 		return SelfEvolveSettings{}, err
 	}
-	in.OwnerID = owner
-	in.Timezone = tzName
-	in.UpdatedAt = now
-	return in, nil
+	return s.GetSettings(ctx, owner)
+}
+
+// RecordDiaryReviewRun persists the outcome metadata of a daily diary reflection pass
+// without modifying the owner's configured toggles or schedule.
+func (s *SelfEvolveStore) RecordDiaryReviewRun(ctx context.Context, ownerID, reviewDate, status, note string) error {
+	owner := strings.TrimSpace(ownerID)
+	if owner == "" {
+		return fmt.Errorf("%w: owner_id is required", ErrSelfEvolveInvalid)
+	}
+	cur, err := s.GetSettings(ctx, owner)
+	if err != nil {
+		return err
+	}
+	nextDate := cur.LastDiaryReviewDate
+	if strings.TrimSpace(reviewDate) != "" {
+		nextDate = strings.TrimSpace(reviewDate)
+	}
+	cleanNote, serr := sanitizeSelfEvolveText(note, maxDiaryReviewNoteBytes, true)
+	if serr != nil {
+		cleanNote = ""
+	}
+	now := s.nowFn().UTC()
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO self_evolve_settings (
+		   owner_id, diary_enabled, sleep_enabled, auto_apply_persona_notes, timezone, idle_cooldown_seconds,
+		   diary_review_enabled, diary_review_time, last_diary_review_date, last_diary_review_status, last_diary_review_note, updated_at
+		 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		 ON CONFLICT (owner_id) DO UPDATE SET
+		   last_diary_review_date = excluded.last_diary_review_date,
+		   last_diary_review_status = excluded.last_diary_review_status,
+		   last_diary_review_note = excluded.last_diary_review_note,
+		   updated_at = excluded.updated_at`,
+		owner, cur.DiaryEnabled, cur.SleepEnabled, cur.AutoApplyPersonaNotes, cur.Timezone, cur.IdleCooldownSeconds,
+		cur.DiaryReviewEnabled, cur.DiaryReviewTime, nextDate, strings.TrimSpace(status), cleanNote, now,
+	)
+	return err
 }
 
 func (s *SelfEvolveStore) GetPersonaState(ctx context.Context, ownerID, personaID string) (SelfEvolvePersonaState, error) {
@@ -966,12 +1031,15 @@ func (RuleSleepConsolidator) Consolidate(_ context.Context, state SelfEvolvePers
 	}, nil
 }
 
-// SelfEvolveEngine orchestrates idle-gated N-1 sleep consolidation and Lane 1 diary/summary hooks.
+// SelfEvolveEngine orchestrates idle-gated N-1 sleep consolidation, scheduled daily diary reflection,
+// and Lane 1 diary/summary hooks.
 type SelfEvolveEngine struct {
-	store        *SelfEvolveStore
-	consolidator SleepConsolidator
-	isIdle       func(ctx context.Context, cooldown time.Duration) (bool, error)
-	nowFn        func() time.Time
+	store         *SelfEvolveStore
+	consolidator  SleepConsolidator
+	isIdle        func(ctx context.Context, cooldown time.Duration) (bool, error)
+	nowFn         func() time.Time
+	diaryReviewer DiaryReviewer
+	diaryFetcher  DiaryConversationFetcher
 }
 
 // NewSelfEvolveEngine creates a SelfEvolveEngine with a safe rule-based default consolidator.
