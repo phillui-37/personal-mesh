@@ -242,6 +242,7 @@ func decodeConsumerResult(payload json.RawMessage) (contracts.ConsumerResult, er
 			strings.EqualFold(k, "status"),
 			strings.EqualFold(k, "external_run_id"),
 			strings.EqualFold(k, "worker_id"),
+			strings.EqualFold(k, "failed_step"),
 			strings.EqualFold(k, "summary"):
 			if !strings.HasPrefix(val, `"`) {
 				return contracts.ConsumerResult{}, errors.New("invalid consumer_result payload")

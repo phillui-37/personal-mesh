@@ -98,6 +98,7 @@ type dagRunStatusResponse struct {
 	Summary     string                  `json:"summary,omitempty"`
 	Error       string                  `json:"error,omitempty"`
 	Artifacts   []contracts.ArtifactRef `json:"artifacts,omitempty"`
+	Nodes       []runNode               `json:"nodes,omitempty"`
 }
 
 func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) (*contracts.ConsumerResult, error) {
@@ -266,12 +267,17 @@ func (c *Consumer) pollUntilTerminal(ctx context.Context, dag string, action con
 			if summary == "" {
 				summary = fmt.Sprintf("Dagu DAG %s %s", dag, norm)
 			}
+			failedStep := ""
+			if norm == "failed" {
+				failedStep = extractFailedStepName(statusResp.Nodes)
+			}
 			return &contracts.ConsumerResult{
 				ActionID:      action.ActionID,
 				TaskID:        action.TaskID,
 				Status:        norm,
 				ExternalRunID: action.ActionID,
 				WorkerID:      statusResp.WorkerID,
+				FailedStep:    failedStep,
 				Summary:       summary,
 				Artifacts:     statusResp.Artifacts,
 				Error:         statusResp.Error,

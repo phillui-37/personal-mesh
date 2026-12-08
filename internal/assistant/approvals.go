@@ -59,6 +59,12 @@ func OwnerCommandCatalog() []OwnerCommandSpec {
 			Aliases:     []string{"mem"},
 		},
 		{
+			Command:     "logs",
+			Usage:       "/logs [task_id|dispatch|dagu [dag] [run_id]|service [name]|dlq]",
+			Description: "Inspect read-only task/dispatch errors, Dagu run/step logs, DLQ, and allowlisted service logs",
+			Aliases:     []string{"log"},
+		},
+		{
 			Command:     "sticker",
 			Usage:       "/sticker save [pack] [tags...]",
 			Description: "Save an attached or replied Telegram sticker/image into the sticker library",
@@ -138,6 +144,8 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 		return OwnerCommand{Kind: "sources", Note: strings.Join(fields[1:], " ")}, true
 	case "memory", "mem":
 		return OwnerCommand{Kind: "memory", Note: strings.Join(fields[1:], " ")}, true
+	case "logs", "log":
+		return OwnerCommand{Kind: "logs", Note: strings.Join(fields[1:], " ")}, true
 	case "sticker", "stickers":
 		return OwnerCommand{Kind: "sticker", Note: strings.Join(fields[1:], " ")}, true
 	case "help":
@@ -191,6 +199,8 @@ type ReceptionistOptions struct {
 	InfoSources           InfoSourcesRunner
 	InfoSourcesOwnerID    string
 	MemoryQuery           *MemoryQuerySkill
+	OpsLogs               *OpsLogsSkill
+	OpsLogsRouteAllowed   func(route string) bool
 	SelfEvolve            *SelfEvolveEngine
 	SelfEvolveOwnerID     string
 	AffectStore           *AffectStore
@@ -432,7 +442,8 @@ func DefaultReceptionistWithOptions(
 				skillInput = decision.ToolCall.Input
 			}
 			isStickerSearch := strings.EqualFold(skillName, StickerSearchSkillName)
-			if (strings.EqualFold(skillName, "memory_query") || strings.EqualFold(skillName, "diary_query") || isStickerSearch) && !canReadOwnerMemory(sig, opts) {
+			isOpsLogs := strings.EqualFold(skillName, OpsLogsSkillName)
+			if (strings.EqualFold(skillName, "memory_query") || strings.EqualFold(skillName, "diary_query") || isStickerSearch || isOpsLogs) && !canReadOwnerMemory(sig, opts) {
 				return directCompletedOutcome(sig, now, "Unauthorized skill", "Unauthorized: this read-only skill is restricted to the owning principal.", "declined unauthorized owner skill call"), nil
 			}
 			var skill ReadOnlySkill
@@ -443,6 +454,14 @@ func DefaultReceptionistWithOptions(
 				}
 			} else {
 				skill, ok = opts.Skills.Get(skillName)
+			}
+			if ok && isOpsLogs {
+				if toggle, hasToggle := skill.(interface{ IsEnabled() bool }); hasToggle && !toggle.IsEnabled() {
+					return directCompletedOutcome(sig, now, "Logs inspection disabled", "Read-only ops log inspection is currently disabled in Cockpit runtime settings.", "declined disabled ops_logs skill"), nil
+				}
+				if opts.OpsLogsRouteAllowed != nil && !opts.OpsLogsRouteAllowed(turnRoute) {
+					return directCompletedOutcome(sig, now, "Logs restricted", "Ops log inspection is restricted to local model routes by policy. Use /logs for direct redacted output without sending logs to an external model.", "declined ops_logs on external route"), nil
+				}
 			}
 			if !ok {
 				supported := "/tools"
@@ -523,12 +542,12 @@ func DefaultReceptionistWithOptions(
 				fallback := strings.TrimSpace(decision.ReplyText)
 				if fallback == "" {
 					if toolErr != nil {
-						fallback = fmt.Sprintf("即時搜尋失敗（%s），暫時未能取得網上資料。", toolErr.Error())
+						fallback = fmt.Sprintf("即時查詢失敗（%s），暫時未能取得資料。", toolErr.Error())
 					} else {
-						fallback = "已取得搜尋結果，但為免外部內容觸發未授權操作，未有執行後續動作。請直接講明你需要嘅後續操作。"
+						fallback = "已取得查詢結果，但為免外部內容觸發未授權操作，未有執行後續動作。請直接講明你需要嘅後續操作。"
 					}
 				}
-				return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Search result"), fallback, "fenced post-tool decision in lane1"), nil
+				return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Lookup result"), fallback, "fenced post-tool decision in lane1"), nil
 			}
 			// Apply Turn 1's pre-tool state updates (produced strictly before reading sticker metadata).
 			if isStickerSearch {
@@ -1038,6 +1057,25 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		mctx, mcancel := context.WithTimeout(ctx, 4*time.Second)
 		text, err := opts.MemoryQuery.FormatOwnerCommand(mctx, cmd.Note)
 		mcancel()
+		if err != nil {
+			return TriageOutcome{}, err
+		}
+		return TriageOutcome{Reply: &ReplyPayload{Text: text}}, nil
+
+	case "logs":
+		if !canReadOwnerMemory(sig, opts) {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /logs is restricted to the owning principal."},
+			}, nil
+		}
+		if opts.OpsLogs == nil {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Read-only ops log inspection is not configured on this assistant instance."},
+			}, nil
+		}
+		lctx, lcancel := context.WithTimeout(ctx, 6*time.Second)
+		text, err := opts.OpsLogs.FormatOwnerCommand(lctx, cmd.Note)
+		lcancel()
 		if err != nil {
 			return TriageOutcome{}, err
 		}

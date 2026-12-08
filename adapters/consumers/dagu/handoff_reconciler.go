@@ -16,9 +16,10 @@ import (
 )
 
 type HandoffRunObservation struct {
-	Found    bool
-	WorkerID string
-	Status   string
+	Found      bool
+	WorkerID   string
+	Status     string
+	FailedStep string
 }
 
 type HandoffReconcilerConfig struct {
@@ -73,6 +74,15 @@ func (r *HandoffReconciler) Available(ctx context.Context, route string) (bool, 
 	return resp.StatusCode == http.StatusOK, nil
 }
 
+type runNode struct {
+	Step struct {
+		Name string `json:"name"`
+	} `json:"step"`
+	Status      json.RawMessage `json:"status"`
+	StatusLabel string          `json:"statusLabel"`
+	Error       string          `json:"error"`
+}
+
 type runResponse struct {
 	DAG         string          `json:"dag"`
 	DAGName     string          `json:"dagName"`
@@ -82,6 +92,7 @@ type runResponse struct {
 	WorkerID2   string          `json:"worker_id"`
 	Status      json.RawMessage `json:"status"`
 	StatusLabel string          `json:"statusLabel"`
+	Nodes       []runNode       `json:"nodes"`
 }
 
 func (r *HandoffReconciler) Lookup(ctx context.Context, dag, runID string) (HandoffRunObservation, error) {
@@ -104,7 +115,12 @@ func (r *HandoffReconciler) Lookup(ctx context.Context, dag, runID string) (Hand
 	if out.dag() != dag || out.DAGRunID != runID {
 		return HandoffRunObservation{}, errors.New("dagu lookup identity mismatch")
 	}
-	return HandoffRunObservation{Found: true, WorkerID: out.worker(), Status: out.status()}, nil
+	return HandoffRunObservation{
+		Found:      true,
+		WorkerID:   out.worker(),
+		Status:     out.status(),
+		FailedStep: extractFailedStepName(out.Nodes),
+	}, nil
 }
 
 func (r *HandoffReconciler) Enqueue(ctx context.Context, dag, runID, route string, offer contracts.HandoffOffer) (HandoffRunObservation, error) {
@@ -228,4 +244,36 @@ func decodeDaguStatusValue(label string, raw json.RawMessage) string {
 		}
 	}
 	return ""
+}
+
+// extractFailedStepName returns a channel-safe identifier for the first failed node step, if any.
+func extractFailedStepName(nodes []runNode) string {
+	for _, n := range nodes {
+		st := normalizeDaguStatus(decodeDaguStatusValue(n.StatusLabel, n.Status))
+		if st == "failed" || (strings.TrimSpace(n.Error) != "" && st != "succeeded") {
+			if name := sanitizeStepIdentifier(n.Step.Name); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func sanitizeStepIdentifier(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' || r == ':' || r == '/' {
+			b.WriteRune(r)
+		} else if r == ' ' {
+			b.WriteByte('_')
+		}
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "_ ")
 }

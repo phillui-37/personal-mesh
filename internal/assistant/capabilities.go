@@ -59,6 +59,7 @@ type CapabilityRegistry struct {
 	cachedWorkflows []WorkflowTool
 	cachedAt        time.Time
 	nowFn           func() time.Time
+	skillEnabledFn  func(name string) bool
 }
 
 // NewCapabilityRegistry constructs an indexed registry from registered specs.
@@ -90,6 +91,17 @@ func NewCapabilityRegistry(specs []CapabilitySpec) *CapabilityRegistry {
 		}
 	}
 	return reg
+}
+
+// SetSkillFilter attaches an optional live predicate deciding whether a registered skill spec
+// is currently enabled (e.g., for hot-reloaded Cockpit feature toggles).
+func (r *CapabilityRegistry) SetSkillFilter(fn func(name string) bool) {
+	if r == nil {
+		return
+	}
+	r.discoverMu.Lock()
+	r.skillEnabledFn = fn
+	r.discoverMu.Unlock()
 }
 
 // SetWorkflowDiscoverer attaches an optional live discoverer (e.g. Dagu /api/v1/dags)
@@ -278,9 +290,15 @@ func (r *CapabilityRegistry) Snapshot(ctx context.Context) CapabilityCatalog {
 	if r == nil {
 		return catalog
 	}
+	r.discoverMu.Lock()
+	skillFilter := r.skillEnabledFn
+	r.discoverMu.Unlock()
 	liveTools, _ := r.resolvedDaguWorkflows(ctx)
 	for _, s := range r.Specs {
 		if s.Kind == "skill" && strings.TrimSpace(s.Name) != "" {
+			if skillFilter != nil && !skillFilter(s.Name) {
+				continue
+			}
 			catalog.Skills = append(catalog.Skills, s)
 			continue
 		}

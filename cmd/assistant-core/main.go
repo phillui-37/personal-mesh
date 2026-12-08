@@ -306,6 +306,9 @@ func runContext(ctx context.Context, args []string) error {
 	}
 	var diaryLocalOnlyMu sync.RWMutex
 	diaryLocalOnly := false
+	var opsLogsMu sync.RWMutex
+	opsLogsEnabled := true
+	opsLogsLocalOnly := false
 	runtimeSettingsStore := assistant.NewRuntimeSettingsStore(sqlDB)
 	if savedRec, serr := runtimeSettingsStore.Load(ctx); serr != nil {
 		logger.Warn("runtime settings store unavailable; running with static config.json defaults", "error", serr.Error())
@@ -313,6 +316,12 @@ func runContext(ctx context.Context, args []string) error {
 		cfg = assistant.ApplyRuntimeOverrides(baseCfg, savedRec.Overrides)
 		if savedRec.Overrides.DiaryLocalOnly != nil {
 			diaryLocalOnly = *savedRec.Overrides.DiaryLocalOnly
+		}
+		if savedRec.Overrides.OpsLogsEnabled != nil {
+			opsLogsEnabled = *savedRec.Overrides.OpsLogsEnabled
+		}
+		if savedRec.Overrides.OpsLogsLocalOnly != nil {
+			opsLogsLocalOnly = *savedRec.Overrides.OpsLogsLocalOnly
 		}
 		if v := runtimeSecrets.Get(assistant.SecretReplyWebhookURL); v != "" {
 			cfg.Consumers.ReplyWebhookURL = v
@@ -619,6 +628,28 @@ func runContext(ctx context.Context, args []string) error {
 			}
 			tgMediaFetcher = assistant.NewTelegramMediaFetcher(tgAPIBase, pollerToken, nil)
 		}
+		daguOpsURL, daguOpsTok := selectDaguStatusEndpoint(cfg, daguCreds)
+		opsLogsSkill := assistant.NewOpsLogsSkill(assistant.OpsLogsConfig{
+			Store:       store,
+			DaguBaseURL: daguOpsURL,
+			DaguToken:   daguOpsTok,
+			CockpitConfig: func() assistant.CockpitConfig {
+				cCfg, _ := apiServer.CurrentCockpitConfigAndSecrets()
+				return cCfg
+			},
+			RedactionSecrets: func() []string {
+				_, liveSecrets := apiServer.CurrentCockpitConfigAndSecrets()
+				merged := append([]string(nil), secrets...)
+				merged = append(merged, liveSecrets...)
+				return merged
+			},
+			Enabled: func() bool {
+				opsLogsMu.RLock()
+				on := opsLogsEnabled
+				opsLogsMu.RUnlock()
+				return on
+			},
+		})
 		var lane1Skills []assistant.ReadOnlySkill
 		if cfg.WebSearch.Enabled {
 			lane1Skills = append(lane1Skills, assistant.NewMagpieWebSearchSkill(cfg.WebSearch, cfg.ModelHubURL))
@@ -629,6 +660,7 @@ func runContext(ctx context.Context, args []string) error {
 		if diarySkill != nil {
 			lane1Skills = append(lane1Skills, diarySkill)
 		}
+		lane1Skills = append(lane1Skills, opsLogsSkill)
 		if len(lane1Skills) > 0 {
 			skillRegistry = assistant.NewSkillRegistry(lane1Skills...)
 		}
@@ -947,6 +979,13 @@ func runContext(ctx context.Context, args []string) error {
 				InfoSources:           infoSourcesRunner,
 				InfoSourcesOwnerID:    infoSourcesOwner,
 				MemoryQuery:           memorySkill,
+				OpsLogs:               opsLogsSkill,
+				OpsLogsRouteAllowed: func(route string) bool {
+					opsLogsMu.RLock()
+					localOnly := opsLogsLocalOnly
+					opsLogsMu.RUnlock()
+					return !localOnly || assistant.IsLocalModelRoute(route)
+				},
 				SelfEvolve:        selfEvolveEngine,
 				SelfEvolveOwnerID: memoryOwner,
 				AffectStore:         affectStore,
@@ -990,6 +1029,9 @@ func runContext(ctx context.Context, args []string) error {
 		hkCfg:            &hkCfg,
 		diaryLocalOnlyMu: &diaryLocalOnlyMu,
 		diaryLocalOnly:   &diaryLocalOnly,
+		opsLogsMu:        &opsLogsMu,
+		opsLogsEnabled:   &opsLogsEnabled,
+		opsLogsLocalOnly: &opsLogsLocalOnly,
 		settingsStore:    runtimeSettingsStore,
 	}
 	apiServer.SetRuntimeSettings(assistant.RuntimeSettingsOptions{
@@ -1430,7 +1472,7 @@ func (r *fileInfoSourcesRunner) CrawlNow(ctx context.Context) (sources.CrawlRepo
 func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredentials, skills *assistant.SkillRegistry) *assistant.CapabilityRegistry {
 	var specs []assistant.CapabilitySpec
 	if skills != nil {
-		specs = append(specs, skills.Specs()...)
+		specs = append(specs, skills.AllSpecs()...)
 	}
 	if cfg.Vision.Enabled {
 		specs = append(specs, assistant.CapabilitySpec{
@@ -1496,6 +1538,9 @@ func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredenti
 		})
 	}
 	reg := assistant.NewCapabilityRegistry(specs)
+	if skills != nil {
+		reg.SetSkillFilter(skills.IsEnabled)
+	}
 	if strings.TrimSpace(cfg.Consumers.DaguBaseURL) != "" {
 		reg.SetWorkflowDiscoverer(assistant.DaguWorkflowDiscoverer(cfg.Consumers.DaguBaseURL, daguCreds.consumerToken, nil), 60*time.Second)
 	}
@@ -3204,6 +3249,11 @@ func handleDeterministicConsumerResult(
 	if w := strings.TrimSpace(res.WorkerID); w != "" {
 		safeParts = append(safeParts, "worker="+w)
 	}
+	if status == "failed" {
+		if step := sanitizeSafeStepName(res.FailedStep); step != "" {
+			safeParts = append(safeParts, "step="+step)
+		}
+	}
 	if r := strings.TrimSpace(res.ExternalRunID); r != "" {
 		safeParts = append(safeParts, "run="+r)
 	}
@@ -3372,6 +3422,9 @@ func handleDeterministicConsumerResult(
 			additional = append(additional, assistant.TaskCommitUpdate{Task: &pcp})
 			if !parentWaiting {
 				parentSafeSummary := fmt.Sprintf("all %d child task(s) finished (status=%s) | last=%s", parentChildren, pcp.Status, safeReport)
+				if pcp.Status == contracts.TaskFailed {
+					parentSafeSummary += fmt.Sprintf(" | inspect: /logs %s", cp.ID)
+				}
 				if replyAct, ok := buildChannelSafeReplyAction(seq, &pcp, parentSafeSummary, now); ok {
 					outbox = append(outbox, replyAct)
 				}
@@ -3382,11 +3435,15 @@ func handleDeterministicConsumerResult(
 			}
 		}
 	} else if !waiting {
-		if replyAct, ok := buildChannelSafeReplyAction(seq, &cp, safeReport, now); ok {
+		userSafeSummary := safeReport
+		if cp.Status == contracts.TaskFailed {
+			userSafeSummary += fmt.Sprintf(" | inspect: /logs %s", cp.ID)
+		}
+		if replyAct, ok := buildChannelSafeReplyAction(seq, &cp, userSafeSummary, now); ok {
 			outbox = append(outbox, replyAct)
 		}
 		if cp.Status == contracts.TaskCompleted || cp.Status == contracts.TaskFailed {
-			notifyText := fmt.Sprintf("[Code Work %s] %s\n%s", cp.Status, assistant.SanitizeNotificationLine(cp.Title, 120), safeReport)
+			notifyText := fmt.Sprintf("[Code Work %s] %s\n%s", cp.Status, assistant.SanitizeNotificationLine(cp.Title, 120), userSafeSummary)
 			outbox = append(outbox, assistant.BuildNotificationOutboxActions(opts.Notifications, assistant.NotifyEventCodeWorkDone, seq, cp.ID, notifyText, "normal", cp.OriginChannel, now)...)
 		}
 	}
@@ -3597,6 +3654,25 @@ func extractDaguDAGName(rawPayload json.RawMessage) string {
 	return ""
 }
 
+func sanitizeSafeStepName(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' || r == ':' || r == '/' {
+			b.WriteRune(r)
+		} else if r == ' ' {
+			b.WriteByte('_')
+		}
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "_ ")
+}
+
 func normalizeReconciledDaguStatus(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "succeeded", "success", "completed", "done":
@@ -3678,6 +3754,7 @@ func reconcileWaitingWorkerDaguTasks(
 				Status:        termStatus,
 				ExternalRunID: act.ActionID,
 				WorkerID:      strings.TrimSpace(obs.WorkerID),
+				FailedStep:    strings.TrimSpace(obs.FailedStep),
 				Summary:       fmt.Sprintf("Reconciled Dagu DAG %s run %s (%s)", dagName, act.ActionID, termStatus),
 			})
 			if merr != nil {

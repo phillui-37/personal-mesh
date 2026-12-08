@@ -117,6 +117,8 @@ func TestHandoffReconcilerDaguV226WireFormat(t *testing.T) {
 			fmt.Fprint(w, `{"dagRunDetails":{"name":"xps-health","dagRunId":"h_0123456789abcdef0123456789abcdef","status":4,"statusLabel":"succeeded","workerId":"worker-edge"}}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/dag-runs/xps-health/h_numeric":
 			fmt.Fprint(w, `{"dagRunDetails":{"name":"xps-health","dagRunId":"h_numeric","status":5,"workerId":"worker-edge"}}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/dag-runs/xps-health/h_failed":
+			fmt.Fprint(w, `{"dagRunDetails":{"name":"xps-health","dagRunId":"h_failed","status":2,"statusLabel":"failed","workerId":"worker-edge","nodes":[{"step":{"name":"prepare"},"statusLabel":"succeeded"},{"step":{"name":"run tests; rm -rf /"},"statusLabel":"failed","error":"exit 1"}]}}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -134,5 +136,9 @@ func TestHandoffReconcilerDaguV226WireFormat(t *testing.T) {
 	num, err := reconciler.Lookup(context.Background(), "xps-health", "h_numeric")
 	if err != nil || !num.Found || num.Status != "queued" {
 		t.Fatalf("lookup numeric status = %+v, %v", num, err)
+	}
+	failed, err := reconciler.Lookup(context.Background(), "xps-health", "h_failed")
+	if err != nil || !failed.Found || failed.Status != "failed" || failed.FailedStep != "run_tests_rm_-rf_/" {
+		t.Fatalf("lookup failed step = %+v, %v", failed, err)
 	}
 }

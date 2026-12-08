@@ -206,6 +206,8 @@ type RuntimeSettingsOverride struct {
 	HandoffRoutes         *[]RoutePolicy          `json:"handoff_routes,omitempty"`
 	RouteProbeURLs        map[string]string       `json:"route_probe_urls,omitempty"`
 	DiaryLocalOnly        *bool                   `json:"diary_local_only,omitempty"`
+	OpsLogsEnabled        *bool                   `json:"ops_logs_enabled,omitempty"`
+	OpsLogsLocalOnly      *bool                   `json:"ops_logs_local_only,omitempty"`
 	LogLevel              *string                 `json:"log_level,omitempty"`
 	PollIntervalMS        *int                    `json:"poll_interval_ms,omitempty"`
 	DispatchIntervalMS    *int                    `json:"dispatch_interval_ms,omitempty"`
@@ -297,6 +299,8 @@ type RuntimeSettingsEffective struct {
 	HandoffRoutes         []RoutePolicy     `json:"handoff_routes"`
 	RouteProbeURLs        map[string]string `json:"route_probe_urls"`
 	DiaryLocalOnly        bool              `json:"diary_local_only"`
+	OpsLogsEnabled        bool              `json:"ops_logs_enabled"`
+	OpsLogsLocalOnly      bool              `json:"ops_logs_local_only"`
 	LogLevel              string            `json:"log_level"`
 	PollIntervalMS        int               `json:"poll_interval_ms"`
 	DispatchIntervalMS    int               `json:"dispatch_interval_ms"`
@@ -705,6 +709,14 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 	if patch.DiaryLocalOnly != nil {
 		v := *patch.DiaryLocalOnly
 		out.DiaryLocalOnly = &v
+	}
+	if patch.OpsLogsEnabled != nil {
+		v := *patch.OpsLogsEnabled
+		out.OpsLogsEnabled = &v
+	}
+	if patch.OpsLogsLocalOnly != nil {
+		v := *patch.OpsLogsLocalOnly
+		out.OpsLogsLocalOnly = &v
 	}
 	if patch.LogLevel != nil {
 		v := *patch.LogLevel
@@ -1343,6 +1355,7 @@ func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 	if out.RouteProbeURLs == nil {
 		out.RouteProbeURLs = map[string]string{}
 	}
+	out.OpsLogsEnabled = true
 
 	out.LogLevel = cfg.LogLevel
 	out.PollIntervalMS = cfg.PollIntervalMS

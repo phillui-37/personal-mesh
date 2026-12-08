@@ -33,6 +33,10 @@
       "type": "string",
       "description": "Optional identifier of the worker node that executed the work."
     },
+    "failed_step": {
+      "type": "string",
+      "description": "Optional sanitized identifier of the workflow step that failed."
+    },
     "summary": {
       "type": "string",
       "description": "Concise human-readable summary of execution output."
