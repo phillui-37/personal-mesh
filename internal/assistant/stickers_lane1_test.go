@@ -221,3 +221,86 @@ func TestLane1StickerInvalidIDDroppedAndAutonomousStickerGenOffload(t *testing.T
 		t.Fatalf("unexpected offload payload: %+v", off)
 	}
 }
+
+func TestLane1StickerSearchSkillReturnsLibraryMetaAndSamples(t *testing.T) {
+	ctx := context.Background()
+	st := NewStickerStore(nil, filepath.Join(t.TempDir(), "stickers"))
+	cfg := DefaultStickerSettings("owner-1")
+	cfg.Enabled = true
+	if _, err := st.SaveSettings(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	skill := NewStickerSearchSkill(st, "owner-1")
+
+	type skillItem struct {
+		ID   string `json:"id"`
+		Pack string `json:"pack"`
+	}
+	type skillOut struct {
+		Count        int            `json:"count"`
+		LibraryTotal int            `json:"library_total"`
+		Packs        map[string]int `json:"packs"`
+		Matches      []skillItem    `json:"matches"`
+		Samples      []skillItem    `json:"samples"`
+		Note         string         `json:"note"`
+	}
+	execSkill := func(input string) skillOut {
+		t.Helper()
+		raw, err := skill.Execute(ctx, json.RawMessage(input))
+		if err != nil {
+			t.Fatalf("Execute(%s) err=%v", input, err)
+		}
+		var out skillOut
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			t.Fatalf("Execute(%s) invalid JSON %q: %v", input, raw, err)
+		}
+		return out
+	}
+
+	// Empty library clearly reports library_total=0.
+	emptyOut := execSkill(`{"query":"new sticker"}`)
+	if emptyOut.LibraryTotal != 0 || emptyOut.Count != 0 || !strings.Contains(emptyOut.Note, "empty") {
+		t.Fatalf("unexpected empty library output: %+v", emptyOut)
+	}
+
+	autoFalse := false
+	imp1, err := st.ImportImage(ctx, "owner-1", StickerImportRequest{
+		RawBytes:  makeTestPNG(t, 256, 256, color.NRGBA{10, 20, 30, 255}),
+		Filename:  "cat.png",
+		Pack:      "bluefatfish-gemini",
+		Tags:      []string{"猫娘", "开心"},
+		ShortDesc: strings.Repeat("猫娘欢呼庆祝发版", 15),
+		AutoTag:   &autoFalse,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ImportImage(ctx, "owner-1", StickerImportRequest{
+		RawBytes:  makeTestPNG(t, 256, 256, color.NRGBA{40, 50, 60, 255}),
+		Filename:  "tea.png",
+		Pack:      "aicubby-claude",
+		Tags:      []string{"喝茶", "无语"},
+		ShortDesc: "优雅喝茶无语",
+		AutoTag:   &autoFalse,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Generic query ("new sticker") browses packs instead of returning 0.
+	browseOut := execSkill(`{"query":"new sticker"}`)
+	if browseOut.LibraryTotal != 2 || browseOut.Count != 2 || browseOut.Packs["bluefatfish-gemini"] != 1 || browseOut.Packs["aicubby-claude"] != 1 {
+		t.Fatalf("unexpected browse output: %+v", browseOut)
+	}
+
+	// Unmatched query still reports library_total, packs, and sample stickers as valid JSON.
+	missOut := execSkill(`{"query":"xyznonexistent"}`)
+	if missOut.Count != 0 || missOut.LibraryTotal != 2 || len(missOut.Samples) != 2 || len(missOut.Packs) != 2 {
+		t.Fatalf("unexpected miss output: %+v", missOut)
+	}
+
+	// Traditional Chinese query hits Simplified sticker metadata.
+	tradOut := execSkill(`{"query":"貓娘"}`)
+	if tradOut.Count != 1 || tradOut.Matches[0].ID != imp1.Sticker.ID {
+		t.Fatalf("unexpected Traditional Chinese output: %+v", tradOut)
+	}
+}
