@@ -169,6 +169,17 @@ func TestIssueTemplateStore_RepoShadowingAndValidation(t *testing.T) {
 		t.Fatal("missing shadowed bug-report")
 	}
 
+	// Empty repo must return ONLY global templates (never repo-scoped ones from example/app).
+	globalOnly, err := store.ListEffectiveForRepo(ctx, owner, "")
+	if err != nil {
+		t.Fatalf("ListEffectiveForRepo(''): %v", err)
+	}
+	for _, tpl := range globalOnly {
+		if tpl.RepoScope != "" {
+			t.Fatalf("ListEffectiveForRepo('') leaked repo-scoped template %+v", tpl)
+		}
+	}
+
 	// Duplicate (owner, repo_scope, slug) -> ErrIssueTemplateConflict.
 	_, err = store.Create(ctx, owner, IssueTemplateInput{
 		Slug:      "bug-report",

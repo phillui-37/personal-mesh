@@ -1300,6 +1300,11 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		return TriageOutcome{Reply: &ReplyPayload{Text: b.String()}}, nil
 
 	case "approve", "reject":
+		if !authorizeApprovalCommand(sig, opts) {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /approve and /reject are restricted to a private owner conversation."},
+			}, nil
+		}
 		if cmd.TaskID == "" {
 			return TriageOutcome{
 				Reply: &ReplyPayload{Text: fmt.Sprintf("請指定 task ID：/%s <task_id>", cmd.Kind)},
@@ -1492,6 +1497,26 @@ func approvedActionName(b *contracts.ApprovalBinding) string {
 	return "execute_approved"
 }
 
+func authorizeApprovalCommand(sig contracts.Signal, opts ReceptionistOptions) bool {
+	if !isInteractiveOwnerSignal(sig) {
+		return false
+	}
+	srcLower := strings.ToLower(strings.TrimSpace(sig.Source))
+	isWeb := strings.HasPrefix(srcLower, "web:")
+	isTelegram := strings.HasPrefix(srcLower, "telegram:")
+	if !isWeb && !isTelegram {
+		return false
+	}
+	if opts.RequireSingleOwner || strings.TrimSpace(opts.AuthorizedOwnerID) != "" || len(opts.AllowedTelegramActors) > 0 {
+		return canReadOwnerMemory(sig, opts)
+	}
+	// Unit-test zero-options fallback still rejects group chats and empty actors.
+	if isTelegram && sig.IsDirect != nil && !*sig.IsDirect {
+		return false
+	}
+	return strings.TrimSpace(sig.Actor) != ""
+}
+
 func handleIssueOwnerCommand(ctx context.Context, sig contracts.Signal, note string, now time.Time, opts ReceptionistOptions) TriageOutcome {
 	if (opts.RequireSingleOwner && strings.TrimSpace(opts.AuthorizedOwnerID) == "") || !isInteractiveOwnerSignal(sig) || !canReadOwnerMemory(sig, opts) {
 		return TriageOutcome{
@@ -1519,7 +1544,16 @@ func handleIssueOwnerCommand(ctx context.Context, sig contracts.Signal, note str
 			b.WriteString("No template store configured.")
 			return TriageOutcome{Reply: &ReplyPayload{Text: strings.TrimSpace(b.String())}}
 		}
-		tpls, err := opts.IssueTemplates.ListEffectiveForRepo(ctx, owner, repoFilter)
+		var (
+			tpls []IssueTemplate
+			err  error
+		)
+		if repoFilter != "" {
+			tpls, err = opts.IssueTemplates.ListEffectiveForRepo(ctx, owner, repoFilter)
+		} else {
+			enabledTrue := true
+			tpls, _, err = opts.IssueTemplates.List(ctx, owner, IssueTemplateListFilter{Enabled: &enabledTrue})
+		}
 		if err != nil {
 			return TriageOutcome{Reply: &ReplyPayload{Text: "Failed to load issue templates: " + err.Error()}}
 		}

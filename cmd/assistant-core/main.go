@@ -2184,7 +2184,7 @@ func handleLane2DraftGitHubIssue(
 	var events []contracts.TaskEvent
 	cur := task.Status
 	if cur != targetStatus {
-		if cur == contracts.TaskNew || cur == contracts.TaskWaitingWorker {
+		if cur == contracts.TaskNew || cur == contracts.TaskWaitingWorker || cur == contracts.TaskWaitingUser {
 			if contracts.ValidTaskTransition(cur, contracts.TaskActive) {
 				events = append(events, contracts.TaskEvent{
 					ID:            assistant.DeterministicEventID("ev", taskID, sig.Source, sig.EventID, "active"),
@@ -2218,8 +2218,10 @@ func handleLane2DraftGitHubIssue(
 	task.Summary = summary
 	task.Revision = nextRevision
 	task.UpdatedAt = now
-	if binding != nil {
+	if binding != nil && cur == contracts.TaskWaitingApproval {
 		task.ApprovalBinding = binding
+	} else if binding != nil && cur != contracts.TaskWaitingApproval {
+		replyText = fmt.Sprintf("Task %s could not transition to waiting_approval from %s.", taskID, cur)
 	}
 
 	var outbox []contracts.OutboxAction

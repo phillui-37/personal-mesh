@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Database parity: every schema and query must work on both PostgreSQL (`migrations/013_github_issue_templates.sql`) and SQLite (`internal/assistant/sqlite_schema.go`), plus in-memory fallback when `db == nil`.
+- Database parity: every schema and query must work on both PostgreSQL (`migrations/017_github_issue_templates.sql`) and SQLite (`internal/assistant/sqlite_schema.go`), plus in-memory fallback when `db == nil`.
 - Safe Cockpit DOM: never assign untrusted data to `.innerHTML` in `internal/companion/web/index.html`; use pure DOM APIs (`createElement`, `textContent`, `replaceChildren`) covered by `internal/companion/web/behavior_test.cjs`.
 - Persona isolation: Lane 1 (`triageClient` with persona) must never forward `ReplyText`, `Rationale`, or Lane 1-authored issue text into Lane 2; Lane 2 uses persona-free `deepClient`/`mechClient`.
 - Fail-closed boundaries: enforce `authorizePersonaOwner` on HTTP routes, single-owner private interactive checks on `/issue` and `DecisionDelegate`, `Publisher.IsRepoAllowed` on target repositories, and cryptographic `ApprovalBinding` (`Repo`, `Action: "create_issue"`, `PayloadSHA256`, `TaskRevision`) via `/approve <task_id>` before any GitHub write.
@@ -32,7 +32,7 @@
 ### Task 1: GitHub Issue Templates Storage & PG/SQLite Parity
 
 **Files:**
-- Create: `migrations/013_github_issue_templates.sql`
+- Create: `migrations/017_github_issue_templates.sql`
 - Modify: `internal/assistant/sqlite_schema.go:880-895`
 - Create: `internal/assistant/issue_templates_store.go`
 - Test: `internal/assistant/issue_templates_store_test.go`
@@ -64,7 +64,7 @@
   Run: `go test -v ./internal/assistant -run TestIssueTemplateStore`
   Expected: FAIL (`undefined: NewIssueTemplateStore`).
 
-- [ ] **Step 3: Add PostgreSQL migration `migrations/013_github_issue_templates.sql` and SQLite DDL in `internal/assistant/sqlite_schema.go`**
+- [ ] **Step 3: Add PostgreSQL migration `migrations/017_github_issue_templates.sql` and SQLite DDL in `internal/assistant/sqlite_schema.go`**
   - Define `github_issue_template_meta (owner_id TEXT PRIMARY KEY, defaults_seeded BOOLEAN NOT NULL DEFAULT FALSE, updated_at ...)` and `github_issue_templates (id, owner_id, slug, name, description, repo_scope, title_prefix, default_labels, body_template, enabled, sort_order, created_at, updated_at, UNIQUE (owner_id, repo_scope, slug))` plus index `idx_github_issue_templates_owner_scope ON github_issue_templates (owner_id, enabled, repo_scope, sort_order, slug)`.
   - Match `migrations/012_stickers.sql` and `internal/assistant/sqlite_schema.go` conventions (`TIMESTAMPTZ` in PG, `TIMESTAMP` in SQLite).
 
@@ -80,7 +80,7 @@
 
 - [ ] **Step 6: Commit**
   ```powershell
-  git add migrations/013_github_issue_templates.sql internal/assistant/sqlite_schema.go internal/assistant/issue_templates_store.go internal/assistant/issue_templates_store_test.go
+  git add migrations/017_github_issue_templates.sql internal/assistant/sqlite_schema.go internal/assistant/issue_templates_store.go internal/assistant/issue_templates_store_test.go
   git commit -s -m "feat(assistant): add Cockpit issue templates store with PG and SQLite parity"
   ```
 

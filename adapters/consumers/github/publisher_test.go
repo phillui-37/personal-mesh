@@ -406,8 +406,8 @@ func TestGitHubPublisher_CreateIssueSearchFallbackAndSanitizedMarker(t *testing.
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/example/app/issues":
-			// Return 100 unrelated issues so publisher falls back to /search/issues.
-			unrelated := make([]map[string]any, 100)
+			// Return 30 unrelated issues per page across pages 1..3 so publisher falls back to /search/issues.
+			unrelated := make([]map[string]any, 30)
 			for i := range unrelated {
 				unrelated[i] = map[string]any{"number": 1000 + i, "body": "unrelated", "html_url": "https://github.com/example/app/issues/1000"}
 			}
@@ -415,6 +415,7 @@ func TestGitHubPublisher_CreateIssueSearchFallbackAndSanitizedMarker(t *testing.
 		case r.Method == http.MethodGet && r.URL.Path == "/search/issues":
 			seenSearchQuery = r.URL.Query().Get("q")
 			_ = json.NewEncoder(w).Encode(map[string]any{
+				"incomplete_results": false,
 				"items": []map[string]any{
 					{
 						"number":   77,
@@ -460,5 +461,66 @@ func TestGitHubPublisher_CreateIssueSearchFallbackAndSanitizedMarker(t *testing.
 	}
 	if !strings.Contains(seenSearchQuery, "taskweirdid1:"+binding.PayloadSHA256[:12]) || !strings.Contains(seenSearchQuery, "repo:example/app") {
 		t.Fatalf("unexpected search query %q", seenSearchQuery)
+	}
+}
+
+func TestGitHubPublisher_CreateIssueIncompleteSearchAndPartialPostFailClosed(t *testing.T) {
+	payload, _ := json.Marshal(ghpub.CreateIssuePayload{
+		Title: "Bug title",
+		Body:  "Bug body",
+	})
+	binding := assistant.ComputeApprovalBinding("example/app", "", "", "create_issue", payload, 2)
+
+	// 1. incomplete_results=true with 0 matches must return error without issuing POST.
+	var posts int
+	srvIncomplete := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/example/app/issues":
+			full := make([]map[string]any, 30)
+			for i := range full {
+				full[i] = map[string]any{"number": 2000 + i, "body": "other", "html_url": "https://github.com/example/app/issues/2000"}
+			}
+			_ = json.NewEncoder(w).Encode(full)
+		case r.Method == http.MethodGet && r.URL.Path == "/search/issues":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"incomplete_results": true,
+				"items":              []any{},
+			})
+		case r.Method == http.MethodPost:
+			posts++
+			w.WriteHeader(http.StatusCreated)
+		}
+	}))
+	defer srvIncomplete.Close()
+
+	pub1, _ := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase: srvIncomplete.URL, Token: "ghp-test", AllowedRepos: []string{"example/app"}, HTTPClient: srvIncomplete.Client(),
+	})
+	if _, err := pub1.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
+		Repo: "example/app", Action: "create_issue", TaskID: "t-inc", Payload: payload, Binding: binding,
+	}); err == nil || posts != 0 {
+		t.Fatalf("expected error and 0 POSTs on incomplete_results=true, got err=%v posts=%d", err, posts)
+	}
+
+	// 2. Partial/truncated POST JSON response must fail rather than report Created #0.
+	srvPartial := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"number":`))
+	}))
+	defer srvPartial.Close()
+
+	pub2, _ := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase: srvPartial.URL, Token: "ghp-test", AllowedRepos: []string{"example/app"}, HTTPClient: srvPartial.Client(),
+	})
+	if _, err := pub2.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
+		Repo: "example/app", Action: "create_issue", TaskID: "t-part", Payload: payload, Binding: binding,
+	}); err == nil {
+		t.Fatal("expected error on truncated POST response")
 	}
 }

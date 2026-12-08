@@ -226,3 +226,64 @@ func TestTwoLaneClassifier_ApprovedCreateIssueRoutesDeterministic(t *testing.T) 
 		t.Fatalf("expected PoolDeterministic for approved create_issue, got %q", cls.Pool)
 	}
 }
+
+func TestApproveReject_OwnerGuard(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	now := time.Now().UTC()
+	_, _ = store.IngestSignal(ctx, contracts.Signal{Source: "web:dev-1", EventID: "seed-1", Kind: "message", Payload: []byte(`{}`), EmittedAt: now})
+	binding := ComputeApprovalBinding("example/app", "", "", "create_issue", []byte(`{"title":"x","body":"y"}`), 2)
+	_, err := store.CommitDecision(ctx, DecisionCommit{
+		SignalSource:  "web:dev-1",
+		SignalEventID: "seed-1",
+		Task: &contracts.Task{
+			ID:              "task-wait-1",
+			Title:           "Draft GitHub issue",
+			Status:          contracts.TaskWaitingApproval,
+			Revision:        2,
+			ApprovalBinding: &binding,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		},
+		IsNewTask:   true,
+		CommittedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := DefaultReceptionistWithOptions(store, nil, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:     "owner-1",
+		RequireSingleOwner:    true,
+		AllowedTelegramActors: []string{"100001"},
+	})
+
+	isFalse := false
+	unauthorized := []contracts.Signal{
+		makeOwnerWebSignal("intruder", "/approve task-wait-1").Signal,
+		makeOwnerWebSignal("intruder", "/reject task-wait-1").Signal,
+		{
+			SchemaVersion: "1", Source: "telegram:bot", EventID: "tg-grp", EmittedAt: now,
+			Actor: "100001", IsDirect: &isFalse, Kind: "message", Lane: contracts.LaneInteractive,
+			Payload: []byte(`{"text":"/approve task-wait-1"}`),
+		},
+		{
+			SchemaVersion: "1", Source: "github:webhook", EventID: "gh-1", EmittedAt: now,
+			Actor: "owner-1", Kind: "message", Lane: contracts.LaneInteractive,
+			Payload: []byte(`{"text":"/approve task-wait-1"}`),
+		},
+	}
+	for i, sig := range unauthorized {
+		out, err := rec(ctx, StoredSignal{Signal: sig})
+		if err != nil {
+			t.Fatalf("case %d err: %v", i, err)
+		}
+		if out.Offload != nil || out.Task != nil {
+			t.Fatalf("case %d: unauthorized caller modified task or emitted offload: %+v", i, out)
+		}
+	}
+	got, _ := store.GetTask(ctx, "task-wait-1")
+	if got.Status != contracts.TaskWaitingApproval {
+		t.Fatalf("expected task to remain waiting_approval, got %s", got.Status)
+	}
+}

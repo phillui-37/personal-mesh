@@ -48,7 +48,9 @@ func TestCheckPublicIssueHygiene(t *testing.T) {
 		{"openai_key", "sk-" + "proj-" + strings.Repeat("C", 22)},
 		{"private_ts_net", "host " + "node.ts." + "net"},
 		{"private_lan", "host " + "nas." + "lan"},
+		{"private_local_url", "see https://" + "printer.lo" + "cal/status"},
 		{"rfc1918_ip", "connect " + "192." + "168.1.50"},
+		{"rfc1918_ip_sentence_end", "failed on " + "192." + "168.1.50."},
 		{"cgnat_ip", "peer " + "100." + "64.1.2"},
 		{"win_home_path", "file " + "C:\\Us" + "ers\\alice\\config.json"},
 		{"linux_home_path", "file " + "/ho" + "me/alice/app"},
@@ -57,6 +59,9 @@ func TestCheckPublicIssueHygiene(t *testing.T) {
 		if ok, _ := CheckPublicIssueHygiene("Bug report", tc.text, redactor); ok {
 			t.Fatalf("expected hygiene rejection for %s (%q)", tc.name, tc.text)
 		}
+	}
+	if ok, _ := CheckPublicIssueHygiene("Bug report", "Clean body", redactor, "ghp_"+strings.Repeat("L", 24)); ok {
+		t.Fatal("expected hygiene rejection when a label contains a secret")
 	}
 }
 
@@ -175,7 +180,7 @@ func TestDraftGitHubIssue_FlowAndGuards(t *testing.T) {
 		t.Fatalf("expected NeedsUserInput without approval payload, got %+v err=%v", outAmb, err)
 	}
 
-	// 5. Hygiene violation in drafted body blocks approval binding.
+	// 5. Hygiene violation in drafted body or labels blocks approval binding.
 	mLeaky := &stubIssueDraftModel{
 		replyJSON: `{"repo":"example/app","template_slug":"bug-report","title":"fix(auth): token leak","body":"Using token ` + ("ghp_" + strings.Repeat("Z", 24)) + `"}`,
 	}
@@ -191,5 +196,65 @@ func TestDraftGitHubIssue_FlowAndGuards(t *testing.T) {
 	})
 	if err != nil || !outLeaky.Blocked || outLeaky.PayloadBase64 != "" {
 		t.Fatalf("expected hygiene refusal without approval payload, got %+v err=%v", outLeaky, err)
+	}
+
+	mLeakyLabel := &stubIssueDraftModel{
+		replyJSON: `{"repo":"example/app","template_slug":"bug-report","title":"fix(auth): label leak","body":"Clean body","labels":["` + ("ghp_" + strings.Repeat("Q", 24)) + `"]}`,
+	}
+	outLeakyLbl, err := DraftGitHubIssue(ctx, IssueDraftRequest{
+		OwnerID:       "owner-1",
+		UserText:      "fix auth label",
+		TaskID:        "task-draft-6",
+		Model:         mLeakyLabel,
+		Templates:     tplStore,
+		AllowedRepos:  []string{"example/app"},
+		IsRepoAllowed: allowExample,
+		Redactor:      redactor,
+	})
+	if err != nil || !outLeakyLbl.Blocked || outLeakyLbl.PayloadBase64 != "" {
+		t.Fatalf("expected label hygiene refusal without approval payload, got %+v err=%v", outLeakyLbl, err)
+	}
+
+	// 6. Repo-scoped template for other repo must NOT be sent on pass 1 when repoHint is empty;
+	// if targetRepo turns out to have a repo-scoped template, re-draft uses it.
+	if _, err := tplStore.Create(ctx, "owner-1", IssueTemplateInput{
+		Slug:         "other-secret-tpl",
+		Name:         "Other Repo Only",
+		RepoScope:    "example/other",
+		BodyTemplate: "## OTHER_REPO_TEMPLATE_MARKER",
+		Enabled:      true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tplStore.Create(ctx, "owner-1", IssueTemplateInput{
+		Slug:         "bug-report",
+		Name:         "App Specific Bug",
+		RepoScope:    "example/app",
+		BodyTemplate: "## APP_SPECIFIC_OVERRIDE_MARKER",
+		Enabled:      true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mMulti := &stubIssueDraftModel{
+		replyJSON: `{"repo":"example/app","template_slug":"bug-report","title":"crash","body":"## APP_SPECIFIC_OVERRIDE_MARKER\nfixed"}`,
+	}
+	outMulti, err := DraftGitHubIssue(ctx, IssueDraftRequest{
+		OwnerID:       "owner-1",
+		UserText:      "app crash",
+		TaskID:        "task-draft-7",
+		Model:         mMulti,
+		Templates:     tplStore,
+		AllowedRepos:  []string{"example/app", "example/other"},
+		IsRepoAllowed: func(r string) bool { return r == "example/app" || r == "example/other" },
+		Redactor:      redactor,
+	})
+	if err != nil || outMulti.Blocked || outMulti.NeedsUserInput {
+		t.Fatalf("unexpected multi-repo draft outcome: %+v err=%v", outMulti, err)
+	}
+	if strings.Contains(mMulti.lastUser, "OTHER_REPO_TEMPLATE_MARKER") {
+		t.Fatalf("other repo template leaked into drafter prompt: %s", mMulti.lastUser)
+	}
+	if !strings.Contains(mMulti.lastUser, "APP_SPECIFIC_OVERRIDE_MARKER") {
+		t.Fatalf("expected targetRepo override template on re-draft, got: %s", mMulti.lastUser)
 	}
 }

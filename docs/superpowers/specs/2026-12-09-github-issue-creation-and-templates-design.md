@@ -19,7 +19,7 @@ This feature closes that loop while preserving all `personal-mesh` architectural
 ## 2. Goals, Non-Goals & Anti-Goals
 
 ### Goals
-1. **Cockpit-editable `github_issue_templates`** with PostgreSQL (`migrations/013_github_issue_templates.sql`) and SQLite (`internal/assistant/sqlite_schema.go`) parity and live availability without daemon restarts.
+1. **Cockpit-editable `github_issue_templates`** with PostgreSQL (`migrations/017_github_issue_templates.sql`) and SQLite (`internal/assistant/sqlite_schema.go`) parity and live availability without daemon restarts.
 2. **One-time built-in default seeding** per owner (`automation-task`, `bug-report`, `feature-request` aligned with `personal-mesh/.github/ISSUE_TEMPLATE/*.yml`), plus an explicit **Restore Built-in Defaults** action in Cockpit (deleting templates does not silently re-seed on restart).
 3. **Dual owner entrypoints**:
    - Deterministic slash command: `/issue [owner/repo] [template-slug] <description>` and `/issue templates [owner/repo]`.
@@ -52,7 +52,7 @@ This feature closes that loop while preserving all `personal-mesh` architectural
 
 ### 4.1 Template Storage (PostgreSQL & SQLite Parity)
 
-Add `migrations/013_github_issue_templates.sql` and matching DDL/backfill in `internal/assistant/sqlite_schema.go`:
+Add `migrations/017_github_issue_templates.sql` and matching DDL/backfill in `internal/assistant/sqlite_schema.go`:
 
 1. `github_issue_template_meta`:
    - `owner_id TEXT PRIMARY KEY`
@@ -200,7 +200,7 @@ Implement `DraftGitHubIssue` (`internal/assistant/issue_draft.go`) wired into `c
 ## 5. Security, Permissions & Operational Notes
 
 - **GitHub PAT scope**: Creating issues (and auto-creating missing labels) requires `Issues: Read and write` (fine-grained PAT) or `repo` (classic PAT) on target repositories. If GitHub returns 403/404/422, `consumer.github` surfaces the HTTP error cleanly in the task failure summary back to the owner.
-- **PostgreSQL grants**: When deploying `migrations/013_github_issue_templates.sql` on VPS, grant `SELECT, INSERT, UPDATE, DELETE` on `github_issue_template_meta` and `github_issue_templates` to `assistant_app`, and `SELECT` to `assistant_backup` (same least-privilege pattern as `012_stickers.sql`).
+- **PostgreSQL grants**: When deploying `migrations/017_github_issue_templates.sql` on VPS, grant `SELECT, INSERT, UPDATE, DELETE` on `github_issue_template_meta` and `github_issue_templates` to `assistant_app`, and `SELECT` to `assistant_backup` (same least-privilege pattern as `012_stickers.sql`).
 - **Prompt injection resistance**: Cockpit templates and user descriptions are fenced inside the Lane 2 prompt; the drafter can only propose a single `create_issue` draft which remains inert until the owner runs `/approve <task_id>` with matching `TaskRevision` and `PayloadSHA256`.
 
 ## 6. Testing & Verification Strategy

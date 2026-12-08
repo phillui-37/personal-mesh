@@ -368,11 +368,10 @@ func (p *Publisher) ExecuteApproved(ctx context.Context, req ApprovedActionReque
 			Number  int    `json:"number"`
 			HTMLURL string `json:"html_url"`
 		}
-		_ = json.Unmarshal(respBytes, &created)
-		summary := fmt.Sprintf("Created %s#%d", repo, created.Number)
-		if strings.TrimSpace(created.HTMLURL) != "" {
-			summary = fmt.Sprintf("Created %s#%d: %s", repo, created.Number, strings.TrimSpace(created.HTMLURL))
+		if uerr := json.Unmarshal(respBytes, &created); uerr != nil || created.Number <= 0 || strings.TrimSpace(created.HTMLURL) == "" {
+			return PublishResult{}, fmt.Errorf("create_issue on %s returned incomplete response (http=%d)", repo, code)
 		}
+		summary := fmt.Sprintf("Created %s#%d: %s", repo, created.Number, strings.TrimSpace(created.HTMLURL))
 		return PublishResult{Repo: repo, Action: action, HTTPStatus: code, Summary: summary}, nil
 
 	default:
@@ -459,17 +458,26 @@ func createIssueMarkerToken(taskID, payloadHex string) string {
 }
 
 func (p *Publisher) findCreatedIssueByMarker(ctx context.Context, repo, token, marker string) (int, string, bool, error) {
-	listPath := fmt.Sprintf("/repos/%s/issues?state=all&per_page=100&sort=created&direction=desc", repo)
-	items, err := p.getIssueSummaries(ctx, listPath)
-	if err != nil {
-		return 0, "", false, fmt.Errorf("check existing issues on %s: %w", repo, err)
-	}
-	for _, it := range items {
-		if len(bytes.TrimSpace(it.PullRequest)) == 0 && strings.Contains(it.Body, marker) {
-			return it.Number, it.HTMLURL, true, nil
+	const pageSize = 30
+	const maxPages = 3
+	exhausted := false
+	for page := 1; page <= maxPages; page++ {
+		listPath := fmt.Sprintf("/repos/%s/issues?state=all&per_page=%d&page=%d&sort=created&direction=desc", repo, pageSize, page)
+		items, err := p.getIssueSummaries(ctx, listPath)
+		if err != nil {
+			return 0, "", false, fmt.Errorf("check existing issues on %s (page %d): %w", repo, page, err)
+		}
+		for _, it := range items {
+			if len(bytes.TrimSpace(it.PullRequest)) == 0 && strings.Contains(it.Body, marker) {
+				return it.Number, it.HTMLURL, true, nil
+			}
+		}
+		if len(items) < pageSize {
+			exhausted = true
+			break
 		}
 	}
-	if len(items) < 100 {
+	if exhausted {
 		return 0, "", false, nil
 	}
 	q := url.QueryEscape(fmt.Sprintf(`repo:%s "%s" in:body`, repo, token))
@@ -478,7 +486,8 @@ func (p *Publisher) findCreatedIssueByMarker(ctx context.Context, repo, token, m
 		return 0, "", false, fmt.Errorf("search existing issues on %s: %w", repo, err)
 	}
 	var searchRes struct {
-		Items []ghIssueSummary `json:"items"`
+		IncompleteResults bool             `json:"incomplete_results"`
+		Items             []ghIssueSummary `json:"items"`
 	}
 	if err := json.Unmarshal(searchBody, &searchRes); err != nil {
 		return 0, "", false, err
@@ -487,6 +496,9 @@ func (p *Publisher) findCreatedIssueByMarker(ctx context.Context, repo, token, m
 		if strings.Contains(it.Body, marker) {
 			return it.Number, it.HTMLURL, true, nil
 		}
+	}
+	if searchRes.IncompleteResults {
+		return 0, "", false, fmt.Errorf("search existing issues on %s returned incomplete_results=true; retry deduplication", repo)
 	}
 	return 0, "", false, nil
 }
@@ -530,7 +542,7 @@ func (p *Publisher) doGet(ctx context.Context, path string) ([]byte, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("github API GET %s returned HTTP %d", path, resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 }
 
 func (p *Publisher) doJSON(ctx context.Context, method, path string, body any) (int, error) {

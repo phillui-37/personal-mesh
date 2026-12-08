@@ -210,4 +210,45 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	if !strings.Contains(cRes.Summary, "https://github.com/example/app/issues/88") {
 		t.Fatalf("expected issue URL in consumer result summary, got %q", cRes.Summary)
 	}
+
+	// 6. Verify TaskWaitingUser clarification follow-up transitions waiting_user -> active -> waiting_approval.
+	waitUserPayload, _ := json.Marshal(map[string]any{
+		"action":   "draft_github_issue",
+		"task_id":  "task-wait-user-1",
+		"owner_id": "owner-1",
+		"text":     "it is example/app, crash on save",
+		"repo":     "example/app",
+	})
+	_, _ = store.IngestSignal(ctx, contracts.Signal{Source: "web:dev-1", EventID: "ev-wu-seed", Kind: "message", Payload: []byte(`{}`), EmittedAt: time.Now().UTC()})
+	_, _ = store.CommitDecision(ctx, assistant.DecisionCommit{
+		SignalSource:  "web:dev-1",
+		SignalEventID: "ev-wu-seed",
+		Task: &contracts.Task{
+			ID:             "task-wait-user-1",
+			Title:          "Draft GitHub issue",
+			Status:         contracts.TaskWaitingUser,
+			OriginChannel:  &contracts.ReplyTarget{Channel: "web", Address: "dev-1"},
+			ConversationID: "web:dev-1",
+			Revision:       1,
+			CreatedAt:      time.Now().UTC(),
+			UpdatedAt:      time.Now().UTC(),
+		},
+		IsNewTask:   true,
+		CommittedAt: time.Now().UTC(),
+	})
+	wuSig := contracts.Signal{
+		SchemaVersion: "1", Source: "assistant:offload", EventID: "ev-wu-offload",
+		EmittedAt: time.Now().UTC(), Actor: "owner-1",
+		ReplyTarget: &contracts.ReplyTarget{Channel: "web", Address: "dev-1"},
+		Kind:        "backend.job", Payload: waitUserPayload, Lane: contracts.LaneBackend,
+		ConversationID: "web:dev-1",
+	}
+	_, _ = store.IngestSignal(ctx, wuSig)
+	wuOut, err := codingHandler(ctx, assistant.StoredSignal{Seq: 5, Signal: wuSig}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+	if err != nil {
+		t.Fatalf("waiting_user follow-up draft failed: %v", err)
+	}
+	if wuOut.Task == nil || wuOut.Task.Status != contracts.TaskWaitingApproval || wuOut.Task.ApprovalBinding == nil {
+		t.Fatalf("expected waiting_user to transition to waiting_approval with binding, got %+v", wuOut.Task)
+	}
 }

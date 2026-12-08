@@ -81,9 +81,12 @@ var (
 	hygieneIPv4Re          = regexp.MustCompile(`\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b`)
 )
 
-// CheckPublicIssueHygiene enforces AGENTS.md / scripts/check-publish public-repo hygiene on issue text.
-func CheckPublicIssueHygiene(title, body string, redactor *logging.Redactor) (bool, string) {
+// CheckPublicIssueHygiene enforces AGENTS.md / scripts/check-publish public-repo hygiene on issue text and labels.
+func CheckPublicIssueHygiene(title, body string, redactor *logging.Redactor, labels ...string) (bool, string) {
 	combined := title + "\n" + body
+	if len(labels) > 0 {
+		combined += "\n" + strings.Join(labels, "\n")
+	}
 	if redactor != nil && redactor.ScrubString(combined) != combined {
 		return false, "detected registered runtime secret literal"
 	}
@@ -98,7 +101,11 @@ func CheckPublicIssueHygiene(title, body string, redactor *logging.Redactor) (bo
 	for _, span := range hygieneLocalTldRe.FindAllStringIndex(combined, -1) {
 		if span[0] > 0 {
 			prev := combined[span[0]-1]
-			if prev == ':' || prev == '/' {
+			// Allow slash-prefixed filesystem paths (e.g. /etc/file.local) while blocking URL hosts like https://printer.local/.
+			if prev == '/' && !strings.HasSuffix(combined[:span[0]], "://") {
+				continue
+			}
+			if prev == ':' {
 				continue
 			}
 		}
@@ -108,7 +115,11 @@ func CheckPublicIssueHygiene(title, body string, redactor *logging.Redactor) (bo
 		return false, "detected local user home path"
 	}
 	for _, span := range hygieneIPv4Re.FindAllStringIndex(combined, -1) {
-		if (span[0] > 0 && combined[span[0]-1] == '.') || (span[1] < len(combined) && combined[span[1]] == '.') {
+		if span[0] > 0 && combined[span[0]-1] == '.' {
+			continue
+		}
+		// Ignore dotted version/OID tokens like 1.2.3.4.5, but catch sentence-ending periods like 192.168.1.50.
+		if span[1]+1 < len(combined) && combined[span[1]] == '.' && combined[span[1]+1] >= '0' && combined[span[1]+1] <= '9' {
 			continue
 		}
 		ip := net.ParseIP(combined[span[0]:span[1]])
@@ -200,6 +211,9 @@ func DraftGitHubIssue(ctx context.Context, req IssueDraftRequest) (IssueDraftOut
 		}, nil
 	}
 	repoHint := strings.TrimSpace(req.RepoHint)
+	if repoHint == "" && len(req.AllowedRepos) == 1 {
+		repoHint = strings.TrimSpace(req.AllowedRepos[0])
+	}
 	if repoHint != "" {
 		if strings.Contains(repoHint, "..") || !issueTemplateRepoRe.MatchString(repoHint) {
 			return IssueDraftOutcome{
@@ -220,6 +234,31 @@ func DraftGitHubIssue(ctx context.Context, req IssueDraftRequest) (IssueDraftOut
 		return IssueDraftOutcome{}, fmt.Errorf("issue draft model is nil")
 	}
 
+	type llmDraft struct {
+		Repo                  string   `json:"repo"`
+		TemplateSlug          string   `json:"template_slug"`
+		Title                 string   `json:"title"`
+		Body                  string   `json:"body"`
+		Labels                []string `json:"labels"`
+		NeedsClarification    bool     `json:"needs_clarification"`
+		ClarificationQuestion string   `json:"clarification_question"`
+	}
+	runDraft := func(scopeRepo string, tpls []IssueTemplate) (llmDraft, error) {
+		promptObj := map[string]any{
+			"user_request":      userText,
+			"repo_hint":         scopeRepo,
+			"template_hint":     strings.TrimSpace(req.TemplateHint),
+			"allowlisted_repos": req.AllowedRepos,
+			"templates":         tpls,
+		}
+		promptBytes, _ := json.Marshal(promptObj)
+		var out llmDraft
+		if err := req.Model.CompleteJSON(ctx, issueDraftSystemPrompt, string(promptBytes), &out); err != nil {
+			return llmDraft{}, err
+		}
+		return out, nil
+	}
+
 	var effectiveTemplates []IssueTemplate
 	if req.Templates != nil && strings.TrimSpace(req.OwnerID) != "" {
 		tpls, err := req.Templates.ListEffectiveForRepo(ctx, req.OwnerID, repoHint)
@@ -229,25 +268,8 @@ func DraftGitHubIssue(ctx context.Context, req IssueDraftRequest) (IssueDraftOut
 		effectiveTemplates = tpls
 	}
 
-	promptObj := map[string]any{
-		"user_request":      userText,
-		"repo_hint":         repoHint,
-		"template_hint":     strings.TrimSpace(req.TemplateHint),
-		"allowlisted_repos": req.AllowedRepos,
-		"templates":         effectiveTemplates,
-	}
-	promptBytes, _ := json.Marshal(promptObj)
-
-	var drafted struct {
-		Repo                  string   `json:"repo"`
-		TemplateSlug          string   `json:"template_slug"`
-		Title                 string   `json:"title"`
-		Body                  string   `json:"body"`
-		Labels                []string `json:"labels"`
-		NeedsClarification    bool     `json:"needs_clarification"`
-		ClarificationQuestion string   `json:"clarification_question"`
-	}
-	if err := req.Model.CompleteJSON(ctx, issueDraftSystemPrompt, string(promptBytes), &drafted); err != nil {
+	drafted, err := runDraft(repoHint, effectiveTemplates)
+	if err != nil {
 		return IssueDraftOutcome{}, err
 	}
 	if drafted.NeedsClarification {
@@ -262,9 +284,6 @@ func DraftGitHubIssue(ctx context.Context, req IssueDraftRequest) (IssueDraftOut
 	targetRepo := strings.TrimSpace(drafted.Repo)
 	if repoHint != "" {
 		targetRepo = repoHint
-	}
-	if targetRepo == "" && len(req.AllowedRepos) == 1 {
-		targetRepo = strings.TrimSpace(req.AllowedRepos[0])
 	}
 	if targetRepo == "" || strings.Contains(targetRepo, "..") || !issueTemplateRepoRe.MatchString(targetRepo) {
 		return IssueDraftOutcome{
@@ -281,21 +300,40 @@ func DraftGitHubIssue(ctx context.Context, req IssueDraftRequest) (IssueDraftOut
 		}, nil
 	}
 
-	// Re-resolve templates for concrete targetRepo so repo-scoped shadowing and defaults apply accurately.
+	// Re-resolve templates for concrete targetRepo; if repoHint was empty and targetRepo has
+	// repo-scoped template overrides, re-draft once using targetRepo's effective templates.
+	repoTemplates := effectiveTemplates
+	if req.Templates != nil && strings.TrimSpace(req.OwnerID) != "" {
+		if tpls, err := req.Templates.ListEffectiveForRepo(ctx, req.OwnerID, targetRepo); err == nil {
+			repoTemplates = tpls
+			if repoHint == "" {
+				hasRepoOverride := false
+				for _, t := range repoTemplates {
+					if strings.EqualFold(t.RepoScope, targetRepo) {
+						hasRepoOverride = true
+						break
+					}
+				}
+				if hasRepoOverride {
+					if redrafted, rerr := runDraft(targetRepo, repoTemplates); rerr == nil && !redrafted.NeedsClarification &&
+						strings.TrimSpace(redrafted.Title) != "" && strings.TrimSpace(redrafted.Body) != "" {
+						drafted = redrafted
+					}
+				}
+			}
+		}
+	}
+
 	var matchedTpl *IssueTemplate
 	wantSlug := strings.TrimSpace(req.TemplateHint)
 	if wantSlug == "" {
 		wantSlug = strings.TrimSpace(drafted.TemplateSlug)
 	}
-	if req.Templates != nil && strings.TrimSpace(req.OwnerID) != "" {
-		if tpls, err := req.Templates.ListEffectiveForRepo(ctx, req.OwnerID, targetRepo); err == nil {
-			for i := range tpls {
-				if strings.EqualFold(tpls[i].Slug, wantSlug) {
-					cp := tpls[i]
-					matchedTpl = &cp
-					break
-				}
-			}
+	for i := range repoTemplates {
+		if strings.EqualFold(repoTemplates[i].Slug, wantSlug) {
+			cp := repoTemplates[i]
+			matchedTpl = &cp
+			break
 		}
 	}
 
@@ -330,7 +368,7 @@ func DraftGitHubIssue(ctx context.Context, req IssueDraftRequest) (IssueDraftOut
 		body = truncateUTF8Bytes(body, MaxDraftIssueBodyBytes)
 	}
 
-	if ok, reason := CheckPublicIssueHygiene(title, body, req.Redactor); !ok {
+	if ok, reason := CheckPublicIssueHygiene(title, body, req.Redactor, normLabels...); !ok {
 		return IssueDraftOutcome{
 			Blocked:   true,
 			ReplyText: fmt.Sprintf("草稿未通過公開 Repo 衛生檢查（%s），已攔截未建立審批。請移除敏感資料後再試。", reason),

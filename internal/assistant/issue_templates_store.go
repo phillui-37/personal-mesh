@@ -515,6 +515,7 @@ func (s *IssueTemplateStore) List(ctx context.Context, ownerID string, f IssueTe
 }
 
 // ListEffectiveForRepo returns enabled templates for repo where repo-scoped templates shadow global ones with the same slug.
+// When repo is empty, only global templates (repo_scope == "") are returned so repo-scoped templates never leak across repos.
 func (s *IssueTemplateStore) ListEffectiveForRepo(ctx context.Context, ownerID, repo string) ([]IssueTemplate, error) {
 	enabled := true
 	items, _, err := s.List(ctx, ownerID, IssueTemplateListFilter{
@@ -527,6 +528,9 @@ func (s *IssueTemplateStore) ListEffectiveForRepo(ctx context.Context, ownerID, 
 	wantRepo := strings.ToLower(strings.TrimSpace(repo))
 	bySlug := make(map[string]IssueTemplate, len(items))
 	for _, tpl := range items {
+		if wantRepo == "" && tpl.RepoScope != "" {
+			continue
+		}
 		existing, ok := bySlug[tpl.Slug]
 		if !ok {
 			bySlug[tpl.Slug] = tpl
