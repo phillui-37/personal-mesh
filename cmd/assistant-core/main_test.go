@@ -653,7 +653,7 @@ func TestDeterministicConsumerResultCompletesWebhookTaskWithoutReplyChannel(t *t
 		WorkerID:      "worker-edge",
 		Summary:       "Dagu DAG github-issue-fix succeeded",
 	})
-	handler := buildBackendPoolHandler(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0))
+	handler := buildBackendPoolHandler(store, nil, nil, nil, logging.NewJSONLogger(io.Discard, 0))
 	outcome, err := handler(ctx, assistant.StoredSignal{
 		Seq: 200,
 		Signal: contracts.Signal{
@@ -713,7 +713,7 @@ func TestDeterministicConsumerResultMultiActionJoinAndReplyOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	handler := buildBackendPoolHandler(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0))
+	handler := buildBackendPoolHandler(store, nil, nil, nil, logging.NewJSONLogger(io.Discard, 0))
 
 	// 1. Reply callback arriving first must NOT complete the task while Dagu actions remain pending.
 	replyPayload, _ := json.Marshal(contracts.ConsumerResult{ActionID: "act-reply-1", TaskID: task.ID, Status: "succeeded"})
@@ -802,7 +802,7 @@ func TestDeterministicConsumerResultChildCompletesParentAndRepliesOnce(t *testin
 		nil,
 		assistant.RuleFirstClassifier{},
 		map[string]assistant.PoolHandler{
-			contracts.PoolDeterministic: buildBackendPoolHandler(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0)),
+			contracts.PoolDeterministic: buildBackendPoolHandler(store, nil, nil, nil, logging.NewJSONLogger(io.Discard, 0)),
 		},
 		logging.NewJSONLogger(io.Discard, 0),
 	)
@@ -844,7 +844,7 @@ func TestDeterministicConsumerResultDeferredSiblingAndSafeParentReply(t *testing
 	ctx := context.Background()
 	store := assistant.NewMemoryStore()
 	now := time.Now().UTC()
-	handler := buildBackendPoolHandler(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0))
+	handler := buildBackendPoolHandler(store, nil, nil, nil, logging.NewJSONLogger(io.Discard, 0))
 
 	// 1. Sibling action A deferred, sibling action B (later timestamp, different work) succeeds -> task must stay waiting.
 	_, _, _ = store.IngestPrioritySignal(ctx, contracts.Signal{
@@ -930,7 +930,6 @@ func TestGitHubWebhookFallsBackToDeterministicDaguDelegateOnIgnore(t *testing.T)
 		stubTriageModel{decision: assistant.TriageDecision{Decision: assistant.DecisionIgnore}},
 		nil,
 		nil,
-		assistant.PersonaDreamDigestConfig{},
 		logging.NewJSONLogger(io.Discard, 0),
 	)
 	outcome, err := handler(ctx, assistant.StoredSignal{
@@ -976,7 +975,6 @@ func TestGitHubWebhookStripsLLMWorkerSelector(t *testing.T) {
 		}},
 		nil,
 		nil,
-		assistant.PersonaDreamDigestConfig{},
 		logging.NewJSONLogger(io.Discard, 0),
 	)
 	outcome, err := handler(ctx, assistant.StoredSignal{
@@ -1097,7 +1095,6 @@ func TestGitHubPRReviewAndReworkDoNotPinWorkerAndRespectCircuitBreaker(t *testin
 		stubTriageModel{decision: assistant.TriageDecision{Decision: assistant.DecisionIgnore}},
 		nil,
 		nil,
-		assistant.PersonaDreamDigestConfig{},
 		logging.NewJSONLogger(io.Discard, 0),
 		backendPoolOptions{Breaker: breaker, Affinity: affinity},
 	)
@@ -1198,7 +1195,6 @@ func TestGitHubIssueScreeningGateAndOwnerApprovalDispatch(t *testing.T) {
 		stubTriageModel{decision: assistant.TriageDecision{Decision: assistant.DecisionIgnore}},
 		pub,
 		nil,
-		assistant.PersonaDreamDigestConfig{},
 		logging.NewJSONLogger(io.Discard, 0),
 		backendPoolOptions{},
 	)
@@ -1207,7 +1203,6 @@ func TestGitHubIssueScreeningGateAndOwnerApprovalDispatch(t *testing.T) {
 		nil,
 		pub,
 		nil,
-		assistant.PersonaDreamDigestConfig{},
 		logging.NewJSONLogger(io.Discard, 0),
 		backendPoolOptions{},
 	)
@@ -1343,7 +1338,6 @@ func TestLane2OffloadCompletesWaitingWorkerTaskWithoutDelegation(t *testing.T) {
 		}},
 		nil,
 		nil,
-		assistant.PersonaDreamDigestConfig{},
 		logging.NewJSONLogger(io.Discard, 0),
 	)
 	offloadPayload, _ := json.Marshal(map[string]any{"task_id": parentTask.ID, "text": "summarize this"})
@@ -1401,7 +1395,7 @@ func TestLane2OffloadCompletesWaitingWorkerTaskWithoutDelegation(t *testing.T) {
 				Input:     json.RawMessage(`{"dag":"unlisted-dag"}`),
 			},
 		}},
-		nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0),
+		nil, nil, logging.NewJSONLogger(io.Discard, 0),
 		backendPoolOptions{Capabilities: capReg},
 	)
 	waPayload, _ := json.Marshal(map[string]any{"task_id": heldTask.ID, "text": "retry"})
@@ -1588,7 +1582,7 @@ func TestLifecycleNotificationsForCodeWorkDoneAndPRMerged(t *testing.T) {
 	}
 
 	detHandler := buildBackendPoolHandlerWithOptions(
-		store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0),
+		store, nil, nil, nil, logging.NewJSONLogger(io.Discard, 0),
 		backendPoolOptions{Notifications: notifyCfg, AllowedRepos: []string{"example/personal-mesh"}},
 	)
 	resPayload, _ := json.Marshal(contracts.ConsumerResult{
@@ -1685,7 +1679,7 @@ func TestLifecycleNotificationsForCodeWorkDoneAndPRMerged(t *testing.T) {
 		t.Fatal(err)
 	}
 	detWithPub := buildBackendPoolHandlerWithOptions(
-		store, nil, pub, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0),
+		store, nil, pub, nil, logging.NewJSONLogger(io.Discard, 0),
 		backendPoolOptions{Notifications: notifyCfg, AllowedRepos: []string{"example/personal-mesh"}},
 	)
 	untrustedPR := contracts.Signal{
@@ -1735,7 +1729,7 @@ func TestCronInfoCrawlRejectsUntrustedSignalSource(t *testing.T) {
 	store := assistant.NewMemoryStore()
 	mockRunner := &mockInfoSourcesRunner{}
 	handler := buildBackendPoolHandlerWithOptions(
-		store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0),
+		store, nil, nil, nil, logging.NewJSONLogger(io.Discard, 0),
 		backendPoolOptions{InfoSources: mockRunner},
 	)
 
@@ -1860,7 +1854,7 @@ func TestReconcileWaitingWorkerDaguTasks(t *testing.T) {
 	}
 
 	// Process the reconciled consumer_result signals through the real TwoLaneOrchestrator deterministic handler.
-	detHandler := buildBackendPoolHandlerWithOptions(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{})
+	detHandler := buildBackendPoolHandlerWithOptions(store, nil, nil, nil, logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{})
 	orch, err := assistant.NewTwoLaneOrchestrator(
 		store,
 		assistant.TwoLaneConfig{},
@@ -1931,15 +1925,14 @@ func TestRepoMatchesAllowlistOwnerWildcard(t *testing.T) {
 func TestWorkingMemoryDreamCycleBackend(t *testing.T) {
 	store := assistant.NewMemoryStore()
 	var called bool
-	handler := buildBackendPoolHandlerWithOptions(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{},
-		logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{
-			Dream: func(_ context.Context, sig contracts.Signal) (*assistant.DreamOutcome, error) {
-				called = sig.Kind == "cron.dream_cycle"
-				return &assistant.DreamOutcome{
-					RunID: "run", TierCProposals: []contracts.ImprovementProposal{{ID: "proposal", Target: "policy"}},
-				}, nil
-			},
-		})
+	handler := buildBackendPoolHandlerWithOptions(store, nil, nil, nil, logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{
+		Dream: func(_ context.Context, sig contracts.Signal) (*assistant.DreamOutcome, error) {
+			called = sig.Kind == "cron.dream_cycle"
+			return &assistant.DreamOutcome{
+				RunID: "run", TierCProposals: []contracts.ImprovementProposal{{ID: "proposal", Target: "policy"}},
+			}, nil
+		},
+	})
 	signal := assistant.StoredSignal{Signal: contracts.Signal{Source: "cron", Kind: "cron.dream_cycle", EventID: "cycle"}}
 	outcome, err := handler(context.Background(), signal, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
 	if err != nil || !called || outcome.Task == nil || outcome.Task.Status != contracts.TaskWaitingApproval || len(outcome.Events) != 2 {
@@ -1948,19 +1941,64 @@ func TestWorkingMemoryDreamCycleBackend(t *testing.T) {
 
 	// Unprefixed "dream_cycle" from trusted source="cron" must also run dreaming.
 	unprefixedCalled := false
-	handler2 := buildBackendPoolHandlerWithOptions(store, nil, nil, nil, assistant.PersonaDreamDigestConfig{},
-		logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{
-			Dream: func(_ context.Context, sig contracts.Signal) (*assistant.DreamOutcome, error) {
-				unprefixedCalled = assistant.MatchCronJobKind(sig, "dream_cycle")
-				return &assistant.DreamOutcome{
-					RunID: "run-2", TierCProposals: []contracts.ImprovementProposal{{ID: "proposal-2", Target: "policy"}},
-				}, nil
-			},
-		})
+	handler2 := buildBackendPoolHandlerWithOptions(store, nil, nil, nil, logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{
+		Dream: func(_ context.Context, sig contracts.Signal) (*assistant.DreamOutcome, error) {
+			unprefixedCalled = assistant.MatchCronJobKind(sig, "dream_cycle")
+			return &assistant.DreamOutcome{
+				RunID: "run-2", TierCProposals: []contracts.ImprovementProposal{{ID: "proposal-2", Target: "policy"}},
+			}, nil
+		},
+	})
 	signal2 := assistant.StoredSignal{Signal: contracts.Signal{Source: "cron", Kind: "dream_cycle", EventID: "cycle-2"}}
 	outcome2, err := handler2(context.Background(), signal2, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
 	if err != nil || !unprefixedCalled || outcome2.Task == nil || outcome2.Task.Status != contracts.TaskWaitingApproval {
 		t.Fatalf("unprefixed trusted dream_cycle outcome = %+v (%v), called = %v", outcome2, err, unprefixedCalled)
+	}
+}
+
+func TestDreamCycleRunsSelfEvolveWithoutDigest(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	db, _, err := assistant.OpenDatabase(ctx, filepath.Join(t.TempDir(), "assistant.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ledger, err := assistant.NewSQLLedger(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := assistant.NewSelfEvolveStore(db, ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.SetClock(func() time.Time { return now.Add(-24 * time.Hour) })
+	if _, err := store.SaveSettings(ctx, assistant.SelfEvolveSettings{
+		OwnerID: "owner-1", DiaryEnabled: true, SleepEnabled: true, Timezone: "UTC",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendDiary(ctx, "owner-1", "", "Prefers concise engineering summaries.", "", "signal-1"); err != nil {
+		t.Fatal(err)
+	}
+	engine := assistant.NewSelfEvolveEngine(store, nil, func(context.Context, time.Duration) (bool, error) {
+		return true, nil
+	})
+	engine.SetClock(func() time.Time { return now })
+	handler := buildBackendPoolHandlerWithOptions(assistant.NewMemoryStore(), nil, nil, nil,
+		logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{
+			SelfEvolve:        engine,
+			SelfEvolveOwnerID: "owner-1",
+		})
+	_, err = handler(ctx, assistant.StoredSignal{Signal: contracts.Signal{
+		Source: "cron", Kind: "cron.dream_cycle", EventID: "cycle",
+	}}, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := store.SearchDiary(ctx, "owner-1", "", "", "2026-12-07", 10, 0)
+	if err != nil || len(entries) != 1 || entries[0].SleepProcessedAt == nil {
+		t.Fatalf("dream_cycle did not process the prior-day diary entry: %+v (%v)", entries, err)
 	}
 }
 
@@ -1989,8 +2027,7 @@ func TestDreamApprovalRecoversAfterLostLease(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return buildBackendPoolHandlerWithOptions(queue, nil, nil, nil, assistant.PersonaDreamDigestConfig{},
-			logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{Dream: makeDreamHandler(dream)})
+		return buildBackendPoolHandlerWithOptions(queue, nil, nil, nil, logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{Dream: makeDreamHandler(dream)})
 	}
 	sig := contracts.Signal{Source: "cron", Kind: "cron.dream_cycle", EventID: "cycle", Lane: contracts.LaneBackend}
 	if _, _, err := queue.IngestPrioritySignal(ctx, sig); err != nil {
@@ -2038,89 +2075,11 @@ func TestDreamApprovalRecoversAfterLostLease(t *testing.T) {
 	}
 }
 
-var errDigestUnavailable = errors.New("digest unavailable")
-
-type retryDigestStore struct {
-	assistant.SnapshotStore
-	calls int
-}
-
-func (s *retryDigestStore) ListDigests(context.Context, contracts.DigestQuery) (contracts.DigestList, error) {
-	s.calls++
-	if s.calls == 1 {
-		return contracts.DigestList{}, errDigestUnavailable
-	}
-	return contracts.DigestList{}, nil
-}
-
-func TestScheduledDreamRetriesDigestAfterConsolidation(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		kind         dreaming.EpisodicSignalKind
-		scope        string
-		wantApproval bool
-	}{
-		{"working memory", dreaming.SignalWorkingMemoryCandidate, dreaming.WorkingMemoryScopePrefix + "-conversation", false},
-		{"policy approval", dreaming.SignalPolicyRequest, "general", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			dir := t.TempDir()
-			digestStore := &retryDigestStore{}
-			queue := assistant.NewMemoryStore()
-			source := dreaming.NewStaticEpisodicSource(dreaming.EpisodicEvent{
-				ID: "episodic-event", Kind: tc.kind, Scope: tc.scope,
-				Text: "Review the layout before publication.", EmittedAt: time.Now().Add(-time.Minute),
-			})
-			newHandler := func() (*memory.HybridStore, assistant.PoolHandler) {
-				t.Helper()
-				curated, err := memory.NewHybridStore(dir)
-				if err != nil {
-					t.Fatal(err)
-				}
-				engine, err := dreaming.NewEngine(curated, source, dreaming.NewRuleConsolidator(), dreaming.EngineConfig{MinSignals: 1})
-				if err != nil {
-					t.Fatal(err)
-				}
-				handler := buildBackendPoolHandlerWithOptions(queue, nil, nil, digestStore,
-					assistant.PersonaDreamDigestConfig{Enabled: true, OwnerID: "owner", TelegramChatID: "chat"},
-					logging.NewJSONLogger(io.Discard, 0), backendPoolOptions{Dream: makeDreamHandler(engine)})
-				return curated, handler
-			}
-			signal := assistant.StoredSignal{Signal: contracts.Signal{
-				Source: "cron", Kind: "cron.dream_cycle", EventID: "cycle",
-			}}
-			classification := assistant.ClassificationResult{Pool: contracts.PoolMechanical}
-			curated, handler := newHandler()
-			if _, err := handler(ctx, signal, classification); !errors.Is(err, errDigestUnavailable) {
-				t.Fatalf("first attempt error = %v, want retryable digest error", err)
-			}
-			runs, err := curated.ListDreamRuns(ctx)
-			if err != nil || len(runs) != 1 || runs[0].Status != "completed" {
-				t.Fatalf("consolidation before digest failure: %+v (%v)", runs, err)
-			}
-
-			reopened, retry := newHandler()
-			outcome, err := retry(ctx, signal, classification)
-			if err != nil || digestStore.calls != 2 || (outcome.Task != nil) != tc.wantApproval {
-				t.Fatalf("retry outcome = %+v (%v), digest attempts = %d", outcome, err, digestStore.calls)
-			}
-			if tc.wantApproval && outcome.Task.Status != contracts.TaskWaitingApproval {
-				t.Fatalf("recovered task status = %s", outcome.Task.Status)
-			}
-			recovered, err := reopened.ListDreamRuns(ctx)
-			if err != nil || len(recovered) != 1 || recovered[0].ID != runs[0].ID {
-				t.Fatalf("retry did not reuse completed dream: %+v (%v)", recovered, err)
-			}
-		})
-	}
-}
-
 func TestGitHubReleaseWebhookDispatchesConfiguredReleaseDAG(t *testing.T) {
 	ctx := context.Background()
 	store := assistant.NewMemoryStore()
 	handler := buildBackendPoolHandlerWithOptions(
-		store, nil, nil, nil, assistant.PersonaDreamDigestConfig{}, logging.NewJSONLogger(io.Discard, 0),
+		store, nil, nil, nil, logging.NewJSONLogger(io.Discard, 0),
 		backendPoolOptions{
 			ReleaseDAGs: map[string]assistant.GitHubReleaseDAGConfig{
 				"example/reader": {

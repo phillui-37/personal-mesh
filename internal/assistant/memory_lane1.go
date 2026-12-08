@@ -154,14 +154,15 @@ func BuildSharedMemoryContextNotes(ctx context.Context, cfg SharedMemoryContextC
 	}
 
 	resp, err := cfg.Ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
-		RequestID:  nextLane1MemoryRequestID("lane1-ctx"),
-		OwnerID:    cfg.OwnerID,
-		Actor:      "assistant:lane1",
-		DeviceID:   "assistant-core",
-		Purpose:    cfg.Purpose,
-		ModelRoute: cfg.ModelRoute,
-		MaxItems:   cfg.MaxItems,
-		MaxChars:   cfg.MaxChars,
+		RequestID:         nextLane1MemoryRequestID("lane1-ctx"),
+		OwnerID:           cfg.OwnerID,
+		Actor:             "assistant:lane1",
+		DeviceID:          "assistant-core",
+		Purpose:           cfg.Purpose,
+		ModelRoute:        cfg.ModelRoute,
+		MaxItems:          cfg.MaxItems,
+		MaxChars:          cfg.MaxChars,
+		IncludeUnverified: boolPointer(false),
 	})
 	if err != nil {
 		return nil, err
@@ -225,7 +226,14 @@ func BuildSharedMemoryContextNotes(ctx context.Context, cfg SharedMemoryContextC
 // MemoryQuerySkill exposes bounded, read-only inspection and search over SharedMemoryStore
 // and SnapshotStore to both Lane 1 tool_call loops and the deterministic /memory command.
 type MemoryQuerySkill struct {
-	cfg SharedMemoryContextConfig
+	cfg     SharedMemoryContextConfig
+	allowed func(context.Context) bool
+}
+
+func (s *MemoryQuerySkill) SetOwnerAccessCheck(check func(context.Context) bool) {
+	if s != nil {
+		s.allowed = check
+	}
 }
 
 // NewMemoryQuerySkill constructs a bounded read-only memory_query skill for the given owner and route.
@@ -241,6 +249,9 @@ func NewMemoryQuerySkill(cfg SharedMemoryContextConfig) *MemoryQuerySkill {
 func (s *MemoryQuerySkill) ContextNotes(ctx context.Context) ([]string, error) {
 	if s == nil {
 		return nil, nil
+	}
+	if s.allowed != nil && !s.allowed(ctx) {
+		return nil, errors.New("memory access is restricted to a private owner conversation")
 	}
 	return BuildSharedMemoryContextNotes(ctx, s.cfg)
 }
@@ -258,6 +269,9 @@ func (s *MemoryQuerySkill) Spec() CapabilitySpec {
 func (s *MemoryQuerySkill) Execute(ctx context.Context, input json.RawMessage) (string, error) {
 	if s == nil || s.cfg.Ledger == nil || s.cfg.OwnerID == "" {
 		return "", errors.New("shared memory ledger is not configured")
+	}
+	if s.allowed != nil && !s.allowed(ctx) {
+		return "", errors.New("memory access is restricted to a private owner conversation")
 	}
 	var req struct {
 		Action string `json:"action,omitempty"`
@@ -306,6 +320,9 @@ func (s *MemoryQuerySkill) Execute(ctx context.Context, input json.RawMessage) (
 func (s *MemoryQuerySkill) FormatOwnerCommand(ctx context.Context, rawArgs string) (string, error) {
 	if s == nil || s.cfg.Ledger == nil || s.cfg.OwnerID == "" {
 		return "Shared memory ledger is not configured on this assistant instance.", nil
+	}
+	if s.allowed != nil && !s.allowed(ctx) {
+		return "Unauthorized: /memory is restricted to a private owner conversation.", nil
 	}
 	args := strings.Fields(strings.TrimSpace(rawArgs))
 	if len(args) == 0 {
@@ -530,6 +547,9 @@ func formatMemoryItemLine(item contracts.MemoryRetrieveItem, maxBodyBytes int) s
 	}
 	text = truncateSkillUTF8(text, maxBodyBytes)
 	meta := fmt.Sprintf("id=%s rev=%d", item.MemoryID, item.ServerRevision)
+	if item.VerificationState == contracts.VerifyUnverified || item.VerificationState == contracts.VerifyInferred {
+		meta += " [UNVERIFIED]"
+	}
 	if len(item.Tags) > 0 {
 		meta += " tags=" + strings.Join(item.Tags, ",")
 	}

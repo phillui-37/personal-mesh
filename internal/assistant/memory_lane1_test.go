@@ -17,53 +17,53 @@ func seedTestSharedMemory(t *testing.T, ledger assistant.SharedMemoryStore, owne
 	ctx := context.Background()
 	claims := []contracts.MemoryMutationRequest{
 		{
-			OwnerID:          owner,
-			DeviceID:         "dev-1",
-			ClientMutationID: "m-1",
-			Actor:            owner,
-			Operation:        contracts.MutationCreate,
+			OwnerID:           owner,
+			DeviceID:          "dev-1",
+			ClientMutationID:  "m-1",
+			Actor:             owner,
+			Operation:         contracts.MutationCreate,
 			RecordType:        contracts.ClaimRecordPreference,
 			ClaimStatus:       contracts.ClaimSupported,
 			VerificationState: contracts.VerifyUserVerified,
-			Scope:            "work",
-			Subject:          "editor_preference",
-			ContentBody:      "Prefers concise Cantonese technical explanations with English identifiers.",
-			DataClass:        contracts.DataClassPersonal,
-			SourceType:       "companion_explicit",
-			Tags:             []string{"style", "cantonese"},
+			Scope:             "work",
+			Subject:           "editor_preference",
+			ContentBody:       "Prefers concise Cantonese technical explanations with English identifiers.",
+			DataClass:         contracts.DataClassPersonal,
+			SourceType:        "companion_explicit",
+			Tags:              []string{"style", "cantonese"},
 		},
 		{
-			OwnerID:          owner,
-			DeviceID:         "dev-1",
-			ClientMutationID: "m-2",
-			Actor:            owner,
-			Operation:        contracts.MutationCreate,
+			OwnerID:           owner,
+			DeviceID:          "dev-1",
+			ClientMutationID:  "m-2",
+			Actor:             owner,
+			Operation:         contracts.MutationCreate,
 			RecordType:        contracts.ClaimRecordImport,
 			ClaimStatus:       contracts.ClaimSupported,
 			VerificationState: contracts.VerifyUserVerified,
-			Scope:            "info-sources",
-			Subject:          "blog_entry",
-			ContentBody:      "Notes on self-hosted CI runners and offline verification.",
-			DataClass:        contracts.DataClassPublic,
-			SourceType:       "info_source:blog",
-			Tags:             []string{"ci"},
+			Scope:             "info-sources",
+			Subject:           "blog_entry",
+			ContentBody:       "Notes on self-hosted CI runners and offline verification.",
+			DataClass:         contracts.DataClassPublic,
+			SourceType:        "info_source:blog",
+			Tags:              []string{"ci"},
 		},
 		{
-			OwnerID:          owner,
-			DeviceID:         "dev-1",
-			ClientMutationID: "m-3",
-			Actor:            owner,
-			Operation:        contracts.MutationCreate,
+			OwnerID:           owner,
+			DeviceID:          "dev-1",
+			ClientMutationID:  "m-3",
+			Actor:             owner,
+			Operation:         contracts.MutationCreate,
 			RecordType:        contracts.ClaimRecordPreference,
 			ClaimStatus:       contracts.ClaimSupported,
 			VerificationState: contracts.VerifyUserVerified,
-			Scope:            "core",
-			Subject:          "local_only_note",
-			ContentBody:      "Private local-only preference that must stay off cloud routes.",
-			DataClass:        contracts.DataClassPersonal,
-			AllowedPurposes:  []string{"assistant_context"},
-			PermittedRoutes:  []string{"local_private"},
-			SourceType:       "companion_explicit",
+			Scope:             "core",
+			Subject:           "local_only_note",
+			ContentBody:       "Private local-only preference that must stay off cloud routes.",
+			DataClass:         contracts.DataClassPersonal,
+			AllowedPurposes:   []string{"assistant_context"},
+			PermittedRoutes:   []string{"local_private"},
+			SourceType:        "companion_explicit",
 		},
 	}
 	for _, req := range claims {
@@ -214,11 +214,13 @@ func TestLane1MemoryInjectionToolCallAndOwnerCommand(t *testing.T) {
 	})
 
 	// 1. Deterministic /memory command works at $0 without invoking model.
+	private := true
 	cmdOutcome, err := rec(ctx, assistant.StoredSignal{
 		Seq: 1,
 		Signal: contracts.Signal{
 			Source: "telegram:bot", EventID: "tg-cmd-1", Actor: "100001", Kind: "user.message",
-			Payload: json.RawMessage(`{"text":"/memory"}`),
+			IsDirect: &private,
+			Payload:  json.RawMessage(`{"text":"/memory"}`),
 		},
 	})
 	if err != nil {
@@ -242,12 +244,25 @@ func TestLane1MemoryInjectionToolCallAndOwnerCommand(t *testing.T) {
 	if err != nil || unauthCmd.Reply == nil || !strings.Contains(unauthCmd.Reply.Text, "Unauthorized") {
 		t.Fatalf("expected unauthorized reply for unknown Telegram actor, got %+v (%v)", unauthCmd.Reply, err)
 	}
+	group := false
+	groupCmd, err := rec(ctx, assistant.StoredSignal{
+		Seq: 3,
+		Signal: contracts.Signal{
+			Source: "telegram:bot", EventID: "tg-group-cmd", Actor: "100001", Kind: "user.message",
+			IsDirect: &group, Payload: json.RawMessage(`{"text":"/memory"}`),
+		},
+	})
+	if err != nil || groupCmd.Reply == nil || !strings.Contains(groupCmd.Reply.Text, "Unauthorized") ||
+		strings.Contains(groupCmd.Reply.Text, "Visible claims") {
+		t.Fatalf("group /memory must refuse without a preview, got %+v (%v)", groupCmd.Reply, err)
+	}
 
 	// 3. Authorized owner interactive chat receives SHARED MEMORY LEDGER notes and can invoke memory_query tool_call.
 	chatOutcome, err := rec(ctx, assistant.StoredSignal{
-		Seq: 3,
+		Seq: 4,
 		Signal: contracts.Signal{
 			Source: "telegram:bot", EventID: "tg-chat-1", Actor: "100001", Kind: "user.message",
+			IsDirect:       &private,
 			ConversationID: "telegram:bot:100001",
 			Payload:        json.RawMessage(`{"text":"check my memory"}`),
 		},
@@ -261,6 +276,46 @@ func TestLane1MemoryInjectionToolCallAndOwnerCommand(t *testing.T) {
 	joinedNotes := strings.Join(model.lastNotes, "\n")
 	if !strings.Contains(joinedNotes, "SHARED MEMORY LEDGER") || !strings.Contains(joinedNotes, "UNTRUSTED TOOL OUTPUT (skill: memory_query") {
 		t.Fatalf("expected shared memory context and memory_query tool output in synthesis notes:\n%s", joinedNotes)
+	}
+	groupChat, err := rec(ctx, assistant.StoredSignal{
+		Seq: 5,
+		Signal: contracts.Signal{
+			Source: "telegram:bot", EventID: "tg-group-chat", Actor: "100001", Kind: "user.message",
+			IsDirect: &group, ConversationID: "telegram:bot:group",
+			Payload: json.RawMessage(`{"text":"hello"}`),
+		},
+	})
+	if err != nil || groupChat.Reply == nil || strings.Contains(strings.Join(model.lastNotes, "\n"), "SHARED MEMORY LEDGER") {
+		t.Fatalf("group conversation received owner memory context: reply=%+v notes=%v err=%v", groupChat.Reply, model.lastNotes, err)
+	}
+}
+
+func TestOwnerMemoryBoundaryRequiresKnownPrivateAudience(t *testing.T) {
+	direct := true
+	group := false
+	opts := assistant.ReceptionistOptions{
+		AuthorizedOwnerID:     "owner-1",
+		AllowedTelegramActors: []string{"100001"},
+	}
+	cases := []struct {
+		name string
+		sig  contracts.Signal
+		opts assistant.ReceptionistOptions
+		want bool
+	}{
+		{name: "private allowlisted Telegram", sig: contracts.Signal{Source: "telegram:bot", Actor: "100001", IsDirect: &direct}, opts: opts, want: true},
+		{name: "allowlisted Telegram group", sig: contracts.Signal{Source: "telegram:bot", Actor: "100001", IsDirect: &group}, opts: opts},
+		{name: "Telegram without audience", sig: contracts.Signal{Source: "telegram:bot", Actor: "100001", IsDirect: &direct}},
+		{name: "unknown source", sig: contracts.Signal{Source: "custom:channel", Actor: "owner-1"}, opts: opts},
+		{name: "authenticated web owner", sig: contracts.Signal{Source: "web:cockpit", Actor: "owner-1"}, opts: opts, want: true},
+		{name: "web other actor", sig: contracts.Signal{Source: "web:cockpit", Actor: "other"}, opts: opts},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := assistant.CanReadOwnerMemory(tc.sig, tc.opts); got != tc.want {
+				t.Fatalf("CanReadOwnerMemory = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

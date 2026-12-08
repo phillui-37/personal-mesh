@@ -2,8 +2,8 @@ package companion
 
 import (
 	"context"
-	_ "embed"
 	"crypto/rand"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -112,6 +112,9 @@ func NewServer(daemon *Daemon) http.Handler {
 	mux.HandleFunc("POST /local/memories", server.addMemory)
 	mux.HandleFunc("POST /local/memories/{id}/forget", server.forgetMemory)
 	mux.HandleFunc("GET /local/candidates", server.candidates)
+	mux.HandleFunc("GET /local/memory-candidates", server.proxyMemoryCandidates)
+	mux.HandleFunc("POST /local/memory-candidates/{id}/approve", server.proxyMemoryCandidates)
+	mux.HandleFunc("POST /local/memory-candidates/{id}/dismiss", server.proxyMemoryCandidates)
 	mux.HandleFunc("POST /local/candidates", server.addCandidate)
 	mux.HandleFunc("POST /local/candidates/{id}/confirm", server.confirm)
 	mux.HandleFunc("POST /local/candidates/{id}/dismiss", server.dismiss)
@@ -138,9 +141,14 @@ func NewServer(daemon *Daemon) http.Handler {
 
 func (s *Server) submitHandoff(w http.ResponseWriter, r *http.Request) {
 	var offer contracts.HandoffOffer
-	if !decodeLocalJSON(w, r, &offer) { return }
+	if !decodeLocalJSON(w, r, &offer) {
+		return
+	}
 	record, existed, err := s.d.SubmitLocalHandoff(r.Context(), offer)
-	if errors.Is(err, ErrHandoffIdempotencyMismatch) { write(w, http.StatusConflict, map[string]string{"code":"idempotency_mismatch","error":err.Error()}); return }
+	if errors.Is(err, ErrHandoffIdempotencyMismatch) {
+		write(w, http.StatusConflict, map[string]string{"code": "idempotency_mismatch", "error": err.Error()})
+		return
+	}
 	if record.Status == "rejected" {
 		status := record.RejectedStatus
 		if status == 0 {
@@ -149,16 +157,28 @@ func (s *Server) submitHandoff(w http.ResponseWriter, r *http.Request) {
 		write(w, status, map[string]string{"code": "invalid_request", "error": record.LastError})
 		return
 	}
-	if err != nil { write(w, http.StatusBadRequest, map[string]string{"code":"invalid_request","error":err.Error()}); return }
-	if existed { write(w, http.StatusOK, record); return }
-	if record.Status == "pending" { write(w, http.StatusAccepted, record); return }
+	if err != nil {
+		write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": err.Error()})
+		return
+	}
+	if existed {
+		write(w, http.StatusOK, record)
+		return
+	}
+	if record.Status == "pending" {
+		write(w, http.StatusAccepted, record)
+		return
+	}
 	write(w, http.StatusCreated, record)
 }
 
 func (s *Server) listHandoffs(w http.ResponseWriter, r *http.Request) {
 	records, err := s.d.ListLocalHandoffs(r.Context())
-	if err != nil { write(w, http.StatusInternalServerError, map[string]string{"error":err.Error()}); return }
-	write(w, http.StatusOK, map[string]any{"handoffs":records})
+	if err != nil {
+		write(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	write(w, http.StatusOK, map[string]any{"handoffs": records})
 }
 
 func (s *Server) getHandoff(w http.ResponseWriter, r *http.Request) {
@@ -181,26 +201,38 @@ func (s *Server) getHandoff(w http.ResponseWriter, r *http.Request) {
 		write(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
-	if err != nil { write(w, http.StatusInternalServerError, map[string]string{"error":err.Error()}); return }
+	if err != nil {
+		write(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	write(w, http.StatusOK, map[string]any{"record": record, "handoff": record.Handoff, "stale": record.Stale})
 }
 
 func (s *Server) listRoutines(w http.ResponseWriter, r *http.Request) {
 	routines, stale, err := s.d.ListLocalRoutines(r.Context())
-	if err != nil { write(w, http.StatusInternalServerError, map[string]string{"error":err.Error()}); return }
-	write(w, http.StatusOK, map[string]any{"routines":routines,"stale":stale})
+	if err != nil {
+		write(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	write(w, http.StatusOK, map[string]any{"routines": routines, "stale": stale})
 }
 
 func (s *Server) createRoutine(w http.ResponseWriter, r *http.Request) {
 	var definition contracts.RoutineDefinition
-	if !decodeLocalJSON(w, r, &definition) { return }
+	if !decodeLocalJSON(w, r, &definition) {
+		return
+	}
 	routine, code, err := s.d.CreateLocalRoutine(r.Context(), definition)
 	if err != nil {
 		status := code
-		if status < 400 { status = http.StatusServiceUnavailable }
+		if status < 400 {
+			status = http.StatusServiceUnavailable
+		}
 		var apiErr *APIError
-		if errors.As(err, &apiErr) { status = apiErr.StatusCode }
-		write(w, status, map[string]string{"code":"offline","error":err.Error()})
+		if errors.As(err, &apiErr) {
+			status = apiErr.StatusCode
+		}
+		write(w, status, map[string]string{"code": "offline", "error": err.Error()})
 		return
 	}
 	write(w, code, routine)
@@ -540,51 +572,77 @@ func (s *Server) identityQuery(w http.ResponseWriter, r *http.Request) (url.Valu
 
 func (s *Server) snapshotRead(w http.ResponseWriter, r *http.Request) {
 	q, ok := s.identityQuery(w, r)
-	if !ok { return }
+	if !ok {
+		return
+	}
 	s.snapshotProxy(w, r, "/v1/snapshot?"+q.Encode(), nil)
 }
 
 func (s *Server) snapshotProposals(w http.ResponseWriter, r *http.Request) {
 	q, ok := s.identityQuery(w, r)
-	if !ok { return }
+	if !ok {
+		return
+	}
 	s.snapshotProxy(w, r, "/v1/snapshot/aspect-proposals?"+q.Encode(), nil)
 }
 
 func (s *Server) snapshotDigests(w http.ResponseWriter, r *http.Request) {
 	q, ok := s.identityQuery(w, r)
-	if !ok { return }
+	if !ok {
+		return
+	}
 	s.snapshotProxy(w, r, "/v1/snapshot/digests?"+q.Encode(), nil)
 }
 
 func (s *Server) turnTrace(w http.ResponseWriter, r *http.Request) {
 	q, ok := s.identityQuery(w, r)
-	if !ok { return }
+	if !ok {
+		return
+	}
 	s.snapshotProxy(w, r, "/v1/turns/"+url.PathEscape(r.PathValue("id"))+"/trace?"+q.Encode(), nil)
 }
 
 func (s *Server) snapshotAspectDecision(w http.ResponseWriter, r *http.Request) {
 	var request contracts.AspectDecision
-	if !decodeLocalJSON(w, r, &request) { return }
-	if !s.injectWriteIdentity(w, &request.Write) { return }
+	if !decodeLocalJSON(w, r, &request) {
+		return
+	}
+	if !s.injectWriteIdentity(w, &request.Write) {
+		return
+	}
 	request.ProposalID = r.PathValue("id")
-	if request.Write.CommandID == "" { request.Write.CommandID = localCommandID() }
+	if request.Write.CommandID == "" {
+		request.Write.CommandID = localCommandID()
+	}
 	s.snapshotProxy(w, r, "/v1/snapshot/aspect-proposals/"+url.PathEscape(request.ProposalID), request)
 }
 
 func (s *Server) snapshotSlotDecision(w http.ResponseWriter, r *http.Request) {
 	var request contracts.SlotDecision
-	if !decodeLocalJSON(w, r, &request) { return }
-	if !s.injectWriteIdentity(w, &request.Write) { return }
+	if !decodeLocalJSON(w, r, &request) {
+		return
+	}
+	if !s.injectWriteIdentity(w, &request.Write) {
+		return
+	}
 	request.SlotID = r.PathValue("id")
-	if request.Write.CommandID == "" { request.Write.CommandID = localCommandID() }
+	if request.Write.CommandID == "" {
+		request.Write.CommandID = localCommandID()
+	}
 	s.snapshotProxy(w, r, "/v1/snapshot/slots/"+url.PathEscape(request.SlotID)+"/decision", request)
 }
 
 func (s *Server) snapshotRollback(w http.ResponseWriter, r *http.Request) {
 	var request contracts.RollbackRequest
-	if !decodeLocalJSON(w, r, &request) { return }
-	if !s.injectWriteIdentity(w, &request.Write) { return }
-	if request.Write.CommandID == "" { request.Write.CommandID = localCommandID() }
+	if !decodeLocalJSON(w, r, &request) {
+		return
+	}
+	if !s.injectWriteIdentity(w, &request.Write) {
+		return
+	}
+	if request.Write.CommandID == "" {
+		request.Write.CommandID = localCommandID()
+	}
 	s.snapshotProxy(w, r, "/v1/snapshot/rollback", request)
 }
 
@@ -910,6 +968,33 @@ func (s *Server) proxySelfEvolve(w http.ResponseWriter, r *http.Request) {
 	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
 	if err != nil {
 		write(w, http.StatusBadGateway, map[string]string{"code": "offline", "error": "self-evolve unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) proxyMemoryCandidates(w http.ResponseWriter, r *http.Request) {
+	path := "/v1/memory/candidates"
+	if id := r.PathValue("id"); id != "" {
+		if strings.ContainsAny(id, "/\\") || id == "." || id == ".." {
+			write(w, http.StatusBadRequest, map[string]string{"error": "invalid candidate id"})
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/approve"):
+			path += "/" + url.PathEscape(id) + "/approve"
+		case strings.HasSuffix(r.URL.Path, "/dismiss"):
+			path += "/" + url.PathEscape(id) + "/dismiss"
+		default:
+			write(w, http.StatusBadRequest, map[string]string{"error": "invalid candidate action"})
+			return
+		}
+	}
+	code, raw, err := s.d.client.call(r.Context(), r.Method, path, nil)
+	if err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"error": "memory candidates unavailable"})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

@@ -156,6 +156,9 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 
 	// Thin private API for B-owned shared long-term memory and A-device outbox events (D16/M1).
 	s.mux.HandleFunc("POST /v1/memory/mutations", s.requireAuth(s.requireUserRole(s.handlePostMemoryMutation)))
+	s.mux.HandleFunc("GET /v1/memory/candidates", s.requireAuth(s.requireUserRole(s.handleMemoryCandidates)))
+	s.mux.HandleFunc("POST /v1/memory/candidates/{id}/approve", s.requireAuth(s.requireUserRole(s.handleMemoryCandidateDecision)))
+	s.mux.HandleFunc("POST /v1/memory/candidates/{id}/dismiss", s.requireAuth(s.requireUserRole(s.handleMemoryCandidateDecision)))
 	s.mux.HandleFunc("GET /v1/memory/claims/{id}", s.requireAuth(s.requireUserRole(s.handleGetMemoryClaim)))
 	s.mux.HandleFunc("GET /v1/memory/claims/{id}/revisions", s.requireAuth(s.requireUserRole(s.handleListMemoryRevisions)))
 	s.mux.HandleFunc("GET /v1/memory/sync", s.requireAuth(s.requireUserRole(s.handleSyncMemory)))

@@ -97,6 +97,34 @@ func TestPollerEnforcesAllowlistAndCommitBeforeOffsetAdvance(t *testing.T) {
 	}
 }
 
+func TestPollerMarksGroupMessagesAndCallbacksNonDirect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"result":[
+			{"update_id":201,"message":{"message_id":1,"date":1796490000,"from":{"id":100001},"chat":{"id":-100,"type":"supergroup"},"text":"group message"}},
+			{"update_id":202,"callback_query":{"id":"callback","from":{"id":100001},"message":{"message_id":2,"date":1796490001,"chat":{"id":-100,"type":"group"}},"data":"approve"}}
+		]}`)
+	}))
+	defer server.Close()
+
+	var messages []contracts.ChannelMessage
+	poller, err := telegram.NewPoller(telegram.PollerConfig{
+		APIBase: server.URL, Token: "token", AccountID: "bot",
+		AllowedUserIDs: []int64{100001}, PollTimeout: time.Second,
+	}, func(_ context.Context, msg contracts.ChannelMessage) error {
+		messages = append(messages, msg)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, err := poller.PollOnce(context.Background()); err != nil || count != 2 {
+		t.Fatalf("PollOnce = (%d, %v), want two updates", count, err)
+	}
+	if len(messages) != 2 || messages[0].IsDirect || messages[1].IsDirect {
+		t.Fatalf("group message/callback audience flags = %+v, want both non-direct", messages)
+	}
+}
+
 func TestOffsetFilePathIsolatesBots(t *testing.T) {
 	p1 := telegram.OffsetFilePath("/var/lib/assistant", "bot-a", "111:AAA")
 	p2 := telegram.OffsetFilePath("/var/lib/assistant", "bot-a", "222:BBB")

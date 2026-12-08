@@ -101,12 +101,13 @@ func TestLane1StickerSearchPromptInjectionFenceAndTurn1Preservation(t *testing.T
 
 	payload, _ := json.Marshal(map[string]any{"text": "我又整爛咗個 build"})
 	sig := contracts.Signal{
-		Source:         "telegram",
+		Source:         "telegram:bot",
 		EventID:        "tg-501",
-		Actor:          "telegram:12345",
+		Actor:          "12345",
 		Kind:           "message",
 		ConversationID: "telegram:12345",
 		ReplyTarget:    &contracts.ReplyTarget{Channel: "telegram", Address: "12345"},
+		IsDirect:       boolPointer(true),
 		Payload:        payload,
 	}
 
@@ -189,11 +190,12 @@ func TestLane1StickerInvalidIDDroppedAndAutonomousStickerGenOffload(t *testing.T
 	})
 	payload, _ := json.Marshal(map[string]any{"text": "好眼瞓"})
 	sig := contracts.Signal{
-		Source:      "telegram",
+		Source:      "telegram:bot",
 		EventID:     "tg-502",
-		Actor:       "telegram:12345",
+		Actor:       "12345",
 		Kind:        "message",
 		ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "12345"},
+		IsDirect:    boolPointer(true),
 		Payload:     payload,
 	}
 

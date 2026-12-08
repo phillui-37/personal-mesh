@@ -180,11 +180,12 @@ func TestStickerSaveOwnerCommandFromQuotedTelegramSticker(t *testing.T) {
 		},
 	})
 	sig := contracts.Signal{
-		Source:  "telegram",
-		EventID: "tg-100",
-		Actor:   "telegram:12345",
-		Kind:    "message",
-		Payload: payload,
+		Source:   "telegram:bot",
+		EventID:  "tg-100",
+		Actor:    "12345",
+		Kind:     "message",
+		IsDirect: boolPointer(true),
+		Payload:  payload,
 	}
 
 	out := handleStickerOwnerCommand(ctx, sig, "save mypack happy,cute", ReceptionistOptions{

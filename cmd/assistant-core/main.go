@@ -358,28 +358,41 @@ func runContext(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		contextNotesFn = func(ctx context.Context, sig contracts.Signal) ([]string, error) {
-			if _, err := curated.SyncFromMarkdown(ctx); err != nil {
-				return nil, err
-			}
-			entries, err := curated.ListActive(ctx, time.Now())
-			if err != nil {
-				return nil, err
-			}
-			var notes []string
-			scope := assistant.WorkingMemoryScope(sig)
-			for _, e := range entries {
-				if dreaming.IsWorkingMemoryScope(e.Scope) && e.Scope != scope {
-					continue
+		if sqlDB == nil {
+			contextNotesFn = func(ctx context.Context, sig contracts.Signal) ([]string, error) {
+				allowedActors := make([]string, 0, len(cfg.TelegramPoller.AllowedUserIDs))
+				for _, actor := range cfg.TelegramPoller.AllowedUserIDs {
+					allowedActors = append(allowedActors, strconv.FormatInt(actor, 10))
 				}
-				notes = append(notes, fmt.Sprintf("[%s/%s] %s (id=%s source=%s rev=%d)", e.Scope, e.Kind, e.Statement, e.ID, e.Source, e.Revision))
-				if len(notes) >= 50 {
-					break
+				if !assistant.CanReadOwnerMemory(sig, assistant.ReceptionistOptions{AuthorizedOwnerID: singleOwnerID(deviceTokens), AllowedTelegramActors: allowedActors}) {
+					return nil, nil
 				}
+				if _, err := curated.SyncFromMarkdown(ctx); err != nil {
+					return nil, err
+				}
+				entries, err := curated.ListActive(ctx, time.Now())
+				if err != nil {
+					return nil, err
+				}
+				var notes []string
+				scope := assistant.WorkingMemoryScope(sig)
+				for _, e := range entries {
+					if dreaming.IsWorkingMemoryScope(e.Scope) && e.Scope != scope {
+						continue
+					}
+					notes = append(notes, fmt.Sprintf("[%s/%s] %s (id=%s source=%s rev=%d)", e.Scope, e.Kind, e.Statement, e.ID, e.Source, e.Revision))
+					if len(notes) >= 50 {
+						break
+					}
+				}
+				return notes, nil
 			}
-			return notes, nil
+			engine.SetContextNotesProvider(contextNotesFn)
+		} else if sqlDB != nil && singleOwnerID(deviceTokens) != "" {
+			if err := importHybridMemory(ctx, curated, ledger, singleOwnerID(deviceTokens)); err != nil {
+				return fmt.Errorf("import hybrid memory: %w", err)
+			}
 		}
-		engine.SetContextNotesProvider(contextNotesFn)
 		var consolidator dreaming.Consolidator = dreaming.NewRuleConsolidator()
 		if cfg.DreamModel != "rules" {
 			consolidator, err = dreaming.NewHTTPConsolidator(dreaming.HTTPConsolidatorConfig{BaseURL: cfg.ModelHubURL, Model: cfg.DreamModel, APIKey: hubToken})
@@ -387,12 +400,14 @@ func runContext(ctx context.Context, args []string) error {
 				return err
 			}
 		}
-		dream, err := dreaming.NewEngine(curated, assistant.NewStoreEpisodicSource(store, working), consolidator, dreaming.EngineConfig{MinInterval: time.Duration(cfg.DreamMinIntervalSeconds) * time.Second, MinSignals: cfg.DreamMinSignals, Logger: logger})
-		if err != nil {
-			return err
+		if sqlDB == nil {
+			dream, err := dreaming.NewEngine(curated, assistant.NewStoreEpisodicSource(store, working), consolidator, dreaming.EngineConfig{MinInterval: time.Duration(cfg.DreamMinIntervalSeconds) * time.Second, MinSignals: cfg.DreamMinSignals, Logger: logger})
+			if err != nil {
+				return err
+			}
+			dreamHandler = makeDreamHandler(dream)
+			engine.SetDreamHandler(dreamHandler)
 		}
-		dreamHandler = makeDreamHandler(dream)
-		engine.SetDreamHandler(dreamHandler)
 	}
 	dispatcher := assistant.NewDispatcher(store, cfg.MaxOutboxAttempts, logger)
 
@@ -537,8 +552,6 @@ func runContext(ctx context.Context, args []string) error {
 	if ss, ok := ledger.(assistant.SnapshotStore); ok {
 		snapshotStore = ss
 	}
-	personaDigestCfg := cfg.PersonaDigest
-	personaDigestCfg.StateDir = cfg.StateDir
 
 	var twoLane *assistant.TwoLaneOrchestrator
 	var triageClient, deepClient, mechClient *assistant.OpenAIModelClient
@@ -757,16 +770,16 @@ func runContext(ctx context.Context, args []string) error {
 			}
 		}
 		poolOpts := backendPoolOptions{
-			Dream:            dreamHandler,
-			Breaker:          workerBreaker,
-			Affinity:         affinityStore,
-			IssueGuardModels: cfg.IssueGuardModels,
-			GuardReviewer:    guardReviewer,
-			AllowedRepos:     allowedRepos,
-			DispatchAllowed:  dispatchAllowed,
-			ReleaseDAGs:      cfg.GitHubWebhook.ReleaseDAGs,
-			Capabilities:     capabilityRegistry,
-			Notifications:    cfg.Notifications,
+			Dream:             dreamHandler,
+			Breaker:           workerBreaker,
+			Affinity:          affinityStore,
+			IssueGuardModels:  cfg.IssueGuardModels,
+			GuardReviewer:     guardReviewer,
+			AllowedRepos:      allowedRepos,
+			DispatchAllowed:   dispatchAllowed,
+			ReleaseDAGs:       cfg.GitHubWebhook.ReleaseDAGs,
+			Capabilities:      capabilityRegistry,
+			Notifications:     cfg.Notifications,
 			InfoSources:       infoSourcesRunner,
 			ImageGen:          imageGen,
 			StickerStore:      stickerStore,
@@ -775,10 +788,10 @@ func runContext(ctx context.Context, args []string) error {
 			SelfEvolveOwnerID: memoryOwner,
 		}
 		pools := map[string]assistant.PoolHandler{
-			contracts.PoolDeterministic:  buildBackendPoolHandlerWithOptions(store, nil, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
-			contracts.PoolMechanical:     buildBackendPoolHandlerWithOptions(store, mechClient, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
-			contracts.PoolCodingStandard: buildBackendPoolHandlerWithOptions(store, deepClient, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
-			contracts.PoolDeepPlanner:    buildBackendPoolHandlerWithOptions(store, deepClient, ghPublisher, snapshotStore, personaDigestCfg, logger, poolOpts),
+			contracts.PoolDeterministic:  buildBackendPoolHandlerWithOptions(store, nil, ghPublisher, snapshotStore, logger, poolOpts),
+			contracts.PoolMechanical:     buildBackendPoolHandlerWithOptions(store, mechClient, ghPublisher, snapshotStore, logger, poolOpts),
+			contracts.PoolCodingStandard: buildBackendPoolHandlerWithOptions(store, deepClient, ghPublisher, snapshotStore, logger, poolOpts),
+			contracts.PoolDeepPlanner:    buildBackendPoolHandlerWithOptions(store, deepClient, ghPublisher, snapshotStore, logger, poolOpts),
 		}
 		daguURL, daguTok := selectDaguStatusEndpoint(cfg, daguCreds)
 		deviceProvider := func(dctx context.Context) (assistant.DeviceFleetSnapshot, error) {
@@ -979,15 +992,15 @@ func runContext(ctx context.Context, args []string) error {
 				InfoSources:           infoSourcesRunner,
 				InfoSourcesOwnerID:    infoSourcesOwner,
 				MemoryQuery:           memorySkill,
-				OpsLogs:               opsLogsSkill,
+				OpsLogs: opsLogsSkill,
 				OpsLogsRouteAllowed: func(route string) bool {
 					opsLogsMu.RLock()
 					localOnly := opsLogsLocalOnly
 					opsLogsMu.RUnlock()
 					return !localOnly || assistant.IsLocalModelRoute(route)
 				},
-				SelfEvolve:        selfEvolveEngine,
-				SelfEvolveOwnerID: memoryOwner,
+				SelfEvolve:          selfEvolveEngine,
+				SelfEvolveOwnerID:   memoryOwner,
 				AffectStore:         affectStore,
 				AffectOwnerID:       memoryOwner,
 				StickerStore:        stickerStore,
@@ -1014,17 +1027,17 @@ func runContext(ctx context.Context, args []string) error {
 
 	daguDiscoverURL, daguDiscoverTok := selectDaguStatusEndpoint(cfg, daguCreds)
 	hotReloadRefs := &runtimeHotReloadRefs{
-		logger:        logger,
-		modelClient:   modelClient,
-		triageClient:  triageClient,
-		deepClient:    deepClient,
-		mechClient:    mechClient,
-		apiServer:     apiServer,
-		cronEmitter:   cronEmitter,
-		ledger:        ledger,
-		daguCreds:     daguCreds,
-		skillRegistry: skillRegistry,
-		fleetOwner:    singleOwnerID(deviceTokens),
+		logger:           logger,
+		modelClient:      modelClient,
+		triageClient:     triageClient,
+		deepClient:       deepClient,
+		mechClient:       mechClient,
+		apiServer:        apiServer,
+		cronEmitter:      cronEmitter,
+		ledger:           ledger,
+		daguCreds:        daguCreds,
+		skillRegistry:    skillRegistry,
+		fleetOwner:       singleOwnerID(deviceTokens),
 		hkMu:             &hkMu,
 		hkCfg:            &hkCfg,
 		diaryLocalOnlyMu: &diaryLocalOnlyMu,
@@ -1035,13 +1048,15 @@ func runContext(ctx context.Context, args []string) error {
 		settingsStore:    runtimeSettingsStore,
 	}
 	apiServer.SetRuntimeSettings(assistant.RuntimeSettingsOptions{
-		BaseConfig:  baseCfg,
-		Store:       runtimeSettingsStore,
-		Secrets:     runtimeSecrets,
-		EnvSecrets:  envSecrets,
-		OwnerID:     singleOwnerID(deviceTokens),
-		OnApply:     hotReloadRefs.apply,
-		Discover:    func(dctx context.Context) assistant.RuntimeSettingsDiscovery { return discoverRuntimeSettings(dctx, cfg.ModelHubURL, hubToken, daguDiscoverURL, daguDiscoverTok) },
+		BaseConfig: baseCfg,
+		Store:      runtimeSettingsStore,
+		Secrets:    runtimeSecrets,
+		EnvSecrets: envSecrets,
+		OwnerID:    singleOwnerID(deviceTokens),
+		OnApply:    hotReloadRefs.apply,
+		Discover: func(dctx context.Context) assistant.RuntimeSettingsDiscovery {
+			return discoverRuntimeSettings(dctx, cfg.ModelHubURL, hubToken, daguDiscoverURL, daguDiscoverTok)
+		},
 		CronTrigger: cronEmitter.TriggerNow,
 	})
 
@@ -1086,6 +1101,39 @@ func runContext(ctx context.Context, args []string) error {
 	}
 
 	return serveDaemonFull(ctx, httpSrv, ln, engine, twoLane, tgPoller, dispatcher, cronEmitter, cfg, logger, scheduler, routineOwners(deviceTokens))
+}
+
+func importHybridMemory(ctx context.Context, source *memory.HybridStore, ledger assistant.SharedMemoryStore, ownerID string) error {
+	if _, err := source.SyncFromMarkdown(ctx); err != nil {
+		return err
+	}
+	entries, err := source.ListActive(ctx, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if dreaming.IsWorkingMemoryScope(entry.Scope) {
+			continue
+		}
+		revision := entry.Revision
+		if revision < 1 {
+			revision = 1
+		}
+		mutationID := fmt.Sprintf("hybrid-import-%s-r%d", entry.ID, revision)
+		_, err := ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{
+			OwnerID: ownerID, DeviceID: "assistant-core", ClientMutationID: mutationID,
+			Actor: "assistant:hybrid-import", Operation: contracts.MutationCreate,
+			MemoryID:   assistant.DeterministicEventID("hybrid-memory", entry.ID, fmt.Sprint(revision)),
+			RecordType: contracts.ClaimRecordType(entry.Kind), ClaimStatus: contracts.ClaimSupported,
+			VerificationState: contracts.VerifyUserVerified, DataClass: contracts.DataClassPersonal,
+			Scope: entry.Scope, Subject: entry.ID, ContentBody: entry.Statement,
+			SourceType: "hybrid_store_import", SourceID: entry.ID, ValidTo: entry.ValidUntil,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type daguCredentials struct {
@@ -1409,16 +1457,16 @@ func serveDaemonFull(
 }
 
 type backendPoolOptions struct {
-	Dream            assistant.DreamHandler
-	Breaker          *assistant.WorkerCircuitBreaker
-	Affinity         *assistant.WorkerAffinityStore
-	IssueGuardModels []string
-	GuardReviewer    assistant.IssueGuardReviewer
-	AllowedRepos     []string
-	DispatchAllowed  func(string) bool
-	ReleaseDAGs      map[string]assistant.GitHubReleaseDAGConfig
-	Capabilities     *assistant.CapabilityRegistry
-	Notifications    assistant.NotificationsConfig
+	Dream             assistant.DreamHandler
+	Breaker           *assistant.WorkerCircuitBreaker
+	Affinity          *assistant.WorkerAffinityStore
+	IssueGuardModels  []string
+	GuardReviewer     assistant.IssueGuardReviewer
+	AllowedRepos      []string
+	DispatchAllowed   func(string) bool
+	ReleaseDAGs       map[string]assistant.GitHubReleaseDAGConfig
+	Capabilities      *assistant.CapabilityRegistry
+	Notifications     assistant.NotificationsConfig
 	InfoSources       assistant.InfoSourcesRunner
 	ImageGen          assistant.ImageGenerator
 	StickerStore      *assistant.StickerStore
@@ -1569,10 +1617,9 @@ func buildBackendPoolHandler(
 	model assistant.ModelClient,
 	publisher *ghpub.Publisher,
 	snapshotStore assistant.SnapshotStore,
-	digestCfg assistant.PersonaDreamDigestConfig,
 	logger *slog.Logger,
 ) assistant.PoolHandler {
-	return buildBackendPoolHandlerWithOptions(store, model, publisher, snapshotStore, digestCfg, logger, backendPoolOptions{})
+	return buildBackendPoolHandlerWithOptions(store, model, publisher, snapshotStore, logger, backendPoolOptions{})
 }
 
 func handleLane2ImageGen(
@@ -1943,7 +1990,6 @@ func buildBackendPoolHandlerWithOptions(
 	model assistant.ModelClient,
 	publisher *ghpub.Publisher,
 	snapshotStore assistant.SnapshotStore,
-	digestCfg assistant.PersonaDreamDigestConfig,
 	logger *slog.Logger,
 	opts backendPoolOptions,
 ) assistant.PoolHandler {
@@ -1961,25 +2007,12 @@ func buildBackendPoolHandlerWithOptions(
 					return assistant.BackendOutcome{}, err
 				}
 			}
-			res, emitted, err := assistant.RunPersonaDreamDigest(ctx, store, snapshotStore, digestCfg, now)
-			if err != nil {
-				return assistant.BackendOutcome{}, err
-			}
 			if opts.SelfEvolve != nil && opts.SelfEvolveOwnerID != "" && assistant.IsTrustedCronSignal(sig) {
 				if seRes, seErr := opts.SelfEvolve.RunSleep(ctx, assistant.RunSleepOptions{OwnerID: opts.SelfEvolveOwnerID}); seErr != nil {
 					logger.Warn("self-evolve sleep consolidation failed", "error", seErr.Error())
 				} else {
 					logger.Info("self-evolve sleep consolidation tick", "status", seRes.Status, "processed", seRes.ProcessedEntries, "proposals", len(seRes.Proposals))
 				}
-			}
-			if emitted && res != nil && res.Outbox != nil && res.Task != nil {
-				res.Task.Pool = cls.Pool
-				if outcome.Task == nil {
-					outcome.Task, outcome.IsNewTask = res.Task, true
-				} else {
-					outcome.AdditionalTasks = append(outcome.AdditionalTasks, assistant.TaskCommitUpdate{Task: res.Task, IsNewTask: true})
-				}
-				outcome.Outbox = append(outcome.Outbox, *res.Outbox)
 			}
 			return outcome, nil
 		}

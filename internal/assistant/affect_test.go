@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -143,7 +144,7 @@ func TestAffectStoreSQLiteAndHTTPAPI(t *testing.T) {
 	}
 }
 
-func TestSubmitLane1MemoryProposalsSafetyAndCandidateCreation(t *testing.T) {
+func TestSubmitLane1MemoryProposalsStageAndApproveSafely(t *testing.T) {
 	ctx := context.Background()
 	ledger := NewMemoryLedger()
 
@@ -160,6 +161,25 @@ func TestSubmitLane1MemoryProposalsSafetyAndCandidateCreation(t *testing.T) {
 	if n != 2 {
 		t.Fatalf("expected 2 safe proposals accepted (cap=2, secret/injection dropped), got %d", n)
 	}
+	candidates, err := memoryCandidateStoreFor(ledger).ListPending(ctx, "owner-1")
+	if err != nil || len(candidates) != 2 {
+		t.Fatalf("pending candidates = %d (%v), want 2", len(candidates), err)
+	}
+	if got := SubmitLane1MemoryProposals(ctx, ledger, "owner-1", "evt-43", []MemoryProposalOp{
+		{Scope: "core", RecordType: "preference", Subject: "night_owl_style", Statement: "Prefers concise HK Cantonese replies late at night"},
+	}); got != 0 {
+		t.Fatalf("near duplicate should fold without creating a card, got %d new candidates", got)
+	}
+	candidates, err = memoryCandidateStoreFor(ledger).ListPending(ctx, "owner-1")
+	if err != nil || len(candidates) != 2 || candidates[0].EvidenceCount != 2 {
+		t.Fatalf("near duplicate did not fold into pending candidate: %+v (%v)", candidates, err)
+	}
+	notes, err := BuildSharedMemoryContextNotes(ctx, SharedMemoryContextConfig{
+		Ledger: ledger, OwnerID: "owner-1", ModelRoute: "pool/local-fast",
+	})
+	if err != nil || len(notes) != 0 {
+		t.Fatalf("unapproved proposals appeared in context notes: %v (%v)", notes, err)
+	}
 	resp, err := ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
 		RequestID:  "verify-proposals",
 		OwnerID:    "owner-1",
@@ -173,15 +193,36 @@ func TestSubmitLane1MemoryProposalsSafetyAndCandidateCreation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Retrieve: %v", err)
 	}
-	if len(resp.Items) != 2 {
-		t.Fatalf("expected 2 candidate claims in ledger, got %d", len(resp.Items))
+	if len(resp.Items) != 0 {
+		t.Fatalf("staged proposals must not appear as ledger claims, got %+v", resp.Items)
 	}
-	for _, it := range resp.Items {
-		if it.VerificationState != contracts.VerifyUnverified || it.ClaimStatus != contracts.ClaimInferred {
-			t.Fatalf("proposal must remain unverified/inferred candidate, got %+v", it)
+	var wg sync.WaitGroup
+	approvals := make(chan error, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, approveErr := memoryCandidateStoreFor(ledger).Approve(ctx, "owner-1", candidates[0].ID, ledger)
+			approvals <- approveErr
+		}()
+	}
+	wg.Wait()
+	close(approvals)
+	succeeded := 0
+	for approveErr := range approvals {
+		if approveErr == nil {
+			succeeded++
 		}
-		if strings.Contains(it.ContentBody, "ghp_") || strings.Contains(it.ContentBody, "ignore previous") {
-			t.Fatalf("unsafe proposal leaked into ledger: %+v", it)
-		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("concurrent approvals succeeded %d times, want exactly once", succeeded)
+	}
+	resp, err = ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
+		RequestID: "approved-candidate", OwnerID: "owner-1", Actor: "owner-1",
+		DeviceID: "dev-1", Purpose: "assistant_context", ModelRoute: "pool/local-fast",
+		MaxItems: 20, MaxChars: 8000, IncludeUnverified: boolPointer(false),
+	})
+	if err != nil || len(resp.Items) != 1 || resp.Items[0].VerificationState != contracts.VerifyUserVerified {
+		t.Fatalf("approved candidate claims = %+v (%v), want one user_verified claim", resp.Items, err)
 	}
 }

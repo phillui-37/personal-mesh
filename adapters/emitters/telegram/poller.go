@@ -321,6 +321,7 @@ func (p *Poller) toChannelMessage(upd PollUpdate) (contracts.ChannelMessage, boo
 			return contracts.ChannelMessage{}, false
 		}
 		chatID := cq.From.ID
+		isDirect := cq.Message != nil && strings.EqualFold(cq.Message.Chat.Type, "private")
 		if cq.Message != nil && cq.Message.Chat.ID != 0 {
 			chatID = cq.Message.Chat.ID
 		}
@@ -333,7 +334,7 @@ func (p *Poller) toChannelMessage(upd PollUpdate) (contracts.ChannelMessage, boo
 			ConversationID: fmt.Sprintf("telegram:%s:%d", p.accountID, chatID),
 			ReplyTarget:    &contracts.ReplyTarget{Channel: "telegram", Address: strconv.FormatInt(chatID, 10)},
 			Text:           strings.TrimSpace(cq.Data),
-			IsDirect:       true,
+			IsDirect:       isDirect,
 			Metadata:       map[string]any{"callback_query_id": cq.ID, "chat_id": chatID, "user_id": cq.From.ID},
 			EmittedAt:      time.Now().UTC(),
 		}, true

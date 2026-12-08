@@ -272,7 +272,7 @@ func DefaultReceptionistWithOptions(
 			return TriageOutcome{}, fmt.Errorf("list active tasks for lane1: %w", err)
 		}
 		var notes []string
-		if contextNotes != nil {
+		if contextNotes != nil && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
 			if n, nerr := contextNotes(turnCtx, sig); nerr == nil {
 				notes = append(notes, n...)
 			}
@@ -417,7 +417,7 @@ func DefaultReceptionistWithOptions(
 			_, _ = opts.SelfEvolve.Store().AppendDiary(dctx, selfEvolveOwner, "", decision.DiaryAppend.Entry, decision.DiaryAppend.Summary, sig.EventID)
 			dcancel()
 		}
-		if affectEnabled && decision.Decision != DecisionToolCall {
+		if affectEnabled && decision.Decision != DecisionToolCall && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
 			actx, acancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 			_, _ = opts.AffectStore.ApplyTurn(actx, affectOwner, "", decision.AffectEvent)
 			acancel()
@@ -462,6 +462,16 @@ func DefaultReceptionistWithOptions(
 				if opts.OpsLogsRouteAllowed != nil && !opts.OpsLogsRouteAllowed(turnRoute) {
 					return directCompletedOutcome(sig, now, "Logs restricted", "Ops log inspection is restricted to local model routes by policy. Use /logs for direct redacted output without sending logs to an external model.", "declined ops_logs on external route"), nil
 				}
+			}
+			if memorySkill, yes := skill.(*MemoryQuerySkill); yes {
+				memorySkill.SetOwnerAccessCheck(func(context.Context) bool {
+					return isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts)
+				})
+			}
+			if diarySkill, yes := skill.(*DiaryQuerySkill); yes {
+				diarySkill.SetOwnerAccessCheck(func(context.Context) bool {
+					return isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts)
+				})
 			}
 			if !ok {
 				supported := "/tools"
@@ -556,7 +566,7 @@ func DefaultReceptionistWithOptions(
 					_, _ = opts.SelfEvolve.Store().AppendDiary(dctx, selfEvolveOwner, "", turn1Diary.Entry, turn1Diary.Summary, sig.EventID)
 					dcancel()
 				}
-				if affectEnabled {
+				if affectEnabled && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
 					actx, acancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 					_, _ = opts.AffectStore.ApplyTurn(actx, affectOwner, "", turn1Affect)
 					acancel()
@@ -691,7 +701,8 @@ func DefaultReceptionistWithOptions(
 				Urgency: decision.Urgency,
 			}
 			var stickerUsageID string
-			if stickersEnabled && opts.StickerStore != nil && strings.TrimSpace(decision.StickerID) != "" {
+			ownerPrivateTurn := isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts)
+			if ownerPrivateTurn && stickersEnabled && opts.StickerStore != nil && strings.TrimSpace(decision.StickerID) != "" {
 				if st, serr := opts.StickerStore.Get(ctx, stickerOwner, strings.TrimSpace(decision.StickerID)); serr == nil && st.Enabled {
 					if sp, perr := opts.StickerStore.StickerFilePath(st); perr == nil {
 						replyPayload.StickerID = st.ID
@@ -701,7 +712,7 @@ func DefaultReceptionistWithOptions(
 				}
 			}
 			var stickerOffload *contracts.Signal
-			if stickersSelfGenEnabled && opts.StickerStore != nil && decision.StickerGen != nil && strings.TrimSpace(decision.StickerGen.Prompt) != "" {
+			if ownerPrivateTurn && stickersSelfGenEnabled && opts.StickerStore != nil && decision.StickerGen != nil && strings.TrimSpace(decision.StickerGen.Prompt) != "" {
 				if okQuota, _, qerr := opts.StickerStore.CheckGenQuota(ctx, stickerOwner, true); qerr == nil && okQuota {
 					genPrompt := truncateRunes(strings.TrimSpace(decision.StickerGen.Prompt), maxImageGenPromptBytes)
 					offloadMap := map[string]any{
@@ -755,7 +766,7 @@ func DefaultReceptionistWithOptions(
 		case DecisionDelegate:
 			isStickerGenDelegate := decision.Delegate != nil && strings.EqualFold(strings.TrimSpace(decision.Delegate.Consumer), StickerGenConsumerName)
 			if isStickerGenDelegate {
-				if !stickersSelfGenEnabled || opts.StickerStore == nil {
+				if !isInteractiveOwnerSignal(sig) || !canReadOwnerMemory(sig, opts) || !stickersSelfGenEnabled || opts.StickerStore == nil {
 					return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Sticker generation disabled"), "表情包自生成目前未啟用，可以喺 Cockpit → Stickers 開啟。", "declined disabled sticker_gen delegate"), nil
 				}
 				if okQuota, reason, qerr := opts.StickerStore.CheckGenQuota(ctx, stickerOwner, false); qerr != nil || !okQuota {
@@ -958,7 +969,14 @@ func canReadOwnerMemory(sig contracts.Signal, opts ReceptionistOptions) bool {
 		return false
 	}
 	srcLower := strings.ToLower(strings.TrimSpace(sig.Source))
-	if strings.HasPrefix(srcLower, "telegram:") && len(opts.AllowedTelegramActors) > 0 {
+	if strings.HasPrefix(srcLower, "web:") {
+		return isInteractiveOwnerSignal(sig) && strings.TrimSpace(opts.AuthorizedOwnerID) != "" &&
+			strings.EqualFold(strings.TrimSpace(sig.Actor), strings.TrimSpace(opts.AuthorizedOwnerID))
+	}
+	if strings.HasPrefix(srcLower, "telegram:") {
+		if sig.IsDirect == nil || !*sig.IsDirect || len(opts.AllowedTelegramActors) == 0 {
+			return false
+		}
 		actor := strings.TrimSpace(sig.Actor)
 		if actor == "" {
 			return false
@@ -970,7 +988,12 @@ func canReadOwnerMemory(sig contracts.Signal, opts ReceptionistOptions) bool {
 		}
 		return false
 	}
-	return true
+	return false
+}
+
+// CanReadOwnerMemory exposes the fail-closed audience check to runtime wiring.
+func CanReadOwnerMemory(sig contracts.Signal, opts ReceptionistOptions) bool {
+	return isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts)
 }
 
 func directCompletedOutcome(sig contracts.Signal, now time.Time, title, replyText, rationale string) TriageOutcome {
@@ -1044,7 +1067,7 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		return handleSourcesOwnerCommand(ctx, sig, cmd, opts)
 
 	case "memory":
-		if !canReadOwnerMemory(sig, opts) {
+		if !isInteractiveOwnerSignal(sig) || !canReadOwnerMemory(sig, opts) {
 			return TriageOutcome{
 				Reply: &ReplyPayload{Text: "Unauthorized: /memory is restricted to the owning principal."},
 			}, nil
@@ -1082,6 +1105,9 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		return TriageOutcome{Reply: &ReplyPayload{Text: text}}, nil
 
 	case "sticker":
+		if !isInteractiveOwnerSignal(sig) || !canReadOwnerMemory(sig, opts) {
+			return TriageOutcome{Reply: &ReplyPayload{Text: "Unauthorized: sticker commands are restricted to a private owner conversation."}}, nil
+		}
 		return handleStickerOwnerCommand(ctx, sig, cmd.Note, opts), nil
 
 	case "devices":

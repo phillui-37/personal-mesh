@@ -257,6 +257,7 @@ func TestSQLStoreRoundTripsApprovalBindingAndApproves(t *testing.T) {
 
 	now := time.Now().UTC().Truncate(time.Second)
 	p2 := contracts.PriorityEvent
+	isDirect := true
 	sig := contracts.Signal{
 		SchemaVersion:  "1",
 		Source:         "github:webhook",
@@ -269,13 +270,14 @@ func TestSQLStoreRoundTripsApprovalBindingAndApproves(t *testing.T) {
 		Lane:           contracts.LaneBackend,
 		Provider:       "github",
 		ConversationID: "github:example/personal-mesh#49",
+		IsDirect:       &isDirect,
 	}
 	seq, inserted, err := store.IngestPrioritySignal(ctx, sig)
 	if err != nil || !inserted || seq <= 0 {
 		t.Fatalf("IngestPrioritySignal = (%d, %v, %v)", seq, inserted, err)
 	}
 	leased, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "worker-1", time.Minute, now)
-	if err != nil || leased == nil || leased.Seq != seq {
+	if err != nil || leased == nil || leased.Seq != seq || leased.Signal.IsDirect == nil || !*leased.Signal.IsDirect {
 		t.Fatalf("ClaimNextSignal = (%+v, %v)", leased, err)
 	}
 

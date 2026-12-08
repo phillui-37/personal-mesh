@@ -68,7 +68,7 @@ func (s *SQLStore) IngestSignal(ctx context.Context, sig contracts.Signal) (bool
 }
 
 const signalHistoryColumns = `id, schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload,
-       received_at, processed_at, decision_task_id, provider, account_id, conversation_id, lane, event_kind`
+       received_at, processed_at, decision_task_id, provider, account_id, conversation_id, lane, event_kind, is_direct`
 
 func (s *SQLStore) ListUnprocessedSignals(ctx context.Context, limit int) ([]StoredSignal, error) {
 	if limit <= 0 {
@@ -98,6 +98,7 @@ func readSignalRows(rows *sql.Rows) ([]StoredSignal, error) {
 			replyRaw    sql.NullString
 			payloadRaw  string
 			processedAt sql.NullTime
+			isDirect    sql.NullBool
 		)
 		if err := rows.Scan(
 			&st.Seq,
@@ -117,6 +118,7 @@ func readSignalRows(rows *sql.Rows) ([]StoredSignal, error) {
 			&st.Signal.ConversationID,
 			&st.Signal.Lane,
 			&st.Signal.EventKind,
+			&isDirect,
 		); err != nil {
 			return nil, fmt.Errorf("scan signal: %w", err)
 		}
@@ -128,6 +130,9 @@ func readSignalRows(rows *sql.Rows) ([]StoredSignal, error) {
 			st.Signal.ReplyTarget = &rt
 		}
 		st.Signal.Payload = json.RawMessage(payloadRaw)
+		if isDirect.Valid {
+			st.Signal.IsDirect = &isDirect.Bool
+		}
 		if processedAt.Valid {
 			ts := processedAt.Time
 			st.ProcessedAt = &ts
@@ -564,9 +569,9 @@ func (s *SQLStore) AckOutboxWithResult(ctx context.Context, actionID string, del
 		const insertResultSignalSQL = `
 INSERT INTO signals (
     schema_version, source, event_id, emitted_at, actor, reply_target, kind, payload,
-    priority, lane, provider, account_id, conversation_id, thread_id, reply_to_id, event_kind
+    priority, lane, provider, account_id, conversation_id, thread_id, reply_to_id, event_kind, is_direct
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 ON CONFLICT (source, event_id) DO NOTHING`
 		if _, err := tx.ExecContext(ctx, insertResultSignalSQL, args...); err != nil {
 			return false, fmt.Errorf("ingest consumer_result signal for %q: %w", actionID, err)

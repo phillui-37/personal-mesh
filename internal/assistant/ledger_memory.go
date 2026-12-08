@@ -54,26 +54,27 @@ func (key *deviceOwnerKey) UnmarshalText(text []byte) error {
 
 // MemoryLedger is a thread-safe in-memory SharedMemoryStore implementing D16/M1 semantics.
 type MemoryLedger struct {
-	mu           sync.Mutex
-	nowFn        func() time.Time
-	ledgerEpoch  string
-	nextRev      int64
-	nextOutbox   int64
-	claims       map[string]*contracts.SharedMemoryClaim
-	revisions    []contracts.SharedMemoryRevision
-	tombstones   map[string]contracts.MemoryTombstone
-	conflicts    map[string]*contracts.MemoryConflict
-	receipts     map[deviceMutationKey]contracts.MemoryMutationReceipt
-	cursors      map[deviceOwnerKey]int64
-	audits       []contracts.MemoryRetrievalAudit
-	outbox       []contracts.DeviceOutboxEvent
-	outboxByID   map[string]int64
-	outboxAcks   map[int64]map[string]time.Time
-	snapshot     *MemoryLedgerSnapshotState
-	handoffState *handoffRoutineMemoryState
+	mu            sync.Mutex
+	nowFn         func() time.Time
+	ledgerEpoch   string
+	nextRev       int64
+	nextOutbox    int64
+	claims        map[string]*contracts.SharedMemoryClaim
+	revisions     []contracts.SharedMemoryRevision
+	tombstones    map[string]contracts.MemoryTombstone
+	conflicts     map[string]*contracts.MemoryConflict
+	receipts      map[deviceMutationKey]contracts.MemoryMutationReceipt
+	cursors       map[deviceOwnerKey]int64
+	audits        []contracts.MemoryRetrievalAudit
+	outbox        []contracts.DeviceOutboxEvent
+	outboxByID    map[string]int64
+	outboxAcks    map[int64]map[string]time.Time
+	snapshot      *MemoryLedgerSnapshotState
+	handoffState  *handoffRoutineMemoryState
 	routeResolver RouteEnvelopeResolver
-	statePath    string
-	persistErr   error
+	statePath     string
+	persistErr    error
+	candidates    *MemoryCandidateStore
 }
 
 // NewMemoryLedger creates an initialized in-memory SharedMemoryStore.
@@ -92,8 +93,11 @@ func NewMemoryLedger() *MemoryLedger {
 		cursors:     make(map[deviceOwnerKey]int64),
 		outboxByID:  make(map[string]int64),
 		outboxAcks:  make(map[int64]map[string]time.Time),
+		candidates:  NewMemoryCandidateStore(nil),
 	}
 }
+
+func (m *MemoryLedger) memoryCandidateStore() *MemoryCandidateStore { return m.candidates }
 
 func (m *MemoryLedger) LedgerEpoch() string {
 	m.mu.Lock()
@@ -184,7 +188,9 @@ func (m *MemoryLedger) ExportLedger(ctx context.Context, ownerID string) (contra
 	}
 	sort.Slice(bundle.Conflicts, func(i, j int) bool { return bundle.Conflicts[i].ConflictID < bundle.Conflicts[j].ConflictID })
 	sort.Slice(bundle.Artifacts, func(i, j int) bool {
-		if bundle.Artifacts[i].URI == bundle.Artifacts[j].URI { return bundle.Artifacts[i].SHA256 < bundle.Artifacts[j].SHA256 }
+		if bundle.Artifacts[i].URI == bundle.Artifacts[j].URI {
+			return bundle.Artifacts[i].SHA256 < bundle.Artifacts[j].SHA256
+		}
 		return bundle.Artifacts[i].URI < bundle.Artifacts[j].URI
 	})
 	return bundle, nil
@@ -192,7 +198,9 @@ func (m *MemoryLedger) ExportLedger(ctx context.Context, ownerID string) (contra
 
 func (m *MemoryLedger) VerifyRestore(ctx context.Context, bundle contracts.LedgerBundle, openArtifact ArtifactOpener) error {
 	target, err := m.ExportLedger(ctx, bundle.OwnerID)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	return verifyLedgerBundle(ctx, bundle, target, openArtifact)
 }
 
