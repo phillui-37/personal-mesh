@@ -30,7 +30,8 @@ const (
 	maxOpsLogMaxBytes      = 8000
 	telegramOpsLogMaxBytes = 3800
 	maxDaguLogHTTPBytes    = 256 << 10
-	defaultOpsLogTimeout   = 4 * time.Second
+	defaultOpsLogTimeout      = 4 * time.Second
+	opsLogHeadTruncatedPrefix = "[earlier lines truncated]...\n"
 )
 
 var (
@@ -153,7 +154,7 @@ func (s *OpsLogsSkill) Execute(ctx context.Context, input json.RawMessage) (stri
 			return "", errors.New("invalid ops_logs input JSON")
 		}
 	}
-	out, err := s.executeRequest(ctx, req)
+	out, err := s.executeRequest(ctx, req, s.maxOutputBytes)
 	if err != nil {
 		return "", err
 	}
@@ -234,7 +235,7 @@ func (s *OpsLogsSkill) FormatOwnerCommand(ctx context.Context, rawArgs string) (
 			}
 		}
 	}
-	out, err := s.executeRequest(ctx, req)
+	out, err := s.executeRequest(ctx, req, telegramOpsLogMaxBytes)
 	if err != nil {
 		return fmt.Sprintf("Log inspection failed: %s", s.redact(err.Error())), nil
 	}
@@ -254,7 +255,10 @@ func formatLogsCommandHelp() string {
 	}, "\n")
 }
 
-func (s *OpsLogsSkill) executeRequest(ctx context.Context, req opsLogsRequest) (string, error) {
+func (s *OpsLogsSkill) executeRequest(ctx context.Context, req opsLogsRequest, maxBytes int) (string, error) {
+	if maxBytes <= 0 {
+		maxBytes = s.maxOutputBytes
+	}
 	lines := req.Lines
 	if lines <= 0 {
 		lines = s.maxLines
@@ -288,9 +292,9 @@ func (s *OpsLogsSkill) executeRequest(ctx context.Context, req opsLogsRequest) (
 
 	switch source {
 	case "auto":
-		return s.inspectAuto(ctx, lines, limit)
+		return s.inspectAuto(ctx, lines, limit, maxBytes)
 	case "task":
-		return s.inspectTask(ctx, strings.TrimSpace(req.TaskID), strings.TrimSpace(req.Step), strings.TrimSpace(req.Stream), lines)
+		return s.inspectTask(ctx, strings.TrimSpace(req.TaskID), strings.TrimSpace(req.Step), strings.TrimSpace(req.Stream), lines, maxBytes)
 	case "dispatch", "outbox":
 		return s.inspectDispatch(ctx, limit)
 	case "dlq":
@@ -298,15 +302,15 @@ func (s *OpsLogsSkill) executeRequest(ctx context.Context, req opsLogsRequest) (
 	case "dagu_runs", "runs":
 		return s.inspectDaguRuns(ctx, strings.TrimSpace(req.DAG), strings.TrimSpace(req.Status), limit)
 	case "dagu_log", "dagu":
-		return s.inspectDaguLog(ctx, strings.TrimSpace(req.DAG), strings.TrimSpace(req.RunID), strings.TrimSpace(req.Step), strings.TrimSpace(req.Stream), lines)
+		return s.inspectDaguLog(ctx, strings.TrimSpace(req.DAG), strings.TrimSpace(req.RunID), strings.TrimSpace(req.Step), strings.TrimSpace(req.Stream), lines, maxBytes)
 	case "service", "cockpit":
-		return s.inspectServiceLog(strings.TrimSpace(req.Service), lines)
+		return s.inspectServiceLog(strings.TrimSpace(req.Service), lines, maxBytes)
 	default:
 		return "", fmt.Errorf("unsupported ops_logs source %q (supported: auto, task, dispatch, dagu_runs, dagu_log, dlq, service)", req.Source)
 	}
 }
 
-func (s *OpsLogsSkill) inspectAuto(ctx context.Context, lines, limit int) (string, error) {
+func (s *OpsLogsSkill) inspectAuto(ctx context.Context, lines, limit, maxBytes int) (string, error) {
 	var b strings.Builder
 	var targetTask *contracts.Task
 	var dlq []StoredSignal
@@ -323,17 +327,27 @@ func (s *OpsLogsSkill) inspectAuto(ctx context.Context, lines, limit int) (strin
 	}
 
 	if targetTask != nil {
-		detail, err := s.formatTaskWithCorrelatedDagu(ctx, targetTask, "", "both", lines)
+		var dlqSection string
+		if len(dlq) > 0 {
+			var dlqBuf strings.Builder
+			fmt.Fprintf(&dlqBuf, "\n\nDead-letter signals (%d recent):", len(dlq))
+			for _, sig := range dlq {
+				fmt.Fprintf(&dlqBuf, "\n- seq=%d source=%s kind=%s attempts=%d err=%s",
+					sig.Seq, sig.Signal.Source, sig.Signal.Kind, sig.Attempts, singleLineTrim(sig.LastError, 180))
+			}
+			dlqSection = s.redact(dlqBuf.String())
+			if dlqCap := maxBytes / 5; dlqCap > 120 && len(dlqSection) > dlqCap {
+				dlqSection = truncateSkillUTF8(dlqSection, dlqCap)
+			}
+		}
+		taskBudget := maxBytes - len(s.redact(b.String())) - len(dlqSection)
+		detail, err := s.formatTaskWithCorrelatedDagu(ctx, targetTask, "", "both", lines, taskBudget)
 		if err != nil {
 			return "", err
 		}
 		b.WriteString(detail)
-		if len(dlq) > 0 {
-			fmt.Fprintf(&b, "\n\nDead-letter signals (%d recent):", len(dlq))
-			for _, sig := range dlq {
-				fmt.Fprintf(&b, "\n- seq=%d source=%s kind=%s attempts=%d err=%s",
-					sig.Seq, sig.Signal.Source, sig.Signal.Kind, sig.Attempts, singleLineTrim(sig.LastError, 180))
-			}
+		if dlqSection != "" {
+			b.WriteString(dlqSection)
 		}
 		return b.String(), nil
 	}
@@ -367,7 +381,7 @@ func (s *OpsLogsSkill) inspectAuto(ctx context.Context, lines, limit int) (strin
 	return strings.TrimSpace(b.String()), nil
 }
 
-func (s *OpsLogsSkill) inspectTask(ctx context.Context, taskID, step, stream string, lines int) (string, error) {
+func (s *OpsLogsSkill) inspectTask(ctx context.Context, taskID, step, stream string, lines, maxBytes int) (string, error) {
 	if s.store == nil {
 		return "", errors.New("task store is not configured")
 	}
@@ -401,10 +415,10 @@ func (s *OpsLogsSkill) inspectTask(ctx context.Context, taskID, step, stream str
 			return "", fmt.Errorf("load task %q: %w", taskID, err)
 		}
 	}
-	return s.formatTaskWithCorrelatedDagu(ctx, task, step, stream, lines)
+	return s.formatTaskWithCorrelatedDagu(ctx, task, step, stream, lines, maxBytes)
 }
 
-func (s *OpsLogsSkill) formatTaskWithCorrelatedDagu(ctx context.Context, task *contracts.Task, step, stream string, lines int) (string, error) {
+func (s *OpsLogsSkill) formatTaskWithCorrelatedDagu(ctx context.Context, task *contracts.Task, step, stream string, lines, maxBytes int) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Task: %s\nStatus: %s | Title: %s\nUpdated: %s",
 		task.ID, task.Status, singleLineTrim(task.Title, 120), task.UpdatedAt.UTC().Format(time.RFC3339))
@@ -455,7 +469,11 @@ func (s *OpsLogsSkill) formatTaskWithCorrelatedDagu(ctx context.Context, task *c
 		if s.daguBaseURL == "" {
 			b.WriteString("\n\nDagu log: unavailable (Dagu endpoint not configured).")
 		} else {
-			daguText, derr := s.inspectDaguLog(ctx, daguDAG, daguRunID, step, stream, lines)
+			daguBudget := 0
+			if maxBytes > 0 {
+				daguBudget = maxBytes - len(s.redact(b.String())) - 2
+			}
+			daguText, derr := s.inspectDaguLog(ctx, daguDAG, daguRunID, step, stream, lines, daguBudget)
 			b.WriteString("\n\n")
 			if derr != nil {
 				fmt.Fprintf(&b, "Correlated Dagu run %s/%s lookup error: %s", daguDAG, daguRunID, derr.Error())
@@ -622,7 +640,7 @@ func (s *OpsLogsSkill) inspectDaguRuns(ctx context.Context, dagFilter, statusFil
 	return b.String(), nil
 }
 
-func (s *OpsLogsSkill) inspectDaguLog(ctx context.Context, dag, runID, step, stream string, lines int) (string, error) {
+func (s *OpsLogsSkill) inspectDaguLog(ctx context.Context, dag, runID, step, stream string, lines, maxBytes int) (string, error) {
 	if s.daguBaseURL == "" {
 		return "", errors.New("dagu endpoint is not configured")
 	}
@@ -677,7 +695,7 @@ func (s *OpsLogsSkill) inspectDaguLog(ctx context.Context, dag, runID, step, str
 		fmt.Fprintf(&b, " | Finished: %s", details.FinishedAt)
 	}
 	if topErr := strings.TrimSpace(details.Error); topErr != "" {
-		fmt.Fprintf(&b, "\nRun Error: %s", singleLineTrim(topErr, 400))
+		fmt.Fprintf(&b, "\nRun Error: %s", singleLineHeadTailTrim(s.redact(topErr), 400))
 	}
 
 	targetStep := step
@@ -689,7 +707,7 @@ func (s *OpsLogsSkill) inspectDaguLog(ctx context.Context, dag, runID, step, str
 			sStatus := decodeOpsDaguStatus(n.StatusLabel, n.Status)
 			fmt.Fprintf(&b, "\n- %s [%s]", nonEmptyOr(sName, "(unnamed)"), nonEmptyOr(sStatus, "unknown"))
 			if e := strings.TrimSpace(n.Error); e != "" {
-				fmt.Fprintf(&b, " error=%s", singleLineTrim(e, 240))
+				fmt.Fprintf(&b, " error=%s", singleLineHeadTailTrim(s.redact(e), 280))
 			}
 			if targetStep == "" && sName != "" && (sStatus == "failed" || (strings.TrimSpace(n.Error) != "" && sStatus != "succeeded")) {
 				targetStep = sName
@@ -703,11 +721,24 @@ func (s *OpsLogsSkill) inspectDaguLog(ctx context.Context, dag, runID, step, str
 		}
 	}
 
+	logBudget := 0
+	if maxBytes > 0 {
+		logBudget = maxBytes - len(s.redact(b.String()))
+		if logBudget < 0 {
+			logBudget = 0
+		}
+	}
+
 	streamMode := strings.ToLower(strings.TrimSpace(stream))
 	if streamMode == "" {
 		streamMode = "both"
 	}
-	wroteLog := false
+	type fetchedStepLog struct {
+		stream  string
+		header  string
+		content string
+	}
+	var fetched []fetchedStepLog
 	if targetStep != "" && isSafeDaguSegment(targetStep) {
 		var streams []string
 		switch streamMode {
@@ -723,18 +754,91 @@ func (s *OpsLogsSkill) inspectDaguLog(ctx context.Context, dag, runID, step, str
 			if lerr != nil {
 				continue
 			}
-			content := strings.TrimSpace(logResp.Content)
+			content := strings.TrimSpace(s.redact(logResp.Content))
 			if content == "" {
 				continue
 			}
-			wroteLog = true
-			fmt.Fprintf(&b, "\n\nStep %q %s (tail %d):\n%s", targetStep, st, lines, content)
+			fetched = append(fetched, fetchedStepLog{
+				stream:  st,
+				header:  fmt.Sprintf("\n\nStep %q %s (tail %d):\n", targetStep, st, lines),
+				content: content,
+			})
+		}
+	}
+	wroteLog := false
+	if len(fetched) == 1 {
+		wroteLog = true
+		body := fetched[0].content
+		if maxBytes > 0 {
+			if alloc := logBudget - len(fetched[0].header); alloc > 0 {
+				body = truncateLogTailUTF8(body, alloc)
+			} else {
+				body = ""
+			}
+		}
+		if body != "" {
+			b.WriteString(fetched[0].header)
+			b.WriteString(body)
+		}
+	} else if len(fetched) >= 2 {
+		wroteLog = true
+		// Prioritize stderr (fetched[0]) while keeping stdout tail whenever budget allows.
+		first, second := fetched[0], fetched[1]
+		if maxBytes <= 0 {
+			b.WriteString(first.header)
+			b.WriteString(first.content)
+			b.WriteString(second.header)
+			b.WriteString(second.content)
+		} else {
+			availBoth := logBudget - len(first.header) - len(second.header)
+			if availBoth <= 128 {
+				// Very tight budget: devote all remaining bytes to stderr tail so the final exception survives.
+				if alloc := logBudget - len(first.header); alloc > 0 {
+					b.WriteString(first.header)
+					b.WriteString(truncateLogTailUTF8(first.content, alloc))
+				}
+			} else {
+				firstNeed := len(first.content)
+				secondNeed := len(second.content)
+				firstTarget := (availBoth * 70) / 100
+				var firstAlloc, secondAlloc int
+				switch {
+				case firstNeed+secondNeed <= availBoth:
+					firstAlloc = firstNeed
+					secondAlloc = secondNeed
+				case firstNeed <= firstTarget:
+					firstAlloc = firstNeed
+					secondAlloc = availBoth - firstAlloc
+				case secondNeed <= availBoth-firstTarget:
+					secondAlloc = secondNeed
+					firstAlloc = availBoth - secondAlloc
+				default:
+					firstAlloc = firstTarget
+					secondAlloc = availBoth - firstAlloc
+				}
+				b.WriteString(first.header)
+				b.WriteString(truncateLogTailUTF8(first.content, firstAlloc))
+				b.WriteString(second.header)
+				b.WriteString(truncateLogTailUTF8(second.content, secondAlloc))
+			}
 		}
 	}
 	if !wroteLog {
 		runLog, lerr := s.fetchDaguRunLog(ctx, dag, resolvedRunID, lines)
 		if lerr == nil && strings.TrimSpace(runLog.Content) != "" {
-			fmt.Fprintf(&b, "\n\nRun log (tail %d):\n%s", lines, strings.TrimSpace(runLog.Content))
+			hdr := fmt.Sprintf("\n\nRun log (tail %d):\n", lines)
+			body := strings.TrimSpace(s.redact(runLog.Content))
+			if maxBytes > 0 {
+				if alloc := logBudget - len(hdr); alloc > 0 {
+					body = truncateLogTailUTF8(body, alloc)
+				} else {
+					body = ""
+				}
+			}
+			if body != "" {
+				b.WriteString(hdr)
+				b.WriteString(body)
+			}
 		} else if lerr != nil {
 			fmt.Fprintf(&b, "\n\nRun/step log unavailable: %s", lerr.Error())
 		} else {
@@ -838,7 +942,7 @@ func (s *OpsLogsSkill) daguGet(ctx context.Context, endpoint string) ([]byte, in
 	return body, resp.StatusCode, nil
 }
 
-func (s *OpsLogsSkill) inspectServiceLog(service string, lines int) (string, error) {
+func (s *OpsLogsSkill) inspectServiceLog(service string, lines, maxBytes int) (string, error) {
 	if s.cockpitConfig == nil {
 		return "", errors.New("service log inspection is not configured")
 	}
@@ -875,7 +979,15 @@ func (s *OpsLogsSkill) inspectServiceLog(service string, lines int) (string, err
 		return b.String(), nil
 	}
 	b.WriteByte('\n')
-	b.WriteString(strings.Join(tail.Lines, "\n"))
+	body := s.redact(strings.Join(tail.Lines, "\n"))
+	if maxBytes > 0 {
+		if alloc := maxBytes - len(s.redact(b.String())); alloc > 0 {
+			body = truncateLogTailUTF8(body, alloc)
+		} else {
+			body = ""
+		}
+	}
+	b.WriteString(body)
 	return b.String(), nil
 }
 
@@ -1012,6 +1124,71 @@ func extractOutboxDaguDAG(rawPayload json.RawMessage) string {
 func singleLineTrim(s string, maxBytes int) string {
 	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", " "), "\n", " "))
 	return truncateSkillUTF8(s, maxBytes)
+}
+
+// singleLineHeadTailTrim collapses newlines into spaces and preserves both the leading
+// prefix (e.g. exit status) and the trailing exception/message when over maxBytes.
+func singleLineHeadTailTrim(s string, maxBytes int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", " "), "\n", " "))
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	const sep = " ... "
+	if maxBytes <= len(sep)+16 {
+		return truncateLogTailUTF8(s, maxBytes)
+	}
+	avail := maxBytes - len(sep)
+	headMax := avail / 4
+	if headMax < 24 {
+		headMax = 24
+	}
+	if headMax > 80 {
+		headMax = 80
+	}
+	if headMax >= avail-8 {
+		headMax = avail / 3
+	}
+	tailMax := avail - headMax
+	headEnd := headMax
+	for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
+		headEnd--
+	}
+	tailStart := len(s) - tailMax
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	if tailStart <= headEnd {
+		return s
+	}
+	return strings.TrimRight(s[:headEnd], " \t") + sep + strings.TrimLeft(s[tailStart:], " \t")
+}
+
+// truncateLogTailUTF8 trims older leading bytes so the newest trailing lines (such as
+// stack-trace exception lines or recent service log entries) are preserved within maxBytes.
+func truncateLogTailUTF8(text string, maxBytes int) string {
+	text = strings.TrimSpace(text)
+	if maxBytes <= 0 || len(text) <= maxBytes {
+		return text
+	}
+	if maxBytes <= len(opsLogHeadTruncatedPrefix) {
+		start := len(text) - maxBytes
+		for start < len(text) && !utf8.RuneStart(text[start]) {
+			start++
+		}
+		return text[start:]
+	}
+	budget := maxBytes - len(opsLogHeadTruncatedPrefix)
+	start := len(text) - budget
+	for start < len(text) && !utf8.RuneStart(text[start]) {
+		start++
+	}
+	tail := text[start:]
+	// Prefer starting on a clean line boundary if doing so drops at most 25% of the tail
+	// and never discards the final line.
+	if nl := strings.IndexByte(tail, '\n'); nl >= 0 && nl < len(tail)-1 && nl <= len(tail)/4 {
+		tail = tail[nl+1:]
+	}
+	return opsLogHeadTruncatedPrefix + tail
 }
 
 func parsePositiveInt(raw string, fallback int) int {

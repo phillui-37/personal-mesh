@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
@@ -18,7 +19,7 @@ import (
 func TestOpsLogsSkillCorrelatedFailureAndRedaction(t *testing.T) {
 	ctx := context.Background()
 	store := NewMemoryStore()
-	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 
 	// Seed a failed task with an outbox Dagu dispatch and a DLQ signal.
 	rawIntent, _ := json.Marshal(contracts.WorkIntent{
@@ -77,19 +78,20 @@ func TestOpsLogsSkillCorrelatedFailureAndRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claimed, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+	claimNow := time.Now().UTC().Add(time.Second)
+	claimed, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, claimNow)
 	if err != nil || claimed == nil || claimed.Seq != dlqSeq {
 		t.Fatalf("claim dlq signal failed: %+v %v", claimed, err)
 	}
 	for i := 0; i < 6; i++ {
-		dead, rerr := store.ReleaseSignalRetry(ctx, dlqSeq, "w1", now, "dispatch error with token=supersecret123456")
+		dead, rerr := store.ReleaseSignalRetry(ctx, dlqSeq, "w1", claimNow, "dispatch error with token=supersecret123456")
 		if rerr != nil {
 			t.Fatal(rerr)
 		}
 		if dead {
 			break
 		}
-		_, _ = store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, now)
+		_, _ = store.ClaimNextSignal(ctx, contracts.LaneBackend, "w1", time.Minute, claimNow)
 	}
 
 	var nonGetCalls atomic.Int32
@@ -323,3 +325,207 @@ type routedSequenceModel struct {
 }
 
 func (m *routedSequenceModel) CurrentModel() string { return m.route }
+
+func TestOpsLogsTailPreservingTruncationOnLongTracebackAndServiceLog(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	now := time.Now().UTC()
+
+	rawIntent, _ := json.Marshal(contracts.WorkIntent{
+		SchemaVersion: "1",
+		ActionID:      "act-bg-8595-delegate",
+		TaskID:        "task-bg-8595",
+		Consumer:      "consumer.dagu",
+		Operation:     "enqueue_dag",
+		Input:         json.RawMessage(`{"dag":"github-issue-fix","params":{"REPO":"example/ebook-reader","ISSUE_NUMBER":"12"}}`),
+	})
+	if _, err := store.IngestSignal(ctx, contracts.Signal{
+		SchemaVersion: "1", Source: "github:example/ebook-reader", EventID: "ev-tb-1", EmittedAt: now, Kind: "github.webhook",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitDecision(ctx, DecisionCommit{
+		SignalSource:  "github:example/ebook-reader",
+		SignalEventID: "ev-tb-1",
+		Task: &contracts.Task{
+			ID:             "task-bg-8595",
+			Title:          "Bookshelf entry details",
+			Status:         contracts.TaskFailed,
+			Summary:        "consumer=consumer.dagu status=failed | worker=macbook-pro | run=act-bg-8595-delegate",
+			ConversationID: "github:example/ebook-reader#12",
+			Revision:       1,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		},
+		IsNewTask: true,
+		Events: []contracts.TaskEvent{
+			{ID: "ev-tb-1", TaskID: "task-bg-8595", SignalSource: "github:example/ebook-reader", SignalEventID: "ev-tb-1", FromStatus: contracts.TaskNew, ToStatus: contracts.TaskActive, Rationale: "accepted", CreatedAt: now},
+			{ID: "ev-tb-2", TaskID: "task-bg-8595", SignalSource: "consumer.dagu", SignalEventID: "act-bg-8595-delegate:failed", FromStatus: contracts.TaskActive, ToStatus: contracts.TaskFailed, Rationale: "implement-and-open-pr exited 1", CreatedAt: now},
+		},
+		OutboxActions: []contracts.OutboxAction{
+			{
+				ActionID:  "act-bg-8595-delegate",
+				TaskID:    "task-bg-8595",
+				Consumer:  "consumer.dagu",
+				Operation: "enqueue_dag",
+				Payload:   rawIntent,
+				Status:    contracts.OutboxDelivered,
+				Attempts:  1,
+				CreatedAt: now,
+			},
+		},
+		CommittedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a realistic long stderr (~4.5 KB) whose final line is the actual exception,
+	// plus a >1 KB node error mirroring Dagu's status.jsonl format.
+	var stderrBuf strings.Builder
+	for i := 0; i < 45; i++ {
+		stderrBuf.WriteString("verbose worker transcript line " + strings.Repeat("abcdef0123456789", 5) + "\n")
+	}
+	const finalException = "urllib.error.HTTPError: HTTP Error 422: Unprocessable Entity"
+	stderrBuf.WriteString("Traceback (most recent call last):\n")
+	stderrBuf.WriteString("  File \"<stdin>\", line 524, in <module>\n")
+	stderrBuf.WriteString("  File \"<stdin>\", line 24, in gh_api\n")
+	stderrBuf.WriteString("  File \"/usr/lib/python3/urllib/request.py\", line 641, in http_error_default\n")
+	stderrBuf.WriteString("    raise HTTPError(req.full_url, code, msg, hdrs, fp)\n")
+	stderrBuf.WriteString(finalException + "\n")
+
+	longNodeErr := "exit status 1\nrecent stderr (tail):\n" +
+		strings.Repeat("  File \"/usr/lib/python3/urllib/request.py\", line 523, in open\n    response = meth(req, response)\n", 10) +
+		finalException
+
+	const stdoutTailMarker = "branch 'auto/issue-12' set up to track 'origin/auto/issue-12'."
+	stdoutBody := strings.Repeat("build step output line\n", 15) + stdoutTailMarker + "\n"
+
+	daguSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/dag-runs/github-issue-fix/act-bg-8595-delegate":
+			payload, _ := json.Marshal(map[string]any{
+				"dagRunDetails": map[string]any{
+					"name":        "github-issue-fix",
+					"dagRunId":    "act-bg-8595-delegate",
+					"statusLabel": "failed",
+					"workerId":    "macbook-pro",
+					"nodes": []map[string]any{
+						{"step": map[string]any{"name": "validate-params"}, "statusLabel": "succeeded"},
+						{"step": map[string]any{"name": "implement-and-open-pr"}, "statusLabel": "failed", "error": longNodeErr},
+					},
+				},
+			})
+			_, _ = w.Write(payload)
+		case "/api/v1/dag-runs/github-issue-fix/act-bg-8595-delegate/steps/implement-and-open-pr/log":
+			if r.URL.Query().Get("stream") == "stderr" {
+				payload, _ := json.Marshal(map[string]any{"content": stderrBuf.String(), "lineCount": 51})
+				_, _ = w.Write(payload)
+				return
+			}
+			payload, _ := json.Marshal(map[string]any{"content": stdoutBody, "lineCount": 16})
+			_, _ = w.Write(payload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer daguSrv.Close()
+
+	// Build a large service log (>5 KB) whose newest line at the bottom must survive truncation.
+	logDir := t.TempDir()
+	var svcBuf strings.Builder
+	for i := 0; i < 60; i++ {
+		svcBuf.WriteString("2026-12-08T05:00:00Z INFO routine heartbeat payload=" + strings.Repeat("x", 90) + "\n")
+	}
+	const newestSvcLine = "2026-12-08T05:52:29Z ERROR final-newest-service-line-sentinel"
+	svcBuf.WriteString(newestSvcLine + "\n")
+	if err := os.WriteFile(filepath.Join(logDir, "assistant-core.log"), []byte(svcBuf.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	skill := NewOpsLogsSkill(OpsLogsConfig{
+		Store:       store,
+		DaguBaseURL: daguSrv.URL,
+		CockpitConfig: func() CockpitConfig {
+			return CockpitConfig{
+				Enabled:  true,
+				LogDir:   logDir,
+				LogFiles: map[string]string{"assistant-core": "assistant-core.log"},
+			}
+		},
+	})
+
+	// 1. Lane 1 Execute (5000-byte cap) must preserve the final exception in both node error and stderr tail, plus stdout tail.
+	autoOut, err := skill.Execute(ctx, json.RawMessage(`{"source":"auto"}`))
+	if err != nil {
+		t.Fatalf("auto execute failed: %v", err)
+	}
+	if len(autoOut) > defaultOpsLogMaxBytes {
+		t.Fatalf("auto output exceeded %d bytes: got %d", defaultOpsLogMaxBytes, len(autoOut))
+	}
+	if !strings.Contains(autoOut, finalException) {
+		t.Fatalf("auto output truncated away final stderr exception %q:\n%s", finalException, autoOut)
+	}
+	if !strings.Contains(autoOut, stdoutTailMarker) {
+		t.Fatalf("auto output truncated away stdout tail %q:\n%s", stdoutTailMarker, autoOut)
+	}
+	if !utf8.ValidString(autoOut) {
+		t.Fatalf("auto output produced invalid UTF-8")
+	}
+	// Verify the step summary line itself kept both leading exit status and trailing exception.
+	var foundStepErrLine bool
+	for _, line := range strings.Split(autoOut, "\n") {
+		if strings.HasPrefix(line, "- implement-and-open-pr [failed] error=") {
+			foundStepErrLine = true
+			if !strings.Contains(line, "exit status 1") || !strings.Contains(line, finalException) {
+				t.Fatalf("step summary error line did not preserve head+tail: %q", line)
+			}
+		}
+	}
+	if !foundStepErrLine {
+		t.Fatalf("missing failed step summary line in auto output:\n%s", autoOut)
+	}
+
+	// 2. Owner `/logs` (3800-byte Telegram cap) must also preserve the final exception.
+	tgOut, err := skill.FormatOwnerCommand(ctx, "")
+	if err != nil {
+		t.Fatalf("/logs failed: %v", err)
+	}
+	if len(tgOut) > telegramOpsLogMaxBytes {
+		t.Fatalf("/logs output exceeded %d bytes: got %d", telegramOpsLogMaxBytes, len(tgOut))
+	}
+	if !strings.Contains(tgOut, finalException) {
+		t.Fatalf("/logs output truncated away final stderr exception %q:\n%s", finalException, tgOut)
+	}
+	if !utf8.ValidString(tgOut) {
+		t.Fatalf("/logs output produced invalid UTF-8")
+	}
+
+	// 3. Service log tail under /logs (3800-byte cap) must keep the newest line at the bottom.
+	svcOut, err := skill.FormatOwnerCommand(ctx, "service assistant-core 60")
+	if err != nil {
+		t.Fatalf("/logs service failed: %v", err)
+	}
+	if len(svcOut) > telegramOpsLogMaxBytes {
+		t.Fatalf("/logs service output exceeded %d bytes: got %d", telegramOpsLogMaxBytes, len(svcOut))
+	}
+	if !strings.Contains(svcOut, newestSvcLine) {
+		t.Fatalf("/logs service truncated away newest line %q:\n%s", newestSvcLine, svcOut)
+	}
+	if !utf8.ValidString(svcOut) {
+		t.Fatalf("/logs service output produced invalid UTF-8")
+	}
+
+	// 4. Multibyte UTF-8 boundaries remain valid for both tail and head+tail trim helpers.
+	cjkLong := "開頭錯誤：" + strings.Repeat("測試日誌內容一段又一段\n", 30) + "最終例外：HTTP 422 無法處理"
+	for _, limit := range []int{20, 45, 99, 140} {
+		gotTail := truncateLogTailUTF8(cjkLong, limit)
+		if len(gotTail) > limit || !utf8.ValidString(gotTail) {
+			t.Fatalf("truncateLogTailUTF8(%d) invalid: len=%d valid=%v %q", limit, len(gotTail), utf8.ValidString(gotTail), gotTail)
+		}
+		gotHT := singleLineHeadTailTrim(cjkLong, limit)
+		if len(gotHT) > limit || !utf8.ValidString(gotHT) {
+			t.Fatalf("singleLineHeadTailTrim(%d) invalid: len=%d valid=%v %q", limit, len(gotHT), utf8.ValidString(gotHT), gotHT)
+		}
+	}
+}
