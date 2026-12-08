@@ -11,6 +11,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -99,13 +100,34 @@ func defaultReplyHTTPClient() *http.Client {
 	} else {
 		tr = &http.Transport{}
 	}
-	// Force HTTP/1.1 for outbound Telegram uploads to avoid HTTP/2 single-stream flow-control throttling over high-RTT links.
-	tr.ForceAttemptHTTP2 = false
-	tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	// Force HTTP/1.1 for outbound Telegram requests and explicitly advertise ALPN "http/1.1"
+	// so servers like Telegram's nginx do not respond with HTTP/2 frames over an HTTP/1.x connection.
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	tr.Protocols = &protocols
+	if tr.TLSClientConfig == nil {
+		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else {
+		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+	}
+	tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	return &http.Client{
 		Timeout:   45 * time.Second,
 		Transport: tr,
 	}
+}
+
+func sanitizeTransportErr(err error, token string) error {
+	if err == nil || token == "" {
+		return err
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && strings.Contains(ue.URL, token) {
+		cloned := *ue
+		cloned.URL = strings.ReplaceAll(cloned.URL, token, "[redacted]")
+		return &cloned
+	}
+	return err
 }
 
 // Consumer delivers user-facing replies while honoring quiet-hours / urgency rules.
@@ -248,7 +270,7 @@ func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxActi
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("send telegram reply: %w", err)
+		return nil, fmt.Errorf("send telegram reply: %w", sanitizeTransportErr(err, c.telegramToken))
 	}
 	defer resp.Body.Close()
 
@@ -327,7 +349,7 @@ func (c *Consumer) sendTelegramStickerByFileID(ctx context.Context, action contr
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("send telegram sticker file_id: %w", err)
+		return nil, fmt.Errorf("send telegram sticker file_id: %w", sanitizeTransportErr(err, c.telegramToken))
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
@@ -412,7 +434,7 @@ func (c *Consumer) sendTelegramSticker(ctx context.Context, action contracts.Out
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("send telegram sticker: %w", err)
+		return nil, fmt.Errorf("send telegram sticker: %w", sanitizeTransportErr(err, c.telegramToken))
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
@@ -527,7 +549,7 @@ func (c *Consumer) sendTelegramPhoto(ctx context.Context, action contracts.Outbo
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("send telegram photo: %w", err)
+			return nil, fmt.Errorf("send telegram photo: %w", sanitizeTransportErr(err, c.telegramToken))
 		}
 		defer resp.Body.Close()
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
@@ -576,7 +598,7 @@ func (c *Consumer) sendTelegramPhoto(ctx context.Context, action contracts.Outbo
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("send telegram photo: %w", err)
+		return nil, fmt.Errorf("send telegram photo: %w", sanitizeTransportErr(err, c.telegramToken))
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))

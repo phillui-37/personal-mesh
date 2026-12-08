@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
+
+var telegramBotPathRe = regexp.MustCompile(`/bot[^/\s]+/`)
 
 // Consumer is the uniform execution contract for downstream consumers (dagu, comfyui, reply.*).
 type Consumer interface {
@@ -110,7 +113,10 @@ func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) 
 			// A lost HTTP response leaves delivery unknown even when the process survives.
 			var transportErr *url.Error
 			if reservation != nil && errors.As(err, &transportErr) {
-				d.logger.Warn("reply delivery uncertain", "action_id", action.ActionID)
+				d.logger.Warn("reply delivery uncertain",
+					"action_id", action.ActionID,
+					"error", telegramBotPathRe.ReplaceAllString(err.Error(), "/bot[redacted]/"),
+				)
 				continue
 			}
 			if ferr := d.store.FailOutbox(ctx, action.ActionID, err.Error(), d.maxAttempts); ferr != nil {
