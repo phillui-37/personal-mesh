@@ -2713,7 +2713,9 @@ func buildBackendPoolHandlerWithOptions(
 				if actor == "" {
 					actor = ghMeta.Author
 				}
-				if !assistant.IsTrustedGitHubActor(actor, ghMeta.Repo, nil) {
+				trusted := assistant.IsTrustedGitHubActor(actor, ghMeta.Repo, nil) ||
+					(len(relCfg.TrustedActors) > 0 && assistant.IsTrustedGitHubActor(actor, ghMeta.Repo, relCfg.TrustedActors))
+				if !trusted {
 					logger.Warn("rejected untrusted github release actor", "repo", ghMeta.Repo, "tag", ghMeta.TagName, "actor", actor)
 					return assistant.BackendOutcome{}, nil
 				}

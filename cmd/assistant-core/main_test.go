@@ -2162,4 +2162,53 @@ func TestGitHubReleaseWebhookDispatchesConfiguredReleaseDAG(t *testing.T) {
 	if err != nil || outUnmapped.Task != nil || len(outUnmapped.Outbox) != 0 {
 		t.Fatalf("unmapped repo must not dispatch DAG: %+v (%v)", outUnmapped, err)
 	}
+
+	// 5. github-actions[bot] is rejected fail-closed when TrustedActors is omitted.
+	outBotNoTrust, err := handler(ctx, makeReleaseSig("example/reader", "github-actions[bot]", "v0.2.0", false), cls)
+	if err != nil || outBotNoTrust.Task != nil || len(outBotNoTrust.Outbox) != 0 {
+		t.Fatalf("github-actions[bot] must not dispatch DAG without trusted_actors: %+v (%v)", outBotNoTrust, err)
+	}
+
+	// 6. Per-repo TrustedActors explicitly allows configured bot actor while preserving fail-closed guards.
+	trustedHandler := buildBackendPoolHandlerWithOptions(
+		store, nil, nil, nil, logging.NewJSONLogger(io.Discard, 0),
+		backendPoolOptions{
+			ReleaseDAGs: map[string]assistant.GitHubReleaseDAGConfig{
+				"example/reader": {
+					DAG:           "xps-release-reader",
+					ExtraParams:   map[string]string{"ABIS": "arm64"},
+					TrustedActors: []string{"github-actions[bot]"},
+				},
+			},
+		},
+	)
+
+	outBotTrusted, err := trustedHandler(ctx, makeReleaseSig("example/reader", "github-actions[bot]", "v0.2.0", false), cls)
+	if err != nil {
+		t.Fatalf("trusted bot release dispatch failed: %v", err)
+	}
+	if outBotTrusted.Task == nil || outBotTrusted.Task.Status != contracts.TaskWaitingWorker || len(outBotTrusted.Outbox) != 1 {
+		t.Fatalf("expected 1 waiting_worker task and 1 Dagu outbox action for trusted bot, got %+v", outBotTrusted)
+	}
+
+	// Repo owner still dispatches when TrustedActors is set.
+	outOwnerWithTrusted, err := trustedHandler(ctx, makeReleaseSig("example/reader", "example", "v0.2.0", false), cls)
+	if err != nil {
+		t.Fatalf("owner release dispatch with trusted_actors failed: %v", err)
+	}
+	if outOwnerWithTrusted.Task == nil || outOwnerWithTrusted.Task.Status != contracts.TaskWaitingWorker || len(outOwnerWithTrusted.Outbox) != 1 {
+		t.Fatalf("expected repo owner to still dispatch when trusted_actors is set, got %+v", outOwnerWithTrusted)
+	}
+
+	// Unconfigured stranger is still rejected even when TrustedActors is set.
+	outStrangerWithTrusted, err := trustedHandler(ctx, makeReleaseSig("example/reader", "stranger", "v0.2.0", false), cls)
+	if err != nil || outStrangerWithTrusted.Task != nil || len(outStrangerWithTrusted.Outbox) != 0 {
+		t.Fatalf("unconfigured stranger must still be rejected: %+v (%v)", outStrangerWithTrusted, err)
+	}
+
+	// Draft release from trusted bot is still ignored.
+	outBotDraft, err := trustedHandler(ctx, makeReleaseSig("example/reader", "github-actions[bot]", "v0.2.0", true), cls)
+	if err != nil || outBotDraft.Task != nil || len(outBotDraft.Outbox) != 0 {
+		t.Fatalf("draft release from trusted bot must still be ignored: %+v (%v)", outBotDraft, err)
+	}
 }

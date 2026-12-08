@@ -334,3 +334,74 @@ func TestGitHubCockpitBulkArchivedAndDedup(t *testing.T) {
 		t.Fatal("expected sample/active-b to be enabled for release")
 	}
 }
+
+func TestGitHubCockpitBulkUpgradesPollingToWebhook(t *testing.T) {
+	dir := t.TempDir()
+	db, _, err := assistant.OpenDatabase(context.Background(), filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Pre-seed a watch in polling mode (as saved before public_url was configured).
+	if _, err := db.Exec(`INSERT INTO github_watches(repo,enabled,events,mode) VALUES('sample/reader',true,'["issues","release"]','polling')`); err != nil {
+		t.Fatal(err)
+	}
+
+	var hookCreated bool
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/sample/reader":
+			json.NewEncoder(w).Encode(map[string]any{"full_name": "sample/reader"})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/sample/reader/hooks":
+			json.NewEncoder(w).Encode([]any{})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/sample/reader/hooks":
+			hookCreated = true
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{"id": 42})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer api.Close()
+
+	g := &githubIntegration{
+		db:             db,
+		path:           filepath.Join(dir, "github-credential"),
+		base:           api.URL,
+		hook:           "https://hooks.example.invalid/v1/ingress/webhook/github",
+		secret:         "fixture-webhook-secret",
+		token:          "fixture-gh-token-9999",
+		pollingEnabled: true,
+	}
+	if err := g.load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	server := assistant.NewServerWithOptions(assistant.NewMemoryStore(), assistant.NewMemoryLedger(), "local-auth", nil, slog.Default())
+	server.SetGitHubIntegration(g, "", g.redactionSecrets)
+
+	// Send bulk update with the exact same enabled/events; must NOT skip provisioning because mode was "polling".
+	req := httptest.NewRequest(http.MethodPut, "/v1/cockpit/github/repos/bulk", strings.NewReader(`{"items":[{"repo":"sample/reader","enabled":true,"events":["issues","release"]}]}`))
+	req.Header.Set("Authorization", "Bearer local-auth")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT repos/bulk = %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	var bulkResp struct {
+		Updated int                     `json:"updated"`
+		Failed  int                     `json:"failed"`
+		Results []githubBulkWatchResult `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &bulkResp); err != nil {
+		t.Fatalf("decode bulkResp: %v", err)
+	}
+	if !hookCreated {
+		t.Fatal("expected bulk watch save to provision GitHub webhook when upgrading from polling")
+	}
+	if bulkResp.Updated != 1 || bulkResp.Failed != 0 || len(bulkResp.Results) != 1 || bulkResp.Results[0].Mode != "webhook" {
+		t.Fatalf("expected sample/reader upgraded to webhook, got %+v", bulkResp)
+	}
+}
