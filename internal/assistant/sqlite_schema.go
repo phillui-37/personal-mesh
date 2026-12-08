@@ -892,4 +892,30 @@ CREATE TABLE IF NOT EXISTS sticker_gen_events (
 
 CREATE INDEX IF NOT EXISTS idx_sticker_gen_events_owner_created
     ON sticker_gen_events (owner_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS github_issue_template_meta (
+    owner_id        TEXT PRIMARY KEY,
+    defaults_seeded BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS github_issue_templates (
+    id             TEXT PRIMARY KEY,
+    owner_id       TEXT NOT NULL,
+    slug           TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    description    TEXT NOT NULL DEFAULT '',
+    repo_scope     TEXT NOT NULL DEFAULT '',
+    title_prefix   TEXT NOT NULL DEFAULT '',
+    default_labels TEXT NOT NULL DEFAULT '[]',
+    body_template  TEXT NOT NULL DEFAULT '',
+    enabled        BOOLEAN NOT NULL DEFAULT TRUE,
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    created_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (owner_id, repo_scope, slug)
+);
+
+CREATE INDEX IF NOT EXISTS idx_github_issue_templates_owner_scope
+    ON github_issue_templates (owner_id, enabled, repo_scope, sort_order, slug);
 `
