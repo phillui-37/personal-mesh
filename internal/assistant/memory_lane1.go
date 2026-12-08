@@ -88,14 +88,16 @@ func IsLocalModelRoute(route string) bool {
 
 // SharedMemoryContextConfig configures bounded, policy-filtered Lane 1 shared memory projection.
 type SharedMemoryContextConfig struct {
-	Ledger       SharedMemoryStore
-	Snapshots    SnapshotStore
-	OwnerID      string
-	ModelRoute   string
-	ModelRouteFn func() string
-	Purpose      string
-	MaxItems     int
-	MaxChars     int
+	Ledger          SharedMemoryStore
+	Snapshots       SnapshotStore
+	OwnerID         string
+	ModelRoute      string
+	ModelRouteFn    func() string
+	Purpose         string
+	MaxItems        int
+	MaxChars        int
+	Embeddings      *MemoryEmbeddingStore
+	EmbeddingClient EmbeddingClient
 }
 
 func (c SharedMemoryContextConfig) effectiveRoute(ctx context.Context) string {
@@ -202,6 +204,78 @@ func BuildSharedMemoryContextNotesForQuery(ctx context.Context, cfg SharedMemory
 		}
 		add(matched.Items)
 		excludedCount += matched.ExcludedCount
+		if cfg.Embeddings != nil && cfg.EmbeddingClient != nil {
+			if settings, settingsErr := cfg.Embeddings.GetSettings(ctx, cfg.OwnerID); settingsErr == nil && settings.Enabled && settings.Model != "" {
+				embCtx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
+				if vector, embedErr := cfg.EmbeddingClient.Embed(embCtx, settings.Model, query); embedErr == nil {
+					if semantic, searchErr := cfg.Embeddings.Search(embCtx, cfg.OwnerID, settings.Model, vector, settings.MinSimilarity, 16); searchErr == nil && len(semantic) > 0 {
+						type ranked struct {
+							item  contracts.MemoryRetrieveItem
+							score float64
+						}
+						fused := map[string]ranked{}
+						for rank, item := range matched.Items {
+							fused[item.MemoryID] = ranked{item: item, score: 1.0 / (60.0 + float64(rank+1))}
+						}
+						now := time.Now().UTC()
+						for rank, match := range semantic {
+							cl, gerr := cfg.Ledger.GetClaim(embCtx, cfg.OwnerID, match.MemoryID)
+							if gerr != nil || cl == nil {
+								continue
+							}
+							if cl.ForgottenAt != nil || cl.ClaimStatus == contracts.ClaimForgotten || cl.ClaimStatus == contracts.ClaimSuperseded {
+								continue
+							}
+							if cl.ValidFrom != nil && now.Before(*cl.ValidFrom) {
+								continue
+							}
+							if cl.ValidTo != nil && !now.Before(*cl.ValidTo) {
+								continue
+							}
+							if cl.VerificationState == contracts.VerifyUnverified || cl.VerificationState == contracts.VerifyInferred {
+								continue
+							}
+							if IsExternalNoiseScope(cl.Scope) {
+								continue
+							}
+							if !contracts.PurposePermitted(cfg.Purpose, cl.AllowedPurposes) ||
+								!contracts.RoutePermitsClaim(cfg.ModelRoute, cl.PermittedRoutes, cl.DataClass) {
+								continue
+							}
+							item := retrieveItemFromClaim(*cl)
+							old, ok := fused[item.MemoryID]
+							score := 1.0 / (60.0 + float64(rank+1))
+							if ok {
+								score += old.score
+							}
+							fused[item.MemoryID] = ranked{item: item, score: score}
+						}
+						ordered := make([]ranked, 0, len(fused))
+						for _, v := range fused {
+							ordered = append(ordered, v)
+						}
+						sort.Slice(ordered, func(i, j int) bool {
+							if ordered[i].score == ordered[j].score {
+								return ordered[i].item.MemoryID < ordered[j].item.MemoryID
+							}
+							return ordered[i].score > ordered[j].score
+						})
+						if len(ordered) > 8 {
+							ordered = ordered[:8]
+						}
+						matched.Items = nil
+						for _, v := range ordered {
+							matched.Items = append(matched.Items, v.item)
+						}
+						claims = claims[:0]
+						seen = map[string]struct{}{}
+						add(resp.Items)
+						add(matched.Items)
+					}
+				}
+				cancel()
+			}
+		}
 		if len(claims) < 4 {
 			recent, recentErr := cfg.Ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
 				RequestID: nextLane1MemoryRequestID("lane1-recent"),

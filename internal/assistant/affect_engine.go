@@ -179,6 +179,7 @@ func DecayAffectState(st AffectState, now time.Time) AffectState {
 	if elapsed <= 0 {
 		return out
 	}
+	out.UpdatedAt = now
 	hours := elapsed.Hours()
 
 	out.MoodIntensity = clampInt(moveToward(out.MoodIntensity, affectBaselineIntensity, hours*5.0), 0, 100)
@@ -395,11 +396,12 @@ You may optionally return "affect_event": {"mood":"<mood|resolved>","focus":"non
 // AffectStore persists opt-in affect settings and decaying state in PostgreSQL or SQLite
 // (with in-memory fallback when db == nil).
 type AffectStore struct {
-	db    *sql.DB
-	mu    sync.RWMutex
-	nowFn func() time.Time
-	memS  map[string]AffectSettings
-	memSt map[string]AffectState
+	db      *sql.DB
+	mu      sync.RWMutex
+	applyMu sync.Mutex
+	nowFn   func() time.Time
+	memS    map[string]AffectSettings
+	memSt   map[string]AffectState
 }
 
 func NewAffectStore(db *sql.DB) *AffectStore {
@@ -474,7 +476,7 @@ func (s *AffectStore) SaveSettings(ctx context.Context, ownerID string, enabled 
 	return rec, nil
 }
 
-func (s *AffectStore) GetState(ctx context.Context, ownerID, personaID string) (AffectState, error) {
+func (s *AffectStore) getRawState(ctx context.Context, ownerID, personaID string) (AffectState, error) {
 	owner := strings.TrimSpace(ownerID)
 	pid := strings.TrimSpace(personaID)
 	if pid == "" {
@@ -491,7 +493,7 @@ func (s *AffectStore) GetState(ctx context.Context, ownerID, personaID string) (
 		if !ok {
 			return DefaultAffectState(owner, pid, now), nil
 		}
-		return DecayAffectState(st, now), nil
+		return st, nil
 	}
 	var st AffectState
 	var afterglow, wantAt, lastEv sql.NullTime
@@ -523,7 +525,15 @@ func (s *AffectStore) GetState(ctx context.Context, ownerID, personaID string) (
 		t := lastEv.Time.UTC()
 		st.LastEventAt = &t
 	}
-	return DecayAffectState(st, now), nil
+	return st, nil
+}
+
+func (s *AffectStore) GetState(ctx context.Context, ownerID, personaID string) (AffectState, error) {
+	raw, err := s.getRawState(ctx, ownerID, personaID)
+	if err != nil {
+		return AffectState{}, err
+	}
+	return DecayAffectState(raw, s.nowFn().UTC()), nil
 }
 
 func (s *AffectStore) SaveState(ctx context.Context, st AffectState) error {
@@ -565,11 +575,13 @@ func (s *AffectStore) SaveState(ctx context.Context, st AffectState) error {
 
 // ApplyTurn settles an optional AffectEvent for one interactive turn and persists the updated state.
 func (s *AffectStore) ApplyTurn(ctx context.Context, ownerID, personaID string, ev *AffectEvent) (AffectState, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	settings, err := s.GetSettings(ctx, ownerID)
 	if err != nil || !settings.Enabled {
 		return AffectState{}, err
 	}
-	cur, err := s.GetState(ctx, ownerID, personaID)
+	cur, err := s.getRawState(ctx, ownerID, personaID)
 	if err != nil {
 		return AffectState{}, err
 	}
@@ -595,11 +607,12 @@ func (s *AffectStore) Overview(ctx context.Context, ownerID, personaID string) (
 	if err != nil {
 		return AffectOverview{}, err
 	}
-	st, err := s.GetState(ctx, ownerID, personaID)
+	raw, err := s.getRawState(ctx, ownerID, personaID)
 	if err != nil {
 		return AffectOverview{}, err
 	}
 	now := s.nowFn().UTC()
+	st := DecayAffectState(raw, now)
 	return AffectOverview{
 		Settings:          settings,
 		State:             st,

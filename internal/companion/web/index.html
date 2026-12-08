@@ -1732,6 +1732,16 @@
                   <div class="item"><strong>Daily Diary (self-evolve)</strong><span id="persona-overview-diary" class="badge">Loading…</span><button type="button" data-scroll-target="self-evolve-panel">Open</button></div>
                 </div>
               </section>
+              <section id="memory-embeddings-panel">
+                <h2>Semantic Memory</h2>
+                <span id="emb-meta" class="badge">Loading…</span>
+                <form id="emb-settings-form">
+                  <label><input id="emb-enabled" type="checkbox"> Enable embedding search</label>
+                  <label for="emb-model">Model</label><input id="emb-model" placeholder="pool/local-embed">
+                  <label for="emb-min-sim">Minimum similarity</label><input id="emb-min-sim" type="number" min="0" max="1" step="0.05" value="0.35">
+                  <button type="submit">Save</button><button id="emb-reindex-btn" type="button">Backfill / Reindex</button>
+                </form>
+              </section>
               <div class="two-col-grid">
                 <section id="conflicts-section">
                   <h2>Sync Conflicts</h2>
@@ -2461,6 +2471,23 @@
         return { status: response.status, data };
       };
       const request = async (path, options) => (await requestWithMeta(path, options)).data;
+      const loadMemoryEmbeddings = async () => {
+        const data = await request("/local/memory/embeddings");
+        if (!data) return;
+        document.getElementById("emb-enabled").checked = !!data.settings.enabled;
+        document.getElementById("emb-model").value = data.settings.model || "";
+        document.getElementById("emb-min-sim").value = data.settings.min_similarity;
+        document.getElementById("emb-meta").textContent = `${data.settings.enabled ? "Enabled" : "Disabled"} · ${data.indexed_count} indexed`;
+      };
+      document.getElementById("emb-settings-form").addEventListener("submit", async event => {
+        event.preventDefault();
+        await request("/local/memory/embeddings/settings", {method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({enabled:document.getElementById("emb-enabled").checked,model:document.getElementById("emb-model").value,min_similarity:Number(document.getElementById("emb-min-sim").value)})});
+        await loadMemoryEmbeddings();
+      });
+      document.getElementById("emb-reindex-btn").addEventListener("click", async () => {
+        await request("/local/memory/embeddings/reindex", {method:"POST"});
+        await loadMemoryEmbeddings();
+      });
 
       const showMessage = (message, isError = false) => {
         const target = document.getElementById("message");
@@ -6182,6 +6209,7 @@
           request("/local/conflicts"),
           request("/local/outbox"),
           request("/local/memory-candidates"),
+          loadMemoryEmbeddings(),
           refreshHandoffs(),
           refreshRoutines(),
           refreshTasks(),

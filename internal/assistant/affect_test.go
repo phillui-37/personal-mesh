@@ -226,3 +226,80 @@ func TestSubmitLane1MemoryProposalsStageAndApproveSafely(t *testing.T) {
 		t.Fatalf("approved candidate claims = %+v (%v), want one user_verified claim", resp.Items, err)
 	}
 }
+
+func TestAffectSingleDecayProjectionAndConcurrentApplyTurn(t *testing.T) {
+	ctx := context.Background()
+	db, _, err := OpenDatabase(ctx, filepath.Join(t.TempDir(), "affect_decay.db"))
+	if err != nil {
+		t.Fatalf("OpenDatabase: %v", err)
+	}
+	defer db.Close()
+
+	baseTime := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	now := baseTime
+	store := NewAffectStore(db)
+	store.nowFn = func() time.Time { return now }
+
+	if _, err := store.SaveSettings(ctx, "owner-1", true, AffectModeCompanion); err != nil {
+		t.Fatal(err)
+	}
+	seed := DefaultAffectState("owner-1", "", baseTime)
+	seed.Mood = "warm"
+	seed.MoodIntensity = 80
+	seed.UpdatedAt = baseTime
+	if err := store.SaveState(ctx, seed); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance exactly 1 hour: 80 -> 75 once (must NOT double-decay to 70 in Overview or ApplyTurn).
+	now = baseTime.Add(1 * time.Hour)
+	gotState, err := store.GetState(ctx, "owner-1", "")
+	if err != nil || gotState.MoodIntensity != 75 || !gotState.UpdatedAt.Equal(now) {
+		t.Fatalf("GetState after 1h = %+v (err=%v), want intensity=75 UpdatedAt=%v", gotState, err, now)
+	}
+	ov, err := store.Overview(ctx, "owner-1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov.State.MoodIntensity != 75 {
+		t.Fatalf("Overview.State.MoodIntensity = %d, want 75", ov.State.MoodIntensity)
+	}
+	if !strings.Contains(ov.BackgroundPreview, "intensity=75/100") {
+		t.Fatalf("Overview.BackgroundPreview double-decayed: %q", ov.BackgroundPreview)
+	}
+	// Routine ApplyTurn (nil event) decays 1h (80->75) + per-turn rollback (75->71), NOT 80->75->70->66.
+	afterTurn, err := store.ApplyTurn(ctx, "owner-1", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterTurn.MoodIntensity != 71 || afterTurn.TurnsSinceEvent != 1 {
+		t.Fatalf("ApplyTurn after 1h = %+v, want intensity=71 turns=1", afterTurn)
+	}
+
+	// Concurrent ApplyTurn calls must serialize cleanly without losing turn increments.
+	const workers = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, aerr := store.ApplyTurn(ctx, "owner-1", "", nil)
+			errs <- aerr
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for aerr := range errs {
+		if aerr != nil {
+			t.Fatalf("concurrent ApplyTurn failed: %v", aerr)
+		}
+	}
+	finalState, err := store.GetState(ctx, "owner-1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalState.TurnsSinceEvent != 1+workers {
+		t.Fatalf("concurrent ApplyTurn lost updates: TurnsSinceEvent=%d, want %d", finalState.TurnsSinceEvent, 1+workers)
+	}
+}

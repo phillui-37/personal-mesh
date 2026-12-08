@@ -415,6 +415,8 @@ func runContext(ctx context.Context, args []string) error {
 	cronEmitter := cron.NewEmitter(emitters.FuncSink(store.IngestSignal), cronJobs, logger)
 
 	apiServer := assistant.NewServerWithOptions(store, ledger, authToken, deviceTokens, logger)
+	embeddingStore := assistant.NewMemoryEmbeddingStore(sqlDB)
+	embeddingClient := assistant.NewHubEmbeddingClient(cfg.ModelHubURL, hubToken)
 	memoryOwner := singleOwnerID(deviceTokens)
 	if memoryOwner == "" && len(deviceTokens) == 0 {
 		memoryOwner = strings.TrimSpace(cfg.PersonaDigest.OwnerID)
@@ -422,6 +424,7 @@ func runContext(ctx context.Context, args []string) error {
 			memoryOwner = strings.TrimSpace(cfg.InfoSources.OwnerID)
 		}
 	}
+	apiServer.SetMemoryEmbeddings(embeddingStore, embeddingClient, memoryOwner)
 	ownerProfileStore := assistant.NewOwnerProfileStore(sqlDB)
 	if memoryOwner != "" {
 		apiServer.SetOwnerProfileStore(ownerProfileStore, memoryOwner)
@@ -611,11 +614,13 @@ func runContext(ctx context.Context, args []string) error {
 		var memorySkill *assistant.MemoryQuerySkill
 		if ledger != nil && memoryOwner != "" {
 			memorySkill = assistant.NewMemoryQuerySkill(assistant.SharedMemoryContextConfig{
-				Ledger:       ledger,
-				Snapshots:    snapshotStore,
-				OwnerID:      memoryOwner,
-				ModelRoute:   cfg.TriageModel,
-				ModelRouteFn: triageClient.CurrentModel,
+				Ledger:          ledger,
+				Snapshots:       snapshotStore,
+				OwnerID:         memoryOwner,
+				ModelRoute:      cfg.TriageModel,
+				ModelRouteFn:    triageClient.CurrentModel,
+				Embeddings:      embeddingStore,
+				EmbeddingClient: embeddingClient,
 			})
 		}
 		var selfEvolveEngine *assistant.SelfEvolveEngine
