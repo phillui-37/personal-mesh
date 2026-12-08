@@ -960,12 +960,33 @@ func (s *StickerStore) List(ctx context.Context, ownerID string, filter StickerL
 	return matched[offset:end], packs, total, nil
 }
 
+// StickerSearchResult carries matched stickers alongside library inventory metadata
+// so callers never mistake an unmatched query for an empty sticker library.
+type StickerSearchResult struct {
+	Matches      []Sticker
+	Samples      []Sticker
+	LibraryTotal int
+	Packs        []string
+	PackCounts   map[string]int
+	BrowseMode   bool
+}
+
 // Search scores enabled stickers deterministically by tags, short_desc, and pack, with a mild
 // least-recently-used tie-breaker so the assistant avoids repeating the exact same sticker.
 func (s *StickerStore) Search(ctx context.Context, ownerID string, q StickerSearchQuery) ([]Sticker, error) {
-	all, err := s.listAllForOwner(ctx, ownerID)
+	res, err := s.SearchWithMeta(ctx, ownerID, q)
 	if err != nil {
 		return nil, err
+	}
+	return res.Matches, nil
+}
+
+// SearchWithMeta searches enabled stickers with Traditional/Simplified folding, bilingual synonyms,
+// partial/wildcard pack matching, generic browse fallback, and library pack metadata.
+func (s *StickerStore) SearchWithMeta(ctx context.Context, ownerID string, q StickerSearchQuery) (StickerSearchResult, error) {
+	all, err := s.listAllForOwner(ctx, ownerID)
+	if err != nil {
+		return StickerSearchResult{}, err
 	}
 	limit := q.Limit
 	if limit <= 0 {
@@ -975,26 +996,70 @@ func (s *StickerStore) Search(ctx context.Context, ownerID string, q StickerSear
 		limit = MaxStickerSearchLimit
 	}
 
-	wantPack := strings.ToLower(strings.TrimSpace(q.Pack))
+	enabled := make([]Sticker, 0, len(all))
+	packCounts := make(map[string]int)
+	for _, st := range all {
+		if !st.Enabled {
+			continue
+		}
+		enabled = append(enabled, st)
+		packCounts[st.Pack]++
+	}
+	packs := make([]string, 0, len(packCounts))
+	for p := range packCounts {
+		packs = append(packs, p)
+	}
+	sort.Strings(packs)
+
+	res := StickerSearchResult{
+		LibraryTotal: len(enabled),
+		Packs:        packs,
+		PackCounts:   packCounts,
+	}
+	if len(enabled) == 0 {
+		return res, nil
+	}
+
+	pool := enabled
+	wantPack := foldStickerCJK(q.Pack)
+	if !isWildcardStickerPack(wantPack) {
+		filtered := make([]Sticker, 0, len(enabled))
+		for _, st := range enabled {
+			pLower := strings.ToLower(st.Pack)
+			if pLower == wantPack || strings.Contains(pLower, wantPack) {
+				filtered = append(filtered, st)
+			}
+		}
+		if len(filtered) > 0 {
+			pool = filtered
+		}
+	}
+
 	queryTokens := tokenizeStickerQuery(q.Query)
-	wantTags := NormalizeStickerTags(q.Tags)
+	rawTags := NormalizeStickerTags(q.Tags)
+	wantTags := make([]string, 0, len(rawTags))
+	seenTags := make(map[string]bool, len(rawTags))
+	for _, wt := range rawTags {
+		folded := foldStickerCJK(wt)
+		if folded == "" || seenTags[folded] {
+			continue
+		}
+		seenTags[folded] = true
+		wantTags = append(wantTags, folded)
+	}
+
+	if isGenericStickerBrowseQuery(queryTokens, wantTags) {
+		res.BrowseMode = true
+		res.Matches = selectDiverseStickers(pool, limit)
+		return res, nil
+	}
 
 	type scoredSticker struct {
 		sticker Sticker
 		score   int
 	}
-	candidates := make([]scoredSticker, 0, len(all))
-	for _, st := range all {
-		if !st.Enabled {
-			continue
-		}
-		if wantPack != "" && strings.ToLower(st.Pack) != wantPack {
-			continue
-		}
-		if len(queryTokens) == 0 && len(wantTags) == 0 {
-			candidates = append(candidates, scoredSticker{sticker: st, score: 1})
-			continue
-		}
+	candidates := make([]scoredSticker, 0, len(pool))
+	for _, st := range pool {
 		score := scoreStickerMatch(st, queryTokens, wantTags)
 		if score > 0 {
 			candidates = append(candidates, scoredSticker{sticker: st, score: score})
@@ -1022,19 +1087,23 @@ func (s *StickerStore) Search(ctx context.Context, ownerID string, q StickerSear
 	if len(candidates) > limit {
 		candidates = candidates[:limit]
 	}
-	out := make([]Sticker, 0, len(candidates))
+	matches := make([]Sticker, 0, len(candidates))
 	for _, c := range candidates {
-		out = append(out, c.sticker)
+		matches = append(matches, c.sticker)
 	}
-	return out, nil
+	res.Matches = matches
+	if len(matches) == 0 {
+		res.Samples = selectDiverseStickers(pool, min(limit, 6))
+	}
+	return res, nil
 }
 
 func tokenizeStickerQuery(q string) []string {
-	trimmed := strings.ToLower(strings.TrimSpace(q))
-	if trimmed == "" {
+	folded := foldStickerCJK(q)
+	if folded == "" {
 		return nil
 	}
-	parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+	parts := strings.FieldsFunc(folded, func(r rune) bool {
 		return unicode.IsSpace(r) || r == ',' || r == '，' || r == ';' || r == '；' || r == '/' || r == '|' || r == '、'
 	})
 	seen := make(map[string]bool)
@@ -1049,7 +1118,7 @@ func tokenizeStickerQuery(q string) []string {
 	}
 	for _, p := range parts {
 		add(p)
-		// Also emit 2-rune CJK bigrams for longer CJK phrases so "貓貓震驚" matches "震驚".
+		// Also emit 2-rune CJK bigrams for longer CJK phrases so "貓貓震驚" matches "震惊".
 		runes := []rune(p)
 		if len(runes) >= 3 && hasCJK(runes) {
 			for i := 0; i+2 <= len(runes); i++ {
@@ -1072,48 +1141,104 @@ func hasCJK(runes []rune) bool {
 	return false
 }
 
+func stickerFieldContains(foldedField, foldedTok string) bool {
+	if foldedField == "" || foldedTok == "" {
+		return false
+	}
+	if !hasCJK([]rune(foldedTok)) && len(foldedTok) <= 3 {
+		// Avoid short ASCII tokens like "no" or "ok" matching substrings inside unrelated English words.
+		start := 0
+		for {
+			idx := strings.Index(foldedField[start:], foldedTok)
+			if idx < 0 {
+				return false
+			}
+			pos := start + idx
+			end := pos + len(foldedTok)
+			leftOK := pos == 0 || !isASCIIAlphaNumRune(rune(foldedField[pos-1]))
+			rightOK := end == len(foldedField) || !isASCIIAlphaNumRune(rune(foldedField[end]))
+			if leftOK && rightOK {
+				return true
+			}
+			start = pos + len(foldedTok)
+		}
+	}
+	return strings.Contains(foldedField, foldedTok)
+}
+
 func scoreStickerMatch(st Sticker, queryTokens, wantTags []string) int {
 	score := 0
-	descLower := strings.ToLower(st.ShortDesc)
-	packLower := strings.ToLower(st.Pack)
+	descLower := foldStickerCJK(st.ShortDesc)
+	packLower := foldStickerCJK(st.Pack)
+	foldedTags := make([]string, 0, len(st.Tags))
+	for _, tag := range st.Tags {
+		if f := foldStickerCJK(tag); f != "" {
+			foldedTags = append(foldedTags, f)
+		}
+	}
 
 	for _, wt := range wantTags {
-		for _, tag := range st.Tags {
+		for _, tag := range foldedTags {
 			if tag == wt {
 				score += 5
-			} else if strings.Contains(tag, wt) || strings.Contains(wt, tag) {
+			} else if stickerFieldContains(tag, wt) || stickerFieldContains(wt, tag) {
 				score += 3
 			}
 		}
-		if strings.Contains(descLower, wt) {
+		if stickerFieldContains(descLower, wt) {
 			score += 2
 		}
 	}
 	for _, tok := range queryTokens {
 		matchedTag := false
-		for _, tag := range st.Tags {
+		for _, tag := range foldedTags {
 			if tag == tok {
 				score += 4
 				matchedTag = true
 				break
 			}
-			if strings.Contains(tag, tok) || (len([]rune(tag)) >= 2 && strings.Contains(tok, tag)) {
+			if stickerFieldContains(tag, tok) || (len([]rune(tag)) >= 2 && stickerFieldContains(tok, tag)) {
 				score += 2
 				matchedTag = true
 			}
 		}
-		if strings.Contains(descLower, tok) {
+		if stickerFieldContains(descLower, tok) {
 			score += 2
-		} else if !matchedTag && strings.Contains(packLower, tok) {
+		} else if !matchedTag && stickerFieldContains(packLower, tok) {
 			score += 1
 		}
 	}
+
+	combined := make([]string, 0, len(queryTokens)+len(wantTags))
+	combined = append(combined, queryTokens...)
+	combined = append(combined, wantTags...)
+	syns := expandStickerSynonyms(combined)
+	synScore := 0
+	for _, syn := range syns {
+		for _, tag := range foldedTags {
+			if tag == syn {
+				synScore = max(synScore, 2)
+				break
+			}
+			if stickerFieldContains(tag, syn) {
+				synScore = max(synScore, 1)
+			}
+		}
+		if synScore < 2 && stickerFieldContains(descLower, syn) {
+			synScore = max(synScore, 1)
+		}
+		if synScore >= 2 {
+			break
+		}
+	}
+	score += synScore
 	return score
 }
 
 func stickerHasTag(tags []string, want string) bool {
+	wantFolded := foldStickerCJK(want)
 	for _, t := range tags {
-		if strings.ToLower(t) == want {
+		if foldStickerCJK(t) == wantFolded {
 			return true
 		}
 	}
@@ -1121,11 +1246,17 @@ func stickerHasTag(tags []string, want string) bool {
 }
 
 func stickerMatchesSubstring(st Sticker, q string) bool {
-	if strings.Contains(strings.ToLower(st.ShortDesc), q) || strings.Contains(strings.ToLower(st.Pack), q) || strings.Contains(strings.ToLower(st.ID), q) {
+	qFolded := foldStickerCJK(q)
+	if qFolded == "" {
+		return true
+	}
+	if strings.Contains(foldStickerCJK(st.ShortDesc), qFolded) ||
+		strings.Contains(foldStickerCJK(st.Pack), qFolded) ||
+		strings.Contains(strings.ToLower(st.ID), qFolded) {
 		return true
 	}
 	for _, t := range st.Tags {
-		if strings.Contains(strings.ToLower(t), q) {
+		if strings.Contains(foldStickerCJK(t), qFolded) {
 			return true
 		}
 	}

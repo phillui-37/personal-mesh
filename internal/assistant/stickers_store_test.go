@@ -199,3 +199,136 @@ func TestStickerStoreImportZIPSecurityAndReferenceSkip(t *testing.T) {
 		t.Fatalf("expected reference, traversal, and README skipped, got %v", rep.Skipped)
 	}
 }
+
+func TestStickerSearchBilingualTradSimpPackAndFallback(t *testing.T) {
+	ctx := context.Background()
+	st := NewStickerStore(nil, filepath.Join(t.TempDir(), "stickers"))
+	autoFalse := false
+
+	mustImport := func(seed byte, pack string, tags []string, desc string) Sticker {
+		t.Helper()
+		res, err := st.ImportImage(ctx, "owner-1", StickerImportRequest{
+			RawBytes:  makeTestPNG(t, 256, 256, color.NRGBA{seed, seed + 20, seed + 40, 255}),
+			Filename:  pack + ".png",
+			Pack:      pack,
+			Tags:      tags,
+			ShortDesc: desc,
+			AutoTag:   &autoFalse,
+		})
+		if err != nil {
+			t.Fatalf("import %s: %v", pack, err)
+		}
+		return res.Sticker
+	}
+
+	sGeminiTest := mustImport(10, "bluefatfish-gemini", []string{"猫娘", "测试全绿通过"}, "高举对勾欢呼测试全绿通过")
+	sGeminiShock := mustImport(30, "bluefatfish-gemini", []string{"猫娘", "震惊"}, "猫娘大脑过载震惊")
+	sClaudeTea := mustImport(50, "aicubby-claude", []string{"喝茶", "无语"}, "优雅喝茶看戏无语")
+	sQwenLove := mustImport(70, "aicubby-qwen", []string{"贴贴", "开心"}, "抱住贴贴比心")
+	sQwenAngry := mustImport(90, "aicubby-qwen", []string{"气死我了", "哼"}, "气鼓鼓炸毛")
+
+	// Traditional Chinese queries match Simplified tags/descriptions.
+	tradCases := []struct {
+		name   string
+		query  StickerSearchQuery
+		wantID string
+	}{
+		{"trad_wuyu", StickerSearchQuery{Query: "無語"}, sClaudeTea.ID},
+		{"trad_catgirl", StickerSearchQuery{Query: "貓娘"}, ""}, // matches either gemini sticker
+		{"trad_tietie", StickerSearchQuery{Query: "貼貼"}, sQwenLove.ID},
+		{"trad_test", StickerSearchQuery{Query: "測試"}, sGeminiTest.ID},
+		{"trad_shock", StickerSearchQuery{Query: "震驚"}, sGeminiShock.ID},
+	}
+	for _, tc := range tradCases {
+		t.Run(tc.name, func(t *testing.T) {
+			hits, err := st.Search(ctx, "owner-1", tc.query)
+			if err != nil || len(hits) == 0 {
+				t.Fatalf("expected hits for %+v, got %v err=%v", tc.query, hits, err)
+			}
+			if tc.wantID != "" && hits[0].ID != tc.wantID {
+				t.Fatalf("top hit = %s (%v), want %s", hits[0].ID, hits[0].Tags, tc.wantID)
+			}
+		})
+	}
+
+	// English mood tags/queries match Simplified Chinese stickers via synonyms.
+	enCases := []struct {
+		name   string
+		query  StickerSearchQuery
+		wantID string
+	}{
+		{"en_cat", StickerSearchQuery{Query: "cat"}, ""},
+		{"en_speechless", StickerSearchQuery{Tags: []string{"speechless"}}, sClaudeTea.ID},
+		{"en_happy", StickerSearchQuery{Query: "happy"}, sQwenLove.ID},
+		{"en_love", StickerSearchQuery{Tags: []string{"love"}}, sQwenLove.ID},
+		{"en_angry", StickerSearchQuery{Query: "angry"}, sQwenAngry.ID},
+	}
+	for _, tc := range enCases {
+		t.Run(tc.name, func(t *testing.T) {
+			hits, err := st.Search(ctx, "owner-1", tc.query)
+			if err != nil || len(hits) == 0 {
+				t.Fatalf("expected synonym hits for %+v, got %v err=%v", tc.query, hits, err)
+			}
+			if tc.wantID != "" && hits[0].ID != tc.wantID {
+				t.Fatalf("top hit = %s (%v), want %s", hits[0].ID, hits[0].Tags, tc.wantID)
+			}
+		})
+	}
+
+	// Partial pack filter ("gemini") matches "bluefatfish-gemini"; wildcard/unknown pack falls back safely.
+	resPartPack, err := st.SearchWithMeta(ctx, "owner-1", StickerSearchQuery{Query: "震驚", Pack: "gemini"})
+	if err != nil || len(resPartPack.Matches) == 0 || resPartPack.Matches[0].ID != sGeminiShock.ID {
+		t.Fatalf("partial pack match failed: %+v err=%v", resPartPack, err)
+	}
+	for _, packName := range []string{"all", "*", "default"} {
+		resFallback, err := st.SearchWithMeta(ctx, "owner-1", StickerSearchQuery{Query: "無語", Pack: packName})
+		if err != nil || len(resFallback.Matches) == 0 || resFallback.Matches[0].ID != sClaudeTea.ID {
+			t.Fatalf("pack %q fallback failed: %+v err=%v", packName, resFallback, err)
+		}
+	}
+
+	// Generic browse queries return diverse samples across packs instead of 0 hits.
+	for _, q := range []StickerSearchQuery{
+		{},
+		{Query: "sticker", Limit: 6},
+		{Query: "new", Limit: 6},
+		{Query: "貼圖", Limit: 6},
+	} {
+		res, err := st.SearchWithMeta(ctx, "owner-1", q)
+		if err != nil {
+			t.Fatalf("browse %+v err=%v", q, err)
+		}
+		if !res.BrowseMode || res.LibraryTotal != 5 || len(res.Matches) != 5 {
+			t.Fatalf("browse %+v got browse=%v total=%d matches=%d", q, res.BrowseMode, res.LibraryTotal, len(res.Matches))
+		}
+		if len(res.PackCounts) != 3 {
+			t.Fatalf("expected 3 packs in PackCounts, got %+v", res.PackCounts)
+		}
+	}
+
+	// Unmatched nonsense query returns empty Matches on Search/SearchWithMeta, while SearchWithMeta populates Samples & Packs.
+	plainHits, err := st.Search(ctx, "owner-1", StickerSearchQuery{Query: "xyznonexistent"})
+	if err != nil || len(plainHits) != 0 {
+		t.Fatalf("expected 0 Search hits for nonsense query, got %+v err=%v", plainHits, err)
+	}
+	missRes, err := st.SearchWithMeta(ctx, "owner-1", StickerSearchQuery{Query: "xyznonexistent", Limit: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(missRes.Matches) != 0 || missRes.LibraryTotal != 5 || len(missRes.Samples) != 4 || len(missRes.Packs) != 3 {
+		t.Fatalf("unexpected miss SearchWithMeta result: %+v", missRes)
+	}
+	samplePacks := map[string]bool{}
+	for _, s := range missRes.Samples {
+		samplePacks[s.Pack] = true
+	}
+	if len(samplePacks) < 3 {
+		t.Fatalf("expected diverse samples across all 3 packs, got %+v", samplePacks)
+	}
+
+	// Cockpit List substring search also supports Traditional Chinese against Simplified metadata.
+	listItems, _, listTotal, err := st.List(ctx, "owner-1", StickerListFilter{Query: "貓娘"})
+	if err != nil || listTotal != 2 || len(listItems) != 2 {
+		t.Fatalf("expected 2 List hits for 貓娘, got total=%d items=%d err=%v", listTotal, len(listItems), err)
+	}
+}
