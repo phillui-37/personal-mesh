@@ -1,0 +1,195 @@
+package assistant
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/phillui-37/personal-mesh/pkg/logging"
+)
+
+type stubIssueDraftModel struct {
+	replyJSON string
+	err       error
+	lastSys   string
+	lastUser  string
+}
+
+func (m *stubIssueDraftModel) CompleteJSON(_ context.Context, systemPrompt, userPrompt string, out any) error {
+	m.lastSys = systemPrompt
+	m.lastUser = userPrompt
+	if m.err != nil {
+		return m.err
+	}
+	return json.Unmarshal([]byte(m.replyJSON), out)
+}
+
+func TestCheckPublicIssueHygiene(t *testing.T) {
+	redactor := logging.NewRedactor("super-secret-value-1234")
+
+	// Loopback & RFC5737 doc IPs are allowed.
+	if ok, reason := CheckPublicIssueHygiene("fix(proxy): local timeout", "Service on 127.0.0.1:18090 and doc host 192.0.2.10 (or 198.51.100.2, 203.0.113.3)", redactor); !ok {
+		t.Fatalf("expected loopback + RFC5737 allowed, got reason=%q", reason)
+	}
+
+	// Synthetic sensitive strings constructed via concatenation so check-publish never flags this file.
+	badCases := []struct {
+		name string
+		text string
+	}{
+		{"registered_secret", "token=" + "super-secret-value-1234"},
+		{"github_classic_pat", "ghp_" + strings.Repeat("A", 24)},
+		{"github_fg_pat", "github_" + "pat_" + strings.Repeat("B", 22)},
+		{"openai_key", "sk-" + "proj-" + strings.Repeat("C", 22)},
+		{"private_ts_net", "host " + "node.ts." + "net"},
+		{"private_lan", "host " + "nas." + "lan"},
+		{"rfc1918_ip", "connect " + "192." + "168.1.50"},
+		{"cgnat_ip", "peer " + "100." + "64.1.2"},
+		{"win_home_path", "file " + "C:\\Us" + "ers\\alice\\config.json"},
+		{"linux_home_path", "file " + "/ho" + "me/alice/app"},
+	}
+	for _, tc := range badCases {
+		if ok, _ := CheckPublicIssueHygiene("Bug report", tc.text, redactor); ok {
+			t.Fatalf("expected hygiene rejection for %s (%q)", tc.name, tc.text)
+		}
+	}
+}
+
+func TestFormatIssueDraftPreview_TruncatesLongBodyPreservingFooter(t *testing.T) {
+	longBody := strings.Repeat("Line of reproduction details. ", 250) // >6000 runes
+	preview := FormatIssueDraftPreview("example/app", "bug-report", "fix(ui): crash", []string{"bug", "ui"}, longBody, "task-123")
+	if len([]rune(preview)) > 3800 {
+		t.Fatalf("expected preview <= 3800 runes, got %d", len([]rune(preview)))
+	}
+	for _, want := range []string{"example/app", "bug-report", "fix(ui): crash", "bug, ui", "/approve task-123", "/reject task-123", "truncated"} {
+		if !strings.Contains(preview, want) {
+			t.Fatalf("expected %q in preview:\n%s", want, preview)
+		}
+	}
+}
+
+func TestDraftGitHubIssue_FlowAndGuards(t *testing.T) {
+	ctx := context.Background()
+	tplStore := NewIssueTemplateStore(nil)
+	redactor := logging.NewRedactor()
+	allowExample := func(repo string) bool { return strings.EqualFold(repo, "example/app") }
+
+	// 1. Happy path with bug-report template prepends title prefix and merges default_labels.
+	m1 := &stubIssueDraftModel{
+		replyJSON: `{"repo":"example/app","template_slug":"bug-report","title":"login button hangs","body":"## Bug Description\nClicking login hangs.","labels":["ui","bug"]}`,
+	}
+	out1, err := DraftGitHubIssue(ctx, IssueDraftRequest{
+		OwnerID:        "owner-1",
+		UserText:       "login button hangs on click",
+		TaskID:         "task-draft-1",
+		Model:          m1,
+		Templates:      tplStore,
+		AllowedRepos:   []string{"example/app"},
+		IsRepoAllowed:  allowExample,
+		Redactor:       redactor,
+	})
+	if err != nil {
+		t.Fatalf("happy path error: %v", err)
+	}
+	if out1.Blocked || out1.NeedsUserInput {
+		t.Fatalf("unexpected non-ready outcome: %+v", out1)
+	}
+	if out1.Repo != "example/app" || out1.TemplateSlug != "bug-report" {
+		t.Fatalf("unexpected repo/template: %+v", out1)
+	}
+	if !strings.HasPrefix(out1.Payload.Title, "fix(") {
+		t.Fatalf("expected title prefix from bug-report applied, got %q", out1.Payload.Title)
+	}
+	if len(out1.Payload.Labels) != 2 {
+		t.Fatalf("expected merged unique labels [bug ui], got %v", out1.Payload.Labels)
+	}
+	rawDec, err := base64.StdEncoding.DecodeString(out1.PayloadBase64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(rawDec)
+	if hex.EncodeToString(sum[:]) != out1.PayloadSHA256 {
+		t.Fatalf("SHA256 mismatch")
+	}
+
+	// 2. Zero enabled templates falls back to clean free-form drafting.
+	emptyTplStore := NewIssueTemplateStore(nil)
+	items, _, _ := emptyTplStore.List(ctx, "owner-1", IssueTemplateListFilter{})
+	for _, it := range items {
+		_ = emptyTplStore.Delete(ctx, "owner-1", it.ID)
+	}
+	m2 := &stubIssueDraftModel{
+		replyJSON: `{"repo":"example/app","template_slug":"","title":"docs: update readme","body":"Update setup steps."}`,
+	}
+	out2, err := DraftGitHubIssue(ctx, IssueDraftRequest{
+		OwnerID:       "owner-1",
+		UserText:      "update readme",
+		TaskID:        "task-draft-2",
+		Model:         m2,
+		Templates:     emptyTplStore,
+		AllowedRepos:  []string{"example/app"},
+		IsRepoAllowed: allowExample,
+		Redactor:      redactor,
+	})
+	if err != nil || out2.Blocked || out2.NeedsUserInput || out2.TemplateSlug != "" {
+		t.Fatalf("expected free-form fallback when 0 templates enabled, got %+v err=%v", out2, err)
+	}
+
+	// 3. Un-allowlisted repo hint fails closed before calling model.
+	mUnallow := &stubIssueDraftModel{err: errors.New("should not be called")}
+	outUnallow, err := DraftGitHubIssue(ctx, IssueDraftRequest{
+		OwnerID:       "owner-1",
+		UserText:      "file bug",
+		RepoHint:      "evil/repo",
+		TaskID:        "task-draft-3",
+		Model:         mUnallow,
+		Templates:     tplStore,
+		AllowedRepos:  []string{"example/app"},
+		IsRepoAllowed: allowExample,
+		Redactor:      redactor,
+	})
+	if err != nil || !outUnallow.Blocked || outUnallow.PayloadBase64 != "" {
+		t.Fatalf("expected blocked outcome for un-allowlisted repo, got %+v err=%v", outUnallow, err)
+	}
+
+	// 4. Ambiguous / missing repo from model returns NeedsUserInput (TaskWaitingUser) with no PayloadBase64.
+	mAmb := &stubIssueDraftModel{
+		replyJSON: `{"repo":"","needs_clarification":true,"clarification_question":"Which repository should this issue target?"}`,
+	}
+	outAmb, err := DraftGitHubIssue(ctx, IssueDraftRequest{
+		OwnerID:       "owner-1",
+		UserText:      "fix the bug",
+		TaskID:        "task-draft-4",
+		Model:         mAmb,
+		Templates:     tplStore,
+		AllowedRepos:  []string{"example/app", "example/web"},
+		IsRepoAllowed: func(r string) bool { return r == "example/app" || r == "example/web" },
+		Redactor:      redactor,
+	})
+	if err != nil || !outAmb.NeedsUserInput || outAmb.PayloadBase64 != "" {
+		t.Fatalf("expected NeedsUserInput without approval payload, got %+v err=%v", outAmb, err)
+	}
+
+	// 5. Hygiene violation in drafted body blocks approval binding.
+	mLeaky := &stubIssueDraftModel{
+		replyJSON: `{"repo":"example/app","template_slug":"bug-report","title":"fix(auth): token leak","body":"Using token ` + ("ghp_" + strings.Repeat("Z", 24)) + `"}`,
+	}
+	outLeaky, err := DraftGitHubIssue(ctx, IssueDraftRequest{
+		OwnerID:       "owner-1",
+		UserText:      "fix auth token",
+		TaskID:        "task-draft-5",
+		Model:         mLeaky,
+		Templates:     tplStore,
+		AllowedRepos:  []string{"example/app"},
+		IsRepoAllowed: allowExample,
+		Redactor:      redactor,
+	})
+	if err != nil || !outLeaky.Blocked || outLeaky.PayloadBase64 != "" {
+		t.Fatalf("expected hygiene refusal without approval payload, got %+v err=%v", outLeaky, err)
+	}
+}
