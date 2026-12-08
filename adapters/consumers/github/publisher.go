@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -37,10 +38,18 @@ type PublisherConfig struct {
 	HTTPClient   *http.Client
 }
 
+// CreateIssuePayload defines the canonical approved payload for creating a GitHub issue.
+type CreateIssuePayload struct {
+	Title  string   `json:"title"`
+	Body   string   `json:"body"`
+	Labels []string `json:"labels,omitempty"`
+}
+
 // ApprovedActionRequest carries an owner-approved action and its cryptographic ApprovalBinding.
 type ApprovedActionRequest struct {
 	Repo    string
 	Action  string
+	TaskID  string
 	Payload json.RawMessage
 	Binding contracts.ApprovalBinding
 }
@@ -112,6 +121,11 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 		allowedOwners: owners,
 		client:        client,
 	}, nil
+}
+
+// IsRepoAllowed reports whether repo passes the publisher's repository allowlist.
+func (p *Publisher) IsRepoAllowed(repo string) bool {
+	return p.isRepoAllowed(strings.TrimSpace(repo))
 }
 
 func (p *Publisher) isRepoAllowed(repo string) bool {
@@ -315,6 +329,51 @@ func (p *Publisher) ExecuteApproved(ctx context.Context, req ApprovedActionReque
 		}
 		return p.UpdateIssueStatus(ctx, repo, in.IssueNumber, in.Status)
 
+	case "create_issue":
+		var in CreateIssuePayload
+		if err := json.Unmarshal(rawPayload, &in); err != nil {
+			return PublishResult{}, errors.New("invalid create_issue payload")
+		}
+		title := strings.TrimSpace(in.Title)
+		bodyText := strings.TrimSpace(in.Body)
+		if title == "" || bodyText == "" {
+			return PublishResult{}, errors.New("create_issue requires non-empty title and body")
+		}
+		token := createIssueMarkerToken(req.TaskID, actualHex)
+		marker := fmt.Sprintf("<!-- ai-infra-approval:%s -->", token)
+		existingNum, existingURL, found, err := p.findCreatedIssueByMarker(ctx, repo, token, marker)
+		if err != nil {
+			return PublishResult{}, err
+		}
+		if found {
+			return PublishResult{
+				Repo:       repo,
+				Action:     action,
+				HTTPStatus: http.StatusOK,
+				Summary:    fmt.Sprintf("Issue already created %s#%d: %s (deduplicated)", repo, existingNum, existingURL),
+			}, nil
+		}
+		postBody := map[string]any{
+			"title": title,
+			"body":  bodyText + "\n\n" + marker,
+		}
+		if len(in.Labels) > 0 {
+			postBody["labels"] = in.Labels
+		}
+		code, respBytes, err := p.doJSONResponse(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/issues", repo), defaultGitHubAPIVersion, postBody)
+		if err != nil {
+			return PublishResult{}, err
+		}
+		var created struct {
+			Number  int    `json:"number"`
+			HTMLURL string `json:"html_url"`
+		}
+		if uerr := json.Unmarshal(respBytes, &created); uerr != nil || created.Number <= 0 || strings.TrimSpace(created.HTMLURL) == "" {
+			return PublishResult{}, fmt.Errorf("create_issue on %s returned incomplete response (http=%d)", repo, code)
+		}
+		summary := fmt.Sprintf("Created %s#%d: %s", repo, created.Number, strings.TrimSpace(created.HTMLURL))
+		return PublishResult{Repo: repo, Action: action, HTTPStatus: code, Summary: summary}, nil
+
 	default:
 		return PublishResult{}, fmt.Errorf("unsupported approved GitHub action %q", action)
 	}
@@ -336,6 +395,7 @@ func (p *Publisher) Dispatch(ctx context.Context, action contracts.OutboxAction)
 	res, err := p.ExecuteApproved(ctx, ApprovedActionRequest{
 		Repo:    binding.Repo,
 		Action:  binding.Action,
+		TaskID:  action.TaskID,
 		Binding: binding,
 	})
 	if err != nil {
@@ -383,18 +443,125 @@ func (p *Publisher) commentMarkerExists(ctx context.Context, repo string, issueN
 	return false, nil
 }
 
+func createIssueMarkerToken(taskID, payloadHex string) string {
+	var b strings.Builder
+	for i := 0; i < len(taskID) && b.Len() < 64; i++ {
+		c := taskID[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	if safeID := b.String(); safeID != "" {
+		return safeID + ":" + payloadHex[:12]
+	}
+	return payloadHex[:16]
+}
+
+func (p *Publisher) findCreatedIssueByMarker(ctx context.Context, repo, token, marker string) (int, string, bool, error) {
+	const pageSize = 30
+	const maxPages = 3
+	exhausted := false
+	for page := 1; page <= maxPages; page++ {
+		listPath := fmt.Sprintf("/repos/%s/issues?state=all&per_page=%d&page=%d&sort=created&direction=desc", repo, pageSize, page)
+		items, err := p.getIssueSummaries(ctx, listPath)
+		if err != nil {
+			return 0, "", false, fmt.Errorf("check existing issues on %s (page %d): %w", repo, page, err)
+		}
+		for _, it := range items {
+			if len(bytes.TrimSpace(it.PullRequest)) == 0 && strings.Contains(it.Body, marker) {
+				return it.Number, it.HTMLURL, true, nil
+			}
+		}
+		if len(items) < pageSize {
+			exhausted = true
+			break
+		}
+	}
+	if exhausted {
+		return 0, "", false, nil
+	}
+	q := url.QueryEscape(fmt.Sprintf(`repo:%s "%s" in:body`, repo, token))
+	searchBody, err := p.doGet(ctx, "/search/issues?q="+q+"&per_page=5")
+	if err != nil {
+		return 0, "", false, fmt.Errorf("search existing issues on %s: %w", repo, err)
+	}
+	var searchRes struct {
+		IncompleteResults bool             `json:"incomplete_results"`
+		Items             []ghIssueSummary `json:"items"`
+	}
+	if err := json.Unmarshal(searchBody, &searchRes); err != nil {
+		return 0, "", false, err
+	}
+	for _, it := range searchRes.Items {
+		if strings.Contains(it.Body, marker) {
+			return it.Number, it.HTMLURL, true, nil
+		}
+	}
+	if searchRes.IncompleteResults {
+		return 0, "", false, fmt.Errorf("search existing issues on %s returned incomplete_results=true; retry deduplication", repo)
+	}
+	return 0, "", false, nil
+}
+
+type ghIssueSummary struct {
+	Number      int             `json:"number"`
+	Body        string          `json:"body"`
+	HTMLURL     string          `json:"html_url"`
+	PullRequest json.RawMessage `json:"pull_request"`
+}
+
+func (p *Publisher) getIssueSummaries(ctx context.Context, path string) ([]ghIssueSummary, error) {
+	body, err := p.doGet(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	var items []ghIssueSummary
+	if err := json.Unmarshal(body, &items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (p *Publisher) doGet(ctx context.Context, path string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.apiBase+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	token := p.activeToken()
+	if token == "" {
+		return nil, errors.New("GitHub token is not configured")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-GitHub-Api-Version", defaultGitHubAPIVersion)
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github API GET %s returned HTTP %d", path, resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+}
+
 func (p *Publisher) doJSON(ctx context.Context, method, path string, body any) (int, error) {
 	return p.doJSONWithVersion(ctx, method, path, defaultGitHubAPIVersion, body)
 }
 
 func (p *Publisher) doJSONWithVersion(ctx context.Context, method, path, apiVersion string, body any) (int, error) {
+	code, _, err := p.doJSONResponse(ctx, method, path, apiVersion, body)
+	return code, err
+}
+
+func (p *Publisher) doJSONResponse(ctx context.Context, method, path, apiVersion string, body any) (int, []byte, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, method, p.apiBase+path, bytes.NewReader(raw))
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if strings.TrimSpace(apiVersion) == "" {
 		apiVersion = defaultGitHubAPIVersion
@@ -402,7 +569,7 @@ func (p *Publisher) doJSONWithVersion(ctx context.Context, method, path, apiVers
 	req.Header.Set("Accept", "application/vnd.github+json")
 	token := p.activeToken()
 	if token == "" {
-		return 0, errors.New("GitHub token is not configured")
+		return 0, nil, errors.New("GitHub token is not configured")
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
@@ -410,14 +577,15 @@ func (p *Publisher) doJSONWithVersion(ctx context.Context, method, path, apiVers
 
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("github API %s %s: %w", method, path, err)
+		return 0, nil, fmt.Errorf("github API %s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
 
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, fmt.Errorf("github API %s %s returned HTTP %d", method, path, resp.StatusCode)
+		return resp.StatusCode, respBytes, fmt.Errorf("github API %s %s returned HTTP %d", method, path, resp.StatusCode)
 	}
-	return resp.StatusCode, nil
+	return resp.StatusCode, respBytes, nil
 }
 
 // OpenIssueInfo captures minimal metadata from GET /repos/{repo}/issues for reconciliation.

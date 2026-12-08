@@ -238,3 +238,289 @@ func TestPublisherOwnerWildcardAllowlist(t *testing.T) {
 		t.Fatal("expected wildcard literal example/* to be rejected as runtime repo")
 	}
 }
+
+func TestGitHubPublisher_CreateIssueAndIdempotency(t *testing.T) {
+	type storedIssue struct {
+		Number  int      `json:"number"`
+		Title   string   `json:"title"`
+		Body    string   `json:"body"`
+		Labels  []string `json:"labels,omitempty"`
+		HTMLURL string   `json:"html_url"`
+	}
+	var issues []storedIssue
+	var postPayloads []map[string]any
+	nextNum := 42
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/example/app/issues":
+			_ = json.NewEncoder(w).Encode(issues)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/example/app/issues":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			postPayloads = append(postPayloads, body)
+			num := nextNum
+			nextNum++
+			title, _ := body["title"].(string)
+			issBody, _ := body["body"].(string)
+			created := storedIssue{
+				Number:  num,
+				Title:   title,
+				Body:    issBody,
+				HTMLURL: "https://github.com/example/app/issues/" + string(rune('0'+num/10)) + string(rune('0'+num%10)),
+			}
+			issues = append([]storedIssue{created}, issues...)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(created)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase:      srv.URL,
+		Token:        "ghp-test",
+		AllowedRepos: []string{"example/app"},
+		HTTPClient:   srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pub.IsRepoAllowed("example/app") || pub.IsRepoAllowed("evil/repo") {
+		t.Fatal("IsRepoAllowed mismatch")
+	}
+
+	payload, _ := json.Marshal(ghpub.CreateIssuePayload{
+		Title:  "fix(ui): crash",
+		Body:   "Steps to reproduce",
+		Labels: []string{"bug"},
+	})
+	binding := assistant.ComputeApprovalBinding("example/app", "", "", "create_issue", payload, 2)
+
+	// 1. Happy path creates issue #42 with marker and returns URL in summary.
+	res1, err := pub.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
+		Repo:    "example/app",
+		Action:  "create_issue",
+		TaskID:  "task-1",
+		Payload: payload,
+		Binding: binding,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteApproved create_issue: %v", err)
+	}
+	if res1.HTTPStatus != http.StatusCreated || !strings.Contains(res1.Summary, "example/app#42") || !strings.Contains(res1.Summary, "https://github.com/example/app/issues/42") {
+		t.Fatalf("unexpected res1: %+v", res1)
+	}
+	if len(postPayloads) != 1 {
+		t.Fatalf("expected 1 POST, got %d", len(postPayloads))
+	}
+	if _, hasLabels := postPayloads[0]["labels"]; !hasLabels {
+		t.Fatalf("expected labels included when non-empty")
+	}
+
+	// 2. Replay same TaskID deduplicates without issuing a second POST.
+	resDup, err := pub.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
+		Repo:    "example/app",
+		Action:  "create_issue",
+		TaskID:  "task-1",
+		Payload: payload,
+		Binding: binding,
+	})
+	if err != nil {
+		t.Fatalf("replay create_issue: %v", err)
+	}
+	if resDup.HTTPStatus != http.StatusOK || !strings.Contains(resDup.Summary, "deduplicated") || len(postPayloads) != 1 {
+		t.Fatalf("expected deduplicated 200 with no new POST, got %+v posts=%d", resDup, len(postPayloads))
+	}
+
+	// 3. Separate TaskID with identical payload creates a distinct second issue (#43).
+	res2, err := pub.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
+		Repo:    "example/app",
+		Action:  "create_issue",
+		TaskID:  "task-2",
+		Payload: payload,
+		Binding: binding,
+	})
+	if err != nil {
+		t.Fatalf("second task create_issue: %v", err)
+	}
+	if res2.HTTPStatus != http.StatusCreated || !strings.Contains(res2.Summary, "example/app#43") || len(postPayloads) != 2 {
+		t.Fatalf("expected second distinct issue #43, got %+v posts=%d", res2, len(postPayloads))
+	}
+
+	// 4. Empty labels omits "labels" key from POST body.
+	noLabelPayload, _ := json.Marshal(ghpub.CreateIssuePayload{
+		Title: "Plain issue",
+		Body:  "Plain body",
+	})
+	noLabelBinding := assistant.ComputeApprovalBinding("example/app", "", "", "create_issue", noLabelPayload, 2)
+	if _, err := pub.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
+		Repo:    "example/app",
+		Action:  "create_issue",
+		TaskID:  "task-3",
+		Payload: noLabelPayload,
+		Binding: noLabelBinding,
+	}); err != nil {
+		t.Fatalf("empty labels create_issue: %v", err)
+	}
+	if _, hasLabels := postPayloads[2]["labels"]; hasLabels {
+		t.Fatalf("expected labels omitted when empty, got %+v", postPayloads[2])
+	}
+
+	// 5. Un-allowlisted repo & SHA-256 mismatch fail closed.
+	if _, err := pub.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
+		Repo:    "evil/repo",
+		Action:  "create_issue",
+		TaskID:  "task-4",
+		Payload: payload,
+		Binding: assistant.ComputeApprovalBinding("evil/repo", "", "", "create_issue", payload, 2),
+	}); err == nil {
+		t.Fatal("expected error for un-allowlisted repo")
+	}
+	if _, err := pub.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
+		Repo:    "example/app",
+		Action:  "create_issue",
+		TaskID:  "task-5",
+		Payload: []byte(`{"title":"tampered","body":"x"}`),
+		Binding: binding,
+	}); err == nil {
+		t.Fatal("expected error for SHA-256 mismatch")
+	}
+}
+
+func TestGitHubPublisher_CreateIssueSearchFallbackAndSanitizedMarker(t *testing.T) {
+	var seenSearchQuery string
+	var postCount int
+	payload, _ := json.Marshal(ghpub.CreateIssuePayload{
+		Title: "Bug title",
+		Body:  "Bug body",
+	})
+	binding := assistant.ComputeApprovalBinding("example/app", "", "", "create_issue", payload, 2)
+	expectedMarker := "<!-- ai-infra-approval:taskweirdid1:" + binding.PayloadSHA256[:12] + " -->"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/example/app/issues":
+			// Return 30 unrelated issues per page across pages 1..3 so publisher falls back to /search/issues.
+			unrelated := make([]map[string]any, 30)
+			for i := range unrelated {
+				unrelated[i] = map[string]any{"number": 1000 + i, "body": "unrelated", "html_url": "https://github.com/example/app/issues/1000"}
+			}
+			_ = json.NewEncoder(w).Encode(unrelated)
+		case r.Method == http.MethodGet && r.URL.Path == "/search/issues":
+			seenSearchQuery = r.URL.Query().Get("q")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"incomplete_results": false,
+				"items": []map[string]any{
+					{
+						"number":   77,
+						"body":     "Bug body\n\n" + expectedMarker,
+						"html_url": "https://github.com/example/app/issues/77",
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/example/app/issues":
+			postCount++
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase:      srv.URL,
+		Token:        "ghp-test",
+		AllowedRepos: []string{"example/app"},
+		HTTPClient:   srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := pub.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
+		Repo:    "example/app",
+		Action:  "create_issue",
+		TaskID:  "task/weird id?+1",
+		Payload: payload,
+		Binding: binding,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteApproved search fallback: %v", err)
+	}
+	if postCount != 0 {
+		t.Fatalf("expected 0 POST calls on search fallback deduplication, got %d", postCount)
+	}
+	if res.HTTPStatus != http.StatusOK || !strings.Contains(res.Summary, "example/app#77") || !strings.Contains(res.Summary, "deduplicated") {
+		t.Fatalf("unexpected fallback result: %+v", res)
+	}
+	if !strings.Contains(seenSearchQuery, "taskweirdid1:"+binding.PayloadSHA256[:12]) || !strings.Contains(seenSearchQuery, "repo:example/app") {
+		t.Fatalf("unexpected search query %q", seenSearchQuery)
+	}
+}
+
+func TestGitHubPublisher_CreateIssueIncompleteSearchAndPartialPostFailClosed(t *testing.T) {
+	payload, _ := json.Marshal(ghpub.CreateIssuePayload{
+		Title: "Bug title",
+		Body:  "Bug body",
+	})
+	binding := assistant.ComputeApprovalBinding("example/app", "", "", "create_issue", payload, 2)
+
+	// 1. incomplete_results=true with 0 matches must return error without issuing POST.
+	var posts int
+	srvIncomplete := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/example/app/issues":
+			full := make([]map[string]any, 30)
+			for i := range full {
+				full[i] = map[string]any{"number": 2000 + i, "body": "other", "html_url": "https://github.com/example/app/issues/2000"}
+			}
+			_ = json.NewEncoder(w).Encode(full)
+		case r.Method == http.MethodGet && r.URL.Path == "/search/issues":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"incomplete_results": true,
+				"items":              []any{},
+			})
+		case r.Method == http.MethodPost:
+			posts++
+			w.WriteHeader(http.StatusCreated)
+		}
+	}))
+	defer srvIncomplete.Close()
+
+	pub1, _ := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase: srvIncomplete.URL, Token: "ghp-test", AllowedRepos: []string{"example/app"}, HTTPClient: srvIncomplete.Client(),
+	})
+	if _, err := pub1.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
+		Repo: "example/app", Action: "create_issue", TaskID: "t-inc", Payload: payload, Binding: binding,
+	}); err == nil || posts != 0 {
+		t.Fatalf("expected error and 0 POSTs on incomplete_results=true, got err=%v posts=%d", err, posts)
+	}
+
+	// 2. Partial/truncated POST JSON response must fail rather than report Created #0.
+	srvPartial := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"number":`))
+	}))
+	defer srvPartial.Close()
+
+	pub2, _ := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase: srvPartial.URL, Token: "ghp-test", AllowedRepos: []string{"example/app"}, HTTPClient: srvPartial.Client(),
+	})
+	if _, err := pub2.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
+		Repo: "example/app", Action: "create_issue", TaskID: "t-part", Payload: payload, Binding: binding,
+	}); err == nil {
+		t.Fatal("expected error on truncated POST response")
+	}
+}

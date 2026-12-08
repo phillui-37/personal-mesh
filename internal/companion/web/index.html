@@ -1530,6 +1530,41 @@
                   </div>
                 </div>
                 <div id="github-repos" class="github-repos-scroll"></div>
+                <div id="github-issue-templates-section" style="margin-top: 16px; border-top: 1px solid var(--line, #e2e8f0); padding-top: 12px;">
+                  <h3>Issue Templates</h3>
+                  <p class="muted" style="font-size: 0.85rem;">Cockpit-editable templates used by the assistant when drafting GitHub issues via <code>/issue</code> or chat (always held for <code>/approve</code> before posting).</p>
+                  <div class="toolbar">
+                    <button id="github-tpl-new" type="button" style="margin: 0;">New Template</button>
+                    <button id="github-tpl-reset" class="secondary" type="button" style="margin: 0;">Restore Built-in Defaults</button>
+                    <button id="github-tpl-refresh" class="secondary" type="button" style="margin: 0;">Refresh Templates</button>
+                  </div>
+                  <div id="github-issue-templates-status" role="status" class="muted" style="margin: 6px 0;"></div>
+                  <div id="github-tpl-editor" class="card" hidden="hidden" style="margin: 10px 0;">
+                    <h4 id="github-tpl-editor-title">New Issue Template</h4>
+                    <div class="toolbar">
+                      <label style="flex: 1 1 180px; margin: 0;">Name<input id="github-tpl-name" placeholder="Bug Report"></label>
+                      <label style="flex: 1 1 160px; margin: 0;">Slug<input id="github-tpl-slug" placeholder="bug-report"></label>
+                      <label style="flex: 1 1 180px; margin: 0;">Repo scope (blank = Global)<input id="github-tpl-scope" list="github-tpl-repos-datalist" placeholder="owner/repo or blank"></label>
+                      <datalist id="github-tpl-repos-datalist"></datalist>
+                    </div>
+                    <div class="toolbar" style="margin-top: 8px;">
+                      <label style="flex: 1 1 180px; margin: 0;">Title prefix<input id="github-tpl-prefix" placeholder="fix(area): "></label>
+                      <label style="flex: 1 1 180px; margin: 0;">Default labels (comma-separated)<input id="github-tpl-labels" placeholder="bug, triage"></label>
+                      <label style="flex: 0 1 100px; margin: 0;">Order<input id="github-tpl-order" type="number" value="10"></label>
+                    </div>
+                    <label style="margin-top: 8px;">Description (helps assistant pick the right template)<input id="github-tpl-desc" placeholder="Report a reproducible defect or crash"></label>
+                    <label style="margin-top: 8px;">Body template (Markdown)<textarea id="github-tpl-body" rows="6" style="font-family: monospace;"></textarea></label>
+                    <label style="display: inline-flex; align-items: center; gap: 6px; margin: 8px 0;">
+                      <input id="github-tpl-enabled" type="checkbox" checked="checked">
+                      <span>Enabled</span>
+                    </label>
+                    <div class="toolbar">
+                      <button id="github-tpl-save" type="button" style="margin: 0;">Save Template</button>
+                      <button id="github-tpl-cancel" class="secondary" type="button" style="margin: 0;">Cancel</button>
+                    </div>
+                  </div>
+                  <div id="github-issue-templates-list"></div>
+                </div>
               </section>
               <section id="cockpit-section">
                 <h2>
@@ -6034,10 +6069,167 @@
           }
           githubAllRows = Array.from(deduped.values());
           renderGitHubRepos();
+          const dl = document.getElementById("github-tpl-repos-datalist");
+          if (dl) {
+            const opts = githubAllRows
+              .filter((r) => r.repo && !String(r.repo).endsWith("/*"))
+              .map((r) => {
+                const o = document.createElement("option");
+                o.value = r.repo;
+                return o;
+              });
+            dl.replaceChildren(...opts);
+          }
         } catch (err) {
           if (seq === githubLoadSeq) githubStatus.textContent = err.message;
         }
       };
+
+      const issueTemplatesPath = "/local/cockpit/github/issue-templates";
+      const issueTplListEl = document.getElementById("github-issue-templates-list");
+      const issueTplStatusEl = document.getElementById("github-issue-templates-status");
+      const issueTplEditorEl = document.getElementById("github-tpl-editor");
+      let issueTemplatesCache = [];
+      let editingIssueTemplateId = "";
+
+      const openIssueTemplateEditor = (tpl) => {
+        editingIssueTemplateId = tpl && tpl.id ? String(tpl.id) : "";
+        const titleEl = document.getElementById("github-tpl-editor-title");
+        if (titleEl) titleEl.textContent = editingIssueTemplateId ? `Edit Template: ${tpl.slug}` : "New Issue Template";
+        document.getElementById("github-tpl-name").value = tpl?.name || "";
+        document.getElementById("github-tpl-slug").value = tpl?.slug || "";
+        document.getElementById("github-tpl-scope").value = tpl?.repo_scope || "";
+        document.getElementById("github-tpl-desc").value = tpl?.description || "";
+        document.getElementById("github-tpl-prefix").value = tpl?.title_prefix || "";
+        document.getElementById("github-tpl-labels").value = Array.isArray(tpl?.default_labels) ? tpl.default_labels.join(", ") : "";
+        document.getElementById("github-tpl-order").value = String(tpl?.sort_order ?? 10);
+        document.getElementById("github-tpl-body").value = tpl?.body_template || "";
+        document.getElementById("github-tpl-enabled").checked = tpl ? Boolean(tpl.enabled) : true;
+        if (issueTplEditorEl) issueTplEditorEl.hidden = false;
+      };
+
+      const closeIssueTemplateEditor = () => {
+        editingIssueTemplateId = "";
+        if (issueTplEditorEl) issueTplEditorEl.hidden = true;
+      };
+
+      const renderIssueTemplates = () => {
+        if (!issueTplListEl) return;
+        if (!issueTemplatesCache.length) {
+          issueTplListEl.replaceChildren(element("p", "No issue templates configured. Click New Template or Restore Built-in Defaults.", "muted"));
+          return;
+        }
+        const cards = [];
+        for (const tpl of issueTemplatesCache) {
+          const card = element("article", "", "card");
+          const head = element("div", "", "card-header");
+          const left = document.createElement("div");
+          left.style.display = "flex";
+          left.style.flexWrap = "wrap";
+          left.style.alignItems = "center";
+          left.style.gap = "6px";
+          const title = element("strong", tpl.name || tpl.slug);
+          const slugBadge = element("span", tpl.slug, "badge");
+          const scopeBadge = element("span", tpl.repo_scope ? tpl.repo_scope : "Global", "badge");
+          const stateBadge = element("span", tpl.enabled ? "Enabled" : "Disabled", tpl.enabled ? "badge" : "badge badge-warn");
+          left.replaceChildren(title, slugBadge, scopeBadge, stateBadge);
+
+          const actions = element("div", "", "toolbar");
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "secondary";
+          editBtn.textContent = "Edit";
+          editBtn.addEventListener("click", () => openIssueTemplateEditor(tpl));
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "secondary";
+          delBtn.textContent = "Delete";
+          delBtn.addEventListener("click", async () => {
+            delBtn.disabled = true;
+            try {
+              await request(`${issueTemplatesPath}/${encodeURIComponent(tpl.id)}`, { method: "DELETE" });
+              if (editingIssueTemplateId === tpl.id) closeIssueTemplateEditor();
+              if (issueTplStatusEl) issueTplStatusEl.textContent = `Deleted template "${tpl.slug}".`;
+              await loadIssueTemplates();
+            } catch (err) {
+              if (issueTplStatusEl) issueTplStatusEl.textContent = err.message;
+            } finally {
+              delBtn.disabled = false;
+            }
+          });
+          actions.replaceChildren(editBtn, delBtn);
+          head.replaceChildren(left, actions);
+
+          const parts = [head];
+          if (tpl.description) parts.push(element("p", tpl.description, "muted"));
+          const metaLine = [];
+          if (tpl.title_prefix) metaLine.push(`Prefix: ${tpl.title_prefix}`);
+          if (Array.isArray(tpl.default_labels) && tpl.default_labels.length) metaLine.push(`Labels: ${tpl.default_labels.join(", ")}`);
+          if (metaLine.length) parts.push(element("div", metaLine.join(" · "), "muted"));
+          if (tpl.body_template) parts.push(element("pre", tpl.body_template));
+          card.replaceChildren(...parts);
+          cards.push(card);
+        }
+        issueTplListEl.replaceChildren(...cards);
+      };
+
+      const loadIssueTemplates = async () => {
+        if (!issueTplListEl) return;
+        try {
+          const resp = await request(issueTemplatesPath);
+          issueTemplatesCache = Array.isArray(resp?.templates) ? resp.templates : [];
+          renderIssueTemplates();
+          if (issueTplStatusEl && !issueTplStatusEl.textContent) {
+            issueTplStatusEl.textContent = `${issueTemplatesCache.length} template(s) loaded.`;
+          }
+        } catch (err) {
+          if (issueTplStatusEl) issueTplStatusEl.textContent = err.message;
+        }
+      };
+
+      document.getElementById("github-tpl-new")?.addEventListener("click", () => openIssueTemplateEditor(null));
+      document.getElementById("github-tpl-cancel")?.addEventListener("click", () => closeIssueTemplateEditor());
+      document.getElementById("github-tpl-refresh")?.addEventListener("click", () => loadIssueTemplates());
+      document.getElementById("github-tpl-reset")?.addEventListener("click", async () => {
+        try {
+          const resp = await request(`${issueTemplatesPath}/reset-defaults`, { method: "POST", body: JSON.stringify({}) });
+          issueTemplatesCache = Array.isArray(resp?.templates) ? resp.templates : [];
+          renderIssueTemplates();
+          if (issueTplStatusEl) issueTplStatusEl.textContent = `Restored ${resp?.restored || 0} built-in default template(s).`;
+        } catch (err) {
+          if (issueTplStatusEl) issueTplStatusEl.textContent = err.message;
+        }
+      });
+      document.getElementById("github-tpl-save")?.addEventListener("click", async () => {
+        const labelsRaw = String(document.getElementById("github-tpl-labels")?.value || "");
+        const defaultLabels = labelsRaw.split(",").map((s) => s.trim()).filter(Boolean);
+        const orderVal = Number.parseInt(String(document.getElementById("github-tpl-order")?.value || "10"), 10);
+        const payload = {
+          name: String(document.getElementById("github-tpl-name")?.value || "").trim(),
+          slug: String(document.getElementById("github-tpl-slug")?.value || "").trim(),
+          repo_scope: String(document.getElementById("github-tpl-scope")?.value || "").trim(),
+          description: String(document.getElementById("github-tpl-desc")?.value || "").trim(),
+          title_prefix: String(document.getElementById("github-tpl-prefix")?.value || ""),
+          default_labels: defaultLabels,
+          body_template: String(document.getElementById("github-tpl-body")?.value || ""),
+          enabled: Boolean(document.getElementById("github-tpl-enabled")?.checked),
+          sort_order: Number.isFinite(orderVal) ? orderVal : 10
+        };
+        try {
+          if (editingIssueTemplateId) {
+            await request(`${issueTemplatesPath}/${encodeURIComponent(editingIssueTemplateId)}`, { method: "PUT", body: JSON.stringify(payload) });
+            if (issueTplStatusEl) issueTplStatusEl.textContent = `Updated template "${payload.slug}".`;
+          } else {
+            await request(issueTemplatesPath, { method: "POST", body: JSON.stringify(payload) });
+            if (issueTplStatusEl) issueTplStatusEl.textContent = `Created template "${payload.slug}".`;
+          }
+          closeIssueTemplateEditor();
+          await loadIssueTemplates();
+        } catch (err) {
+          if (issueTplStatusEl) issueTplStatusEl.textContent = err.message;
+        }
+      });
 
       const bulkApplyFilteredGitHub = async (enable) => {
         const targets = getFilteredGitHubRows().filter((r) => !String(r.repo || "").endsWith("/*"));
@@ -6220,6 +6412,7 @@
           loadSelfEvolve(),
           loadAffectEngine(),
           loadStickers(),
+          loadIssueTemplates(),
           loadRuntimeSettings(),
           loadInfoSources(),
           loadCockpitOverview()

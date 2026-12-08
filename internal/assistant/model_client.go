@@ -327,6 +327,74 @@ You may optionally return "memory_proposals": [{"scope":"core","record_type":"pr
 	return decision, nil
 }
 
+// CompleteJSON runs a persona-free structured JSON chat completion against the configured model hub.
+func (c *OpenAIModelClient) CompleteJSON(ctx context.Context, systemPrompt, userPrompt string, out any) error {
+	if c == nil || c.BaseURL == "" {
+		return errors.New("model hub base URL is empty")
+	}
+	if out == nil {
+		return errors.New("output target is nil")
+	}
+	messages := []chatMessage{
+		{Role: "system", Content: systemPrompt},
+		{Role: "user", Content: userPrompt},
+	}
+	bodyBytes, err := json.Marshal(chatCompletionRequest{
+		Model:          c.currentModel(),
+		Messages:       messages,
+		Temperature:    0,
+		ResponseFormat: &respFormat{Type: "json_object"},
+	})
+	if err != nil {
+		return errors.New("marshal chat completion request failed")
+	}
+
+	endpoint := c.BaseURL + "/v1/chat/completions"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return errors.New("build chat completion request failed")
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if c.Token != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	client := c.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return fmt.Errorf("call model hub: %w", context.Canceled)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("call model hub: %w", context.DeadlineExceeded)
+		}
+		return errors.New("call model hub failed")
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("model hub returned HTTP %d", resp.StatusCode)
+	}
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return errors.New("read model hub response failed")
+	}
+	var parsed chatCompletionResponse
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		return errors.New("decode chat completion response failed")
+	}
+	if len(parsed.Choices) == 0 {
+		return errors.New("model hub returned zero choices")
+	}
+	content := stripJSONFence(parsed.Choices[0].Message.Content)
+	if err := json.Unmarshal([]byte(content), out); err != nil {
+		return errors.New("decode completion JSON failed")
+	}
+	return nil
+}
+
 func partitionTriageContextNotes(notes []string) ([]string, []string) {
 	var stable, volatile []string
 	prefixes := []string{"CAPABILITY MANIFEST", "OWNER PROFILE (USER.md", "SHARED MEMORY LEDGER", "SELF-EVOLVE PERSONA NOTES", "GITHUB MONITORING", "STICKER SKILL ENABLED"}

@@ -43,7 +43,7 @@ class Element {
 
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "stickers-meta", "stickers-feedback", "stickers-list", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
+    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "stickers-meta", "stickers-feedback", "stickers-list", "github-issue-templates-list", "github-issue-templates-status", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
     assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
     this.textContent = "";
   }
@@ -145,6 +145,14 @@ const defaults = new Map([
   ["/local/persona/self-evolve", { settings: { diary_enabled: false, sleep_enabled: false, auto_apply_persona_notes: false, timezone: "UTC" }, state: { version: 0, diary_summary: "", observations: "" }, versions: [], proposals: [], recent_diary: [], unprocessed_older: 0 }],
   ["/local/persona/affect", { settings: { enabled: false, mode: "companion" }, state: { mood: "calm", mood_intensity: 40, desire: 35, restraint: 55, desire_focus: "none", want: "", open_thread: "", turns_since_event: 0 }, expression_tier: "fresh" }],
   ["/local/stickers", { settings: { enabled: false, self_gen_enabled: false, auto_tag_vision: true, target_size: 512, self_gen_daily_limit: 5, self_gen_cooldown_minutes: 15 }, stickers: [], packs: [], total: 0 }],
+  ["/local/cockpit/github/issue-templates", {
+    defaults_seeded: true,
+    templates: [
+      { id: "igt_0000000000000001", slug: "automation-task", name: "Automation Task", description: "Worker spec", repo_scope: "", title_prefix: "feat(<area>): ", default_labels: ["enhancement"], body_template: "## Goal\n", enabled: true, sort_order: 10 },
+      { id: "igt_0000000000000002", slug: "bug-report", name: "Bug Report", description: "Bug spec", repo_scope: "", title_prefix: "fix(<area>): ", default_labels: ["bug"], body_template: "## Bug\n", enabled: true, sort_order: 20 },
+      { id: "igt_0000000000000003", slug: "feature-request", name: "Feature Request", description: "Feature spec", repo_scope: "", title_prefix: "feat(<area>): ", default_labels: ["enhancement"], body_template: "## Problem\n", enabled: true, sort_order: 30 }
+    ]
+  }],
   ["/local/settings", {
     scope: "global",
     version: 0,
@@ -1118,6 +1126,75 @@ const run = async () => {
   get("github-show-archived").dispatch("change");
   assert.equal(get("github-repos").children.length, 2);
   assert.ok(get("github-repos").textContent.includes("fixture/alpha-archived"));
+
+  // Cockpit GitHub Issue Templates UI checks
+  const tplBase = "/local/cockpit/github/issue-templates";
+  assert.ok(get("github-issue-templates-list").textContent.includes("automation-task"));
+  assert.ok(get("github-issue-templates-list").textContent.includes("bug-report"));
+  assert.ok(get("github-issue-templates-list").textContent.includes("feature-request"));
+
+  // Create new template with hostile XSS payload rendered safely via textContent.
+  get("github-tpl-new").dispatch("click");
+  get("github-tpl-name").value = "Hostile " + hostile;
+  get("github-tpl-slug").value = "custom-ops";
+  get("github-tpl-scope").value = "fixture/alpha-app";
+  get("github-tpl-desc").value = "Ops check";
+  get("github-tpl-prefix").value = "chore(ops): ";
+  get("github-tpl-labels").value = "ops, chore";
+  get("github-tpl-body").value = "## Body " + hostile;
+  get("github-tpl-enabled").checked = true;
+  const createdTpl = {
+    id: "igt_0000000000000099",
+    slug: "custom-ops",
+    name: "Hostile " + hostile,
+    description: "Ops check",
+    repo_scope: "fixture/alpha-app",
+    title_prefix: "chore(ops): ",
+    default_labels: ["ops", "chore"],
+    body_template: "## Body " + hostile,
+    enabled: true,
+    sort_order: 5
+  };
+  enqueue("POST", tplBase, response(201, createdTpl));
+  enqueue("GET", tplBase, response(200, { defaults_seeded: true, templates: [createdTpl] }));
+  await get("github-tpl-save").dispatch("click");
+  const createCall = calls.findLast((c) => c.method === "POST" && c.url === tplBase);
+  assert.equal(JSON.parse(createCall.body).slug, "custom-ops");
+  assert.deepEqual(JSON.parse(createCall.body).default_labels, ["ops", "chore"]);
+  assert.ok(get("github-issue-templates-list").textContent.includes(hostile));
+
+  // Edit existing template -> PUT /local/cockpit/github/issue-templates/{id}.
+  const tplCard = get("github-issue-templates-list").children[0];
+  const findBtn = (node, label) => {
+    if (!node) return null;
+    if (node.type === "button" && node.textContent === label) return node;
+    for (const ch of (node.children || [])) {
+      const hit = findBtn(ch, label);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  findBtn(tplCard, "Edit").dispatch("click");
+  get("github-tpl-prefix").value = "ops(v2): ";
+  enqueue("PUT", tplBase + "/igt_0000000000000099", response(200, { ...createdTpl, title_prefix: "ops(v2): " }));
+  enqueue("GET", tplBase, response(200, { defaults_seeded: true, templates: [{ ...createdTpl, title_prefix: "ops(v2): " }] }));
+  await get("github-tpl-save").dispatch("click");
+  const putCall = calls.findLast((c) => c.method === "PUT" && c.url === tplBase + "/igt_0000000000000099");
+  assert.equal(JSON.parse(putCall.body).title_prefix, "ops(v2): ");
+
+  // Delete template -> DELETE, then Restore Built-in Defaults -> POST .../reset-defaults.
+  enqueue("DELETE", tplBase + "/igt_0000000000000099", response(200, { deleted: true, id: "igt_0000000000000099" }));
+  enqueue("GET", tplBase, response(200, { defaults_seeded: true, templates: [] }));
+  await findBtn(get("github-issue-templates-list").children[0], "Delete").dispatch("click");
+  assert.ok(calls.some((c) => c.method === "DELETE" && c.url === tplBase + "/igt_0000000000000099"));
+
+  enqueue("POST", tplBase + "/reset-defaults", response(200, {
+    restored: 3,
+    templates: defaults.get(tplBase).templates
+  }));
+  await get("github-tpl-reset").dispatch("click");
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === tplBase + "/reset-defaults"));
+  assert.ok(get("github-issue-templates-list").textContent.includes("automation-task"));
 
   // Runtime Settings Control Plane UI checks (Issue #76)
   const settingsFixture = (ver, lvl, hot) => ({

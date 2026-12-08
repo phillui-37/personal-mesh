@@ -41,6 +41,12 @@ func OwnerCommandCatalog() []OwnerCommandSpec {
 			Description: "Manually dispatch an open GitHub issue to coding workers",
 		},
 		{
+			Command:     "issue",
+			Usage:       "/issue [owner/repo] [template] <description> | /issue templates [owner/repo]",
+			Description: "Draft a GitHub issue (using Cockpit templates) for owner approval before creation",
+			Aliases:     []string{"issues"},
+		},
+		{
 			Command:     "tools",
 			Usage:       "/tools",
 			Description: "List available tools, workflows, and capabilities",
@@ -163,6 +169,8 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 			repo = fields[2]
 		}
 		return OwnerCommand{Kind: "dispatch", TaskID: strings.TrimPrefix(fields[1], "#"), Note: repo}, true
+	case "issue", "issues":
+		return OwnerCommand{Kind: "issue", Note: strings.Join(fields[1:], " ")}, true
 	case "approve":
 		if len(fields) < 2 {
 			return OwnerCommand{Kind: "approve"}, true
@@ -210,10 +218,13 @@ type ReceptionistOptions struct {
 	StickerMediaFetcher   MediaFetcher
 	MemoryLedger          SharedMemoryStore
 	MemoryOwnerID         string
-	OwnerProfileStore     *OwnerProfileStore
-	OwnerProfileOwnerID   string
-	DiaryRouteAllowed     func(route string) bool
-	AllowedTelegramActors []string
+	OwnerProfileStore          *OwnerProfileStore
+	OwnerProfileOwnerID        string
+	IssueTemplates             *IssueTemplateStore
+	IssueTemplateOwnerID       string
+	GitHubIssueCreationEnabled bool
+	DiaryRouteAllowed          func(route string) bool
+	AllowedTelegramActors      []string
 }
 
 // DefaultReceptionist returns a Lane 1 ReceptionistFunc that:
@@ -779,6 +790,9 @@ func DefaultReceptionistWithOptions(
 
 		case DecisionDelegate:
 			isStickerGenDelegate := decision.Delegate != nil && strings.EqualFold(strings.TrimSpace(decision.Delegate.Consumer), StickerGenConsumerName)
+			isCreateIssueDelegate := decision.Delegate != nil &&
+				strings.EqualFold(strings.TrimSpace(decision.Delegate.Consumer), "consumer.github") &&
+				strings.EqualFold(strings.TrimSpace(decision.Delegate.Operation), "create_issue")
 			if isStickerGenDelegate {
 				if !isInteractiveOwnerSignal(sig) || !canReadOwnerMemory(sig, opts) || !stickersSelfGenEnabled || opts.StickerStore == nil {
 					return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Sticker generation disabled"), "表情包自生成目前未啟用，可以喺 Cockpit → Stickers 開啟。", "declined disabled sticker_gen delegate"), nil
@@ -788,6 +802,13 @@ func DefaultReceptionistWithOptions(
 						reason = "quota check failed"
 					}
 					return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Sticker generation limit"), "暫時未能生成表情包（"+reason+"）。", "declined sticker_gen over quota"), nil
+				}
+			} else if isCreateIssueDelegate {
+				if (opts.RequireSingleOwner && strings.TrimSpace(opts.AuthorizedOwnerID) == "") || !isInteractiveOwnerSignal(sig) || !canReadOwnerMemory(sig, opts) {
+					return directCompletedOutcome(sig, now, "Unauthorized issue creation", "Unauthorized: GitHub issue creation is restricted to a private owner conversation.", "declined unauthorized create_issue delegate"), nil
+				}
+				if !opts.GitHubIssueCreationEnabled {
+					return directCompletedOutcome(sig, now, "GitHub issue creation disabled", "GitHub issue creation is not enabled; configure a GitHub PAT and allowlisted repo in Cockpit first.", "declined disabled create_issue delegate"), nil
 				}
 			} else if opts.Capabilities != nil {
 				if ok, reason := opts.Capabilities.ValidateDelegateContext(ctx, decision.Delegate); !ok {
@@ -836,6 +857,30 @@ func DefaultReceptionistWithOptions(
 				offloadMap["short_desc"] = sanitizeStickerDesc(sIn.ShortDesc)
 				offloadMap["pack"] = SanitizeStickerPack(nonEmptyOr(sIn.Pack, "generated"))
 				offloadMap["autonomous"] = false
+			} else if isCreateIssueDelegate {
+				var issueIn struct {
+					Repo     string `json:"repo"`
+					Template string `json:"template"`
+				}
+				_ = json.Unmarshal(decision.Delegate.Input, &issueIn)
+				repoHint := strings.TrimSpace(issueIn.Repo)
+				if repoHint != "" && (strings.Contains(repoHint, "..") || !issueTemplateRepoRe.MatchString(repoHint)) {
+					repoHint = ""
+				}
+				tplHint, terr := ValidateIssueTemplateSlug(issueIn.Template)
+				if terr != nil {
+					tplHint = ""
+				}
+				issueOwner := strings.TrimSpace(opts.IssueTemplateOwnerID)
+				if issueOwner == "" {
+					issueOwner = strings.TrimSpace(opts.AuthorizedOwnerID)
+				}
+				offloadMap["action"] = "draft_github_issue"
+				offloadMap["pool_hint"] = contracts.PoolCodingStandard
+				offloadMap["owner_id"] = issueOwner
+				offloadMap["repo"] = repoHint
+				offloadMap["template"] = tplHint
+				title = "Draft GitHub issue"
 			} else if decision.Delegate != nil && strings.EqualFold(strings.TrimSpace(decision.Delegate.Consumer), ImageGenConsumerName) {
 				var imgIn struct {
 					Prompt string `json:"prompt"`
@@ -1152,6 +1197,9 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		}
 		return TriageOutcome{Reply: &ReplyPayload{Text: FormatDevicesSummary(snap)}}, nil
 
+	case "issue":
+		return handleIssueOwnerCommand(ctx, sig, cmd.Note, now, opts), nil
+
 	case "dispatch":
 		// Fail closed on multi-owner deployments, untrusted channels, or mismatched web principals.
 		if opts.RequireSingleOwner && strings.TrimSpace(opts.AuthorizedOwnerID) == "" {
@@ -1252,6 +1300,11 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		return TriageOutcome{Reply: &ReplyPayload{Text: b.String()}}, nil
 
 	case "approve", "reject":
+		if !authorizeApprovalCommand(sig, opts) {
+			return TriageOutcome{
+				Reply: &ReplyPayload{Text: "Unauthorized: /approve and /reject are restricted to a private owner conversation."},
+			}, nil
+		}
 		if cmd.TaskID == "" {
 			return TriageOutcome{
 				Reply: &ReplyPayload{Text: fmt.Sprintf("請指定 task ID：/%s <task_id>", cmd.Kind)},
@@ -1442,6 +1495,182 @@ func approvedActionName(b *contracts.ApprovalBinding) string {
 		return b.Action
 	}
 	return "execute_approved"
+}
+
+func authorizeApprovalCommand(sig contracts.Signal, opts ReceptionistOptions) bool {
+	if !isInteractiveOwnerSignal(sig) {
+		return false
+	}
+	srcLower := strings.ToLower(strings.TrimSpace(sig.Source))
+	isWeb := strings.HasPrefix(srcLower, "web:")
+	isTelegram := strings.HasPrefix(srcLower, "telegram:")
+	if !isWeb && !isTelegram {
+		return false
+	}
+	if opts.RequireSingleOwner || strings.TrimSpace(opts.AuthorizedOwnerID) != "" || len(opts.AllowedTelegramActors) > 0 {
+		return canReadOwnerMemory(sig, opts)
+	}
+	// Unit-test zero-options fallback still rejects group chats and empty actors.
+	if isTelegram && sig.IsDirect != nil && !*sig.IsDirect {
+		return false
+	}
+	return strings.TrimSpace(sig.Actor) != ""
+}
+
+func handleIssueOwnerCommand(ctx context.Context, sig contracts.Signal, note string, now time.Time, opts ReceptionistOptions) TriageOutcome {
+	if (opts.RequireSingleOwner && strings.TrimSpace(opts.AuthorizedOwnerID) == "") || !isInteractiveOwnerSignal(sig) || !canReadOwnerMemory(sig, opts) {
+		return TriageOutcome{
+			Reply: &ReplyPayload{Text: "Unauthorized: /issue is restricted to a private owner conversation."},
+		}
+	}
+	if !opts.GitHubIssueCreationEnabled {
+		return TriageOutcome{
+			Reply: &ReplyPayload{Text: "GitHub issue creation is not enabled yet; save a GitHub PAT and enable at least one repository in Cockpit first."},
+		}
+	}
+	owner := strings.TrimSpace(opts.IssueTemplateOwnerID)
+	if owner == "" {
+		owner = strings.TrimSpace(opts.AuthorizedOwnerID)
+	}
+	tokens := strings.Fields(strings.TrimSpace(note))
+	if len(tokens) == 0 || strings.EqualFold(tokens[0], "templates") || strings.EqualFold(tokens[0], "list") {
+		repoFilter := ""
+		if len(tokens) >= 2 && !strings.Contains(tokens[1], "..") && issueTemplateRepoRe.MatchString(tokens[1]) {
+			repoFilter = tokens[1]
+		}
+		var b strings.Builder
+		b.WriteString("Usage: /issue [owner/repo] [template] <description>\n")
+		if opts.IssueTemplates == nil || owner == "" {
+			b.WriteString("No template store configured.")
+			return TriageOutcome{Reply: &ReplyPayload{Text: strings.TrimSpace(b.String())}}
+		}
+		var (
+			tpls []IssueTemplate
+			err  error
+		)
+		if repoFilter != "" {
+			tpls, err = opts.IssueTemplates.ListEffectiveForRepo(ctx, owner, repoFilter)
+		} else {
+			enabledTrue := true
+			tpls, _, err = opts.IssueTemplates.List(ctx, owner, IssueTemplateListFilter{Enabled: &enabledTrue})
+		}
+		if err != nil {
+			return TriageOutcome{Reply: &ReplyPayload{Text: "Failed to load issue templates: " + err.Error()}}
+		}
+		if len(tpls) == 0 {
+			b.WriteString("No enabled issue templates (Cockpit → GitHub → Issue Templates); /issue will draft free-form Markdown.")
+			return TriageOutcome{Reply: &ReplyPayload{Text: strings.TrimSpace(b.String())}}
+		}
+		b.WriteString("Enabled issue templates:")
+		for _, t := range tpls {
+			scope := "global"
+			if t.RepoScope != "" {
+				scope = t.RepoScope
+			}
+			labels := "none"
+			if len(t.DefaultLabels) > 0 {
+				labels = strings.Join(t.DefaultLabels, ", ")
+			}
+			fmt.Fprintf(&b, "\n- %s (%s) [%s] labels: %s", t.Slug, t.Name, scope, labels)
+		}
+		return TriageOutcome{Reply: &ReplyPayload{Text: b.String()}}
+	}
+
+	repoHint := ""
+	if !strings.Contains(tokens[0], "..") && issueTemplateRepoRe.MatchString(tokens[0]) {
+		repoHint = tokens[0]
+		tokens = tokens[1:]
+	}
+	templateHint := ""
+	if len(tokens) > 0 && opts.IssueTemplates != nil && owner != "" {
+		if slug, err := ValidateIssueTemplateSlug(tokens[0]); err == nil {
+			if tpls, lerr := opts.IssueTemplates.ListEffectiveForRepo(ctx, owner, repoHint); lerr == nil {
+				for _, t := range tpls {
+					if t.Slug == slug {
+						templateHint = slug
+						tokens = tokens[1:]
+						break
+					}
+				}
+			}
+		}
+	}
+	rawDesc := strings.TrimSpace(strings.Join(tokens, " "))
+	if rawDesc == "" {
+		return TriageOutcome{
+			Reply: &ReplyPayload{Text: "請提供 issue 描述：/issue [owner/repo] [template] <description>"},
+		}
+	}
+
+	taskID := deterministicID("task", sig.Source, sig.EventID)
+	offloadPayload, _ := json.Marshal(map[string]any{
+		"action":          "draft_github_issue",
+		"pool_hint":       contracts.PoolCodingStandard,
+		"task_id":         taskID,
+		"conversation_id": sig.ConversationID,
+		"owner_id":        owner,
+		"text":            rawDesc,
+		"repo":            repoHint,
+		"template":        templateHint,
+	})
+	p2 := contracts.PriorityEvent
+	offload := &contracts.Signal{
+		SchemaVersion:  "1",
+		Source:         "assistant:offload",
+		EventID:        deterministicID("offload", sig.Source, sig.EventID),
+		EmittedAt:      now,
+		Actor:          sig.Actor,
+		ReplyTarget:    cloneReplyTarget(sig.ReplyTarget),
+		Kind:           "backend.job",
+		Payload:        offloadPayload,
+		Priority:       &p2,
+		Lane:           contracts.LaneBackend,
+		Provider:       "assistant",
+		AccountID:      "lane1",
+		ConversationID: sig.ConversationID,
+		EventKind:      contracts.EventAgentResult,
+	}
+	ackText := fmt.Sprintf("收到，正交後台草擬 GitHub issue #%s，完成後會先畀你 `/approve`。", taskID)
+	task := &contracts.Task{
+		ID:             taskID,
+		Title:          "Draft GitHub issue",
+		Status:         contracts.TaskWaitingWorker,
+		OriginChannel:  cloneReplyTarget(sig.ReplyTarget),
+		Summary:        ackText,
+		ConversationID: sig.ConversationID,
+		Revision:       1,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	events := []contracts.TaskEvent{
+		{
+			ID:            deterministicID("ev", taskID, sig.Source, sig.EventID, "active"),
+			TaskID:        taskID,
+			SignalSource:  sig.Source,
+			SignalEventID: sig.EventID,
+			FromStatus:    contracts.TaskNew,
+			ToStatus:      contracts.TaskActive,
+			Rationale:     "owner /issue command accepted",
+			CreatedAt:     now,
+		},
+		{
+			ID:            deterministicID("ev", taskID, sig.Source, sig.EventID, "waiting_worker"),
+			TaskID:        taskID,
+			SignalSource:  sig.Source,
+			SignalEventID: sig.EventID,
+			FromStatus:    contracts.TaskActive,
+			ToStatus:      contracts.TaskWaitingWorker,
+			Rationale:     "offloaded issue drafting to lane2",
+			CreatedAt:     now,
+		},
+	}
+	return TriageOutcome{
+		Task:      task,
+		IsNewTask: true,
+		Events:    events,
+		Reply:     &ReplyPayload{Text: ackText},
+		Offload:   offload,
+	}
 }
 
 func nonEmptyOr(a, b string) string {

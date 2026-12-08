@@ -107,17 +107,18 @@ func discoverRuntimeSettings(ctx context.Context, modelHubURL, hubToken, daguURL
 }
 
 type runtimeHotReloadRefs struct {
-	logger        *slog.Logger
-	modelClient   *assistant.OpenAIModelClient
-	triageClient  *assistant.OpenAIModelClient
-	deepClient    *assistant.OpenAIModelClient
-	mechClient    *assistant.OpenAIModelClient
-	apiServer     *assistant.Server
-	cronEmitter   *cron.Emitter
-	ledger        interface{ SetRouteResolver(assistant.RouteEnvelopeResolver) }
-	daguCreds     daguCredentials
-	skillRegistry *assistant.SkillRegistry
-	fleetOwner    string
+	logger             *slog.Logger
+	modelClient        *assistant.OpenAIModelClient
+	triageClient       *assistant.OpenAIModelClient
+	deepClient         *assistant.OpenAIModelClient
+	mechClient         *assistant.OpenAIModelClient
+	apiServer          *assistant.Server
+	cronEmitter        *cron.Emitter
+	ledger             interface{ SetRouteResolver(assistant.RouteEnvelopeResolver) }
+	daguCreds          daguCredentials
+	skillRegistry      *assistant.SkillRegistry
+	hasGitHubPublisher bool
+	fleetOwner         string
 	hkMu             *sync.RWMutex
 	hkCfg            *assistant.HousekeepConfig
 	diaryLocalOnlyMu *sync.RWMutex
@@ -169,7 +170,7 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 	if hasKey("cockpit") {
 		if r.apiServer != nil {
 			r.apiServer.UpdateCockpitRuntime(eff.Cockpit)
-			reg := buildRuntimeCapabilityRegistry(eff, r.daguCreds, r.skillRegistry)
+			reg := buildRuntimeCapabilityRegistryWithOptions(eff, r.daguCreds, r.skillRegistry, r.hasGitHubPublisher)
 			r.apiServer.SetCapabilityRegistry(reg, r.fleetOwner)
 		}
 		hotReloaded = append(hotReloaded, "cockpit")

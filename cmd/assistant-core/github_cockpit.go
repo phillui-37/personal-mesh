@@ -663,6 +663,34 @@ func (g *githubIntegration) defaultRepo() string {
 	return ""
 }
 
+func (g *githubIntegration) allowedReposForDrafting() []string {
+	if g == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(r string) {
+		r = strings.TrimSpace(r)
+		if !isSafeGitHubRepo(r) {
+			return
+		}
+		k := strings.ToLower(r)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		out = append(out, r)
+	}
+	for _, w := range g.monitored() {
+		add(w.Repo)
+	}
+	for _, r := range g.staticPublisher {
+		add(r)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (g *githubIntegration) effective(w githubWatch, token string) githubWatch {
 	if w.Mode == "static" {
 		modes := []string{}

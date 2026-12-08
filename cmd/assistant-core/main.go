@@ -348,6 +348,7 @@ func runContext(ctx context.Context, args []string) error {
 	var dreamHandler assistant.DreamHandler
 	modelClient := assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.DefaultModel)
 	engine := assistant.NewEngine(store, modelClient, logger)
+	draftRedactor := logging.NewRedactor(secrets...)
 	working, workingErr := assistant.NewWorkingMemory(cfg.StateDir, logging.NewRedactor(secrets...))
 	if workingErr != nil {
 		logger.Warn("working memory snapshot could not be loaded")
@@ -426,8 +427,10 @@ func runContext(ctx context.Context, args []string) error {
 	}
 	apiServer.SetMemoryEmbeddings(embeddingStore, embeddingClient, memoryOwner)
 	ownerProfileStore := assistant.NewOwnerProfileStore(sqlDB)
+	issueTemplateStore := assistant.NewIssueTemplateStore(sqlDB)
 	if memoryOwner != "" {
 		apiServer.SetOwnerProfileStore(ownerProfileStore, memoryOwner)
+		apiServer.SetIssueTemplateStore(issueTemplateStore, memoryOwner)
 	}
 	var hkMu sync.RWMutex
 	hkCfg := cfg.Housekeep
@@ -776,7 +779,7 @@ func runContext(ctx context.Context, args []string) error {
 			}
 			apiServer.SetStickerStore(stickerStore, memoryOwner, stickerGenEnq)
 		}
-		capabilityRegistry := buildRuntimeCapabilityRegistry(cfg, daguCreds, skillRegistry)
+		capabilityRegistry := buildRuntimeCapabilityRegistryWithOptions(cfg, daguCreds, skillRegistry, ghPublisher != nil)
 		apiServer.SetCapabilityRegistry(capabilityRegistry, fleetOwner)
 		var infoSourcesRunner assistant.InfoSourcesRunner
 		var infoSourcesOwner string
@@ -806,23 +809,52 @@ func runContext(ctx context.Context, args []string) error {
 				apiServer.SetInfoSourcesRunner(infoSourcesRunner, infoOwner)
 			}
 		}
+		var draftModel assistant.IssueDraftModel
+		if deepClient != nil {
+			draftModel = deepClient
+		} else if mechClient != nil {
+			draftModel = mechClient
+		}
+		var redactorSecretsFn func() []string
+		if integration != nil {
+			redactorSecretsFn = integration.redactionSecrets
+		}
+		allowedDraftReposFn := func() []string {
+			if integration != nil {
+				return integration.allowedReposForDrafting()
+			}
+			var out []string
+			for _, r := range cfg.GitHubPublisher.AllowedRepos {
+				r = strings.TrimSpace(r)
+				if isSafeGitHubRepo(r) {
+					out = append(out, r)
+				}
+			}
+			return out
+		}
 		poolOpts := backendPoolOptions{
-			Dream:             dreamHandler,
-			Breaker:           workerBreaker,
-			Affinity:          affinityStore,
-			IssueGuardModels:  cfg.IssueGuardModels,
-			GuardReviewer:     guardReviewer,
-			AllowedRepos:      allowedRepos,
-			DispatchAllowed:   dispatchAllowed,
-			ReleaseDAGs:       cfg.GitHubWebhook.ReleaseDAGs,
-			Capabilities:      capabilityRegistry,
-			Notifications:     cfg.Notifications,
-			InfoSources:       infoSourcesRunner,
-			ImageGen:          imageGen,
-			StickerStore:      stickerStore,
-			StickerOwnerID:    memoryOwner,
-			SelfEvolve:        selfEvolveEngine,
-			SelfEvolveOwnerID: memoryOwner,
+			Dream:                dreamHandler,
+			Breaker:              workerBreaker,
+			Affinity:             affinityStore,
+			IssueGuardModels:     cfg.IssueGuardModels,
+			GuardReviewer:        guardReviewer,
+			AllowedRepos:         allowedRepos,
+			DispatchAllowed:      dispatchAllowed,
+			ReleaseDAGs:          cfg.GitHubWebhook.ReleaseDAGs,
+			Capabilities:         capabilityRegistry,
+			Notifications:        cfg.Notifications,
+			InfoSources:          infoSourcesRunner,
+			ImageGen:             imageGen,
+			StickerStore:         stickerStore,
+			StickerOwnerID:       memoryOwner,
+			SelfEvolve:           selfEvolveEngine,
+			SelfEvolveOwnerID:    memoryOwner,
+			IssueDraftModel:      draftModel,
+			IssueTemplates:       issueTemplateStore,
+			IssueTemplateOwnerID: memoryOwner,
+			AllowedDraftReposFn:  allowedDraftReposFn,
+			Redactor:             draftRedactor,
+			RedactorSecretsFn:    redactorSecretsFn,
 		}
 		pools := map[string]assistant.PoolHandler{
 			contracts.PoolDeterministic:  buildBackendPoolHandlerWithOptions(store, nil, ghPublisher, snapshotStore, logger, poolOpts),
@@ -1045,8 +1077,11 @@ func runContext(ctx context.Context, args []string) error {
 				StickerMediaFetcher: tgMediaFetcher,
 				MemoryLedger:        ledger,
 				MemoryOwnerID:       memoryOwner,
-				OwnerProfileStore:   ownerProfileStore,
-				OwnerProfileOwnerID: memoryOwner,
+				OwnerProfileStore:          ownerProfileStore,
+				OwnerProfileOwnerID:        memoryOwner,
+				IssueTemplates:             issueTemplateStore,
+				IssueTemplateOwnerID:       memoryOwner,
+				GitHubIssueCreationEnabled: ghPublisher != nil,
 				DiaryRouteAllowed: func(route string) bool {
 					diaryLocalOnlyMu.RLock()
 					localOnly := diaryLocalOnly
@@ -1074,9 +1109,10 @@ func runContext(ctx context.Context, args []string) error {
 		apiServer:        apiServer,
 		cronEmitter:      cronEmitter,
 		ledger:           ledger,
-		daguCreds:        daguCreds,
-		skillRegistry:    skillRegistry,
-		fleetOwner:       singleOwnerID(deviceTokens),
+		daguCreds:          daguCreds,
+		skillRegistry:      skillRegistry,
+		hasGitHubPublisher: ghPublisher != nil,
+		fleetOwner:         singleOwnerID(deviceTokens),
 		hkMu:             &hkMu,
 		hkCfg:            &hkCfg,
 		diaryLocalOnlyMu: &diaryLocalOnlyMu,
@@ -1508,10 +1544,16 @@ type backendPoolOptions struct {
 	Notifications     assistant.NotificationsConfig
 	InfoSources       assistant.InfoSourcesRunner
 	ImageGen          assistant.ImageGenerator
-	StickerStore      *assistant.StickerStore
-	StickerOwnerID    string
-	SelfEvolve        *assistant.SelfEvolveEngine
-	SelfEvolveOwnerID string
+	StickerStore         *assistant.StickerStore
+	StickerOwnerID       string
+	SelfEvolve           *assistant.SelfEvolveEngine
+	SelfEvolveOwnerID    string
+	IssueDraftModel      assistant.IssueDraftModel
+	IssueTemplates       *assistant.IssueTemplateStore
+	IssueTemplateOwnerID string
+	AllowedDraftReposFn  func() []string
+	Redactor             *logging.Redactor
+	RedactorSecretsFn    func() []string
 }
 
 type fileInfoSourcesRunner struct {
@@ -1557,6 +1599,10 @@ func (r *fileInfoSourcesRunner) CrawlNow(ctx context.Context) (sources.CrawlRepo
 }
 
 func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredentials, skills *assistant.SkillRegistry) *assistant.CapabilityRegistry {
+	return buildRuntimeCapabilityRegistryWithOptions(cfg, daguCreds, skills, cfg.GitHubPublisher.Enabled)
+}
+
+func buildRuntimeCapabilityRegistryWithOptions(cfg assistant.Config, daguCreds daguCredentials, skills *assistant.SkillRegistry, hasGitHubPublisher bool) *assistant.CapabilityRegistry {
 	var specs []assistant.CapabilitySpec
 	if skills != nil {
 		specs = append(specs, skills.AllSpecs()...)
@@ -1608,13 +1654,13 @@ func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredenti
 			Description: "Generate images via the local ComfyUI GPU worker",
 		})
 	}
-	if cfg.GitHubPublisher.Enabled {
+	if hasGitHubPublisher || cfg.GitHubPublisher.Enabled {
 		specs = append(specs, assistant.CapabilitySpec{
 			Name:        "github-actions",
 			Kind:        "consumer",
 			Consumer:    "consumer.github",
-			Operations:  []string{"post_comment", "apply_label", "close_issue", "merge_pr", "update_issue_status"},
-			Description: "Execute approved GitHub repository actions on allowed repos",
+			Operations:  []string{"create_issue", "post_comment", "apply_label", "close_issue", "merge_pr", "update_issue_status"},
+			Description: "Execute approved GitHub repository actions on allowed repos (including creating issues from Cockpit templates)",
 		})
 	}
 	if cfg.InfoSources.Enabled {
@@ -2024,6 +2070,204 @@ func handleLane2StickerGen(
 	}, nil
 }
 
+func handleLane2DraftGitHubIssue(
+	ctx context.Context,
+	sig contracts.Signal,
+	parent *contracts.Task,
+	ownerID, rawText, repoHint, templateHint string,
+	publisher *ghpub.Publisher,
+	draftModel assistant.IssueDraftModel,
+	opts backendPoolOptions,
+	now time.Time,
+) (assistant.BackendOutcome, error) {
+	taskID := assistant.DeterministicEventID("task-issue", sig.Source, sig.EventID)
+	isNew := true
+	var task contracts.Task
+	var replyTarget *contracts.ReplyTarget
+	if parent != nil {
+		isNew = false
+		task = *parent
+		taskID = parent.ID
+		replyTarget = parent.OriginChannel
+	} else {
+		task = contracts.Task{
+			ID:             taskID,
+			Title:          "Draft GitHub issue",
+			Status:         contracts.TaskNew,
+			OriginChannel:  sig.ReplyTarget,
+			ConversationID: sig.ConversationID,
+			Revision:       1,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+	}
+	if replyTarget == nil {
+		replyTarget = sig.ReplyTarget
+	}
+
+	var allowedRepos []string
+	if opts.AllowedDraftReposFn != nil {
+		allowedRepos = opts.AllowedDraftReposFn()
+	} else {
+		for _, r := range opts.AllowedRepos {
+			r = strings.TrimSpace(r)
+			if isSafeGitHubRepo(r) {
+				allowedRepos = append(allowedRepos, r)
+			}
+		}
+	}
+	var isRepoAllowed func(string) bool
+	if publisher != nil {
+		isRepoAllowed = publisher.IsRepoAllowed
+	}
+
+	redactor := opts.Redactor
+	if opts.RedactorSecretsFn != nil {
+		if extra := opts.RedactorSecretsFn(); len(extra) > 0 {
+			clone := logging.NewRedactor(extra...)
+			if redactor != nil {
+				redactor.AddSecrets(extra...)
+			} else {
+				redactor = clone
+			}
+		}
+	}
+
+	var targetStatus contracts.TaskStatus
+	var replyText, summary string
+	var binding *contracts.ApprovalBinding
+	nextRevision := task.Revision + 1
+
+	if publisher == nil {
+		targetStatus = contracts.TaskCompleted
+		summary = "GitHub publisher is not configured"
+		replyText = "GitHub issue creation is not enabled; configure a GitHub PAT and allowlisted repo in Cockpit first."
+	} else {
+		draftOut, err := assistant.DraftGitHubIssue(ctx, assistant.IssueDraftRequest{
+			OwnerID:       ownerID,
+			UserText:      rawText,
+			RepoHint:      repoHint,
+			TemplateHint:  templateHint,
+			TaskID:        taskID,
+			Model:         draftModel,
+			Templates:     opts.IssueTemplates,
+			AllowedRepos:  allowedRepos,
+			IsRepoAllowed: isRepoAllowed,
+			Redactor:      redactor,
+		})
+		if err != nil {
+			targetStatus = contracts.TaskFailed
+			summary = "GitHub issue drafting failed: " + err.Error()
+			replyText = "草擬 GitHub issue 失敗：" + err.Error()
+		} else if draftOut.NeedsUserInput {
+			targetStatus = contracts.TaskWaitingUser
+			summary = draftOut.Summary
+			replyText = draftOut.ReplyText
+		} else if draftOut.Blocked {
+			targetStatus = contracts.TaskCompleted
+			summary = draftOut.Summary
+			replyText = draftOut.ReplyText
+		} else {
+			targetStatus = contracts.TaskWaitingApproval
+			summary = draftOut.Summary
+			replyText = draftOut.ReplyText
+			binding = &contracts.ApprovalBinding{
+				Repo:          draftOut.Repo,
+				Action:        "create_issue",
+				PayloadBase64: draftOut.PayloadBase64,
+				PayloadSHA256: draftOut.PayloadSHA256,
+				TaskRevision:  nextRevision,
+			}
+		}
+	}
+
+	var events []contracts.TaskEvent
+	cur := task.Status
+	if cur != targetStatus {
+		if cur == contracts.TaskNew || cur == contracts.TaskWaitingWorker || cur == contracts.TaskWaitingUser {
+			if contracts.ValidTaskTransition(cur, contracts.TaskActive) {
+				events = append(events, contracts.TaskEvent{
+					ID:            assistant.DeterministicEventID("ev", taskID, sig.Source, sig.EventID, "active"),
+					TaskID:        taskID,
+					SignalSource:  sig.Source,
+					SignalEventID: sig.EventID,
+					FromStatus:    cur,
+					ToStatus:      contracts.TaskActive,
+					Rationale:     "lane2 issue drafter started",
+					CreatedAt:     now,
+				})
+				cur = contracts.TaskActive
+			}
+		}
+		if cur != targetStatus && contracts.ValidTaskTransition(cur, targetStatus) {
+			events = append(events, contracts.TaskEvent{
+				ID:            assistant.DeterministicEventID("ev", taskID, sig.Source, sig.EventID, string(targetStatus)),
+				TaskID:        taskID,
+				SignalSource:  sig.Source,
+				SignalEventID: sig.EventID,
+				FromStatus:    cur,
+				ToStatus:      targetStatus,
+				Rationale:     summary,
+				CreatedAt:     now,
+			})
+			cur = targetStatus
+		}
+	}
+
+	task.Status = cur
+	task.Summary = summary
+	task.Revision = nextRevision
+	task.UpdatedAt = now
+	if binding != nil && cur == contracts.TaskWaitingApproval {
+		task.ApprovalBinding = binding
+	} else if binding != nil && cur != contracts.TaskWaitingApproval {
+		replyText = fmt.Sprintf("Task %s could not transition to waiting_approval from %s.", taskID, cur)
+	}
+
+	var outbox []contracts.OutboxAction
+	if replyText != "" && replyTarget != nil && strings.TrimSpace(replyTarget.Channel) != "" && strings.TrimSpace(replyTarget.Address) != "" {
+		rp := assistant.ReplyPayload{
+			Channel: strings.TrimSpace(replyTarget.Channel),
+			Address: strings.TrimSpace(replyTarget.Address),
+			Text:    replyText,
+			Urgency: "normal",
+		}
+		inputBytes, err := json.Marshal(rp)
+		if err != nil {
+			return assistant.BackendOutcome{}, fmt.Errorf("marshal issue draft reply payload: %w", err)
+		}
+		actionID := assistant.DeterministicEventID("act-issue-draft-reply", taskID, sig.Source, sig.EventID)
+		consumer := "reply." + rp.Channel
+		intentBytes, err := json.Marshal(contracts.WorkIntent{
+			SchemaVersion: "1",
+			ActionID:      actionID,
+			TaskID:        taskID,
+			Consumer:      consumer,
+			Operation:     "send",
+			Input:         inputBytes,
+		})
+		if err != nil {
+			return assistant.BackendOutcome{}, fmt.Errorf("marshal issue draft reply work intent: %w", err)
+		}
+		outbox = append(outbox, contracts.OutboxAction{
+			ActionID:  actionID,
+			TaskID:    taskID,
+			Consumer:  consumer,
+			Operation: "send",
+			Payload:   intentBytes,
+			Status:    contracts.OutboxPending,
+			CreatedAt: now,
+		})
+	}
+
+	return assistant.BackendOutcome{
+		Task:      &task,
+		IsNewTask: isNew,
+		Events:    events,
+		Outbox:    outbox,
+	}, nil
+}
+
 func buildBackendPoolHandlerWithOptions(
 	store assistant.PriorityQueueStore,
 	model assistant.ModelClient,
@@ -2099,6 +2343,9 @@ func buildBackendPoolHandlerWithOptions(
 			TaskID           string                     `json:"task_id"`
 			Action           string                     `json:"action"`
 			OwnerID          string                     `json:"owner_id"`
+			Text             string                     `json:"text"`
+			Repo             string                     `json:"repo"`
+			Template         string                     `json:"template"`
 			Prompt           string                     `json:"prompt"`
 			Size             string                     `json:"size"`
 			Pack             string                     `json:"pack"`
@@ -2128,6 +2375,20 @@ func buildBackendPoolHandlerWithOptions(
 				return assistant.BackendOutcome{}, fmt.Errorf("parent task %s revision mismatch: got %d want %d", loaded.ID, loaded.Revision, trustedPayload.ExpectedRevision)
 			}
 			parent = loaded
+		}
+
+		if sig.Source == "assistant:offload" && strings.EqualFold(strings.TrimSpace(trustedPayload.Action), "draft_github_issue") {
+			owner := strings.TrimSpace(trustedPayload.OwnerID)
+			if owner == "" {
+				owner = strings.TrimSpace(opts.IssueTemplateOwnerID)
+			}
+			draftModel := opts.IssueDraftModel
+			if draftModel == nil {
+				if dm, ok := model.(assistant.IssueDraftModel); ok {
+					draftModel = dm
+				}
+			}
+			return handleLane2DraftGitHubIssue(ctx, sig, parent, owner, trustedPayload.Text, trustedPayload.Repo, trustedPayload.Template, publisher, draftModel, opts, now)
 		}
 
 		if model == nil {
