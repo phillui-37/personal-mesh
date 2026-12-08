@@ -88,7 +88,7 @@ func (c RuleFirstClassifier) Classify(ctx context.Context, stored StoredSignal) 
 
 	// Zero-cost deterministic pool: approved clean PR merges, label/close actions, routine health acks.
 	action := strings.ToLower(strings.TrimSpace(body.Action))
-	if body.Approved && (action == "merge_pr" || action == "close_issue" || action == "apply_label" || action == "post_comment" || action == "dispatch_github_issue") {
+	if body.Approved && (action == "merge_pr" || action == "close_issue" || action == "apply_label" || action == "post_comment" || action == "dispatch_github_issue" || action == "create_issue") {
 		return ClassificationResult{Pool: contracts.PoolDeterministic, Reason: "approved deterministic github action"}, nil
 	}
 	if sig.Source == "assistant:dispatch" || action == "manual_dispatch_issue" {

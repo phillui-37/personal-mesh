@@ -1,0 +1,228 @@
+package assistant
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
+)
+
+type stubIssueLane1Model struct {
+	decision TriageDecision
+}
+
+func (m *stubIssueLane1Model) Triage(_ context.Context, _ TriageRequest) (TriageDecision, error) {
+	return m.decision, nil
+}
+
+func makeOwnerWebSignal(actor, text string) StoredSignal {
+	payload, _ := json.Marshal(map[string]any{"text": text})
+	return StoredSignal{
+		Signal: contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         "web:dev-1",
+			EventID:        "ev-" + text,
+			EmittedAt:      time.Now().UTC(),
+			Actor:          actor,
+			ReplyTarget:    &contracts.ReplyTarget{Channel: "web", Address: "dev-1"},
+			Kind:           "message",
+			Payload:        payload,
+			Lane:           contracts.LaneInteractive,
+			Provider:       "web",
+			AccountID:      actor,
+			ConversationID: "web:dev-1",
+			EventKind:      contracts.EventMessage,
+		},
+	}
+}
+
+func TestHandleIssueCommand_TemplatesAndUsage(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	tplStore := NewIssueTemplateStore(nil)
+	rec := DefaultReceptionistWithOptions(store, &stubIssueLane1Model{}, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:          "owner-1",
+		RequireSingleOwner:         true,
+		IssueTemplates:             tplStore,
+		IssueTemplateOwnerID:       "owner-1",
+		GitHubIssueCreationEnabled: true,
+	})
+
+	// 1. /issue templates lists enabled seeded templates.
+	out, err := rec(ctx, makeOwnerWebSignal("owner-1", "/issue templates"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Offload != nil || out.Reply == nil {
+		t.Fatalf("expected direct reply without offload, got %+v", out)
+	}
+	for _, slug := range []string{"automation-task", "bug-report", "feature-request"} {
+		if !strings.Contains(out.Reply.Text, slug) {
+			t.Fatalf("expected %q in /issue templates output: %s", slug, out.Reply.Text)
+		}
+	}
+
+	// 2. /issue with no args prints usage.
+	outEmpty, err := rec(ctx, makeOwnerWebSignal("owner-1", "/issue"))
+	if err != nil || outEmpty.Offload != nil || outEmpty.Reply == nil || !strings.Contains(outEmpty.Reply.Text, "/issue") {
+		t.Fatalf("unexpected empty /issue outcome: %+v, err=%v", outEmpty, err)
+	}
+
+	// 3. /issue example/app with empty description prompts for description.
+	outNoDesc, err := rec(ctx, makeOwnerWebSignal("owner-1", "/issue example/app"))
+	if err != nil || outNoDesc.Offload != nil || outNoDesc.Reply == nil {
+		t.Fatalf("unexpected /issue repo-only outcome: %+v, err=%v", outNoDesc, err)
+	}
+}
+
+func TestHandleIssueCommand_ProseFirstWordPreserved(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	tplStore := NewIssueTemplateStore(nil)
+	rec := DefaultReceptionistWithOptions(store, &stubIssueLane1Model{}, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:          "owner-1",
+		RequireSingleOwner:         true,
+		IssueTemplates:             tplStore,
+		IssueTemplateOwnerID:       "owner-1",
+		GitHubIssueCreationEnabled: true,
+	})
+
+	out, err := rec(ctx, makeOwnerWebSignal("owner-1", "/issue example/app crash when saving config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Offload == nil || out.Task == nil || out.Task.Status != contracts.TaskWaitingWorker {
+		t.Fatalf("expected TaskWaitingWorker + Offload, got %+v", out)
+	}
+	var p map[string]any
+	if err := json.Unmarshal(out.Offload.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p["action"] != "draft_github_issue" || p["pool_hint"] != contracts.PoolCodingStandard {
+		t.Fatalf("unexpected action/pool_hint: %+v", p)
+	}
+	if p["repo"] != "example/app" || p["template"] != "" {
+		t.Fatalf("expected repo=example/app template='', got %+v", p)
+	}
+	if p["text"] != "crash when saving config" {
+		t.Fatalf("expected full prose preserved, got %q", p["text"])
+	}
+}
+
+func TestHandleIssueCommand_ExplicitRepoAndTemplate(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	tplStore := NewIssueTemplateStore(nil)
+	rec := DefaultReceptionistWithOptions(store, &stubIssueLane1Model{}, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:          "owner-1",
+		RequireSingleOwner:         true,
+		IssueTemplates:             tplStore,
+		IssueTemplateOwnerID:       "owner-1",
+		GitHubIssueCreationEnabled: true,
+	})
+
+	out, err := rec(ctx, makeOwnerWebSignal("owner-1", "/issue example/app bug-report crash on startup"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Offload == nil {
+		t.Fatal("expected offload signal")
+	}
+	var p map[string]any
+	_ = json.Unmarshal(out.Offload.Payload, &p)
+	if p["repo"] != "example/app" || p["template"] != "bug-report" || p["text"] != "crash on startup" {
+		t.Fatalf("unexpected offload payload: %+v", p)
+	}
+}
+
+func TestLane1Delegate_CreateIssuePersonaIsolationAndGuards(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	tplStore := NewIssueTemplateStore(nil)
+	model := &stubIssueLane1Model{
+		decision: TriageDecision{
+			Decision:  DecisionDelegate,
+			TaskTitle: "PERSONA_TASK_TITLE",
+			Rationale: "PERSONA_RATIONALE_MARKER",
+			ReplyText: "PERSONA_REPLY_MARKER",
+			Delegate: &DelegateSpec{
+				Consumer:  "consumer.github",
+				Operation: "create_issue",
+				Input:     json.RawMessage(`{"repo":"example/app","template":"bug-report","title":"PERSONA_PROSE_LEAK","body":"LEAKED_BODY"}`),
+			},
+		},
+	}
+
+	// 1. Happy path strips all Lane 1 persona fields from offload payload.
+	rec := DefaultReceptionistWithOptions(store, model, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:          "owner-1",
+		RequireSingleOwner:         true,
+		IssueTemplates:             tplStore,
+		IssueTemplateOwnerID:       "owner-1",
+		GitHubIssueCreationEnabled: true,
+	})
+	out, err := rec(ctx, makeOwnerWebSignal("owner-1", "please file a bug for the login crash in example/app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Offload == nil || out.Task == nil || out.Task.Status != contracts.TaskWaitingWorker {
+		t.Fatalf("expected offload + waiting_worker, got %+v", out)
+	}
+	rawStr := string(out.Offload.Payload)
+	for _, leak := range []string{"PERSONA_PROSE_LEAK", "LEAKED_BODY", "PERSONA_REPLY_MARKER", "PERSONA_RATIONALE_MARKER", "PERSONA_TASK_TITLE"} {
+		if strings.Contains(rawStr, leak) {
+			t.Fatalf("persona prose leaked into Lane 2 offload: %q in %s", leak, rawStr)
+		}
+	}
+	var p map[string]any
+	_ = json.Unmarshal(out.Offload.Payload, &p)
+	if p["action"] != "draft_github_issue" || p["repo"] != "example/app" || p["template"] != "bug-report" || p["text"] != "please file a bug for the login crash in example/app" {
+		t.Fatalf("unexpected offload payload: %+v", p)
+	}
+
+	// 2. Non-owner fails closed without offload.
+	outOther, err := rec(ctx, makeOwnerWebSignal("intruder", "please file a bug"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outOther.Offload != nil {
+		t.Fatalf("expected non-owner delegation blocked, got offload %+v", outOther.Offload)
+	}
+
+	// 3. Disabled GitHub issue creation fails closed without offload.
+	recDisabled := DefaultReceptionistWithOptions(store, model, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:          "owner-1",
+		RequireSingleOwner:         true,
+		GitHubIssueCreationEnabled: false,
+	})
+	outDis, err := recDisabled(ctx, makeOwnerWebSignal("owner-1", "please file a bug"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outDis.Offload != nil {
+		t.Fatalf("expected disabled issue creation blocked, got offload %+v", outDis.Offload)
+	}
+}
+
+func TestTwoLaneClassifier_ApprovedCreateIssueRoutesDeterministic(t *testing.T) {
+	payload, _ := json.Marshal(map[string]any{
+		"action":   "create_issue",
+		"approved": true,
+	})
+	cls, err := (RuleFirstClassifier{}).Classify(context.Background(), StoredSignal{
+		Signal: contracts.Signal{
+			Source:  "assistant:approval",
+			Kind:    "backend.job",
+			Payload: payload,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cls.Pool != contracts.PoolDeterministic {
+		t.Fatalf("expected PoolDeterministic for approved create_issue, got %q", cls.Pool)
+	}
+}
