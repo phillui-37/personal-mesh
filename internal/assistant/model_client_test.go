@@ -310,3 +310,112 @@ func TestTriageErrorOmitsUpstreamBody(t *testing.T) {
 		assertOmitsSentinel(t, err, "")
 	})
 }
+
+func TestTriageKeepsStableSystemAndContextPrefixes(t *testing.T) {
+	type capturedChatReq struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	var calls []capturedChatReq
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		var req capturedChatReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		calls = append(calls, req)
+		if len(calls) == 1 {
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"decision\":\"tool_call\",\"tool_call\":{\"name\":\"memory_query\",\"input\":{\"action\":\"stats\"}}}"}}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"decision\":\"fast_reply\",\"reply_text\":\"ok\"}"}}]}`)
+	}))
+	defer hub.Close()
+
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	ledger := assistant.NewMemoryLedger()
+	if _, err := ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{
+		OwnerID:           "owner-1",
+		DeviceID:          "test",
+		ClientMutationID:  "seed-pref",
+		Actor:             "owner-1",
+		Operation:         contracts.MutationCreate,
+		RecordType:        contracts.ClaimRecordPreference,
+		ClaimStatus:       contracts.ClaimSupported,
+		VerificationState: contracts.VerifyUserVerified,
+		DataClass:         contracts.DataClassPersonal,
+		Scope:             "core",
+		Subject:           "style",
+		ContentBody:       "Prefer concise answers",
+		SourceType:        "companion_explicit",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	profiles := assistant.NewOwnerProfileStore(nil)
+	if _, err := profiles.Save(ctx, "owner-1", "Alex", "Speaks Cantonese.", 0); err != nil {
+		t.Fatal(err)
+	}
+	affect := assistant.NewAffectStore(nil)
+	if _, err := affect.SaveSettings(ctx, "owner-1", true, assistant.AffectModeCompanion); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := affect.ApplyTurn(ctx, "owner-1", "", &assistant.AffectEvent{Mood: "warm"}); err != nil {
+		t.Fatal(err)
+	}
+	wm, err := assistant.NewWorkingMemory("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memSkill := assistant.NewMemoryQuerySkill(assistant.SharedMemoryContextConfig{Ledger: ledger, OwnerID: "owner-1"})
+	client := assistant.NewOpenAIModelClient(hub.URL, "", "test")
+	client.SetPersonaPrompt("Stable persona.")
+
+	rec := assistant.DefaultReceptionistWithOptions(store, client, nil, nil, assistant.ReceptionistOptions{
+		AuthorizedOwnerID:   "owner-1",
+		WorkingMemory:       wm,
+		MemoryLedger:        ledger,
+		MemoryOwnerID:       "owner-1",
+		MemoryQuery:         memSkill,
+		OwnerProfileStore:   profiles,
+		OwnerProfileOwnerID: "owner-1",
+		AffectStore:         affect,
+		AffectOwnerID:       "owner-1",
+		Skills:              assistant.NewSkillRegistry(memSkill),
+	})
+	direct := true
+	_, err = rec(ctx, assistant.StoredSignal{Signal: contracts.Signal{
+		Source:         "web:cockpit",
+		EventID:        "volatile-1",
+		Actor:          "owner-1",
+		Kind:           "user.message",
+		ConversationID: "web:cockpit",
+		IsDirect:       &direct,
+		Payload:        json.RawMessage(`{"text":"check memory"}`),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 model calls (Turn 1 + Turn 2 synthesis), got %d", len(calls))
+	}
+	turn1Sys := calls[0].Messages[0].Content
+	turn2Sys := calls[1].Messages[0].Content
+	if !(strings.Index(turn1Sys, "You are the fast-path") < strings.Index(turn1Sys, "Stable persona.") &&
+		strings.Index(turn1Sys, "Stable persona.") < strings.Index(turn1Sys, "You may also return \"working_memory_ops\"")) {
+		t.Fatalf("stable identity / feature protocol order: %q", turn1Sys)
+	}
+	if !strings.HasPrefix(turn1Sys, turn2Sys) {
+		t.Fatalf("expected Turn 2 system prompt to remain exact prefix of Turn 1:\nturn1=%q\nturn2=%q", turn1Sys, turn2Sys)
+	}
+	if len(calls[0].Messages) != 3 ||
+		!strings.Contains(calls[0].Messages[1].Content, "OWNER PROFILE (USER.md") ||
+		!strings.Contains(calls[0].Messages[1].Content, "SHARED MEMORY LEDGER") ||
+		strings.Contains(calls[0].Messages[1].Content, "EPHEMERAL PERSONA AFFECT STATE") ||
+		!strings.Contains(calls[0].Messages[2].Content, "volatile-1") ||
+		!strings.Contains(calls[0].Messages[2].Content, "EPHEMERAL PERSONA AFFECT STATE") {
+		t.Fatalf("stable/volatile context message order: %+v", calls[0].Messages)
+	}
+}

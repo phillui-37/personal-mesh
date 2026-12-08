@@ -1723,6 +1723,15 @@
           <!-- VIEW 4: KNOWLEDGE (Conflicts + Candidates + Persona + Memory + Governance) -->
           <div id="view-knowledge" class="workspace-view" hidden>
             <div class="view-stack">
+              <section id="persona-memory-overview">
+                <h2>Persona &amp; Memory</h2>
+                <div class="two-col-grid">
+                  <div class="item"><strong>Base Persona (base.md)</strong><span id="persona-overview-base" class="badge">Loading…</span><button type="button" data-scroll-target="persona-section">Open</button></div>
+                  <div class="item"><strong>Owner Profile (USER.md)</strong><span id="persona-overview-owner" class="badge">Loading…</span><button type="button" data-scroll-target="owner-profile-section">Open</button></div>
+                  <div class="item"><strong>Long-Term Memory &amp; Proposals</strong><span id="persona-overview-memory" class="badge">Loading…</span><button type="button" data-scroll-target="candidates-section">Open</button></div>
+                  <div class="item"><strong>Daily Diary (self-evolve)</strong><span id="persona-overview-diary" class="badge">Loading…</span><button type="button" data-scroll-target="self-evolve-panel">Open</button></div>
+                </div>
+              </section>
               <div class="two-col-grid">
                 <section id="conflicts-section">
                   <h2>Sync Conflicts</h2>
@@ -1751,6 +1760,20 @@
                     <button id="persona-reload-btn" class="secondary" type="button">Reload from server</button>
                   </div>
                 </form>
+                <section id="owner-profile-section" class="persona-templates-panel" style="margin-top: 16px;">
+                  <h3>Private Owner Profile (USER.md)</h3>
+                  <span id="owner-profile-meta" class="badge">Loading owner profile…</span>
+                  <form id="owner-profile-form">
+                    <label for="owner-profile-display-name">Display name</label>
+                    <input id="owner-profile-display-name" name="display_name" maxlength="80">
+                    <label for="owner-profile-markdown">Owner-authored context</label>
+                    <textarea id="owner-profile-markdown" name="profile_markdown" maxlength="8192" rows="8"></textarea>
+                    <div class="toolbar">
+                      <button id="owner-profile-save-btn" type="submit" disabled="disabled">Save Owner Profile</button>
+                      <button id="owner-profile-reload-btn" class="secondary" type="button">Reload</button>
+                    </div>
+                  </form>
+                </section>
                 <div id="persona-templates-panel" class="persona-templates-panel">
                   <div class="card-header">
                     <h3 style="margin: 0;">Persona Templates &amp; Versions</h3>
@@ -2665,6 +2688,9 @@
 
       const renderMemories = (memories) => {
         cachedMemories = Array.isArray(memories) ? memories : [];
+        const memoryBadge = document.getElementById("persona-overview-memory");
+        const verifiedCount = cachedMemories.filter((memory) => memory.verification_state === "user_verified").length;
+        if (memoryBadge) memoryBadge.textContent = `${verifiedCount} verified memories · loading proposals`;
         renderMemoriesView();
       };
 
@@ -2697,6 +2723,8 @@
       const renderCandidates = (candidates) => {
         const target = document.getElementById("candidates");
         const pending = candidates.filter((candidate) => candidate.status === "pending");
+        const verifiedCount = cachedMemories.filter((memory) => memory.verification_state === "user_verified").length;
+        document.getElementById("persona-overview-memory").textContent = `${verifiedCount} verified memories · ${pending.length} pending`;
         if (!pending.length) {
           target.replaceChildren(emptyBox("No pending candidate confirmations."));
           return;
@@ -4158,6 +4186,59 @@
       let personaLoaded = false;
       let personaTemplatesCatalog = {};
       let personaTemplatesAvailable = false;
+      let ownerProfileVersion = 0;
+      let ownerProfileLoaded = false;
+
+      const renderOwnerProfile = (profile) => {
+        ownerProfileVersion = Number(profile?.version || 0);
+        document.getElementById("owner-profile-display-name").value = String(profile?.display_name || "");
+        document.getElementById("owner-profile-markdown").value = String(profile?.profile_markdown || "");
+        const badge = `v${ownerProfileVersion} · ${Number(profile?.bytes || 0)} bytes`;
+        document.getElementById("owner-profile-meta").textContent = badge;
+        document.getElementById("persona-overview-owner").textContent = badge;
+        ownerProfileLoaded = true;
+        document.getElementById("owner-profile-save-btn").disabled = false;
+      };
+
+      const loadOwnerProfile = async () => {
+        try {
+          renderOwnerProfile(await request("/local/persona/owner-profile"));
+        } catch (error) {
+          ownerProfileLoaded = false;
+          document.getElementById("owner-profile-meta").textContent = "Unavailable: " + error.message;
+          document.getElementById("persona-overview-owner").textContent = "Unavailable";
+          document.getElementById("owner-profile-save-btn").disabled = true;
+        }
+      };
+
+      document.getElementById("owner-profile-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (!ownerProfileLoaded) return;
+        const saveButton = document.getElementById("owner-profile-save-btn");
+        saveButton.disabled = true;
+        try {
+          renderOwnerProfile(await request("/local/persona/owner-profile", {
+            method: "PUT",
+            body: JSON.stringify({
+              display_name: document.getElementById("owner-profile-display-name").value,
+              profile_markdown: document.getElementById("owner-profile-markdown").value,
+              expected_version: ownerProfileVersion
+            })
+          }));
+          showMessage("Owner profile saved.");
+        } catch (error) {
+          showMessage(error.message, true);
+          if (error?.status === 409) await loadOwnerProfile();
+        } finally {
+          saveButton.disabled = !ownerProfileLoaded;
+        }
+      });
+      document.getElementById("owner-profile-reload-btn").addEventListener("click", loadOwnerProfile);
+      document.querySelectorAll("[data-scroll-target]").forEach((button) => button.addEventListener("click", () => {
+        const target = document.getElementById(button.dataset.scrollTarget);
+        target?.scrollIntoView({ behavior: "smooth", block: "start" });
+        target?.focus?.();
+      }));
 
       const applyPersonaDocState = (doc) => {
         const meta = document.getElementById("persona-meta");
@@ -4169,12 +4250,14 @@
         if (!doc?.editable || !personaSHA) {
           personaLoaded = false;
           meta.textContent = "Not configured on server (read-only)";
+          document.getElementById("persona-overview-base").textContent = "Not configured";
           saveBtn.disabled = true;
         } else {
           personaLoaded = true;
           saveBtn.disabled = false;
           const shortSHA = personaSHA.slice(0, 12);
           meta.textContent = `Editable · ${Number(doc?.bytes || 0)} bytes · sha256:${shortSHA}`;
+          document.getElementById("persona-overview-base").textContent = `Ready · ${Number(doc?.bytes || 0)} bytes`;
         }
       };
 
@@ -4189,6 +4272,7 @@
         } catch (error) {
           saveBtn.disabled = true;
           meta.textContent = "Persona unavailable: " + error.message;
+          document.getElementById("persona-overview-base").textContent = "Unavailable";
         }
       };
 
@@ -4814,6 +4898,7 @@
         if (tzInput) tzInput.value = String(settings.timezone || "UTC");
         const pendingCount = (ov.proposals || []).filter((p) => p.status === "pending").length;
         meta.textContent = `v${Number(state.version || 0)} · ${Number(ov.unprocessed_older || 0)} unprocessed N-1 · ${pendingCount} pending`;
+        document.getElementById("persona-overview-diary").textContent = `${settings.diary_enabled ? "Enabled" : "Disabled"} · ${Array.isArray(ov.recent_diary) ? ov.recent_diary.length : 0} entries · ${Number(ov.unprocessed_older || 0)} unprocessed`;
 
         if (stateEl) {
           const sumBox = element("div", "", "item");
@@ -6094,6 +6179,7 @@
           refreshTasks(),
           refreshDevices(),
           loadPersonaBase(),
+          loadOwnerProfile(),
           loadPersonaTemplates(),
           loadSelfEvolve(),
           loadAffectEngine(),

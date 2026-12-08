@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -414,4 +415,113 @@ func TestLane1SkillToolLoopAndPromptInjectionFence(t *testing.T) {
 			t.Fatalf("expected unregistered skill decline, calls=%d out=%+v err=%v", sk.calls, unknownOut, err)
 		}
 	})
+}
+
+func TestLane1MemoryQueryPreservesTurnOneStateAndFencesTurnTwo(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC)
+	store := NewMemoryStore()
+	wm, err := NewWorkingMemory("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger := NewMemoryLedger()
+	affect := NewAffectStore(nil)
+	if _, err := affect.SaveSettings(ctx, "owner-1", true, AffectModeFull); err != nil {
+		t.Fatal(err)
+	}
+	if err := affect.SaveState(ctx, DefaultAffectState("owner-1", "default", now)); err != nil {
+		t.Fatal(err)
+	}
+	diaryDB, _, err := OpenDatabase(ctx, filepath.Join(t.TempDir(), "turn-state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer diaryDB.Close()
+	diaryStore, err := NewSelfEvolveStore(diaryDB, ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := diaryStore.SaveSettings(ctx, SelfEvolveSettings{OwnerID: "owner-1", DiaryEnabled: true, Timezone: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
+	diaryStore.SetClock(func() time.Time { return now })
+	memories := []contracts.MemoryMutationRequest{{
+		OwnerID: "owner-1", DeviceID: "test", ClientMutationID: "seed",
+		Actor: "owner-1", Operation: contracts.MutationCreate,
+		RecordType: contracts.ClaimRecordPreference, ClaimStatus: contracts.ClaimSupported,
+		VerificationState: contracts.VerifyUserVerified, Scope: "core", Subject: "style",
+		ContentBody: "Concise answers", DataClass: contracts.DataClassPersonal,
+		SourceType: "companion_explicit",
+	}}
+	for _, mutation := range memories {
+		if _, err := ledger.ApplyMutation(ctx, mutation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	skill := &stubSkill{spec: CapabilitySpec{Name: "memory_query", Kind: "skill", Description: "Read memory"}, out: "matching memory"}
+	skills := NewSkillRegistry(skill)
+	model := &sequenceTriageModel{decisions: []TriageDecision{
+		{
+			Decision:         DecisionToolCall,
+			ToolCall:         &ToolCallSpec{Name: "memory_query", Input: json.RawMessage(`{"query":"style"}`)},
+			AffectEvent:      &AffectEvent{Mood: "warm"},
+			DiaryAppend:      &DiaryAppendOp{Entry: "turn one diary", Summary: "turn one"},
+			MemoryProposals:  []MemoryProposalOp{{Scope: "core", RecordType: "preference", Subject: "turn_one", Statement: "Turn one memory"}},
+			WorkingMemoryOps: []WorkingMemoryOp{{Op: "set", Key: "topic", Value: "turn one"}},
+		},
+		{
+			Decision:         DecisionFastReply,
+			ReplyText:        "Done",
+			AffectEvent:      &AffectEvent{Mood: "obsessed"},
+			DiaryAppend:      &DiaryAppendOp{Entry: "turn two diary"},
+			MemoryProposals:  []MemoryProposalOp{{Scope: "core", RecordType: "preference", Subject: "turn_two", Statement: "Turn two memory"}},
+			WorkingMemoryOps: []WorkingMemoryOp{{Op: "set", Key: "topic", Value: "turn two"}},
+		},
+	}}
+	rec := DefaultReceptionistWithOptions(store, model, nil, func() time.Time { return now }, ReceptionistOptions{
+		AuthorizedOwnerID: "owner-1", AllowedTelegramActors: []string{"12345"},
+		WorkingMemory: wm, MemoryLedger: ledger, MemoryOwnerID: "owner-1",
+		AffectStore: affect, AffectOwnerID: "owner-1",
+		SelfEvolve: NewSelfEvolveEngine(diaryStore, nil, nil), SelfEvolveOwnerID: "owner-1",
+		Skills: skills,
+	})
+	sig := contracts.Signal{
+		Source: "telegram:bot", Provider: "telegram", EventID: "memory-query-turn",
+		Actor: "12345", Kind: "message", ConversationID: "telegram:12345",
+		ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "12345"},
+		IsDirect:    boolPointer(true), Lane: contracts.LaneInteractive,
+		Payload: json.RawMessage(`{"text":"What do you remember about my style?"}`),
+	}
+	out, err := rec(ctx, StoredSignal{Signal: sig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.afterCommit != nil {
+		out.afterCommit()
+	}
+	if model.idx != 2 || skill.calls != 1 {
+		t.Fatalf("model passes=%d, tool calls=%d", model.idx, skill.calls)
+	}
+	if !strings.Contains(wm.notes(sig), "turn one") || strings.Contains(wm.notes(sig), "turn two") {
+		t.Fatalf("working memory did not preserve only turn one: %s", wm.notes(sig))
+	}
+	if strings.Contains(wm.notes(sig), "injected_slot") {
+		t.Fatalf("Turn 2 working-memory mutation was retained: %s", wm.notes(sig))
+	}
+	state, err := affect.GetState(ctx, "owner-1", "")
+	if err != nil || state.Mood != "warm" || state.TurnsSinceEvent != 0 {
+		t.Fatalf("affect state = %+v, %v", state, err)
+	}
+	diaryEntries, err := diaryStore.SearchDiary(ctx, "owner-1", "", "", "", 10, 0)
+	if err != nil || len(diaryEntries) != 1 || diaryEntries[0].Content != "turn one diary" {
+		t.Fatalf("diary entries = %+v, %v", diaryEntries, err)
+	}
+	if diaryEntries[0].DiaryDate != "2026-12-08" {
+		t.Fatalf("Turn 1 diary date = %q", diaryEntries[0].DiaryDate)
+	}
+	candidates, err := memoryCandidateStoreFor(ledger).ListPending(ctx, "owner-1")
+	if err != nil || len(candidates) != 1 || candidates[0].Subject != "turn_one" || candidates[0].SourceSignalID != "memory-query-turn" {
+		t.Fatalf("pending memory proposals = %+v, %v", candidates, err)
+	}
 }

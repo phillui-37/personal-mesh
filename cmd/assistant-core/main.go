@@ -415,6 +415,17 @@ func runContext(ctx context.Context, args []string) error {
 	cronEmitter := cron.NewEmitter(emitters.FuncSink(store.IngestSignal), cronJobs, logger)
 
 	apiServer := assistant.NewServerWithOptions(store, ledger, authToken, deviceTokens, logger)
+	memoryOwner := singleOwnerID(deviceTokens)
+	if memoryOwner == "" && len(deviceTokens) == 0 {
+		memoryOwner = strings.TrimSpace(cfg.PersonaDigest.OwnerID)
+		if memoryOwner == "" {
+			memoryOwner = strings.TrimSpace(cfg.InfoSources.OwnerID)
+		}
+	}
+	ownerProfileStore := assistant.NewOwnerProfileStore(sqlDB)
+	if memoryOwner != "" {
+		apiServer.SetOwnerProfileStore(ownerProfileStore, memoryOwner)
+	}
 	var hkMu sync.RWMutex
 	hkCfg := cfg.Housekeep
 	if sqlDB != nil {
@@ -591,7 +602,7 @@ func runContext(ctx context.Context, args []string) error {
 		}
 		fleetOwner := singleOwnerID(deviceTokens)
 		memoryOwner := fleetOwner
-		if memoryOwner == "" && len(deviceTokens) == 0 {
+		if memoryOwner == "" {
 			memoryOwner = strings.TrimSpace(cfg.PersonaDigest.OwnerID)
 			if memoryOwner == "" {
 				memoryOwner = strings.TrimSpace(cfg.InfoSources.OwnerID)
@@ -1008,6 +1019,8 @@ func runContext(ctx context.Context, args []string) error {
 				StickerMediaFetcher: tgMediaFetcher,
 				MemoryLedger:        ledger,
 				MemoryOwnerID:       memoryOwner,
+				OwnerProfileStore:   ownerProfileStore,
+				OwnerProfileOwnerID: memoryOwner,
 				DiaryRouteAllowed: func(route string) bool {
 					diaryLocalOnlyMu.RLock()
 					localOnly := diaryLocalOnly

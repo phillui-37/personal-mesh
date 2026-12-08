@@ -128,6 +128,14 @@ CREATE INDEX IF NOT EXISTS idx_outbox_actions_task
 `
 
 const sqliteSchema = `
+CREATE TABLE IF NOT EXISTS owner_profiles (
+    owner_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL DEFAULT '',
+    profile_markdown TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS github_watches (
     repo TEXT PRIMARY KEY,
     enabled BOOLEAN NOT NULL,
