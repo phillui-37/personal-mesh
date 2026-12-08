@@ -971,6 +971,7 @@ const run = async () => {
   get("se-sleep-enabled").checked = true;
   get("se-auto-apply").checked = false;
   get("se-timezone").value = "Asia/Hong_Kong";
+  get("se-idle-cooldown").value = "123";
   enqueue("PUT", "/local/persona/self-evolve/settings", response(200, {
     diary_enabled: true,
     sleep_enabled: true,
@@ -979,7 +980,7 @@ const run = async () => {
     idle_cooldown_seconds: 60
   }));
   enqueue("GET", "/local/persona/self-evolve", response(200, {
-    settings: { diary_enabled: true, sleep_enabled: true, auto_apply_persona_notes: false, timezone: "Asia/Hong_Kong" },
+    settings: { diary_enabled: true, sleep_enabled: true, auto_apply_persona_notes: false, timezone: "Asia/Hong_Kong", idle_cooldown_seconds: 123 },
     state: { version: 1, diary_summary: "Summary " + hostile, observations: "Obs " + hostile },
     versions: [{ version: 1, reason: "initial " + hostile }],
     proposals: [{
@@ -987,7 +988,8 @@ const run = async () => {
       target_layer: "persona_notes",
       status: "pending",
       rationale: "Consolidated " + hostile,
-      proposed_observations: "- [2026-12-06] Prefers direct replies " + hostile
+      proposed_observations: "- [2026-12-06] Prefers direct replies " + hostile,
+      proposed_diary_summary: "Summary diff " + hostile
     }],
     recent_diary: [{ id: "diary-1", diary_date: "2026-12-06", content: "Entry " + hostile }],
     unprocessed_older: 1
@@ -995,9 +997,12 @@ const run = async () => {
   await get("self-evolve-settings-form").dispatch("submit");
   const sePut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/persona/self-evolve/settings");
   assert.equal(JSON.parse(sePut.body).diary_enabled, true);
+  assert.equal(JSON.parse(sePut.body).idle_cooldown_seconds, 123);
   assert.ok(get("self-evolve-meta").textContent.includes("1 pending"));
   assert.ok(get("self-evolve-state").textContent.includes(hostile));
   assert.ok(get("self-evolve-diary-list").textContent.includes(hostile));
+  assert.ok(get("self-evolve-proposals").textContent.includes("Observations:"));
+  assert.ok(get("self-evolve-proposals").textContent.includes("Summary diff"));
 
   const findSEButtons = (root, label) => {
     const out = [];

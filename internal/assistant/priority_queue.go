@@ -23,6 +23,7 @@ var ErrLeaseLost = errors.New("assistant: signal lease lost or expired")
 type PriorityQueueStore interface {
 	Store
 	RecentConversationTurns(context.Context, StoredSignal) ([]ConversationTurn, error)
+	LastInteractiveActivity(context.Context) (time.Time, error)
 
 	// IngestPrioritySignal durably persists a signal with its lane, priority, and
 	// canonical channel metadata, enforcing UNIQUE(source, event_id).
@@ -50,6 +51,40 @@ type PriorityQueueStore interface {
 
 	// RequestTaskCancel marks cancel_requested_at on an active task for cooperative cancellation.
 	RequestTaskCancel(ctx context.Context, taskID string, now time.Time) error
+}
+
+func (m *MemoryStore) LastInteractiveActivity(_ context.Context) (time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var latest time.Time
+	for _, signal := range m.signals {
+		if signal.Lane != contracts.LaneInteractive {
+			continue
+		}
+		at := signal.ReceivedAt
+		if signal.ProcessedAt != nil {
+			at = *signal.ProcessedAt
+		}
+		if at.After(latest) {
+			latest = at
+		}
+	}
+	return latest, nil
+}
+
+func (s *SQLStore) LastInteractiveActivity(ctx context.Context) (time.Time, error) {
+	var latest sql.NullTime
+	err := s.db.QueryRowContext(ctx,
+		`SELECT MAX(COALESCE(processed_at, received_at)) FROM signals WHERE lane = $1`,
+		contracts.LaneInteractive,
+	).Scan(&latest)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !latest.Valid {
+		return time.Time{}, nil
+	}
+	return latest.Time, nil
 }
 
 func effectiveSignalPriorityAndLane(sig contracts.Signal) (int, string) {

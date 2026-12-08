@@ -622,13 +622,34 @@ func runContext(ctx context.Context, args []string) error {
 		var diarySkill *assistant.DiaryQuerySkill
 		if sqlDB != nil && memoryOwner != "" {
 			if seStore, serr := assistant.NewSelfEvolveStore(sqlDB, ledger); serr == nil {
-				selfEvolveEngine = assistant.NewSelfEvolveEngine(seStore, nil, func(ictx context.Context, _ time.Duration) (bool, error) {
+				var sleepConsolidator assistant.SleepConsolidator
+				if cfg.ModelHubURL != "" {
+					sleepModel := strings.TrimSpace(cfg.DreamModel)
+					if sleepModel == "" || sleepModel == "rules" {
+						sleepModel = triageClient.CurrentModel()
+					}
+					sleepConsolidator = assistant.NewLLMSleepConsolidator(cfg.ModelHubURL, hubToken, func() string { return sleepModel }, func() bool {
+						diaryLocalOnlyMu.RLock()
+						defer diaryLocalOnlyMu.RUnlock()
+						return diaryLocalOnly
+					}, nil)
+				}
+				selfEvolveEngine = assistant.NewSelfEvolveEngine(seStore, sleepConsolidator, func(ictx context.Context, cooldown time.Duration) (bool, error) {
 					activeTasks, lerr := store.ListTasks(ictx, assistant.TaskFilter{ExcludeTerminal: true, Limit: 25})
 					if lerr != nil {
 						return false, lerr
 					}
 					for _, t := range activeTasks {
 						if t.Status == contracts.TaskNew || t.Status == contracts.TaskActive {
+							return false, nil
+						}
+					}
+					if cooldown > 0 {
+						lastAt, aerr := store.LastInteractiveActivity(ictx)
+						if aerr != nil {
+							return false, aerr
+						}
+						if !lastAt.IsZero() && time.Since(lastAt) < cooldown {
 							return false, nil
 						}
 					}
