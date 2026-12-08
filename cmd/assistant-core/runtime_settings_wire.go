@@ -122,6 +122,9 @@ type runtimeHotReloadRefs struct {
 	hkCfg            *assistant.HousekeepConfig
 	diaryLocalOnlyMu *sync.RWMutex
 	diaryLocalOnly   *bool
+	opsLogsMu        *sync.RWMutex
+	opsLogsEnabled   *bool
+	opsLogsLocalOnly *bool
 	settingsStore    *assistant.RuntimeSettingsStore
 }
 
@@ -206,6 +209,30 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 			r.diaryLocalOnlyMu.Unlock()
 		}
 		hotReloaded = append(hotReloaded, "diary_local_only")
+	}
+	if hasKey("ops_logs_enabled") {
+		if r.opsLogsMu != nil && r.opsLogsEnabled != nil && r.settingsStore != nil {
+			enabled := true
+			if rec, err := r.settingsStore.Load(ctx); err == nil && rec.Overrides.OpsLogsEnabled != nil {
+				enabled = *rec.Overrides.OpsLogsEnabled
+			}
+			r.opsLogsMu.Lock()
+			*r.opsLogsEnabled = enabled
+			r.opsLogsMu.Unlock()
+		}
+		hotReloaded = append(hotReloaded, "ops_logs_enabled")
+	}
+	if hasKey("ops_logs_local_only") {
+		if r.opsLogsMu != nil && r.opsLogsLocalOnly != nil && r.settingsStore != nil {
+			localOnly := false
+			if rec, err := r.settingsStore.Load(ctx); err == nil && rec.Overrides.OpsLogsLocalOnly != nil {
+				localOnly = *rec.Overrides.OpsLogsLocalOnly
+			}
+			r.opsLogsMu.Lock()
+			*r.opsLogsLocalOnly = localOnly
+			r.opsLogsMu.Unlock()
+		}
+		hotReloaded = append(hotReloaded, "ops_logs_local_only")
 	}
 
 	restartKeys := []string{

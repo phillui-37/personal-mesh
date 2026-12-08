@@ -1790,7 +1790,7 @@ func TestReconcileWaitingWorkerDaguTasks(t *testing.T) {
 		case "/api/v1/dag-runs/github-issue-fix/act-1":
 			_, _ = w.Write([]byte(`{"dagRunDetails":{"name":"github-issue-fix","dagRunId":"act-1","statusLabel":"succeeded","workerId":"xps-9520"}}`))
 		case "/api/v1/dag-runs/github-issue-fix/act-2":
-			_, _ = w.Write([]byte(`{"dagRunDetails":{"name":"github-issue-fix","dagRunId":"act-2","statusLabel":"failed","workerId":"macbook-pro"}}`))
+			_, _ = w.Write([]byte(`{"dagRunDetails":{"name":"github-issue-fix","dagRunId":"act-2","statusLabel":"failed","workerId":"macbook-pro","nodes":[{"step":{"name":"run-tests"},"statusLabel":"failed","error":"raw secret should never leak to summary"}]}}`))
 		case "/api/v1/dag-runs/github-issue-fix/act-3":
 			_, _ = w.Write([]byte(`{"dagRunDetails":{"name":"github-issue-fix","dagRunId":"act-3","statusLabel":"running","workerId":"xps-9520"}}`))
 		default:
@@ -1892,6 +1892,9 @@ func TestReconcileWaitingWorkerDaguTasks(t *testing.T) {
 	}
 	if t2.Status != contracts.TaskFailed {
 		t.Fatalf("task-2 status = %s, want failed", t2.Status)
+	}
+	if !strings.Contains(t2.Summary, "step=run-tests") || strings.Contains(t2.Summary, "raw secret") {
+		t.Fatalf("task-2 summary should include sanitized step name without raw error: %q", t2.Summary)
 	}
 	if t3.Status != contracts.TaskWaitingWorker {
 		t.Fatalf("task-3 status = %s, want waiting_worker", t3.Status)

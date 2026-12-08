@@ -342,6 +342,31 @@ func (s *Server) UpdateCockpitRuntime(next CockpitConfig) {
 	s.personaMu.Unlock()
 }
 
+// CurrentCockpitConfigAndSecrets returns a snapshot of the live Cockpit log config and all
+// active redaction secrets (static config secrets, GitHub rotated tokens, and runtime secrets).
+func (s *Server) CurrentCockpitConfigAndSecrets() (CockpitConfig, []string) {
+	s.personaMu.Lock()
+	cfg := s.cockpitCfg
+	cfg.LogFiles = cloneStringMap(cfg.LogFiles)
+	secrets := append([]string(nil), s.cockpitSecrets...)
+	if s.githubCredential != nil {
+		for _, tok := range s.githubCredential() {
+			if tok != "" {
+				secrets = append(secrets, tok)
+			}
+		}
+	}
+	if s.runtimeSettings != nil && s.runtimeSettings.secrets != nil {
+		for _, tok := range s.runtimeSettings.secrets.RedactionSecrets() {
+			if tok != "" {
+				secrets = append(secrets, tok)
+			}
+		}
+	}
+	s.personaMu.Unlock()
+	return cfg, secrets
+}
+
 func (s *Server) handleCockpitOverview(w http.ResponseWriter, r *http.Request) {
 	s.personaMu.Lock()
 	cfg := s.cockpitCfg

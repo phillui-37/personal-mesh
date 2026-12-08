@@ -2263,6 +2263,8 @@
 
                   <h4>Runtime Tuning</h4>
                   <label><input id="cfg-diary-local-only" name="diary_local_only" type="checkbox"> Restrict Self-Evolve diary context &amp; queries to local model routes only (hot-reload)</label>
+                  <label><input id="cfg-ops-logs-enabled" name="ops_logs_enabled" type="checkbox"> Enable read-only ops/Dagu/dispatch log inspection (<code>ops_logs</code> skill &amp; <code>/logs</code>, hot-reload)</label>
+                  <label><input id="cfg-ops-logs-local-only" name="ops_logs_local_only" type="checkbox"> Restrict Lane 1 <code>ops_logs</code> summaries to local model routes only (hot-reload)</label>
                   <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
                     <label style="flex: 1 1 120px;">Log Level (hot-reload)
                       <select id="cfg-log-level" name="log_level">
@@ -5514,6 +5516,8 @@
         settingsSetVal("cfg-handoff-routes", JSON.stringify(eff.handoff_routes || [], null, 2));
         settingsSetVal("cfg-route-probes", JSON.stringify(eff.route_probe_urls || {}, null, 2));
         settingsSetCheck("cfg-diary-local-only", eff.diary_local_only);
+        settingsSetCheck("cfg-ops-logs-enabled", eff.ops_logs_enabled !== false);
+        settingsSetCheck("cfg-ops-logs-local-only", eff.ops_logs_local_only);
         settingsSetVal("cfg-log-level", eff.log_level || "info");
         settingsSetVal("cfg-poll-ms", eff.poll_interval_ms || 500);
         settingsSetVal("cfg-dispatch-ms", eff.dispatch_interval_ms || 500);
@@ -5702,6 +5706,8 @@
             handoff_routes: settingsParseJSON("cfg-handoff-routes", []),
             route_probe_urls: settingsParseJSON("cfg-route-probes", {}),
             diary_local_only: Boolean(document.getElementById("cfg-diary-local-only")?.checked),
+            ops_logs_enabled: Boolean(document.getElementById("cfg-ops-logs-enabled")?.checked),
+            ops_logs_local_only: Boolean(document.getElementById("cfg-ops-logs-local-only")?.checked),
             log_level: String(document.getElementById("cfg-log-level")?.value || "info").trim(),
             poll_interval_ms: settingsNum("cfg-poll-ms", 500),
             dispatch_interval_ms: settingsNum("cfg-dispatch-ms", 500),
@@ -5715,6 +5721,7 @@
 
       const defaultCommands = [
         { command: "status", usage: "/status", description: "Show active tasks and dead-letter signals" },
+        { command: "logs", usage: "/logs [task_id|dispatch|dagu [dag] [run_id]|service [name]|dlq]", description: "Inspect read-only task/dispatch errors, Dagu run/step logs, DLQ, and allowlisted service logs", aliases: ["log"] },
         { command: "help", usage: "/help", description: "List available assistant commands and usage" },
         { command: "approve", usage: "/approve <task_id> [note]", description: "Approve a task waiting for confirmation" },
         { command: "reject", usage: "/reject <task_id> [note]", description: "Reject and cancel a waiting task" },

@@ -152,6 +152,7 @@ type ConsumerResult struct {
 	Status        string        `json:"status"` // succeeded | failed | deferred | cancelled
 	ExternalRunID string        `json:"external_run_id,omitempty"`
 	WorkerID      string        `json:"worker_id,omitempty"`
+	FailedStep    string        `json:"failed_step,omitempty"`
 	Summary       string        `json:"summary,omitempty"`
 	Artifacts     []ArtifactRef `json:"artifacts,omitempty"`
 	Error         string        `json:"error,omitempty"`

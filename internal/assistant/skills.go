@@ -78,13 +78,42 @@ func (r *SkillRegistry) Len() int {
 	return len(r.order)
 }
 
-// Specs returns the capability specs for all registered skills in deterministic order.
+// IsEnabled reports whether the named skill is registered and currently enabled.
+func (r *SkillRegistry) IsEnabled(name string) bool {
+	s, ok := r.Get(name)
+	if !ok {
+		return false
+	}
+	if toggle, ok := s.(interface{ IsEnabled() bool }); ok {
+		return toggle.IsEnabled()
+	}
+	return true
+}
+
+// AllSpecs returns the capability specs for all registered skills regardless of live toggle state.
+func (r *SkillRegistry) AllSpecs() []CapabilitySpec {
+	if r == nil || len(r.order) == 0 {
+		return nil
+	}
+	out := make([]CapabilitySpec, 0, len(r.order))
+	for _, name := range r.order {
+		spec := r.skills[name].Spec()
+		spec.Kind = "skill"
+		out = append(out, spec)
+	}
+	return out
+}
+
+// Specs returns the capability specs for all registered enabled skills in deterministic order.
 func (r *SkillRegistry) Specs() []CapabilitySpec {
 	if r == nil || len(r.order) == 0 {
 		return nil
 	}
 	out := make([]CapabilitySpec, 0, len(r.order))
 	for _, name := range r.order {
+		if !r.IsEnabled(name) {
+			continue
+		}
 		spec := r.skills[name].Spec()
 		spec.Kind = "skill"
 		out = append(out, spec)

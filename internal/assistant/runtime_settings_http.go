@@ -116,6 +116,12 @@ func (ctrl *RuntimeSettingsController) buildView(ctx context.Context, rec Runtim
 	if rec.Overrides.DiaryLocalOnly != nil {
 		sanitized.DiaryLocalOnly = *rec.Overrides.DiaryLocalOnly
 	}
+	if rec.Overrides.OpsLogsEnabled != nil {
+		sanitized.OpsLogsEnabled = *rec.Overrides.OpsLogsEnabled
+	}
+	if rec.Overrides.OpsLogsLocalOnly != nil {
+		sanitized.OpsLogsLocalOnly = *rec.Overrides.OpsLogsLocalOnly
+	}
 	if ctrl.hasSecret(SecretReplyWebhookURL) {
 		sanitized.Consumers.ReplyWebhookConfigured = true
 	}

@@ -1098,11 +1098,16 @@ const run = async () => {
 
   get("cfg-log-level").value = "debug";
   get("cfg-cockpit-dags").value = "github-issue-fix, xps-release-app";
-  enqueue("PUT", "/local/settings", response(200, settingsFixture(1, "debug", ["log_level", "cockpit"])));
+  get("cfg-ops-logs-enabled").checked = true;
+  get("cfg-ops-logs-local-only").checked = true;
+  enqueue("PUT", "/local/settings", response(200, settingsFixture(1, "debug", ["log_level", "cockpit", "ops_logs_enabled", "ops_logs_local_only"])));
   await get("settings-cockpit-form").dispatch("submit");
   const settingsPut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/settings");
-  assert.equal(JSON.parse(settingsPut.body).log_level, "debug");
-  assert.ok(get("settings-feedback").textContent.includes("Hot-reloaded immediately: log_level, cockpit"));
+  const settingsBody = JSON.parse(settingsPut.body);
+  assert.equal(settingsBody.log_level, "debug");
+  assert.equal(settingsBody.ops_logs_enabled, true);
+  assert.equal(settingsBody.ops_logs_local_only, true);
+  assert.ok(get("settings-feedback").textContent.includes("Hot-reloaded immediately: log_level, cockpit, ops_logs_enabled, ops_logs_local_only"));
   assert.ok(get("settings-audit-list").textContent.includes(hostile));
 
   const secretRow = get("settings-secrets-list").children[0];
