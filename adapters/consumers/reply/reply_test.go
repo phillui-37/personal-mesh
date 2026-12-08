@@ -117,3 +117,121 @@ func TestTelegramSendPhotoMultipartAndPathBoundary(t *testing.T) {
 		t.Fatalf("Dispatch photo_base64 = (%+v, %v) file=%q", res2, err, gotFilename)
 	}
 }
+
+func TestTelegramSendStickerFileIDCacheAndFallback(t *testing.T) {
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3, 4}
+	stickerDir := t.TempDir()
+	stickerPath := filepath.Join(stickerDir, "stk_0123456789abcdef.png")
+	if err := os.WriteFile(stickerPath, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls []string
+	var rejectStaleFileID bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ct := r.Header.Get("Content-Type")
+		if strings.HasPrefix(ct, "multipart/form-data") {
+			if err := r.ParseMultipartForm(4 << 20); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			f, _, err := r.FormFile("sticker")
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = f.Close()
+			if len(calls) >= 2 {
+				calls = append(calls, "multipart:CAAC_test_456")
+				_, _ = w.Write([]byte(`{"ok":true,"result":{"sticker":{"file_id":"CAAC_test_456"}}}`))
+				return
+			}
+			calls = append(calls, "multipart:CAAC_test_123")
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"sticker":{"file_id":"CAAC_test_123"}}}`))
+			return
+		}
+		if strings.HasPrefix(ct, "application/json") {
+			var body struct {
+				ChatID  string `json:"chat_id"`
+				Sticker string `json:"sticker"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			calls = append(calls, "json:"+body.Sticker)
+			if rejectStaleFileID && body.Sticker == "CAAC_test_123" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"ok":false,"description":"Bad Request: wrong file identifier"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+	}))
+	defer srv.Close()
+
+	consumer := reply.NewConsumer(reply.Config{
+		ConsumerName:      reply.TelegramConsumerName,
+		TelegramAPIBase:   srv.URL,
+		TelegramToken:     "tok-123",
+		AllowedStickerDir: stickerDir,
+	})
+	makeStickerAction := func(id string) contracts.OutboxAction {
+		inBytes, _ := json.Marshal(map[string]any{
+			"channel":      "telegram",
+			"address":      "100001",
+			"sticker_path": stickerPath,
+		})
+		intentBytes, _ := json.Marshal(contracts.WorkIntent{
+			SchemaVersion: "1",
+			ActionID:      id,
+			TaskID:        "task-" + id,
+			Consumer:      reply.TelegramConsumerName,
+			Operation:     "send",
+			Input:         inBytes,
+		})
+		return contracts.OutboxAction{
+			ActionID:  id,
+			TaskID:    "task-" + id,
+			Consumer:  reply.TelegramConsumerName,
+			Operation: "send",
+			Payload:   intentBytes,
+		}
+	}
+
+	// 1st send uploads multipart and caches CAAC_test_123.
+	if res, err := consumer.Dispatch(context.Background(), makeStickerAction("act-1")); err != nil || res.Status != "succeeded" {
+		t.Fatalf("1st send = (%+v, %v)", res, err)
+	}
+	// 2nd send uses JSON file_id without re-uploading.
+	if res, err := consumer.Dispatch(context.Background(), makeStickerAction("act-2")); err != nil || res.Status != "succeeded" {
+		t.Fatalf("2nd send = (%+v, %v)", res, err)
+	}
+	// 3rd send fails JSON file_id -> evicts stale entry and transparently falls back to multipart.
+	rejectStaleFileID = true
+	if res, err := consumer.Dispatch(context.Background(), makeStickerAction("act-3")); err != nil || res.Status != "succeeded" {
+		t.Fatalf("3rd send fallback = (%+v, %v)", res, err)
+	}
+	// 4th send uses refreshed CAAC_test_456 over JSON.
+	if res, err := consumer.Dispatch(context.Background(), makeStickerAction("act-4")); err != nil || res.Status != "succeeded" {
+		t.Fatalf("4th send refreshed cache = (%+v, %v)", res, err)
+	}
+
+	want := []string{
+		"multipart:CAAC_test_123",
+		"json:CAAC_test_123",
+		"json:CAAC_test_123",
+		"multipart:CAAC_test_456",
+		"json:CAAC_test_456",
+	}
+	if len(calls) != len(want) {
+		t.Fatalf("calls = %v, want %v", calls, want)
+	}
+	for i := range want {
+		if calls[i] != want[i] {
+			t.Fatalf("calls[%d] = %q, want %q (all=%v)", i, calls[i], want[i], calls)
+		}
+	}
+}

@@ -145,6 +145,14 @@ func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) 
 		}
 
 		now := d.nowFn()
+		if res != nil && strings.HasPrefix(action.Consumer, "reply.") && strings.Contains(res.Summary, "skipped") {
+			d.logger.Warn("reply delivered with partial skip",
+				"action_id", action.ActionID,
+				"task_id", action.TaskID,
+				"consumer", action.Consumer,
+				"summary", res.Summary,
+			)
+		}
 		var resultSignal *contracts.Signal
 
 		// Feed non-reply consumer results back into the signal inbox so the single decision loop wakes parent tasks.

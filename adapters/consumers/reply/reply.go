@@ -3,6 +3,7 @@ package reply
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -88,6 +90,24 @@ type Config struct {
 	Now               func() time.Time
 }
 
+const maxCachedStickerFileIDs = 512
+
+func defaultReplyHTTPClient() *http.Client {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	// Force HTTP/1.1 for outbound Telegram uploads to avoid HTTP/2 single-stream flow-control throttling over high-RTT links.
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	return &http.Client{
+		Timeout:   45 * time.Second,
+		Transport: tr,
+	}
+}
+
 // Consumer delivers user-facing replies while honoring quiet-hours / urgency rules.
 type Consumer struct {
 	name              string
@@ -100,6 +120,8 @@ type Consumer struct {
 	quietHours        QuietHours
 	httpClient        *http.Client
 	nowFn             func() time.Time
+	stickerCacheMu    sync.RWMutex
+	stickerFileIDs    map[string]string
 }
 
 // NewConsumer creates a reply consumer adapter.
@@ -118,7 +140,7 @@ func NewConsumer(cfg Config) *Consumer {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = defaultReplyHTTPClient()
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -135,6 +157,7 @@ func NewConsumer(cfg Config) *Consumer {
 		quietHours:        cfg.QuietHours,
 		httpClient:        client,
 		nowFn:             nowFn,
+		stickerFileIDs:    make(map[string]string),
 	}
 }
 
@@ -254,6 +277,72 @@ func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxActi
 
 const maxTelegramStickerBytes = 512 << 10
 
+func (c *Consumer) getCachedStickerFileID(key string) string {
+	if key == "" {
+		return ""
+	}
+	c.stickerCacheMu.RLock()
+	id := c.stickerFileIDs[key]
+	c.stickerCacheMu.RUnlock()
+	return id
+}
+
+func (c *Consumer) putCachedStickerFileID(key, fileID string) {
+	if key == "" || fileID == "" {
+		return
+	}
+	c.stickerCacheMu.Lock()
+	if c.stickerFileIDs == nil {
+		c.stickerFileIDs = make(map[string]string)
+	}
+	if len(c.stickerFileIDs) >= maxCachedStickerFileIDs {
+		c.stickerFileIDs = make(map[string]string)
+	}
+	c.stickerFileIDs[key] = fileID
+	c.stickerCacheMu.Unlock()
+}
+
+func (c *Consumer) deleteCachedStickerFileID(key string) {
+	if key == "" {
+		return
+	}
+	c.stickerCacheMu.Lock()
+	delete(c.stickerFileIDs, key)
+	c.stickerCacheMu.Unlock()
+}
+
+func (c *Consumer) sendTelegramStickerByFileID(ctx context.Context, action contracts.OutboxAction, chatID, fileID string) (*contracts.ConsumerResult, error) {
+	body, err := json.Marshal(map[string]any{
+		"chat_id": chatID,
+		"sticker": fileID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	endpoint := fmt.Sprintf("%s/bot%s/sendSticker", c.telegramAPIBase, c.telegramToken)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("send telegram sticker file_id: %w", err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("telegram sendSticker (file_id) returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	return &contracts.ConsumerResult{
+		ActionID:      action.ActionID,
+		TaskID:        action.TaskID,
+		Status:        "succeeded",
+		ExternalRunID: action.ActionID,
+		Summary:       "delivered telegram sticker",
+	}, nil
+}
+
 func (c *Consumer) sendTelegramSticker(ctx context.Context, action contracts.OutboxAction, in replyInput) (*contracts.ConsumerResult, error) {
 	if c.allowedStickerDir == "" {
 		return nil, errors.New("sticker_path delivery requires allowed_sticker_dir")
@@ -278,6 +367,17 @@ func (c *Consumer) sendTelegramSticker(ctx context.Context, action contracts.Out
 	f, err := root.Open(rel)
 	if err != nil {
 		return nil, fmt.Errorf("open sticker_path: %w", err)
+	}
+	cacheKey := ""
+	if info, statErr := f.Stat(); statErr == nil {
+		cacheKey = fmt.Sprintf("%s|%d|%d", rel, info.Size(), info.ModTime().UnixNano())
+	}
+	if cachedID := c.getCachedStickerFileID(cacheKey); cachedID != "" {
+		if res, cerr := c.sendTelegramStickerByFileID(ctx, action, in.Address, cachedID); cerr == nil {
+			_ = f.Close()
+			return res, nil
+		}
+		c.deleteCachedStickerFileID(cacheKey)
 	}
 	data, rerr := io.ReadAll(io.LimitReader(f, maxTelegramStickerBytes+1))
 	_ = f.Close()
@@ -318,6 +418,21 @@ func (c *Consumer) sendTelegramSticker(ctx context.Context, action contracts.Out
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("telegram sendSticker returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	if cacheKey != "" {
+		var tgResp struct {
+			OK     bool `json:"ok"`
+			Result struct {
+				Sticker struct {
+					FileID string `json:"file_id"`
+				} `json:"sticker"`
+			} `json:"result"`
+		}
+		if json.Unmarshal(respBody, &tgResp) == nil && tgResp.OK {
+			if fid := strings.TrimSpace(tgResp.Result.Sticker.FileID); fid != "" {
+				c.putCachedStickerFileID(cacheKey, fid)
+			}
+		}
 	}
 	return &contracts.ConsumerResult{
 		ActionID:      action.ActionID,
