@@ -2212,3 +2212,389 @@ func TestGitHubReleaseWebhookDispatchesConfiguredReleaseDAG(t *testing.T) {
 		t.Fatalf("draft release from trusted bot must still be ignored: %+v (%v)", outBotDraft, err)
 	}
 }
+
+func TestScreenReviewNotificationAlertAndHoldAllNonOwner(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+
+	var holdMu sync.RWMutex
+	holdAll := false
+	notifyCfg := assistant.NotificationsConfig{
+		Enabled: true,
+		Targets: []assistant.NotificationTarget{
+			{Channel: "telegram", Address: "100001"},
+		},
+	}
+
+	codingHandler := buildBackendPoolHandlerWithOptions(
+		store,
+		stubTriageModel{decision: assistant.TriageDecision{Decision: assistant.DecisionIgnore}},
+		nil,
+		nil,
+		logging.NewJSONLogger(io.Discard, 0),
+		backendPoolOptions{
+			NotificationsFn: func() assistant.NotificationsConfig { return notifyCfg },
+			HoldAllNonOwnerIssuesFn: func() bool {
+				holdMu.RLock()
+				defer holdMu.RUnlock()
+				return holdAll
+			},
+		},
+	)
+
+	// 1. Non-owner detailed issue -> TaskWaitingApproval + telegram approval_requested outbox with Approve/Reject buttons.
+	extSig := assistant.StoredSignal{
+		Seq: 901,
+		Signal: contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         "github:example/personal-mesh",
+			EventID:        "gh-ext-notify-1",
+			Provider:       "github",
+			ConversationID: "github:example/personal-mesh#201",
+			Kind:           "github.webhook",
+			Lane:           contracts.LaneBackend,
+			EmittedAt:      now,
+			Payload:        json.RawMessage(`{"metadata":{"github_event":"issues","action":"opened","repo":"example/personal-mesh","number":201,"author":"stranger\nspoof","sender":"stranger\nspoof","title":"Add webhook\nmetrics","body":"Please add Prometheus metrics for webhook latency","html_url":"https://github.com/example/personal-mesh/issues/201"}}`),
+		},
+	}
+	out, err := codingHandler(ctx, extSig, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+	if err != nil {
+		t.Fatalf("codingHandler failed: %v", err)
+	}
+	if out.Task == nil || out.Task.Status != contracts.TaskWaitingApproval {
+		t.Fatalf("expected TaskWaitingApproval, got %+v", out.Task)
+	}
+	if len(out.Outbox) != 1 || out.Outbox[0].Consumer != "reply.telegram" {
+		t.Fatalf("expected 1 reply.telegram outbox action, got %+v", out.Outbox)
+	}
+	var intent contracts.WorkIntent
+	if err := json.Unmarshal(out.Outbox[0].Payload, &intent); err != nil {
+		t.Fatalf("unmarshal WorkIntent: %v", err)
+	}
+	var rp assistant.ReplyPayload
+	if err := json.Unmarshal(intent.Input, &rp); err != nil {
+		t.Fatalf("unmarshal ReplyPayload: %v", err)
+	}
+	if rp.Urgency != "urgent" || rp.Channel != "telegram" || rp.Address != "100001" {
+		t.Fatalf("unexpected notification target/urgency: %+v", rp)
+	}
+	for _, want := range []string{
+		"example/personal-mesh#201",
+		"Add webhook metrics",
+		"@stranger spoof",
+		"https://github.com/example/personal-mesh/issues/201",
+		"/approve " + out.Task.ID,
+		"/reject " + out.Task.ID,
+	} {
+		if !strings.Contains(rp.Text, want) {
+			t.Fatalf("expected %q in notification text %q", want, rp.Text)
+		}
+	}
+	if len(rp.Buttons) != 1 || len(rp.Buttons[0]) != 2 ||
+		rp.Buttons[0][0].Label != "Approve" || rp.Buttons[0][0].Data != "/approve "+out.Task.ID ||
+		rp.Buttons[0][1].Label != "Reject" || rp.Buttons[0][1].Data != "/reject "+out.Task.ID {
+		t.Fatalf("unexpected inline buttons: %+v", rp.Buttons)
+	}
+
+	// 2. Short/spam-like non-owner issue: rejected when HoldAllNonOwner=false, held when HoldAllNonOwner=true.
+	shortSig := assistant.StoredSignal{
+		Seq: 902,
+		Signal: contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         "github:example/personal-mesh",
+			EventID:        "gh-ext-short-1",
+			Provider:       "github",
+			ConversationID: "github:example/personal-mesh#202",
+			Kind:           "github.webhook",
+			Lane:           contracts.LaneBackend,
+			EmittedAt:      now,
+			Payload:        json.RawMessage(`{"metadata":{"github_event":"issues","action":"opened","repo":"example/personal-mesh","number":202,"author":"stranger","sender":"stranger","title":"asdf","body":"hi"}}`),
+		},
+	}
+	rejOut, err := codingHandler(ctx, shortSig, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+	if err != nil {
+		t.Fatalf("short issue (hold=false) error: %v", err)
+	}
+	if rejOut.Task != nil || len(rejOut.Outbox) != 0 {
+		t.Fatalf("expected silent reject when HoldAllNonOwner=false, got task=%+v outbox=%d", rejOut.Task, len(rejOut.Outbox))
+	}
+
+	holdMu.Lock()
+	holdAll = true
+	holdMu.Unlock()
+
+	holdOut, err := codingHandler(ctx, shortSig, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+	if err != nil {
+		t.Fatalf("short issue (hold=true) error: %v", err)
+	}
+	if holdOut.Task == nil || holdOut.Task.Status != contracts.TaskWaitingApproval || len(holdOut.Outbox) != 1 {
+		t.Fatalf("expected TaskWaitingApproval + 1 notification outbox when HoldAllNonOwner=true, got task=%+v outbox=%d", holdOut.Task, len(holdOut.Outbox))
+	}
+}
+
+func TestNonOwnerIssueHeldThenTelegramCallbackApprovedEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Date(2026, 12, 10, 14, 15, 0, 0, time.UTC)
+
+	var statusCalls []string
+	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		statusCalls = append(statusCalls, fmt.Sprintf("%s %s status=%v", r.Method, r.URL.Path, body["status"]))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ghAPI.Close()
+
+	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase:      ghAPI.URL,
+		Token:        "ghp-test",
+		AllowedRepos: []string{"example/personal-mesh"},
+		HTTPClient:   ghAPI.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := backendPoolOptions{
+		Notifications: assistant.NotificationsConfig{
+			Enabled: true,
+			Targets: []assistant.NotificationTarget{{Channel: "telegram", Address: "100001"}},
+		},
+		HoldAllNonOwnerIssuesFn: func() bool { return true },
+	}
+	codingHandler := buildBackendPoolHandlerWithOptions(store, stubTriageModel{decision: assistant.TriageDecision{Decision: assistant.DecisionIgnore}}, pub, nil, logging.NewJSONLogger(io.Discard, 0), opts)
+	detHandler := buildBackendPoolHandlerWithOptions(store, nil, pub, nil, logging.NewJSONLogger(io.Discard, 0), opts)
+
+	// 1. Ingest and process non-owner issue -> held in TaskWaitingApproval with Telegram notification + buttons.
+	issueSig := contracts.Signal{
+		SchemaVersion:  "1",
+		Source:         "github:example/personal-mesh",
+		EventID:        "gh-e2e-ext-203",
+		Provider:       "github",
+		ConversationID: "github:example/personal-mesh#203",
+		Kind:           "github.webhook",
+		Lane:           contracts.LaneBackend,
+		EmittedAt:      now,
+		Payload:        json.RawMessage(`{"metadata":{"github_event":"issues","action":"opened","repo":"example/personal-mesh","number":203,"author":"external-user","sender":"external-user","title":"Fix panic in router","body":"Stack trace attached","html_url":"https://github.com/example/personal-mesh/issues/203"}}`),
+	}
+	if _, _, err := store.IngestPrioritySignal(ctx, issueSig); err != nil {
+		t.Fatal(err)
+	}
+	leased, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w-code", time.Minute, now.Add(time.Second))
+	if err != nil || leased == nil {
+		t.Fatalf("claim issue signal: %v %v", leased, err)
+	}
+	screenOut, err := codingHandler(ctx, *leased, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+	if err != nil {
+		t.Fatalf("codingHandler failed: %v", err)
+	}
+	if screenOut.Task == nil || screenOut.Task.Status != contracts.TaskWaitingApproval || len(screenOut.Outbox) != 1 {
+		t.Fatalf("expected held task + 1 notification, got task=%+v outbox=%d", screenOut.Task, len(screenOut.Outbox))
+	}
+	if _, err := store.CompleteLeasedSignal(ctx, leased.Seq, "w-code", assistant.DecisionCommit{
+		SignalSource:  leased.Signal.Source,
+		SignalEventID: leased.Signal.EventID,
+		Task:          screenOut.Task,
+		IsNewTask:     true,
+		Events:        screenOut.Events,
+		OutboxActions: screenOut.Outbox,
+		CommittedAt:   now,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Owner taps Telegram inline Approve button -> Receptionist receives /approve <taskID> from private Telegram DM.
+	rec := assistant.DefaultReceptionistWithOptions(store, nil, nil, func() time.Time { return now }, assistant.ReceptionistOptions{
+		AllowedTelegramActors: []string{"100001"},
+	})
+	cbPayload, _ := json.Marshal(map[string]any{"text": "/approve " + screenOut.Task.ID})
+	isDirect := true
+	cbSig := contracts.Signal{
+		SchemaVersion:  "1",
+		Source:         "telegram:main",
+		EventID:        "tg-cb-approve-203",
+		EmittedAt:      now,
+		Actor:          "100001",
+		IsDirect:       &isDirect,
+		ReplyTarget:    &contracts.ReplyTarget{Channel: "telegram", Address: "100001"},
+		Kind:           "message",
+		Payload:        cbPayload,
+		Lane:           contracts.LaneInteractive,
+		Provider:       "telegram",
+		AccountID:      "main",
+		ConversationID: "telegram:main:100001",
+		EventKind:      contracts.EventApproval,
+	}
+	if _, err := store.IngestSignal(ctx, cbSig); err != nil {
+		t.Fatal(err)
+	}
+	appOut, err := rec(ctx, assistant.StoredSignal{Seq: 2, Signal: cbSig})
+	if err != nil || appOut.Offload == nil || appOut.Task == nil || appOut.Task.Status != contracts.TaskActive {
+		t.Fatalf("expected /approve to transition active and emit offload, got out=%+v err=%v", appOut, err)
+	}
+	if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{
+		SignalSource:  cbSig.Source,
+		SignalEventID: cbSig.EventID,
+		Task:          appOut.Task,
+		Events:        appOut.Events,
+		CommittedAt:   now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	offSeq, _, err := store.IngestPrioritySignal(ctx, *appOut.Offload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. PoolDeterministic executes approved dispatch_github_issue -> Dagu github-issue-fix + issue status In progress.
+	detOut, err := detHandler(ctx, assistant.StoredSignal{Seq: offSeq, Signal: *appOut.Offload}, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
+	if err != nil {
+		t.Fatalf("detHandler failed: %v", err)
+	}
+	if detOut.Task == nil || detOut.Task.Status != contracts.TaskWaitingConsumer || len(detOut.Outbox) != 1 || detOut.Outbox[0].Consumer != dagu.ConsumerName {
+		t.Fatalf("expected waiting_consumer + consumer.dagu outbox, got task=%+v outbox=%+v", detOut.Task, detOut.Outbox)
+	}
+	var daguIntent contracts.WorkIntent
+	if err := json.Unmarshal(detOut.Outbox[0].Payload, &daguIntent); err != nil {
+		t.Fatal(err)
+	}
+	var daguInput struct {
+		DAG    string `json:"dag"`
+		Params string `json:"params"`
+	}
+	if err := json.Unmarshal(daguIntent.Input, &daguInput); err != nil {
+		t.Fatal(err)
+	}
+	if daguInput.DAG != "github-issue-fix" || !strings.Contains(daguInput.Params, "ISSUE_NUMBER=203") || !strings.Contains(daguInput.Params, "ISSUE_CONTENT_SHA256=") {
+		t.Fatalf("unexpected Dagu input: %+v", daguInput)
+	}
+	if len(statusCalls) != 1 || !strings.Contains(statusCalls[0], "/repos/example/personal-mesh/issues/203 status=In progress") {
+		t.Fatalf("expected issue status update to In progress, got %+v", statusCalls)
+	}
+}
+
+func TestReconcilerHoldSignalFeedsIntoApprovalScreening(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Date(2026, 12, 10, 14, 30, 0, 0, time.UTC)
+
+	snaps := []assistant.GitHubIssueSnapshot{
+		{Repo: "example/personal-mesh", Number: 301, Title: "Owner Todo", Author: "example", Body: "Owner task", Status: "Todo", UpdatedAt: now},
+		{Repo: "example/personal-mesh", Number: 302, Title: "External Todo", Author: "contributor", Body: "short", HTMLURL: "https://github.com/example/personal-mesh/issues/302", Status: "Todo", UpdatedAt: now},
+		{Repo: "example/personal-mesh", Number: 303, Title: "Missing Author Todo", Author: "", Body: "No login", HTMLURL: "https://github.com/example/personal-mesh/issues/303", Status: "Todo", UpdatedAt: now},
+	}
+	plan := assistant.ReconcileGitHubIssues(snaps, nil, assistant.IssueReconcileConfig{MaxDispatchPerSweep: 5}, now)
+	if len(plan.ToDispatch) != 1 || plan.ToDispatch[0].Number != 301 {
+		t.Fatalf("expected only owner issue #301 in ToDispatch, got %+v", plan.ToDispatch)
+	}
+	if len(plan.ToHoldApproval) != 2 || plan.ToHoldApproval[0].Number != 302 || plan.ToHoldApproval[1].Number != 303 {
+		t.Fatalf("expected #302 and #303 in ToHoldApproval, got %+v", plan.ToHoldApproval)
+	}
+
+	codingHandler := buildBackendPoolHandlerWithOptions(
+		store,
+		stubTriageModel{decision: assistant.TriageDecision{Decision: assistant.DecisionIgnore}},
+		nil,
+		nil,
+		logging.NewJSONLogger(io.Discard, 0),
+		backendPoolOptions{
+			Notifications: assistant.NotificationsConfig{
+				Enabled: true,
+				Targets: []assistant.NotificationTarget{{Channel: "telegram", Address: "100001"}},
+			},
+			HoldAllNonOwnerIssuesFn: func() bool { return true },
+		},
+	)
+
+	for i, iss := range plan.ToHoldApproval {
+		sig, err := buildReconcilerHoldSignal(iss, now)
+		if err != nil {
+			t.Fatalf("buildReconcilerHoldSignal(%d): %v", iss.Number, err)
+		}
+		if sig.Source != "github:reconciler" || sig.Kind != "github.webhook" || sig.Provider != "github" {
+			t.Fatalf("unexpected reconciler hold signal metadata: %+v", sig)
+		}
+		if !strings.HasPrefix(sig.EventID, fmt.Sprintf("reconcile-hold-example/personal-mesh-%d-", iss.Number)) {
+			t.Fatalf("unexpected EventID %q", sig.EventID)
+		}
+		cls, err := (assistant.RuleFirstClassifier{}).Classify(ctx, assistant.StoredSignal{Seq: int64(950 + i), Signal: sig})
+		if err != nil || cls.Pool != contracts.PoolCodingStandard {
+			t.Fatalf("expected reconciler hold signal to classify as coding_standard, got %+v err=%v", cls, err)
+		}
+		out, err := codingHandler(ctx, assistant.StoredSignal{Seq: int64(950 + i), Signal: sig}, cls)
+		if err != nil {
+			t.Fatalf("codingHandler for held reconciler issue #%d failed: %v", iss.Number, err)
+		}
+		if out.Task == nil || out.Task.Status != contracts.TaskWaitingApproval || out.Task.ApprovalBinding == nil || out.Task.ApprovalBinding.Action != "dispatch_github_issue" {
+			t.Fatalf("expected TaskWaitingApproval with dispatch_github_issue binding for #%d, got %+v", iss.Number, out.Task)
+		}
+		if len(out.Outbox) != 1 || out.Outbox[0].Consumer != "reply.telegram" {
+			t.Fatalf("expected 1 telegram approval alert for #%d, got %+v", iss.Number, out.Outbox)
+		}
+	}
+}
+
+func TestRuntimeHotReloadRefs_NotificationsAndHoldAllNonOwner(t *testing.T) {
+	ctx := context.Background()
+	var notificationsMu sync.RWMutex
+	var notificationsCfg assistant.NotificationsConfig
+	var holdMu sync.RWMutex
+	var holdAllNonOwner bool
+
+	refs := &runtimeHotReloadRefs{
+		notificationsMu:       &notificationsMu,
+		notificationsCfg:      &notificationsCfg,
+		holdAllNonOwnerMu:     &holdMu,
+		holdAllNonOwnerIssues: &holdAllNonOwner,
+	}
+	poolOpts := backendPoolOptions{
+		NotificationsFn: func() assistant.NotificationsConfig {
+			notificationsMu.RLock()
+			defer notificationsMu.RUnlock()
+			return cloneNotificationsConfig(notificationsCfg)
+		},
+		HoldAllNonOwnerIssuesFn: func() bool {
+			holdMu.RLock()
+			defer holdMu.RUnlock()
+			return holdAllNonOwner
+		},
+	}
+
+	eff1 := assistant.Config{
+		Notifications: assistant.NotificationsConfig{
+			Enabled: true,
+			Targets: []assistant.NotificationTarget{{Channel: "telegram", Address: "100001"}},
+			Events:  []string{assistant.NotifyEventApprovalRequested},
+		},
+	}
+	hot, restart := refs.apply(ctx, eff1, []string{"notifications"})
+	if len(hot) != 1 || hot[0] != "notifications" {
+		t.Fatalf("expected notifications in hotReloaded, got %+v", hot)
+	}
+	if len(restart) != 0 {
+		t.Fatalf("expected notifications NOT to require restart, got %+v", restart)
+	}
+	gotNotif := effectiveNotifications(poolOpts)
+	if !gotNotif.Enabled || len(gotNotif.Targets) != 1 || gotNotif.Targets[0].Address != "100001" {
+		t.Fatalf("expected hot-reloaded notifications config, got %+v", gotNotif)
+	}
+
+	eff2 := eff1
+	eff2.GitHubWebhook.HoldAllNonOwnerIssues = true
+	hot2, restart2 := refs.apply(ctx, eff2, []string{"github_webhook"})
+	if len(hot2) != 0 || len(restart2) != 1 || restart2[0] != "github_webhook" {
+		t.Fatalf("expected github_webhook in restartRequired, got hot=%+v restart=%+v", hot2, restart2)
+	}
+	if !effectiveHoldAllNonOwner(poolOpts) {
+		t.Fatal("expected effectiveHoldAllNonOwner to hot-reload to true")
+	}
+
+	eff2.GitHubWebhook.HoldAllNonOwnerIssues = false
+	_, _ = refs.apply(ctx, eff2, []string{"github_webhook"})
+	if effectiveHoldAllNonOwner(poolOpts) {
+		t.Fatal("expected effectiveHoldAllNonOwner to hot-reload back to false")
+	}
+}

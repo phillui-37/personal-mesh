@@ -187,17 +187,53 @@ func (c *Consumer) Name() string {
 	return c.name
 }
 
+type replyButton struct {
+	Label string `json:"label"`
+	Data  string `json:"data"`
+}
+
 type replyInput struct {
-	Channel       string `json:"channel"`
-	Address       string `json:"address"`
-	Text          string `json:"text"`
-	Urgency       string `json:"urgency,omitempty"`
-	PhotoPath     string `json:"photo_path,omitempty"`
-	PhotoBase64   string `json:"photo_base64,omitempty"`
-	PhotoFilename string `json:"photo_filename,omitempty"`
-	PhotoURL      string `json:"photo_url,omitempty"`
-	StickerID     string `json:"sticker_id,omitempty"`
-	StickerPath   string `json:"sticker_path,omitempty"`
+	Channel       string          `json:"channel"`
+	Address       string          `json:"address"`
+	Text          string          `json:"text"`
+	Urgency       string          `json:"urgency,omitempty"`
+	Buttons       [][]replyButton `json:"buttons,omitempty"`
+	PhotoPath     string          `json:"photo_path,omitempty"`
+	PhotoBase64   string          `json:"photo_base64,omitempty"`
+	PhotoFilename string          `json:"photo_filename,omitempty"`
+	PhotoURL      string          `json:"photo_url,omitempty"`
+	StickerID     string          `json:"sticker_id,omitempty"`
+	StickerPath   string          `json:"sticker_path,omitempty"`
+}
+
+type telegramInlineButton struct {
+	Text         string `json:"text"`
+	CallbackData string `json:"callback_data"`
+}
+
+func buildInlineKeyboard(rows [][]replyButton) [][]telegramInlineButton {
+	if len(rows) == 0 {
+		return nil
+	}
+	var keyboard [][]telegramInlineButton
+	for _, row := range rows {
+		var builtRow []telegramInlineButton
+		for _, btn := range row {
+			label := strings.TrimSpace(btn.Label)
+			data := strings.TrimSpace(btn.Data)
+			if label == "" || data == "" || len(data) > 64 {
+				continue
+			}
+			builtRow = append(builtRow, telegramInlineButton{
+				Text:         label,
+				CallbackData: data,
+			})
+		}
+		if len(builtRow) > 0 {
+			keyboard = append(keyboard, builtRow)
+		}
+	}
+	return keyboard
 }
 
 func (in replyInput) hasPhoto() bool {
@@ -254,10 +290,16 @@ func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxActi
 	if in.hasSticker() && strings.TrimSpace(in.Text) == "" {
 		return c.sendTelegramSticker(ctx, action, in)
 	}
-	body, err := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"chat_id": in.Address,
 		"text":    in.Text,
-	})
+	}
+	if keyboard := buildInlineKeyboard(in.Buttons); len(keyboard) > 0 {
+		payload["reply_markup"] = map[string]any{
+			"inline_keyboard": keyboard,
+		}
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}

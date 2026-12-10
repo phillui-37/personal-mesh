@@ -16,18 +16,25 @@ import (
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
+// ReplyButton defines one interactive button attached to a reply.<channel> action.
+type ReplyButton struct {
+	Label string `json:"label"`
+	Data  string `json:"data"`
+}
+
 // ReplyPayload is the normalized input payload emitted for reply.<channel> outbox actions.
 type ReplyPayload struct {
-	Channel       string `json:"channel"`
-	Address       string `json:"address"`
-	Text          string `json:"text"`
-	Urgency       string `json:"urgency,omitempty"`
-	PhotoPath     string `json:"photo_path,omitempty"`
-	PhotoBase64   string `json:"photo_base64,omitempty"`
-	PhotoFilename string `json:"photo_filename,omitempty"`
-	PhotoURL      string `json:"photo_url,omitempty"`
-	StickerID     string `json:"sticker_id,omitempty"`
-	StickerPath   string `json:"sticker_path,omitempty"`
+	Channel       string          `json:"channel"`
+	Address       string          `json:"address"`
+	Text          string          `json:"text"`
+	Urgency       string          `json:"urgency,omitempty"`
+	PhotoPath     string          `json:"photo_path,omitempty"`
+	PhotoBase64   string          `json:"photo_base64,omitempty"`
+	PhotoFilename string          `json:"photo_filename,omitempty"`
+	PhotoURL      string          `json:"photo_url,omitempty"`
+	StickerID     string          `json:"sticker_id,omitempty"`
+	StickerPath   string          `json:"sticker_path,omitempty"`
+	Buttons       [][]ReplyButton `json:"buttons,omitempty"`
 }
 
 // NodeReadyPayload is expected for signals with kind == "node.ready".

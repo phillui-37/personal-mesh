@@ -524,3 +524,64 @@ func TestGitHubPublisher_CreateIssueIncompleteSearchAndPartialPostFailClosed(t *
 		t.Fatal("expected error on truncated POST response")
 	}
 }
+
+func TestGitHubPublisher_ListOpenIssuesDecodesAuthorBodyAndHTMLURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{
+				"number": 101,
+				"title": "  External bug report  ",
+				"body": "  Repro steps here  ",
+				"html_url": " https://github.com/example/app/issues/101 ",
+				"user": {"login": " external-dev "},
+				"status": "Todo",
+				"updated_at": "2026-12-10T05:00:00Z"
+			},
+			{
+				"number": 102,
+				"title": "PR item must be skipped",
+				"body": "PR body",
+				"html_url": "https://github.com/example/app/pull/102",
+				"user": {"login": "example"},
+				"pull_request": {"url": "https://api.github.com/repos/example/app/pulls/102"},
+				"updated_at": "2026-12-10T05:05:00Z"
+			},
+			{
+				"number": 103,
+				"title": "Missing user",
+				"body": "",
+				"html_url": "https://github.com/example/app/issues/103",
+				"status": {"name": "Backlog"},
+				"updated_at": "2026-12-10T05:10:00Z"
+			}
+		]`))
+	}))
+	defer srv.Close()
+
+	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase:      srv.URL,
+		Token:        "ghp-test",
+		AllowedRepos: []string{"example/app"},
+		HTTPClient:   srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := pub.ListOpenIssues(context.Background(), "example/app", 10)
+	if err != nil {
+		t.Fatalf("ListOpenIssues: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 non-PR issues, got %d: %+v", len(items), items)
+	}
+	if items[0].Number != 101 || items[0].Author != "external-dev" || items[0].Body != "Repro steps here" ||
+		items[0].HTMLURL != "https://github.com/example/app/issues/101" || items[0].Status != "Todo" ||
+		items[0].Title != "External bug report" {
+		t.Fatalf("unexpected decoded issue #101: %+v", items[0])
+	}
+	if items[1].Number != 103 || items[1].Author != "" || items[1].Status != "Backlog" {
+		t.Fatalf("unexpected decoded issue #103: %+v", items[1])
+	}
+}

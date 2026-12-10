@@ -64,9 +64,9 @@ func TestDLQReviewPolicyClassificationAndBoundedAutoReplay(t *testing.T) {
 func TestReconcileGitHubIssuesDanglingAndBacklogGuard(t *testing.T) {
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	issues := []GitHubIssueSnapshot{
-		{Repo: "example/repo", Number: 1, Title: "Todo 1", Status: "Todo", UpdatedAt: now.Add(-10 * time.Minute)},
-		{Repo: "example/repo", Number: 2, Title: "Todo 2", Status: "Todo", UpdatedAt: now.Add(-10 * time.Minute)},
-		{Repo: "example/repo", Number: 3, Title: "Todo 3 capped", Status: "Todo", UpdatedAt: now.Add(-10 * time.Minute)},
+		{Repo: "example/repo", Number: 1, Title: "Todo 1", Author: "example", Status: "Todo", UpdatedAt: now.Add(-10 * time.Minute)},
+		{Repo: "example/repo", Number: 2, Title: "Todo 2", Author: "example", Status: "Todo", UpdatedAt: now.Add(-10 * time.Minute)},
+		{Repo: "example/repo", Number: 3, Title: "Todo 3 capped", Author: "example", Status: "Todo", UpdatedAt: now.Add(-10 * time.Minute)},
 		{Repo: "example/repo", Number: 4, Title: "Dangling in progress", Status: "In progress", UpdatedAt: now.Add(-2 * time.Hour)},
 		{Repo: "example/repo", Number: 5, Title: "Old backlog item", Status: "Backlog", UpdatedAt: now.Add(-10 * 24 * time.Hour)},
 		{Repo: "example/repo", Number: 6, Title: "Merged review", Status: "In review", LinkedPRMerged: true, UpdatedAt: now.Add(-time.Hour)},
@@ -74,6 +74,9 @@ func TestReconcileGitHubIssuesDanglingAndBacklogGuard(t *testing.T) {
 	plan := ReconcileGitHubIssues(issues, nil, IssueReconcileConfig{MaxDispatchPerSweep: 2}, now)
 	if len(plan.ToDispatch) != 2 {
 		t.Fatalf("expected bounded 2 dispatches, got %+v", plan.ToDispatch)
+	}
+	if len(plan.ToHoldApproval) != 0 {
+		t.Fatalf("expected 0 ToHoldApproval for owner-authored issues, got %+v", plan.ToHoldApproval)
 	}
 	if len(plan.ToResetTodo) != 1 || plan.ToResetTodo[0].Number != 4 {
 		t.Fatalf("expected dangling #4 reset to Todo, got %+v", plan.ToResetTodo)
@@ -88,6 +91,23 @@ func TestReconcileGitHubIssuesDanglingAndBacklogGuard(t *testing.T) {
 	}
 	if len(plan.ToMarkDone) != 1 || plan.ToMarkDone[0].Number != 6 {
 		t.Fatalf("expected merged #6 marked Done, got %+v", plan.ToMarkDone)
+	}
+}
+
+func TestReconcileGitHubIssuesHoldsExternalAndMissingAuthorTodo(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	issues := []GitHubIssueSnapshot{
+		{Repo: "example/repo", Number: 10, Title: "External Todo", Author: "contributor-a", Body: "Please fix X", HTMLURL: "https://github.com/example/repo/issues/10", Status: "Todo", UpdatedAt: now.Add(-10 * time.Minute)},
+		{Repo: "example/repo", Number: 11, Title: "Missing Author Todo", Author: "", Body: "No login", HTMLURL: "https://github.com/example/repo/issues/11", Status: "Todo", UpdatedAt: now.Add(-10 * time.Minute)},
+		{Repo: "example/repo", Number: 12, Title: "External Capped Todo", Author: "contributor-b", Status: "Todo", UpdatedAt: now.Add(-10 * time.Minute)},
+		{Repo: "example/repo", Number: 13, Title: "Owner Todo", Author: "example", Status: "Todo", UpdatedAt: now.Add(-10 * time.Minute)},
+	}
+	plan := ReconcileGitHubIssues(issues, nil, IssueReconcileConfig{MaxDispatchPerSweep: 2}, now)
+	if len(plan.ToDispatch) != 1 || plan.ToDispatch[0].Number != 13 {
+		t.Fatalf("expected only owner #13 in ToDispatch, got %+v", plan.ToDispatch)
+	}
+	if len(plan.ToHoldApproval) != 2 || plan.ToHoldApproval[0].Number != 10 || plan.ToHoldApproval[1].Number != 11 {
+		t.Fatalf("expected bounded [#10, #11] in ToHoldApproval, got %+v", plan.ToHoldApproval)
 	}
 }
 

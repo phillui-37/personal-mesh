@@ -13,6 +13,9 @@ type GitHubIssueSnapshot struct {
 	Repo           string
 	Number         int
 	Title          string
+	Body           string
+	HTMLURL        string
+	Author         string
 	Status         string // Backlog | Todo | In progress | In review
 	UpdatedAt      time.Time
 	HasOpenPR      bool
@@ -28,14 +31,15 @@ type IssueReconcileConfig struct {
 
 // IssueReconcilePlan lists concrete actions decided by one deterministic reconciliation sweep.
 type IssueReconcilePlan struct {
-	ToDispatch    []GitHubIssueSnapshot
-	ToResetTodo   []GitHubIssueSnapshot
-	ToMarkDone    []GitHubIssueSnapshot
-	BacklogDigest []GitHubIssueSnapshot
+	ToDispatch     []GitHubIssueSnapshot
+	ToHoldApproval []GitHubIssueSnapshot
+	ToResetTodo    []GitHubIssueSnapshot
+	ToMarkDone     []GitHubIssueSnapshot
+	BacklogDigest  []GitHubIssueSnapshot
 }
 
 // ReconcileGitHubIssues evaluates open issues against active control-plane tasks:
-// - Todo with no active task or open PR -> bounded ToDispatch
+// - Todo with no active task or open PR -> bounded ToDispatch (trusted owner) or ToHoldApproval (untrusted/missing author)
 // - In progress with no active task past StaleInProgressAge -> ToResetTodo (dangling recovery)
 // - Backlog untouched past BacklogReviewAge -> BacklogDigest ONLY (never auto-dispatched)
 // - In review with LinkedPRMerged -> ToMarkDone
@@ -83,8 +87,14 @@ func ReconcileGitHubIssues(
 
 		switch st {
 		case "todo":
-			if !hasActive && !iss.HasOpenPR && len(plan.ToDispatch) < maxDispatch {
-				plan.ToDispatch = append(plan.ToDispatch, iss)
+			if !hasActive && !iss.HasOpenPR {
+				if strings.TrimSpace(iss.Author) != "" && IsTrustedGitHubActor(iss.Author, iss.Repo, nil) {
+					if len(plan.ToDispatch) < maxDispatch {
+						plan.ToDispatch = append(plan.ToDispatch, iss)
+					}
+				} else if len(plan.ToHoldApproval) < maxDispatch {
+					plan.ToHoldApproval = append(plan.ToHoldApproval, iss)
+				}
 			}
 		case "in progress":
 			if !hasActive && !iss.HasOpenPR && !iss.UpdatedAt.IsZero() && now.Sub(iss.UpdatedAt) >= staleAge {

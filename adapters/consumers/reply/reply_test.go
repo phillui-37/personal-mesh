@@ -235,3 +235,162 @@ func TestTelegramSendStickerFileIDCacheAndFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestTelegramSendMessageInlineKeyboard(t *testing.T) {
+	var sentPayloads []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/bottok-123/sendMessage" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode sendMessage body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		sentPayloads = append(sentPayloads, payload)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	consumer := reply.NewConsumer(reply.Config{
+		ConsumerName:    reply.TelegramConsumerName,
+		TelegramAPIBase: srv.URL,
+		TelegramToken:   "tok-123",
+	})
+
+	makeTextAction := func(id string, input map[string]any) contracts.OutboxAction {
+		inBytes, _ := json.Marshal(input)
+		intentBytes, _ := json.Marshal(contracts.WorkIntent{
+			SchemaVersion: "1",
+			ActionID:      id,
+			TaskID:        "task-" + id,
+			Consumer:      reply.TelegramConsumerName,
+			Operation:     "send",
+			Input:         inBytes,
+		})
+		return contracts.OutboxAction{
+			ActionID:  id,
+			TaskID:    "task-" + id,
+			Consumer:  reply.TelegramConsumerName,
+			Operation: "send",
+			Payload:   intentBytes,
+		}
+	}
+
+	// 1. Valid multi-row buttons serialize into reply_markup.inline_keyboard.
+	res, err := consumer.Dispatch(context.Background(), makeTextAction("act-btn-valid", map[string]any{
+		"channel": "telegram",
+		"address": "100001",
+		"text":    "Approve issue #42?",
+		"buttons": [][]map[string]string{
+			{
+				{"label": "Approve", "data": "approve:42"},
+				{"label": "Reject", "data": "reject:42"},
+			},
+			{
+				{"label": "Details", "data": strings.Repeat("a", 64)},
+			},
+		},
+	}))
+	if err != nil || res.Status != "succeeded" {
+		t.Fatalf("Dispatch valid buttons = (%+v, %v)", res, err)
+	}
+
+	// 2. Oversized (>64 byte) callback_data and empty label/data are skipped; empty rows are dropped.
+	res2, err := consumer.Dispatch(context.Background(), makeTextAction("act-btn-filter", map[string]any{
+		"channel": "telegram",
+		"address": "100001",
+		"text":    "Filtered buttons",
+		"buttons": [][]map[string]string{
+			{
+				{"label": "", "data": "valid-data"},
+				{"label": "   ", "data": "valid-data-2"},
+				{"label": "EmptyData", "data": "   "},
+				{"label": "TooLong", "data": strings.Repeat("x", 65)},
+				{"label": "Keep", "data": "keep:1"},
+			},
+			{
+				{"label": "OnlyInvalid", "data": strings.Repeat("y", 65)},
+			},
+		},
+	}))
+	if err != nil || res2.Status != "succeeded" {
+		t.Fatalf("Dispatch filtered buttons = (%+v, %v)", res2, err)
+	}
+
+	// 3. Normal text-only message and all-invalid buttons both omit reply_markup.
+	res3, err := consumer.Dispatch(context.Background(), makeTextAction("act-text-only", map[string]any{
+		"channel": "telegram",
+		"address": "100001",
+		"text":    "Plain text",
+	}))
+	if err != nil || res3.Status != "succeeded" {
+		t.Fatalf("Dispatch text-only = (%+v, %v)", res3, err)
+	}
+	res4, err := consumer.Dispatch(context.Background(), makeTextAction("act-all-invalid", map[string]any{
+		"channel": "telegram",
+		"address": "100001",
+		"text":    "All invalid buttons",
+		"buttons": [][]map[string]string{
+			{
+				{"label": "", "data": "a"},
+				{"label": "TooLong", "data": strings.Repeat("z", 65)},
+			},
+		},
+	}))
+	if err != nil || res4.Status != "succeeded" {
+		t.Fatalf("Dispatch all-invalid buttons = (%+v, %v)", res4, err)
+	}
+
+	if len(sentPayloads) != 4 {
+		t.Fatalf("sentPayloads len = %d, want 4", len(sentPayloads))
+	}
+
+	// Verify #1 inline_keyboard structure.
+	markup1, ok := sentPayloads[0]["reply_markup"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected reply_markup in payload[0], got %+v", sentPayloads[0])
+	}
+	kb1, ok := markup1["inline_keyboard"].([]any)
+	if !ok || len(kb1) != 2 {
+		t.Fatalf("expected 2 keyboard rows, got %+v", markup1["inline_keyboard"])
+	}
+	row0 := kb1[0].([]any)
+	if len(row0) != 2 {
+		t.Fatalf("expected 2 buttons in row 0, got %+v", row0)
+	}
+	btn0 := row0[0].(map[string]any)
+	btn1 := row0[1].(map[string]any)
+	if btn0["text"] != "Approve" || btn0["callback_data"] != "approve:42" || btn1["text"] != "Reject" || btn1["callback_data"] != "reject:42" {
+		t.Fatalf("unexpected row 0 buttons: %+v", row0)
+	}
+	row1 := kb1[1].([]any)
+	if len(row1) != 1 || row1[0].(map[string]any)["callback_data"] != strings.Repeat("a", 64) {
+		t.Fatalf("unexpected row 1 buttons (64-byte boundary): %+v", row1)
+	}
+
+	// Verify #2 filtered buttons.
+	markup2, ok := sentPayloads[1]["reply_markup"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected reply_markup in payload[1], got %+v", sentPayloads[1])
+	}
+	kb2, ok := markup2["inline_keyboard"].([]any)
+	if !ok || len(kb2) != 1 {
+		t.Fatalf("expected 1 filtered keyboard row, got %+v", markup2["inline_keyboard"])
+	}
+	filteredRow := kb2[0].([]any)
+	if len(filteredRow) != 1 || filteredRow[0].(map[string]any)["text"] != "Keep" || filteredRow[0].(map[string]any)["callback_data"] != "keep:1" {
+		t.Fatalf("unexpected filtered row: %+v", filteredRow)
+	}
+
+	// Verify #3 and #4 omit reply_markup.
+	if _, exists := sentPayloads[2]["reply_markup"]; exists {
+		t.Fatalf("expected reply_markup omitted on text-only payload, got %+v", sentPayloads[2])
+	}
+	if _, exists := sentPayloads[3]["reply_markup"]; exists {
+		t.Fatalf("expected reply_markup omitted when all buttons invalid, got %+v", sentPayloads[3])
+	}
+}

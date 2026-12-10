@@ -300,6 +300,9 @@ func (p *Poller) PollOnce(ctx context.Context) (int, error) {
 				return ingested, fmt.Errorf("ingest telegram update %d: %w", upd.UpdateID, err)
 			}
 			ingested++
+			if upd.CallbackQuery != nil {
+				p.answerCallbackQuery(ctx, upd.CallbackQuery.ID)
+			}
 		}
 		nextOffset := upd.UpdateID + 1
 		if nextOffset > p.offset {
@@ -402,6 +405,57 @@ func (p *Poller) toChannelMessage(upd PollUpdate) (contracts.ChannelMessage, boo
 		Metadata:       meta,
 		EmittedAt:      emittedAt,
 	}, true
+}
+
+func (p *Poller) answerCallbackQuery(ctx context.Context, callbackQueryID string) {
+	if strings.TrimSpace(callbackQueryID) == "" {
+		return
+	}
+	payload, err := json.Marshal(struct {
+		CallbackQueryID string `json:"callback_query_id"`
+	}{CallbackQueryID: callbackQueryID})
+	if err != nil {
+		p.logger.Warn("marshal telegram answerCallbackQuery failed", "error", p.redact(err.Error()))
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	endpoint := fmt.Sprintf("%s/bot%s/answerCallbackQuery", p.apiBase, p.token)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		p.logger.Warn("build telegram answerCallbackQuery request failed", "error", p.redact(err.Error()))
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		p.logger.Warn("telegram answerCallbackQuery request failed", "error", p.redact(err.Error()))
+		return
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		p.logger.Warn("read telegram answerCallbackQuery response failed", "error", p.redact(err.Error()))
+		return
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		p.logger.Warn("telegram answerCallbackQuery returned non-2xx", "status", resp.StatusCode, "body", p.redact(strings.TrimSpace(string(body))))
+		return
+	}
+	var parsed struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description,omitempty"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		p.logger.Warn("decode telegram answerCallbackQuery response failed", "error", p.redact(err.Error()))
+		return
+	}
+	if !parsed.OK {
+		p.logger.Warn("telegram answerCallbackQuery not ok", "description", p.redact(parsed.Description))
+		return
+	}
 }
 
 func (p *Poller) saveOffset(offset int64) error {

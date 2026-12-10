@@ -434,6 +434,10 @@ func runContext(ctx context.Context, args []string) error {
 	}
 	var hkMu sync.RWMutex
 	hkCfg := cfg.Housekeep
+	var notificationsMu sync.RWMutex
+	notificationsCfg := cloneNotificationsConfig(cfg.Notifications)
+	var holdAllNonOwnerMu sync.RWMutex
+	holdAllNonOwnerIssues := cfg.GitHubWebhook.HoldAllNonOwnerIssues
 	if sqlDB != nil {
 		apiServer.SetHousekeepRunner(func(hctx context.Context, dryRun bool) (assistant.HousekeepReport, error) {
 			hkMu.RLock()
@@ -844,6 +848,16 @@ func runContext(ctx context.Context, args []string) error {
 			ReleaseDAGs:          cfg.GitHubWebhook.ReleaseDAGs,
 			Capabilities:         capabilityRegistry,
 			Notifications:        cfg.Notifications,
+			NotificationsFn: func() assistant.NotificationsConfig {
+				notificationsMu.RLock()
+				defer notificationsMu.RUnlock()
+				return cloneNotificationsConfig(notificationsCfg)
+			},
+			HoldAllNonOwnerIssuesFn: func() bool {
+				holdAllNonOwnerMu.RLock()
+				defer holdAllNonOwnerMu.RUnlock()
+				return holdAllNonOwnerIssues
+			},
 			InfoSources:          infoSourcesRunner,
 			ImageGen:             imageGen,
 			StickerStore:         stickerStore,
@@ -977,6 +991,9 @@ func runContext(ctx context.Context, args []string) error {
 									Repo:      oi.Repo,
 									Number:    oi.Number,
 									Title:     oi.Title,
+									Body:      oi.Body,
+									HTMLURL:   oi.HTMLURL,
+									Author:    oi.Author,
 									Status:    oi.Status,
 									UpdatedAt: oi.UpdatedAt,
 								})
@@ -1009,6 +1026,14 @@ func runContext(ctx context.Context, args []string) error {
 									ConversationID: fmt.Sprintf("github:%s#%d", strings.ToLower(dispIss.Repo), dispIss.Number),
 									EventKind:      contracts.EventMessage,
 								})
+							}
+							for _, holdIss := range plan.ToHoldApproval {
+								holdSig, herr := buildReconcilerHoldSignal(holdIss, nowTick.UTC())
+								if herr != nil {
+									logger.Warn("build reconciler hold signal failed", "repo", holdIss.Repo, "issue", holdIss.Number, "error", herr.Error())
+									continue
+								}
+								_, _, _ = store.IngestPrioritySignal(ctx, holdSig)
 							}
 							if len(plan.BacklogDigest) > 0 {
 								logger.Info("stale backlog issues awaiting owner promotion", "repo", r, "count", len(plan.BacklogDigest))
@@ -1144,14 +1169,18 @@ func runContext(ctx context.Context, args []string) error {
 		skillRegistry:      skillRegistry,
 		hasGitHubPublisher: ghPublisher != nil,
 		fleetOwner:         singleOwnerID(deviceTokens),
-		hkMu:             &hkMu,
-		hkCfg:            &hkCfg,
-		diaryLocalOnlyMu: &diaryLocalOnlyMu,
-		diaryLocalOnly:   &diaryLocalOnly,
-		opsLogsMu:        &opsLogsMu,
-		opsLogsEnabled:   &opsLogsEnabled,
-		opsLogsLocalOnly: &opsLogsLocalOnly,
-		settingsStore:    runtimeSettingsStore,
+		hkMu:                  &hkMu,
+		hkCfg:                 &hkCfg,
+		diaryLocalOnlyMu:      &diaryLocalOnlyMu,
+		diaryLocalOnly:        &diaryLocalOnly,
+		opsLogsMu:             &opsLogsMu,
+		opsLogsEnabled:        &opsLogsEnabled,
+		opsLogsLocalOnly:      &opsLogsLocalOnly,
+		notificationsMu:       &notificationsMu,
+		notificationsCfg:      &notificationsCfg,
+		holdAllNonOwnerMu:     &holdAllNonOwnerMu,
+		holdAllNonOwnerIssues: &holdAllNonOwnerIssues,
+		settingsStore:         runtimeSettingsStore,
 	}
 	apiServer.SetRuntimeSettings(assistant.RuntimeSettingsOptions{
 		BaseConfig: baseCfg,
@@ -1584,9 +1613,11 @@ type backendPoolOptions struct {
 	AllowedRepos      []string
 	DispatchAllowed   func(string) bool
 	ReleaseDAGs       map[string]assistant.GitHubReleaseDAGConfig
-	Capabilities      *assistant.CapabilityRegistry
-	Notifications     assistant.NotificationsConfig
-	InfoSources       assistant.InfoSourcesRunner
+	Capabilities            *assistant.CapabilityRegistry
+	Notifications           assistant.NotificationsConfig
+	NotificationsFn         func() assistant.NotificationsConfig
+	HoldAllNonOwnerIssuesFn func() bool
+	InfoSources             assistant.InfoSourcesRunner
 	ImageGen          assistant.ImageGenerator
 	StickerStore         *assistant.StickerStore
 	StickerOwnerID       string
@@ -1598,6 +1629,93 @@ type backendPoolOptions struct {
 	AllowedDraftReposFn  func() []string
 	Redactor             *logging.Redactor
 	RedactorSecretsFn    func() []string
+}
+
+func effectiveNotifications(opts backendPoolOptions) assistant.NotificationsConfig {
+	if opts.NotificationsFn != nil {
+		return opts.NotificationsFn()
+	}
+	return opts.Notifications
+}
+
+func effectiveHoldAllNonOwner(opts backendPoolOptions) bool {
+	return opts.HoldAllNonOwnerIssuesFn != nil && opts.HoldAllNonOwnerIssuesFn()
+}
+
+func approvalButtonsForTask(taskID string) [][]assistant.ReplyButton {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil
+	}
+	approveData := "/approve " + taskID
+	rejectData := "/reject " + taskID
+	if len(approveData) > 64 || len(rejectData) > 64 {
+		return nil
+	}
+	return [][]assistant.ReplyButton{{
+		{Label: "Approve", Data: approveData},
+		{Label: "Reject", Data: rejectData},
+	}}
+}
+
+func buildReconcilerHoldSignal(iss assistant.GitHubIssueSnapshot, now time.Time) (contracts.Signal, error) {
+	repo := strings.TrimSpace(iss.Repo)
+	repoLower := strings.ToLower(repo)
+	if !isSafeGitHubRepo(repo) || iss.Number <= 0 {
+		return contracts.Signal{}, fmt.Errorf("invalid reconciler issue snapshot: repo=%q number=%d", iss.Repo, iss.Number)
+	}
+	title := strings.TrimSpace(iss.Title)
+	body := strings.TrimSpace(iss.Body)
+	author := strings.TrimSpace(iss.Author)
+	htmlURL := strings.TrimSpace(iss.HTMLURL)
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	ch := sha256.New()
+	ch.Write([]byte(title))
+	ch.Write([]byte{0})
+	ch.Write([]byte(body))
+	contentDigest := hex.EncodeToString(ch.Sum(nil))
+
+	meta := map[string]any{
+		"github_event":         "issues",
+		"action":               "opened",
+		"repo":                 repo,
+		"number":               iss.Number,
+		"author":               author,
+		"sender":               author,
+		"title":                title,
+		"body":                 body,
+		"html_url":             htmlURL,
+		"issue_content_sha256": contentDigest,
+	}
+	text := fmt.Sprintf("[github issues/opened] %s#%d: %s", repo, iss.Number, title)
+	payload, err := json.Marshal(map[string]any{
+		"text":     text,
+		"metadata": meta,
+	})
+	if err != nil {
+		return contracts.Signal{}, fmt.Errorf("marshal reconciler hold payload: %w", err)
+	}
+	p2 := contracts.PriorityEvent
+	return contracts.Signal{
+		SchemaVersion:  "1",
+		Source:         "github:reconciler",
+		EventID:        fmt.Sprintf("reconcile-hold-%s-%d-%s", repoLower, iss.Number, contentDigest[:12]),
+		EmittedAt:      now,
+		Actor:          author,
+		Kind:           "github.webhook",
+		Payload:        payload,
+		Priority:       &p2,
+		Lane:           contracts.LaneBackend,
+		Provider:       "github",
+		AccountID:      repoLower,
+		ConversationID: fmt.Sprintf("github:%s#%d", repoLower, iss.Number),
+		EventKind:      contracts.EventWebhook,
+	}, nil
 }
 
 type fileInfoSourcesRunner struct {
@@ -2276,6 +2394,9 @@ func handleLane2DraftGitHubIssue(
 			Text:    replyText,
 			Urgency: "normal",
 		}
+		if cur == contracts.TaskWaitingApproval && binding != nil {
+			rp.Buttons = approvalButtonsForTask(taskID)
+		}
 		inputBytes, err := json.Marshal(rp)
 		if err != nil {
 			return assistant.BackendOutcome{}, fmt.Errorf("marshal issue draft reply payload: %w", err)
@@ -2702,7 +2823,7 @@ func buildBackendPoolHandlerWithOptions(
 				if strings.HasPrefix(ghMeta.HTMLURL, "https://github.com/") {
 					msg += "\n" + assistant.SanitizeNotificationLine(ghMeta.HTMLURL, 200)
 				}
-				notifyOutbox := assistant.BuildNotificationOutboxActions(opts.Notifications, assistant.NotifyEventPRMerged, stored.Seq, taskID, msg, "normal", nil, now)
+				notifyOutbox := assistant.BuildNotificationOutboxActions(effectiveNotifications(opts), assistant.NotifyEventPRMerged, stored.Seq, taskID, msg, "normal", nil, now)
 				task := &contracts.Task{
 					ID:             taskID,
 					Title:          fmt.Sprintf("PR merged %s#%d", ghMeta.Repo, ghMeta.Number),
@@ -2863,13 +2984,14 @@ func buildBackendPoolHandlerWithOptions(
 					}
 				}
 				screen := assistant.RunMultiModelIssueGuard(ctx, assistant.IssueScreeningInput{
-					Repo:           ghMeta.Repo,
-					Number:         ghMeta.Number,
-					Author:         ghMeta.Author,
-					Sender:         ghMeta.Sender,
-					Title:          ghMeta.Title,
-					Body:           ghMeta.Body,
-					ExistingTitles: existingTitles,
+					Repo:            ghMeta.Repo,
+					Number:          ghMeta.Number,
+					Author:          ghMeta.Author,
+					Sender:          ghMeta.Sender,
+					Title:           ghMeta.Title,
+					Body:            ghMeta.Body,
+					ExistingTitles:  existingTitles,
+					HoldAllNonOwner: effectiveHoldAllNonOwner(opts),
 				}, opts.IssueGuardModels, opts.GuardReviewer, nil)
 				switch screen.Decision {
 				case assistant.ScreenReject:
@@ -2895,6 +3017,34 @@ func buildBackendPoolHandlerWithOptions(
 					taskID := fmt.Sprintf("task-bg-%d", stored.Seq)
 					title := githubWebhookTaskTitle(sig)
 					summary := fmt.Sprintf("Screened GitHub issue (%s): %s. Use /approve %s or /reject %s.", screen.Category, screen.Reason, taskID, taskID)
+					actor := ghMeta.Author
+					if actor == "" {
+						actor = ghMeta.Sender
+					}
+					safeTitle := assistant.SanitizeNotificationLine(ghMeta.Title, 120)
+					safeCategory := assistant.SanitizeNotificationLine(screen.Category, 40)
+					safeReason := assistant.SanitizeNotificationLine(screen.Reason, 160)
+					notifyText := fmt.Sprintf("[Approval Requested] %s#%d — %s", ghMeta.Repo, ghMeta.Number, safeTitle)
+					if actor != "" {
+						notifyText += fmt.Sprintf("\nAuthor: @%s", assistant.SanitizeNotificationLine(actor, 40))
+					}
+					notifyText += fmt.Sprintf("\nReason (%s): %s", safeCategory, safeReason)
+					if strings.HasPrefix(ghMeta.HTMLURL, "https://") {
+						notifyText += "\n" + assistant.SanitizeNotificationLine(ghMeta.HTMLURL, 200)
+					}
+					notifyText += fmt.Sprintf("\nTask: %s — Use /approve %s or /reject %s", taskID, taskID, taskID)
+					buttons := approvalButtonsForTask(taskID)
+					notifyOutbox := assistant.BuildNotificationOutboxActionsWithButtons(
+						effectiveNotifications(opts),
+						assistant.NotifyEventApprovalRequested,
+						stored.Seq,
+						taskID,
+						notifyText,
+						"urgent",
+						sig.ReplyTarget,
+						buttons,
+						now,
+					)
 					task := &contracts.Task{
 						ID:             taskID,
 						Title:          title,
@@ -2918,6 +3068,7 @@ func buildBackendPoolHandlerWithOptions(
 					return assistant.BackendOutcome{
 						Task:      task,
 						IsNewTask: true,
+						Outbox:    notifyOutbox,
 						Events: []contracts.TaskEvent{
 							{
 								ID:            fmt.Sprintf("ev-screen-%d-active", stored.Seq),
@@ -3809,7 +3960,7 @@ func handleDeterministicConsumerResult(
 				}
 				if pcp.Status == contracts.TaskCompleted || pcp.Status == contracts.TaskFailed {
 					notifyText := fmt.Sprintf("[Code Work %s] %s\n%s", pcp.Status, assistant.SanitizeNotificationLine(pcp.Title, 120), parentSafeSummary)
-					outbox = append(outbox, assistant.BuildNotificationOutboxActions(opts.Notifications, assistant.NotifyEventCodeWorkDone, seq, pcp.ID, notifyText, "normal", pcp.OriginChannel, now)...)
+					outbox = append(outbox, assistant.BuildNotificationOutboxActions(effectiveNotifications(opts), assistant.NotifyEventCodeWorkDone, seq, pcp.ID, notifyText, "normal", pcp.OriginChannel, now)...)
 				}
 			}
 		}
@@ -3823,7 +3974,7 @@ func handleDeterministicConsumerResult(
 		}
 		if cp.Status == contracts.TaskCompleted || cp.Status == contracts.TaskFailed {
 			notifyText := fmt.Sprintf("[Code Work %s] %s\n%s", cp.Status, assistant.SanitizeNotificationLine(cp.Title, 120), userSafeSummary)
-			outbox = append(outbox, assistant.BuildNotificationOutboxActions(opts.Notifications, assistant.NotifyEventCodeWorkDone, seq, cp.ID, notifyText, "normal", cp.OriginChannel, now)...)
+			outbox = append(outbox, assistant.BuildNotificationOutboxActions(effectiveNotifications(opts), assistant.NotifyEventCodeWorkDone, seq, cp.ID, notifyText, "normal", cp.OriginChannel, now)...)
 		}
 	}
 

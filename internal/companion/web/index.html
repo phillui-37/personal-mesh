@@ -2244,6 +2244,7 @@
                   <form id="settings-github-form">
                     <label for="cfg-gh-events">Webhook Allowed Events (comma-separated)</label>
                     <input id="cfg-gh-events" name="allowed_events" placeholder="issues, issue_comment, pull_request, check_suite, release">
+                    <label><input id="cfg-gh-hold-non-owner" name="hold_all_non_owner_issues" type="checkbox"> Hold all non-owner GitHub issues for manual approval (even short/spam-like)</label>
                     <details class="wabi-json-disclosure">
                       <summary>
                         <span>Release DAG Mappings (JSON)</span>
@@ -2858,7 +2859,8 @@
                     <h4>Lifecycle Notifications</h4>
                     <label><input id="cfg-notif-enabled" name="notif_enabled" type="checkbox"> Enable Notifications</label>
                     <label for="cfg-notif-events">Subscribed Events (comma-separated)</label>
-                    <input id="cfg-notif-events" name="notif_events" placeholder="code_work_done, pr_merged">
+                    <input id="cfg-notif-events" name="notif_events" placeholder="code_work_done, pr_merged, approval_requested">
+                    <p class="muted" style="margin: 4px 0 8px;">Include <code>approval_requested</code> to receive pending approval alerts (with Telegram inline Approve/Reject buttons when targeting <code>telegram</code>).</p>
                     <details class="wabi-json-disclosure">
                       <summary>
                         <span>Notification Targets (JSON array)</span>
@@ -6736,6 +6738,7 @@
 
         // Category 1
         settingsSetVal("cfg-gh-events", (eff.github_webhook?.allowed_events || []).join(", "));
+        settingsSetCheck("cfg-gh-hold-non-owner", eff.github_webhook?.hold_all_non_owner_issues);
         settingsSetVal("cfg-gh-release-dags", JSON.stringify(eff.github_webhook?.release_dags || {}, null, 2));
 
         // Category 2
@@ -6883,6 +6886,7 @@
           await saveRuntimeSettingsPatch({
             github_webhook: {
               allowed_events: settingsParseCSV(document.getElementById("cfg-gh-events")?.value),
+              hold_all_non_owner_issues: Boolean(document.getElementById("cfg-gh-hold-non-owner")?.checked),
               release_dags: settingsParseJSON("cfg-gh-release-dags", {})
             }
           }, "GitHub settings");

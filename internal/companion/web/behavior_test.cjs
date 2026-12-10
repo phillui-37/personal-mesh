@@ -159,7 +159,7 @@ const defaults = new Map([
     version: 0,
     updated_by: "static defaults",
     effective: {
-      github_webhook: { enabled: true, allowed_events: ["issues", "release"], release_dags: {} },
+      github_webhook: { enabled: true, allowed_events: ["issues", "release"], release_dags: {}, hold_all_non_owner_issues: false },
       default_model: "pool/local-fast",
       triage_model: "pool/local-fast",
       deep_model: "pool/local-strong",
@@ -1259,14 +1259,15 @@ const run = async () => {
   assert.ok(get("github-issue-templates-list").textContent.includes("automation-task"));
 
   // Runtime Settings Control Plane UI checks (Issue #76)
-  const settingsFixture = (ver, lvl, hot) => ({
+  const settingsFixture = (ver, lvl, hot, extraEff) => ({
     scope: "global",
     version: ver,
     updated_by: "owner-1",
     effective: {
       ...defaults.get("/local/settings").effective,
       log_level: lvl,
-      cockpit: { enabled: true, allowed_dagu_dags: ["github-issue-fix", "xps-release-app"], service_probes: {}, monitor_label: "", monitor_url: "", log_files: {} }
+      cockpit: { enabled: true, allowed_dagu_dags: ["github-issue-fix", "xps-release-app"], service_probes: {}, monitor_label: "", monitor_url: "", log_files: {} },
+      ...(extraEff || {})
     },
     overrides: { log_level: lvl },
     secrets: { telegram_bot_token: { configured: ver > 1, source: ver > 1 ? "cockpit" : "none", masked_suffix: ver > 1 ? "9999" : "" } },
@@ -1314,9 +1315,22 @@ const run = async () => {
   await findSEButtons(get("settings-cron-list"), "Run Now")[0].dispatch("click");
   assert.ok(calls.some((c) => c.method === "POST" && c.url === "/local/settings/cron/dream_cycle/run"));
 
+  assert.equal(get("cfg-gh-hold-non-owner").checked, false);
+  assert.equal(get("settings-save-github").disabled, false);
+  get("cfg-gh-hold-non-owner").checked = true;
+  enqueue("PUT", "/local/settings", response(200, settingsFixture(1, "debug", ["github_webhook"], {
+    github_webhook: { enabled: true, allowed_events: ["issues", "release"], release_dags: {}, hold_all_non_owner_issues: true }
+  })));
+  await get("settings-github-form").dispatch("submit");
+  const ghSettingsPut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/settings");
+  const ghSettingsBody = JSON.parse(ghSettingsPut.body);
+  assert.equal(ghSettingsBody.github_webhook.hold_all_non_owner_issues, true);
+  assert.equal(get("cfg-gh-hold-non-owner").checked, true);
+
   enqueue("POST", "/local/settings/reset", response(200, settingsFixture(3, "info", ["log_level"])));
   await get("settings-reset-btn").dispatch("click");
   assert.equal(get("cfg-log-level").value, "info");
+  assert.equal(get("cfg-gh-hold-non-owner").checked, false);
 
   // Persona Affect Engine UI checks
   get("affect-enabled").checked = true;
