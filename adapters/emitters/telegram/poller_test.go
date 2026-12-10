@@ -1,10 +1,12 @@
 package telegram_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -377,5 +379,99 @@ func TestPollerIngestsStickersPhotosAndAnimations(t *testing.T) {
 	gifMedia, ok := received[3].Metadata["media"].(map[string]any)
 	if !ok || gifMedia["kind"] != "animation" || gifMedia["thumbnail_file_id"] != "anim-thumb-1" || received[3].Text != "[animation]" {
 		t.Fatalf("unexpected animation message: %+v", received[3])
+	}
+}
+
+func TestPollerAnswersAuthorizedCallbackQueryAndIgnoresErrors(t *testing.T) {
+	var answerRequests []struct {
+		Path            string
+		CallbackQueryID string `json:"callback_query_id"`
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/botsecret-bot-token/getUpdates":
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":[
+				{"update_id":401,"callback_query":{"id":"cq-unauth","from":{"id":999999},"message":{"message_id":10,"chat":{"id":999999,"type":"private"}},"data":"approve:1"}},
+				{"update_id":402,"callback_query":{"id":"cq-auth-1","from":{"id":100001},"message":{"message_id":11,"chat":{"id":100001,"type":"private"}},"data":"approve:2"}},
+				{"update_id":403,"callback_query":{"id":"   ","from":{"id":100001},"message":{"message_id":12,"chat":{"id":100001,"type":"private"}},"data":"approve:3"}},
+				{"update_id":404,"callback_query":{"id":"cq-auth-err","from":{"id":100001},"message":{"message_id":13,"chat":{"id":100001,"type":"private"}},"data":"reject:4"}},
+				{"update_id":405,"callback_query":{"id":"cq-auth-notok","from":{"id":100001},"message":{"message_id":14,"chat":{"id":100001,"type":"private"}},"data":"reject:5"}}
+			]}`)
+		case "/botsecret-bot-token/answerCallbackQuery":
+			var body struct {
+				CallbackQueryID string `json:"callback_query_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode answerCallbackQuery: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			answerRequests = append(answerRequests, struct {
+				Path            string
+				CallbackQueryID string `json:"callback_query_id"`
+			}{
+				Path:            r.URL.Path,
+				CallbackQueryID: body.CallbackQueryID,
+			})
+			switch body.CallbackQueryID {
+			case "cq-auth-err":
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = fmt.Fprint(w, `{"ok":false,"description":"simulated 500 with secret-bot-token"}`)
+			case "cq-auth-notok":
+				_, _ = fmt.Fprint(w, `{"ok":false,"description":"query is too old for secret-bot-token"}`)
+			default:
+				_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
+			}
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	offsetFile := filepath.Join(t.TempDir(), "tg_cb_offset.txt")
+	var ingested []contracts.ChannelMessage
+
+	poller, err := telegram.NewPoller(telegram.PollerConfig{
+		APIBase:        srv.URL,
+		Token:          "secret-bot-token",
+		AccountID:      "phil-bot",
+		AllowedUserIDs: []int64{100001},
+		PollTimeout:    time.Second,
+		OffsetFile:     offsetFile,
+		Logger:         logger,
+	}, func(_ context.Context, msg contracts.ChannelMessage) error {
+		ingested = append(ingested, msg)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := poller.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce error = %v, want nil even when answerCallbackQuery fails", err)
+	}
+	if n != 4 {
+		t.Fatalf("ingested count = %d, want 4 (unauthorized callback skipped)", n)
+	}
+	if poller.Offset() != 406 {
+		t.Fatalf("offset = %d, want 406 (answerCallbackQuery failure must not block offset)", poller.Offset())
+	}
+	if len(ingested) != 4 || ingested[0].SourceEventID != "tg-402" || ingested[1].SourceEventID != "tg-403" || ingested[2].SourceEventID != "tg-404" || ingested[3].SourceEventID != "tg-405" {
+		t.Fatalf("unexpected ingested messages: %+v", ingested)
+	}
+	if len(answerRequests) != 3 || answerRequests[0].CallbackQueryID != "cq-auth-1" || answerRequests[1].CallbackQueryID != "cq-auth-err" || answerRequests[2].CallbackQueryID != "cq-auth-notok" {
+		t.Fatalf("answerRequests = %+v, want [cq-auth-1, cq-auth-err, cq-auth-notok] (unauthorized and empty ID skipped)", answerRequests)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "returned non-2xx") || !strings.Contains(logs, "not ok") {
+		t.Fatalf("expected warning logs for non-2xx and not-ok answerCallbackQuery responses, got %q", logs)
+	}
+	if strings.Contains(logs, "secret-bot-token") {
+		t.Fatalf("expected bot token redacted from warning logs, got %q", logs)
 	}
 }
