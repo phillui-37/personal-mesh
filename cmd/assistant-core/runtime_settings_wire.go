@@ -119,14 +119,29 @@ type runtimeHotReloadRefs struct {
 	skillRegistry      *assistant.SkillRegistry
 	hasGitHubPublisher bool
 	fleetOwner         string
-	hkMu             *sync.RWMutex
-	hkCfg            *assistant.HousekeepConfig
-	diaryLocalOnlyMu *sync.RWMutex
-	diaryLocalOnly   *bool
-	opsLogsMu        *sync.RWMutex
-	opsLogsEnabled   *bool
-	opsLogsLocalOnly *bool
-	settingsStore    *assistant.RuntimeSettingsStore
+	hkMu                  *sync.RWMutex
+	hkCfg                 *assistant.HousekeepConfig
+	diaryLocalOnlyMu      *sync.RWMutex
+	diaryLocalOnly        *bool
+	opsLogsMu             *sync.RWMutex
+	opsLogsEnabled        *bool
+	opsLogsLocalOnly      *bool
+	notificationsMu       *sync.RWMutex
+	notificationsCfg      *assistant.NotificationsConfig
+	holdAllNonOwnerMu     *sync.RWMutex
+	holdAllNonOwnerIssues *bool
+	settingsStore         *assistant.RuntimeSettingsStore
+}
+
+func cloneNotificationsConfig(cfg assistant.NotificationsConfig) assistant.NotificationsConfig {
+	out := cfg
+	if cfg.Targets != nil {
+		out.Targets = append([]assistant.NotificationTarget(nil), cfg.Targets...)
+	}
+	if cfg.Events != nil {
+		out.Events = append([]string(nil), cfg.Events...)
+	}
+	return out
 }
 
 func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, changedKeys []string) (hotReloaded []string, restartRequired []string) {
@@ -235,6 +250,21 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 		}
 		hotReloaded = append(hotReloaded, "ops_logs_local_only")
 	}
+	if hasKey("notifications") {
+		if r.notificationsMu != nil && r.notificationsCfg != nil {
+			r.notificationsMu.Lock()
+			*r.notificationsCfg = cloneNotificationsConfig(eff.Notifications)
+			r.notificationsMu.Unlock()
+		}
+		hotReloaded = append(hotReloaded, "notifications")
+	}
+	if hasKey("github_webhook") {
+		if r.holdAllNonOwnerMu != nil && r.holdAllNonOwnerIssues != nil {
+			r.holdAllNonOwnerMu.Lock()
+			*r.holdAllNonOwnerIssues = eff.GitHubWebhook.HoldAllNonOwnerIssues
+			r.holdAllNonOwnerMu.Unlock()
+		}
+	}
 
 	restartKeys := []string{
 		"github_webhook",
@@ -246,7 +276,6 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 		"image_gen",
 		"web_search",
 		"telegram_poller",
-		"notifications",
 		"consumers",
 		"persona_digest",
 		"info_sources",

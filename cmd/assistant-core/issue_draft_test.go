@@ -146,6 +146,7 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	if draftOut.Task.Revision != 2 || draftOut.Task.ApprovalBinding.TaskRevision != 2 {
 		t.Fatalf("expected Revision=2 and TaskRevision=2, got rev=%d bindRev=%d", draftOut.Task.Revision, draftOut.Task.ApprovalBinding.TaskRevision)
 	}
+	assertDraftApprovalButtons(t, draftOut.Outbox, draftOut.Task.ID)
 	if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{
 		SignalSource:  lane1Out.Offload.Source,
 		SignalEventID: lane1Out.Offload.EventID,
@@ -250,5 +251,30 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	}
 	if wuOut.Task == nil || wuOut.Task.Status != contracts.TaskWaitingApproval || wuOut.Task.ApprovalBinding == nil {
 		t.Fatalf("expected waiting_user to transition to waiting_approval with binding, got %+v", wuOut.Task)
+	}
+	assertDraftApprovalButtons(t, wuOut.Outbox, wuOut.Task.ID)
+}
+
+func assertDraftApprovalButtons(t *testing.T, outbox []contracts.OutboxAction, taskID string) {
+	t.Helper()
+	if len(outbox) != 1 {
+		t.Fatalf("expected 1 reply outbox action, got %d", len(outbox))
+	}
+	var intent contracts.WorkIntent
+	if err := json.Unmarshal(outbox[0].Payload, &intent); err != nil {
+		t.Fatalf("unmarshal WorkIntent: %v", err)
+	}
+	var rp assistant.ReplyPayload
+	if err := json.Unmarshal(intent.Input, &rp); err != nil {
+		t.Fatalf("unmarshal ReplyPayload: %v", err)
+	}
+	if len(rp.Buttons) != 1 || len(rp.Buttons[0]) != 2 {
+		t.Fatalf("expected 1 row of 2 approval buttons, got %+v", rp.Buttons)
+	}
+	if rp.Buttons[0][0].Label != "Approve" || rp.Buttons[0][0].Data != "/approve "+taskID {
+		t.Fatalf("unexpected approve button: %+v", rp.Buttons[0][0])
+	}
+	if rp.Buttons[0][1].Label != "Reject" || rp.Buttons[0][1].Data != "/reject "+taskID {
+		t.Fatalf("unexpected reject button: %+v", rp.Buttons[0][1])
 	}
 }
