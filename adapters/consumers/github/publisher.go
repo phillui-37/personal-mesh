@@ -593,6 +593,9 @@ type OpenIssueInfo struct {
 	Repo      string
 	Number    int
 	Title     string
+	Body      string
+	HTMLURL   string
+	Author    string
 	Status    string
 	UpdatedAt time.Time
 }
@@ -626,8 +629,13 @@ func (p *Publisher) ListOpenIssues(ctx context.Context, repo string, limit int) 
 		return nil, fmt.Errorf("list open issues on %s returned HTTP %d", repo, resp.StatusCode)
 	}
 	var raw []struct {
-		Number      int             `json:"number"`
-		Title       string          `json:"title"`
+		Number  int    `json:"number"`
+		Title   string `json:"title"`
+		Body    string `json:"body"`
+		HTMLURL string `json:"html_url"`
+		User    struct {
+			Login string `json:"login"`
+		} `json:"user"`
 		Status      json.RawMessage `json:"status"`
 		UpdatedAt   time.Time       `json:"updated_at"`
 		PullRequest json.RawMessage `json:"pull_request"`
@@ -663,6 +671,9 @@ func (p *Publisher) ListOpenIssues(ctx context.Context, repo string, limit int) 
 			Repo:      repo,
 			Number:    item.Number,
 			Title:     strings.TrimSpace(item.Title),
+			Body:      strings.TrimSpace(item.Body),
+			HTMLURL:   strings.TrimSpace(item.HTMLURL),
+			Author:    strings.TrimSpace(item.User.Login),
 			Status:    statusName,
 			UpdatedAt: item.UpdatedAt,
 		})

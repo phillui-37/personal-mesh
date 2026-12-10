@@ -80,8 +80,9 @@ func ServerOnlySettingsFields() []string {
 
 // RuntimeGitHubWebhookOverride holds Cockpit-editable GitHub webhook event/release-DAG rules.
 type RuntimeGitHubWebhookOverride struct {
-	AllowedEvents *[]string                         `json:"allowed_events,omitempty"`
-	ReleaseDAGs   map[string]GitHubReleaseDAGConfig `json:"release_dags,omitempty"`
+	AllowedEvents         *[]string                         `json:"allowed_events,omitempty"`
+	ReleaseDAGs           map[string]GitHubReleaseDAGConfig `json:"release_dags,omitempty"`
+	HoldAllNonOwnerIssues *bool                             `json:"hold_all_non_owner_issues,omitempty"`
 }
 
 // RuntimeVisionOverride holds Cockpit-editable inbound vision recognition settings.
@@ -219,9 +220,10 @@ type RuntimeSettingsOverride struct {
 // returned by GET /v1/settings (zero secrets, zero server-only filesystem/bootstrap fields).
 type RuntimeSettingsEffective struct {
 	GitHubWebhook struct {
-		Enabled       bool                              `json:"enabled"`
-		AllowedEvents []string                          `json:"allowed_events"`
-		ReleaseDAGs   map[string]GitHubReleaseDAGConfig `json:"release_dags"`
+		Enabled               bool                              `json:"enabled"`
+		AllowedEvents         []string                          `json:"allowed_events"`
+		ReleaseDAGs           map[string]GitHubReleaseDAGConfig `json:"release_dags"`
+		HoldAllNonOwnerIssues bool                              `json:"hold_all_non_owner_issues"`
 	} `json:"github_webhook"`
 	DefaultModel     string   `json:"default_model"`
 	TriageModel      string   `json:"triage_model"`
@@ -403,6 +405,10 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 		}
 		if patch.GitHubWebhook.ReleaseDAGs != nil {
 			out.GitHubWebhook.ReleaseDAGs = cloneReleaseDAGs(patch.GitHubWebhook.ReleaseDAGs)
+		}
+		if patch.GitHubWebhook.HoldAllNonOwnerIssues != nil {
+			v := *patch.GitHubWebhook.HoldAllNonOwnerIssues
+			out.GitHubWebhook.HoldAllNonOwnerIssues = &v
 		}
 	}
 	if patch.DefaultModel != nil {
@@ -753,6 +759,9 @@ func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
 		}
 		if ov.GitHubWebhook.ReleaseDAGs != nil {
 			cfg.GitHubWebhook.ReleaseDAGs = cloneReleaseDAGs(ov.GitHubWebhook.ReleaseDAGs)
+		}
+		if ov.GitHubWebhook.HoldAllNonOwnerIssues != nil {
+			cfg.GitHubWebhook.HoldAllNonOwnerIssues = *ov.GitHubWebhook.HoldAllNonOwnerIssues
 		}
 	}
 	if ov.DefaultModel != nil && strings.TrimSpace(*ov.DefaultModel) != "" {
@@ -1253,6 +1262,7 @@ func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 	out.GitHubWebhook.Enabled = cfg.GitHubWebhook.Enabled
 	out.GitHubWebhook.AllowedEvents = nonNilStrings(cfg.GitHubWebhook.AllowedEvents)
 	out.GitHubWebhook.ReleaseDAGs = cloneReleaseDAGs(cfg.GitHubWebhook.ReleaseDAGs)
+	out.GitHubWebhook.HoldAllNonOwnerIssues = cfg.GitHubWebhook.HoldAllNonOwnerIssues
 	if out.GitHubWebhook.ReleaseDAGs == nil {
 		out.GitHubWebhook.ReleaseDAGs = map[string]GitHubReleaseDAGConfig{}
 	}

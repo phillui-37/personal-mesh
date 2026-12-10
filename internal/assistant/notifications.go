@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	NotifyEventCodeWorkDone = "code_work_done"
-	NotifyEventPRMerged     = "pr_merged"
+	NotifyEventCodeWorkDone      = "code_work_done"
+	NotifyEventPRMerged          = "pr_merged"
+	NotifyEventApprovalRequested = "approval_requested"
 )
 
 // NotificationTarget defines one channel-agnostic outbound destination (e.g. telegram, webhook, discord, teams).
@@ -28,7 +29,7 @@ type NotificationsConfig struct {
 }
 
 // AllowsEvent reports whether cfg is enabled and subscribed to event.
-// When Events is omitted/empty, defaults to ["code_work_done", "pr_merged"].
+// When Events is omitted/empty, defaults to ["code_work_done", "pr_merged", "approval_requested"].
 func (c NotificationsConfig) AllowsEvent(event string) bool {
 	if !c.Enabled || len(c.Targets) == 0 {
 		return false
@@ -38,7 +39,7 @@ func (c NotificationsConfig) AllowsEvent(event string) bool {
 		return false
 	}
 	if len(c.Events) == 0 {
-		return want == NotifyEventCodeWorkDone || want == NotifyEventPRMerged
+		return want == NotifyEventCodeWorkDone || want == NotifyEventPRMerged || want == NotifyEventApprovalRequested
 	}
 	for _, ev := range c.Events {
 		e := strings.ToLower(strings.TrimSpace(ev))
@@ -90,6 +91,22 @@ func BuildNotificationOutboxActions(
 	skipTarget *contracts.ReplyTarget,
 	now time.Time,
 ) []contracts.OutboxAction {
+	return BuildNotificationOutboxActionsWithButtons(cfg, event, seq, taskID, text, urgency, skipTarget, nil, now)
+}
+
+// BuildNotificationOutboxActionsWithButtons constructs deduplicated reply.<channel> outbox actions
+// with optional interactive button rows for a lifecycle event.
+func BuildNotificationOutboxActionsWithButtons(
+	cfg NotificationsConfig,
+	event string,
+	seq int64,
+	taskID string,
+	text string,
+	urgency string,
+	skipTarget *contracts.ReplyTarget,
+	buttons [][]ReplyButton,
+	now time.Time,
+) []contracts.OutboxAction {
 	if !cfg.AllowsEvent(event) || strings.TrimSpace(text) == "" || strings.TrimSpace(taskID) == "" {
 		return nil
 	}
@@ -123,6 +140,7 @@ func BuildNotificationOutboxActions(
 			Address: addr,
 			Text:    text,
 			Urgency: urgency,
+			Buttons: buttons,
 		})
 		if err != nil {
 			continue

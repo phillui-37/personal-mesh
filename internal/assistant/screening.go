@@ -23,14 +23,15 @@ type IssueScreeningResult struct {
 
 // IssueScreeningInput carries normalized metadata from a GitHub issue webhook.
 type IssueScreeningInput struct {
-	Repo           string
-	Number         int
-	Author         string // issue.user.login (actual issue creator)
-	Sender         string // webhook actor (may differ on reopen)
-	Title          string
-	Body           string
-	TrustedAuthors []string
-	ExistingTitles []string
+	Repo            string
+	Number          int
+	Author          string // issue.user.login (actual issue creator)
+	Sender          string // webhook actor (may differ on reopen)
+	Title           string
+	Body            string
+	TrustedAuthors  []string
+	ExistingTitles  []string
+	HoldAllNonOwner bool
 }
 
 var destructiveIssuePatterns = []*regexp.Regexp{
@@ -75,6 +76,14 @@ func ScreenGitHubIssue(in IssueScreeningInput) IssueScreeningResult {
 		}
 	}
 
+	// 1b. When HoldAllNonOwner is enabled, fail-closed author/sender trust runs before
+	// nonsense/duplicate filtering so every non-owner issue reaches owner approval.
+	if in.HoldAllNonOwner {
+		if res, ok := screenIssueAuthorTrust(in); !ok {
+			return res
+		}
+	}
+
 	// 2. Nonsense / empty / spam -> direct reject without waking workers.
 	if isNonsenseIssue(title, body) {
 		return IssueScreeningResult{
@@ -101,21 +110,9 @@ func ScreenGitHubIssue(in IssueScreeningInput) IssueScreeningResult {
 	// 4. Author trust check (fail-closed): on public repos, both the actual issue author
 	// (issue.user.login) and the webhook sender must be trusted; missing author fails closed to review
 	// so reopening an external contributor's issue cannot grant trust on their behalf.
-	author := strings.ToLower(strings.TrimSpace(in.Author))
-	sender := strings.ToLower(strings.TrimSpace(in.Sender))
-	if author == "" {
-		return IssueScreeningResult{
-			Decision: ScreenReview,
-			Category: "untrusted_author",
-			Reason:   "issue author identity is missing; requires owner approval before dispatch",
-		}
-	}
-	if !isTrustedIssueAuthor(author, in.Repo, in.TrustedAuthors) ||
-		(sender != "" && !isTrustedIssueAuthor(sender, in.Repo, in.TrustedAuthors)) {
-		return IssueScreeningResult{
-			Decision: ScreenReview,
-			Category: "untrusted_author",
-			Reason:   "issue opened by external/non-owner contributor; requires owner approval before dispatch",
+	if !in.HoldAllNonOwner {
+		if res, ok := screenIssueAuthorTrust(in); !ok {
+			return res
 		}
 	}
 
@@ -124,6 +121,27 @@ func ScreenGitHubIssue(in IssueScreeningInput) IssueScreeningResult {
 		Category: "ok",
 		Reason:   "passed deterministic issue screening",
 	}
+}
+
+func screenIssueAuthorTrust(in IssueScreeningInput) (IssueScreeningResult, bool) {
+	author := strings.ToLower(strings.TrimSpace(in.Author))
+	sender := strings.ToLower(strings.TrimSpace(in.Sender))
+	if author == "" {
+		return IssueScreeningResult{
+			Decision: ScreenReview,
+			Category: "untrusted_author",
+			Reason:   "issue author identity is missing; requires owner approval before dispatch",
+		}, false
+	}
+	if !isTrustedIssueAuthor(author, in.Repo, in.TrustedAuthors) ||
+		(sender != "" && !isTrustedIssueAuthor(sender, in.Repo, in.TrustedAuthors)) {
+		return IssueScreeningResult{
+			Decision: ScreenReview,
+			Category: "untrusted_author",
+			Reason:   "issue opened by external/non-owner contributor; requires owner approval before dispatch",
+		}, false
+	}
+	return IssueScreeningResult{}, true
 }
 
 // IsTrustedGitHubActor reports whether actor is allowed to trigger autonomous repository actions.

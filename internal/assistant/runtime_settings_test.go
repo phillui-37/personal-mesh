@@ -557,3 +557,55 @@ func TestReleaseDAGTrustedActorsValidationAndOverrides(t *testing.T) {
 		t.Fatal("expected ValidateRuntimeSettingsOverride to reject wildcard trusted_actors")
 	}
 }
+
+func TestGitHubWebhookHoldAllNonOwnerIssuesOverride(t *testing.T) {
+	dir := t.TempDir()
+	base := newTestRuntimeSettingsBaseConfig(dir)
+
+	ovTrue, keys, err := ParseRuntimeSettingsOverride([]byte(`{"github_webhook":{"hold_all_non_owner_issues":true}}`))
+	if err != nil {
+		t.Fatalf("ParseRuntimeSettingsOverride failed: %v", err)
+	}
+	if len(keys) != 1 || keys[0] != "github_webhook" {
+		t.Fatalf("unexpected changed keys: %v", keys)
+	}
+
+	// Merge preserves existing fields while setting hold_all_non_owner_issues, and allows toggling back to false.
+	existing := RuntimeSettingsOverride{
+		GitHubWebhook: &RuntimeGitHubWebhookOverride{
+			AllowedEvents: &[]string{"issues"},
+		},
+	}
+	mergedTrue := MergeRuntimeSettingsOverride(existing, ovTrue)
+	if mergedTrue.GitHubWebhook == nil || mergedTrue.GitHubWebhook.HoldAllNonOwnerIssues == nil || !*mergedTrue.GitHubWebhook.HoldAllNonOwnerIssues {
+		t.Fatalf("expected HoldAllNonOwnerIssues=true after merge, got %+v", mergedTrue.GitHubWebhook)
+	}
+	if mergedTrue.GitHubWebhook.AllowedEvents == nil || len(*mergedTrue.GitHubWebhook.AllowedEvents) != 1 {
+		t.Fatalf("expected AllowedEvents preserved after merge, got %+v", mergedTrue.GitHubWebhook)
+	}
+
+	eff := ApplyRuntimeOverrides(base, mergedTrue)
+	if !eff.GitHubWebhook.HoldAllNonOwnerIssues {
+		t.Fatal("expected ApplyRuntimeOverrides to set GitHubWebhook.HoldAllNonOwnerIssues=true")
+	}
+	san := SanitizeEffectiveConfig(eff)
+	if !san.GitHubWebhook.HoldAllNonOwnerIssues {
+		t.Fatal("expected SanitizeEffectiveConfig to expose HoldAllNonOwnerIssues=true")
+	}
+
+	ovFalse, _, err := ParseRuntimeSettingsOverride([]byte(`{"github_webhook":{"hold_all_non_owner_issues":false}}`))
+	if err != nil {
+		t.Fatalf("parse false override: %v", err)
+	}
+	mergedFalse := MergeRuntimeSettingsOverride(mergedTrue, ovFalse)
+	if mergedFalse.GitHubWebhook.HoldAllNonOwnerIssues == nil || *mergedFalse.GitHubWebhook.HoldAllNonOwnerIssues {
+		t.Fatalf("expected HoldAllNonOwnerIssues=false after merge, got %+v", mergedFalse.GitHubWebhook)
+	}
+	effFalse := ApplyRuntimeOverrides(eff, mergedFalse)
+	if effFalse.GitHubWebhook.HoldAllNonOwnerIssues {
+		t.Fatal("expected false override to clear base HoldAllNonOwnerIssues=true")
+	}
+	if SanitizeEffectiveConfig(effFalse).GitHubWebhook.HoldAllNonOwnerIssues {
+		t.Fatal("expected sanitized HoldAllNonOwnerIssues=false")
+	}
+}

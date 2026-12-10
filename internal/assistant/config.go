@@ -82,12 +82,13 @@ type GitHubReleaseDAGConfig struct {
 
 // GitHubWebhookConfig configures fail-closed HMAC-SHA256 GitHub webhook ingress into Lane 2.
 type GitHubWebhookConfig struct {
-	PublicURL     string                            `json:"public_url,omitempty"`
-	Enabled       bool                              `json:"enabled,omitempty"`
-	SecretEnv     string                            `json:"secret_env,omitempty"`
-	AllowedRepos  []string                          `json:"allowed_repos,omitempty"`
-	AllowedEvents []string                          `json:"allowed_events,omitempty"`
-	ReleaseDAGs   map[string]GitHubReleaseDAGConfig `json:"release_dags,omitempty"`
+	PublicURL             string                            `json:"public_url,omitempty"`
+	Enabled               bool                              `json:"enabled,omitempty"`
+	SecretEnv             string                            `json:"secret_env,omitempty"`
+	AllowedRepos          []string                          `json:"allowed_repos,omitempty"`
+	AllowedEvents         []string                          `json:"allowed_events,omitempty"`
+	ReleaseDAGs           map[string]GitHubReleaseDAGConfig `json:"release_dags,omitempty"`
+	HoldAllNonOwnerIssues bool                              `json:"hold_all_non_owner_issues,omitempty"`
 }
 
 // GitHubPublisherConfig configures the approval-bound deterministic GitHub REST action publisher.
