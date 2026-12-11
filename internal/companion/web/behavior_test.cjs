@@ -228,7 +228,15 @@ const fetch = async (url, options) => {
   return response(200, defaults.get(url));
 };
 
-const storageMap = new Map();
+const languageKey = "assistant-cockpit-language";
+const storageMap = new Map([[languageKey, "jpn"]]);
+const navText = { nodeType: 3, textContent: html.match(/id="nav-operate"[^>]*>\s*<span>([^<]+)<\/span>/)[1] };
+const staticNav = { childNodes: [navText], getAttribute: () => null };
+const chatField = get("chat-input");
+chatField.childNodes = [];
+chatField.placeholder = html.match(/id="chat-input"[^>]+placeholder="([^"]+)"/)[1];
+chatField.getAttribute = (key) => chatField[key] ?? null;
+chatField.setAttribute = (key, value) => { chatField[key] = value; };
 let createdElements = 0;
 let nextID = 0;
 const context = vm.createContext({
@@ -237,13 +245,18 @@ const context = vm.createContext({
     setItem: (k, v) => { storageMap.set(k, String(v)); }
   },
   document: {
+    documentElement: {},
     getElementById: get,
     createDocumentFragment: () => new DocumentFragment(),
     createElement: () => {
       createdElements++;
       return new Element();
     },
-    querySelectorAll: () => []
+    querySelectorAll: (selector) => {
+      if (selector === "#cockpit-shell *") return [staticNav, chatField];
+      if (selector === "[data-i18n-key]") return [...ids.values()].filter(node => "i18nKey" in node.dataset);
+      return [];
+    }
   },
   fetch,
   FormData: class {
@@ -318,6 +331,40 @@ const run = async () => {
   // Let the initial page refresh complete before arranging deferred responses.
   await new Promise(setImmediate);
   assert.equal(message.textContent, "");
+  const language = get("cockpit-language");
+  assert.equal(language.value, "ja");
+  assert.equal(vm.runInContext('normalizeLocale("zh_cn")', context), "zh-CN");
+  assert.equal(vm.runInContext('normalizeLocale("zh_tw")', context), "zh-TW");
+  assert.equal(navText.textContent, "操作");
+  chatField.value = hostile;
+  vm.runInContext('showMessage("Sync complete.")', context);
+  for (const [code, nav, placeholder, feedback] of [
+    ["zh-CN", "操作", "给助手发消息…", "同步完成。"],
+    ["zh-TW", "操作", "傳訊息給助理…", "同步完成。"],
+    ["en", "Operate", "Message your assistant…", "Sync complete."]
+  ]) {
+    language.value = code;
+    language.dispatch("change");
+    assert.equal(context.document.documentElement.lang, code);
+    assert.equal(storageMap.get(languageKey), code);
+    assert.equal(vm.runInContext("readLocale()", context), code);
+    assert.equal(navText.textContent, nav);
+    assert.equal(chatField.placeholder, placeholder);
+    assert.equal(chatField.value, hostile);
+    assert.equal(message.textContent, feedback);
+  }
+  language.value = "ja";
+  language.dispatch("change");
+  vm.runInContext('showMessage(' + JSON.stringify(hostile) + ', true)', context);
+  assert.equal(message.textContent, hostile);
+  assert.equal(message.children.length, 0);
+  assert.equal(vm.runInContext('translate("Missing translation")', context), "Missing translation");
+  language.value = "unsupported";
+  language.dispatch("change");
+  assert.equal(language.value, "en");
+  assert.equal(message.textContent, hostile);
+  chatField.value = "";
+  vm.runInContext('showMessage("")', context);
   await refresh("refresh");
   const stagedCards = get("candidates");
   assert.match(stagedCards.textContent, /Prefers clear concise replies/);
