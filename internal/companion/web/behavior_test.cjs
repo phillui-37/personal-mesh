@@ -127,7 +127,7 @@ const defaults = new Map([
     subject: "reply_style", statement: "Prefers clear concise replies",
     rationale: "Repeated direct requests", durability: "temporary", evidence_count: 3
   }] }],
-  ["/local/memory/embeddings", {settings:{enabled:false,model:"",min_similarity:0.35},indexed_count:0,active_model_indexed_count:0}],
+  ["/local/memory/embeddings", {settings:{enabled:false,model:"custom/embed",min_similarity:0.35},indexed_count:0,active_model_indexed_count:0}],
   ["/local/conflicts", {}],
   ["/local/outbox", {}],
   ["/local/handoffs", { handoffs: [] }],
@@ -1339,7 +1339,7 @@ const run = async () => {
 
   // Assistant Main & Fallback model picker UI checks
   enqueue("GET", "/local/settings/discovery", response(200, {
-    models: ["pool/local-fast", "group/workhorse", hostile],
+    models: ["pool/local-fast", "group/workhorse", "pool/local-embed", hostile],
     dagu_dags: ["github-issue-fix"]
   }));
   await get("settings-refresh-models-btn").dispatch("click");
@@ -1431,8 +1431,15 @@ const run = async () => {
   assert.ok(get("affect-meta").textContent.includes("calm"));
 
   // Semantic Memory Embeddings opt-in UI checks
+  assert.match(html, /<select id="emb-model">/);
+  const embSelect = get("emb-model");
+  assert.equal(embSelect.value, "custom/embed");
+  assert.deepEqual(embSelect.children.map(option => option.value), [
+    "custom/embed", "pool/local-fast", "group/workhorse", "pool/local-embed", hostile, ""
+  ]);
+  assert.equal(embSelect.children.at(-2).textContent, hostile);
   get("emb-enabled").checked = true;
-  get("emb-model").value = "pool/local-embed";
+  embSelect.value = "pool/local-embed";
   get("emb-min-sim").value = "0.4";
   enqueue("PUT", "/local/memory/embeddings/settings", response(200, {
     settings: { enabled: true, model: "pool/local-embed", min_similarity: 0.4 },
@@ -1447,6 +1454,7 @@ const run = async () => {
   await get("emb-settings-form").dispatch("submit");
   const embPut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/memory/embeddings/settings");
   assert.deepEqual(JSON.parse(embPut.body), { enabled: true, model: "pool/local-embed", min_similarity: 0.4 });
+  assert.equal(embSelect.value, "pool/local-embed");
   assert.ok(get("emb-meta").textContent.includes("Enabled"));
 
   enqueue("POST", "/local/memory/embeddings/reindex", response(200, { embedded: 3, skipped: 0, errors: 0 }));
@@ -1458,6 +1466,38 @@ const run = async () => {
   await get("emb-reindex-btn").dispatch("click");
   assert.ok(calls.some((c) => c.method === "POST" && c.url === "/local/memory/embeddings/reindex"));
   assert.ok(get("emb-meta").textContent.includes("3 indexed"));
+
+  // With no saved model, both empty and unavailable discovery allow manual entry.
+  const embeddingSettings = model => response(200, {
+    settings: { enabled: !!model, model, min_similarity: 0.4 }, indexed_count: 0
+  });
+  const customModel = get("emb-model-custom");
+  for (const status of [200, 503]) {
+    enqueue("GET", "/local/settings/discovery", response(status, { models: [] }));
+    await get("settings-discover-btn").dispatch("click");
+    enqueue("POST", "/local/memory/embeddings/reindex", response(200, {}));
+    enqueue("GET", "/local/memory/embeddings", embeddingSettings(""));
+    await get("emb-reindex-btn").dispatch("click");
+    assert.equal(embSelect.value, "");
+    assert.equal(customModel.hidden, false);
+    assert.equal(embSelect.children.at(-1).textContent, "Custom model…");
+    get("emb-enabled").checked = true;
+    const putCount = () => calls.filter(c => c.method === "PUT" && c.url === "/local/memory/embeddings/settings").length;
+    const before = putCount();
+    customModel.value = "  ";
+    await get("emb-settings-form").dispatch("submit");
+    assert.equal(putCount(), before);
+    customModel.value = "new/embed";
+    enqueue("PUT", "/local/memory/embeddings/settings", embeddingSettings("new/embed"));
+    enqueue("GET", "/local/memory/embeddings", embeddingSettings("new/embed"));
+    await get("emb-settings-form").dispatch("submit");
+    assert.equal(JSON.parse(calls.findLast(c => c.method === "PUT" && c.url === "/local/memory/embeddings/settings").body).model, "new/embed");
+    assert.equal(embSelect.value, "new/embed");
+    assert.equal(customModel.hidden, true);
+    embSelect.value = "";
+    await embSelect.dispatch("change");
+    assert.equal(customModel.hidden, false);
+  }
 
   // Info Sources configurable per-source max_items (1-100)
   get("info-source-kind").value = "x";
