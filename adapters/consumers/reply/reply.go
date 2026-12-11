@@ -11,12 +11,14 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -93,6 +95,8 @@ type Config struct {
 
 const maxCachedStickerFileIDs = 512
 
+var telegramPreWriteRetryDelay = 250 * time.Millisecond
+
 func defaultReplyHTTPClient() *http.Client {
 	var tr *http.Transport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
@@ -100,8 +104,9 @@ func defaultReplyHTTPClient() *http.Client {
 	} else {
 		tr = &http.Transport{}
 	}
-	// Force HTTP/1.1 for outbound Telegram requests and explicitly advertise ALPN "http/1.1"
-	// so servers like Telegram's nginx do not respond with HTTP/2 frames over an HTTP/1.x connection.
+	// Disable keep-alives so low-frequency outbound Telegram POSTs do not reuse
+	// idle sockets reset by Telegram's edge or middleboxes, and force HTTP/1.1 ALPN.
+	tr.DisableKeepAlives = true
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
 	tr.Protocols = &protocols
@@ -115,6 +120,41 @@ func defaultReplyHTTPClient() *http.Client {
 		Timeout:   45 * time.Second,
 		Transport: tr,
 	}
+}
+
+// doTelegramPost executes a Telegram Bot API POST request and retries once ONLY when the
+// real net/http transport failed strictly before writing any HTTP request headers (e.g. TCP
+// dial or TLS handshake reset). Post-write transport errors are never retried so callers
+// preserve fail-closed uncertain delivery semantics without duplicating messages.
+func (c *Consumer) doTelegramPost(ctx context.Context, endpoint, contentType string, body []byte) (*http.Response, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		var traceActive, wroteHeaders atomic.Bool
+		traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GetConn:      func(string) { traceActive.Store(true) },
+			WroteHeaders: func() { wroteHeaders.Store(true) },
+		})
+		req, err := http.NewRequestWithContext(traceCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", contentType)
+		resp, err := c.httpClient.Do(req)
+		if err == nil {
+			return resp, nil
+		}
+		if attempt == 0 && traceActive.Load() && !wroteHeaders.Load() && ctx.Err() == nil {
+			timer := time.NewTimer(telegramPreWriteRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, err
+			case <-timer.C:
+			}
+			continue
+		}
+		return nil, err
+	}
+	return nil, errors.New("telegram post retry loop exhausted")
 }
 
 func sanitizeTransportErr(err error, token string) error {
@@ -304,13 +344,7 @@ func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxActi
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/bot%s/sendMessage", c.telegramAPIBase, c.telegramToken)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doTelegramPost(ctx, endpoint, "application/json", body)
 	if err != nil {
 		return nil, fmt.Errorf("send telegram reply: %w", sanitizeTransportErr(err, c.telegramToken))
 	}
@@ -384,12 +418,7 @@ func (c *Consumer) sendTelegramStickerByFileID(ctx context.Context, action contr
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/bot%s/sendSticker", c.telegramAPIBase, c.telegramToken)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doTelegramPost(ctx, endpoint, "application/json", body)
 	if err != nil {
 		return nil, fmt.Errorf("send telegram sticker file_id: %w", sanitizeTransportErr(err, c.telegramToken))
 	}
@@ -469,12 +498,7 @@ func (c *Consumer) sendTelegramSticker(ctx context.Context, action contracts.Out
 	}
 
 	endpoint := fmt.Sprintf("%s/bot%s/sendSticker", c.telegramAPIBase, c.telegramToken)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &buf)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doTelegramPost(ctx, endpoint, mw.FormDataContentType(), buf.Bytes())
 	if err != nil {
 		return nil, fmt.Errorf("send telegram sticker: %w", sanitizeTransportErr(err, c.telegramToken))
 	}
@@ -584,12 +608,7 @@ func (c *Consumer) sendTelegramPhoto(ctx context.Context, action contracts.Outbo
 			return nil, err
 		}
 		endpoint := fmt.Sprintf("%s/bot%s/sendPhoto", c.telegramAPIBase, c.telegramToken)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := c.httpClient.Do(req)
+		resp, err := c.doTelegramPost(ctx, endpoint, "application/json", body)
 		if err != nil {
 			return nil, fmt.Errorf("send telegram photo: %w", sanitizeTransportErr(err, c.telegramToken))
 		}
@@ -633,12 +652,7 @@ func (c *Consumer) sendTelegramPhoto(ctx context.Context, action contracts.Outbo
 	}
 
 	endpoint := fmt.Sprintf("%s/bot%s/sendPhoto", c.telegramAPIBase, c.telegramToken)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &buf)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doTelegramPost(ctx, endpoint, mw.FormDataContentType(), buf.Bytes())
 	if err != nil {
 		return nil, fmt.Errorf("send telegram photo: %w", sanitizeTransportErr(err, c.telegramToken))
 	}
