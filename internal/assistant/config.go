@@ -162,8 +162,12 @@ type Config struct {
 	DreamMinSignals         int                      `json:"dream_min_signals,omitempty"`
 	DefaultModel            string                   `json:"default_model,omitempty"`
 	TriageModel             string                   `json:"triage_model,omitempty"`
+	FallbackModel           string                   `json:"fallback_model,omitempty"`
 	DeepModel               string                   `json:"deep_model,omitempty"`
 	IssueGuardModels        []string                 `json:"issue_guard_models,omitempty"`
+	MemoryDisabled          bool                     `json:"memory_disabled,omitempty"`
+	PersonaDisabled         bool                     `json:"persona_disabled,omitempty"`
+	DiaryDisabled           bool                     `json:"diary_disabled,omitempty"`
 	PersonaFile             string                   `json:"persona_file,omitempty"`
 	TwoLaneEnabled          bool                     `json:"two_lane_enabled,omitempty"`
 	TelegramPoller          TelegramPollerConfig     `json:"telegram_poller,omitempty"`
@@ -294,6 +298,11 @@ func (c Config) Validate() error {
 	}
 	if _, err := ParseLogLevel(c.LogLevel); err != nil {
 		return err
+	}
+	if fb := strings.TrimSpace(c.FallbackModel); fb != "" {
+		if len(fb) > 128 || strings.ContainsAny(fb, " \t\r\n\x00;\"'`$") {
+			return errors.New("fallback_model is invalid")
+		}
 	}
 	if c.PollIntervalMS <= 0 {
 		return errors.New("poll_interval_ms must be positive")

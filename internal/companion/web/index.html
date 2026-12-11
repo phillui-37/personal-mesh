@@ -2298,27 +2298,60 @@
             </div>
 
             <div id="panel-companion-overview" class="subview-panel">
-              <section id="persona-memory-overview">
-                <h2>Companion &amp; Memory Overview</h2>
-                <div class="two-col-grid">
-                  <div class="card">
-                    <div class="card-header"><strong>Base Persona (base.md)</strong><span id="persona-overview-base" class="badge">Loading…</span></div>
-                    <button id="persona-jump-base" type="button" class="secondary">Open Persona</button>
+              <div class="view-stack">
+                <section id="context-freeze-section">
+                  <h2>
+                    <span>Context Freeze (Non-Destructive)</span>
+                    <span id="context-freeze-summary" class="badge badge-ok">All Active</span>
+                  </h2>
+                  <p class="muted" style="margin: 4px 0 12px;">Disabling a layer freezes it without clearing any stored data: frozen layers are excluded from assistant context and paused from automatic updates until re-enabled.</p>
+                  <div class="two-col-grid">
+                    <div class="card">
+                      <div class="card-header"><strong>Memory</strong><span id="freeze-memory-badge" class="badge badge-ok">Active</span></div>
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <input id="freeze-memory-toggle" type="checkbox">
+                        <span>Freeze Memory (ledger, USER.md, working memory)</span>
+                      </label>
+                    </div>
+                    <div class="card">
+                      <div class="card-header"><strong>Persona</strong><span id="freeze-persona-badge" class="badge badge-ok">Active</span></div>
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <input id="freeze-persona-toggle" type="checkbox">
+                        <span>Freeze Persona (base.md, affect mood, observations)</span>
+                      </label>
+                    </div>
+                    <div class="card">
+                      <div class="card-header"><strong>Diary</strong><span id="freeze-diary-badge" class="badge badge-ok">Active</span></div>
+                      <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
+                        <input id="freeze-diary-toggle" type="checkbox">
+                        <span>Freeze Diary (self-evolve entries, reviews, sleep)</span>
+                      </label>
+                    </div>
                   </div>
-                  <div class="card">
-                    <div class="card-header"><strong>Owner Profile (USER.md)</strong><span id="persona-overview-owner" class="badge">Loading…</span></div>
-                    <button id="persona-jump-owner" type="button" class="secondary">Open Profile</button>
+                </section>
+
+                <section id="persona-memory-overview">
+                  <h2>Companion &amp; Memory Overview</h2>
+                  <div class="two-col-grid">
+                    <div class="card">
+                      <div class="card-header"><strong>Base Persona (base.md)</strong><span id="persona-overview-base" class="badge">Loading…</span></div>
+                      <button id="persona-jump-base" type="button" class="secondary">Open Persona</button>
+                    </div>
+                    <div class="card">
+                      <div class="card-header"><strong>Owner Profile (USER.md)</strong><span id="persona-overview-owner" class="badge">Loading…</span></div>
+                      <button id="persona-jump-owner" type="button" class="secondary">Open Profile</button>
+                    </div>
+                    <div class="card">
+                      <div class="card-header"><strong>Long-Term Memory &amp; Proposals</strong><span id="persona-overview-memory" class="badge">Loading…</span></div>
+                      <button id="persona-jump-memory" type="button" class="secondary">Open Memory</button>
+                    </div>
+                    <div class="card">
+                      <div class="card-header"><strong>Daily Diary (self-evolve)</strong><span id="persona-overview-diary" class="badge">Loading…</span></div>
+                      <button id="persona-jump-diary" type="button" class="secondary">Open Evolution</button>
+                    </div>
                   </div>
-                  <div class="card">
-                    <div class="card-header"><strong>Long-Term Memory &amp; Proposals</strong><span id="persona-overview-memory" class="badge">Loading…</span></div>
-                    <button id="persona-jump-memory" type="button" class="secondary">Open Memory</button>
-                  </div>
-                  <div class="card">
-                    <div class="card-header"><strong>Daily Diary (self-evolve)</strong><span id="persona-overview-diary" class="badge">Loading…</span></div>
-                    <button id="persona-jump-diary" type="button" class="secondary">Open Evolution</button>
-                  </div>
-                </div>
-              </section>
+                </section>
+              </div>
             </div>
 
             <div id="panel-companion-persona" class="subview-panel" hidden>
@@ -2800,9 +2833,26 @@
                 <section id="settings-cat-models" class="settings-cat-panel">
                   <h3>Model Routing &amp; Capabilities</h3>
                   <form id="settings-models-form">
+                    <h4>Assistant Models (Main &amp; Fallback)</h4>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 220px;">Assistant Main Model (hot-reload)
+                        <select id="cfg-triage-model" name="triage_model"></select>
+                      </label>
+                      <label style="flex: 1 1 220px;">Assistant Fallback Model (hot-reload)
+                        <select id="cfg-fallback-model" name="fallback_model">
+                          <option value="">None (disabled)</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div class="toolbar" style="gap: 8px; flex-wrap: wrap; align-items: center; margin: 6px 0;">
+                      <button id="settings-save-assistant-models" type="button" style="margin: 0;">Save Main &amp; Fallback</button>
+                      <button id="settings-refresh-models-btn" class="secondary" type="button" style="margin: 0;">Refresh Model List</button>
+                      <span id="settings-models-count" class="badge">Loading models…</span>
+                    </div>
+                    <div id="settings-models-picker" class="svc-list" style="margin: 8px 0 12px;"></div>
+
                     <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
                       <label style="flex: 1 1 180px;">Default Model<input id="cfg-default-model" name="default_model" list="settings-discovered-models"></label>
-                      <label style="flex: 1 1 180px;">Triage Model (Lane 1)<input id="cfg-triage-model" name="triage_model" list="settings-discovered-models"></label>
                       <label style="flex: 1 1 180px;">Deep Model (Lane 2)<input id="cfg-deep-model" name="deep_model" list="settings-discovered-models"></label>
                       <label style="flex: 1 1 180px;">Dream Model<input id="cfg-dream-model" name="dream_model" list="settings-discovered-models"></label>
                     </div>
@@ -2975,6 +3025,9 @@
                     </details>
 
                     <h4>Runtime Tuning</h4>
+                    <label><input id="cfg-memory-disabled" name="memory_disabled" type="checkbox"> Freeze Memory (preserve data, exclude from context &amp; pause proposals/working memory/dreaming, hot-reload)</label>
+                    <label><input id="cfg-persona-disabled" name="persona_disabled" type="checkbox"> Freeze Persona (preserve base.md &amp; mood, omit persona/affect/observations from context, hot-reload)</label>
+                    <label><input id="cfg-diary-disabled" name="diary_disabled" type="checkbox"> Freeze Diary (preserve diary &amp; settings, omit from context &amp; pause writes/reviews/sleep, hot-reload)</label>
                     <label><input id="cfg-diary-local-only" name="diary_local_only" type="checkbox"> Restrict Self-Evolve diary context &amp; queries to local model routes only (hot-reload)</label>
                     <label><input id="cfg-ops-logs-enabled" name="ops_logs_enabled" type="checkbox"> Enable read-only ops/Dagu/dispatch log inspection (<code>ops_logs</code> skill &amp; <code>/logs</code>, hot-reload)</label>
                     <label><input id="cfg-ops-logs-local-only" name="ops_logs_local_only" type="checkbox"> Restrict Lane 1 <code>ops_logs</code> summaries to local model routes only (hot-reload)</label>
@@ -6546,6 +6599,8 @@
 
       // Runtime Settings Control Plane (Issue #76)
       let settingsDiscoveredDAGs = [];
+      let settingsDiscoveredModels = [];
+      let settingsLastEffective = null;
       const settingsParseCSV = (raw) => String(raw || "").split(",").map((s) => s.trim()).filter(Boolean);
       const settingsParseIntCSV = (raw) => settingsParseCSV(raw).map((s) => {
         const n = Number(s);
@@ -6718,8 +6773,127 @@
         host.replaceChildren(...rows);
       };
 
+      const populateModelSelect = (selectEl, models, currentValue, allowEmpty) => {
+        if (!selectEl) return;
+        const cur = String(currentValue || "").trim();
+        const items = [];
+        if (allowEmpty) {
+          const noneOpt = document.createElement("option");
+          noneOpt.value = "";
+          noneOpt.textContent = "None (disabled)";
+          items.push(noneOpt);
+        }
+        const merged = [...models];
+        if (cur && !merged.includes(cur)) merged.unshift(cur);
+        for (const m of merged) {
+          const opt = document.createElement("option");
+          opt.value = m;
+          opt.textContent = m;
+          items.push(opt);
+        }
+        selectEl.replaceChildren(...items);
+        selectEl.value = cur;
+      };
+
+      const renderModelSelectors = (preferredMain, preferredFallback) => {
+        const eff = settingsLastEffective || {};
+        const mainSel = document.getElementById("cfg-triage-model");
+        const fbSel = document.getElementById("cfg-fallback-model");
+        const curMain = String(preferredMain !== undefined ? preferredMain : (mainSel?.value || eff.triage_model || eff.default_model || "")).trim();
+        const curFb = String(preferredFallback !== undefined ? preferredFallback : (fbSel?.value ?? eff.fallback_model ?? "")).trim();
+        const candidateSet = new Set(settingsDiscoveredModels.map((m) => String(m).trim()).filter(Boolean));
+        for (const extra of [curMain, curFb, eff.default_model, eff.deep_model, eff.dream_model]) {
+          const s = String(extra || "").trim();
+          if (s) candidateSet.add(s);
+        }
+        const models = Array.from(candidateSet).sort((a, b) => a.localeCompare(b));
+        populateModelSelect(mainSel, models, curMain, false);
+        populateModelSelect(fbSel, models, curFb, true);
+
+        const countBadge = document.getElementById("settings-models-count");
+        if (countBadge) {
+          countBadge.textContent = models.length
+            ? `${models.length} model${models.length === 1 ? "" : "s"} available`
+            : "No models discovered";
+        }
+        const host = document.getElementById("settings-models-picker");
+        if (!host) return;
+        if (!models.length) {
+          host.replaceChildren(element("p", "Click 'Refresh Model List' to load available models from Model Hub.", "muted"));
+          return;
+        }
+        const rows = models.map((modelName) => {
+          const card = element("div", "", "card");
+          const head = element("div", "", "card-header");
+          const left = element("div", "", "toolbar");
+          left.style.margin = "0";
+          left.style.gap = "6px";
+          left.appendChild(element("strong", modelName));
+          if (modelName === curMain) {
+            left.appendChild(element("span", "Main", "badge badge-ok"));
+          }
+          if (curFb && modelName === curFb) {
+            left.appendChild(element("span", "Fallback", "badge"));
+          }
+
+          const actions = element("div", "", "toolbar");
+          actions.style.margin = "0";
+          actions.style.gap = "6px";
+          const mainBtn = element("button", "Set Main", modelName === curMain ? "" : "secondary");
+          mainBtn.type = "button";
+          mainBtn.style.margin = "0";
+          mainBtn.addEventListener("click", () => {
+            if (mainSel) mainSel.value = modelName;
+            settingsSetVal("cfg-default-model", modelName);
+            renderModelSelectors(modelName, String(fbSel?.value || "").trim());
+          });
+
+          const isCurFb = curFb === modelName;
+          const fbBtn = element("button", isCurFb ? "Clear Fallback" : "Set Fallback", "secondary");
+          fbBtn.type = "button";
+          fbBtn.style.margin = "0";
+          fbBtn.addEventListener("click", () => {
+            const nextFb = isCurFb ? "" : modelName;
+            if (fbSel) fbSel.value = nextFb;
+            renderModelSelectors(String(mainSel?.value || "").trim(), nextFb);
+          });
+
+          actions.replaceChildren(mainBtn, fbBtn);
+          head.replaceChildren(left, actions);
+          card.replaceChildren(head);
+          return card;
+        });
+        host.replaceChildren(...rows);
+      };
+
+      const renderContextFreezeState = (eff) => {
+        const frozenLayers = [
+          { key: "memory_disabled", label: "Memory", toggleId: "freeze-memory-toggle", cfgId: "cfg-memory-disabled", badgeId: "freeze-memory-badge" },
+          { key: "persona_disabled", label: "Persona", toggleId: "freeze-persona-toggle", cfgId: "cfg-persona-disabled", badgeId: "freeze-persona-badge" },
+          { key: "diary_disabled", label: "Diary", toggleId: "freeze-diary-toggle", cfgId: "cfg-diary-disabled", badgeId: "freeze-diary-badge" }
+        ];
+        const activeFrozen = [];
+        for (const item of frozenLayers) {
+          const isFrozen = Boolean(eff?.[item.key]);
+          settingsSetCheck(item.toggleId, isFrozen);
+          settingsSetCheck(item.cfgId, isFrozen);
+          const badge = document.getElementById(item.badgeId);
+          if (badge) {
+            badge.textContent = isFrozen ? "Frozen" : "Active";
+            badge.className = isFrozen ? "badge badge-warn" : "badge badge-ok";
+          }
+          if (isFrozen) activeFrozen.push(item.label);
+        }
+        const summary = document.getElementById("context-freeze-summary");
+        if (summary) {
+          summary.textContent = activeFrozen.length ? `Frozen: ${activeFrozen.join(", ")}` : "All Active";
+          summary.className = activeFrozen.length ? "badge badge-warn" : "badge badge-ok";
+        }
+      };
+
       const renderRuntimeSettings = (data) => {
         const eff = data?.effective || {};
+        settingsLastEffective = eff;
         const meta = document.getElementById("settings-meta");
         if (meta) {
           meta.textContent = `Version v${String(data?.version ?? 0)} · Updated by ${String(data?.updated_by || "static defaults")}`;
@@ -6743,9 +6917,9 @@
 
         // Category 2
         settingsSetVal("cfg-default-model", eff.default_model || "");
-        settingsSetVal("cfg-triage-model", eff.triage_model || "");
         settingsSetVal("cfg-deep-model", eff.deep_model || "");
         settingsSetVal("cfg-dream-model", eff.dream_model || "");
+        renderModelSelectors(eff.triage_model || eff.default_model || "", eff.fallback_model || "");
         settingsSetVal("cfg-issue-guard-models", (eff.issue_guard_models || []).join(", "));
         settingsSetCheck("cfg-vision-enabled", eff.vision?.enabled);
         settingsSetVal("cfg-vision-models", (eff.vision?.models || []).join(", "));
@@ -6806,6 +6980,7 @@
         settingsSetVal("cfg-cockpit-log-files", JSON.stringify(eff.cockpit?.log_files || {}, null, 2));
         settingsSetVal("cfg-handoff-routes", JSON.stringify(eff.handoff_routes || [], null, 2));
         settingsSetVal("cfg-route-probes", JSON.stringify(eff.route_probe_urls || {}, null, 2));
+        renderContextFreezeState(eff);
         settingsSetCheck("cfg-diary-local-only", eff.diary_local_only);
         settingsSetCheck("cfg-ops-logs-enabled", eff.ops_logs_enabled !== false);
         settingsSetCheck("cfg-ops-logs-local-only", eff.ops_logs_local_only);
@@ -6830,24 +7005,35 @@
         }
       };
 
-      const discoverSettingsOptions = async () => {
+      const discoverSettingsOptions = async (silent = false) => {
         try {
           const disc = await request("/local/settings/discovery");
+          settingsDiscoveredModels = Array.isArray(disc.models) ? disc.models.map(String) : [];
           const list = document.getElementById("settings-discovered-models");
           if (list) {
-            const opts = (disc.models || []).map((m) => {
+            const opts = settingsDiscoveredModels.map((m) => {
               const o = document.createElement("option");
               o.value = String(m);
               return o;
             });
             list.replaceChildren(...opts);
           }
+          const curMain = String(document.getElementById("cfg-triage-model")?.value || settingsLastEffective?.triage_model || settingsLastEffective?.default_model || "").trim();
+          const curFb = String(document.getElementById("cfg-fallback-model")?.value ?? settingsLastEffective?.fallback_model ?? "").trim();
+          renderModelSelectors(curMain, curFb);
           settingsDiscoveredDAGs = Array.isArray(disc.dagu_dags) ? disc.dagu_dags.map(String) : [];
           renderDiscoveredDAGPicker();
-          const warn = Array.isArray(disc.warnings) && disc.warnings.length ? ` (${disc.warnings.join("; ")})` : "";
-          showMessage(`Discovered ${String((disc.models || []).length)} models and ${String(settingsDiscoveredDAGs.length)} Dagu DAGs${warn}.`);
+          if (!silent) {
+            const warn = Array.isArray(disc.warnings) && disc.warnings.length ? ` (${disc.warnings.join("; ")})` : "";
+            showMessage(`Discovered ${String(settingsDiscoveredModels.length)} models and ${String(settingsDiscoveredDAGs.length)} Dagu DAGs${warn}.`);
+          }
         } catch (error) {
-          showMessage(error.message, true);
+          if (silent) {
+            const countBadge = document.getElementById("settings-models-count");
+            if (countBadge) countBadge.textContent = "Discovery unavailable";
+          } else {
+            showMessage(error.message, true);
+          }
         }
       };
 
@@ -6865,7 +7051,41 @@
       };
 
       document.getElementById("settings-refresh-btn")?.addEventListener("click", () => loadRuntimeSettings());
-      document.getElementById("settings-discover-btn")?.addEventListener("click", () => discoverSettingsOptions());
+      document.getElementById("settings-discover-btn")?.addEventListener("click", () => discoverSettingsOptions(false));
+      document.getElementById("settings-refresh-models-btn")?.addEventListener("click", () => discoverSettingsOptions(false));
+      document.getElementById("cfg-triage-model")?.addEventListener("change", (event) => {
+        const val = String(event.currentTarget?.value || "").trim();
+        if (val) settingsSetVal("cfg-default-model", val);
+        renderModelSelectors(val, String(document.getElementById("cfg-fallback-model")?.value || "").trim());
+      });
+      document.getElementById("cfg-fallback-model")?.addEventListener("change", (event) => {
+        const val = String(event.currentTarget?.value || "").trim();
+        renderModelSelectors(String(document.getElementById("cfg-triage-model")?.value || "").trim(), val);
+      });
+      document.getElementById("settings-save-assistant-models")?.addEventListener("click", async () => {
+        const mainVal = String(document.getElementById("cfg-triage-model")?.value || "").trim();
+        const fbVal = String(document.getElementById("cfg-fallback-model")?.value || "").trim();
+        if (!mainVal) {
+          showMessage("Assistant main model is required.", true);
+          return;
+        }
+        settingsSetVal("cfg-default-model", mainVal);
+        await saveRuntimeSettingsPatch({
+          default_model: mainVal,
+          triage_model: mainVal,
+          fallback_model: fbVal
+        }, "Assistant models");
+      });
+      for (const [toggleId, fieldKey, label] of [
+        ["freeze-memory-toggle", "memory_disabled", "Memory freeze"],
+        ["freeze-persona-toggle", "persona_disabled", "Persona freeze"],
+        ["freeze-diary-toggle", "diary_disabled", "Diary freeze"]
+      ]) {
+        document.getElementById(toggleId)?.addEventListener("change", async (event) => {
+          const checked = Boolean(event.currentTarget?.checked);
+          await saveRuntimeSettingsPatch({ [fieldKey]: checked }, label);
+        });
+      }
       document.getElementById("settings-jump-github-picker")?.addEventListener("click", () => {
         switchView("infra", "github");
         document.getElementById("github-integration-section")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
@@ -6900,6 +7120,7 @@
         await saveRuntimeSettingsPatch({
           default_model: String(document.getElementById("cfg-default-model")?.value || "").trim(),
           triage_model: String(document.getElementById("cfg-triage-model")?.value || "").trim(),
+          fallback_model: String(document.getElementById("cfg-fallback-model")?.value || "").trim(),
           deep_model: String(document.getElementById("cfg-deep-model")?.value || "").trim(),
           dream_model: String(document.getElementById("cfg-dream-model")?.value || "").trim(),
           issue_guard_models: settingsParseCSV(document.getElementById("cfg-issue-guard-models")?.value),
@@ -7001,6 +7222,9 @@
             },
             handoff_routes: settingsParseJSON("cfg-handoff-routes", []),
             route_probe_urls: settingsParseJSON("cfg-route-probes", {}),
+            memory_disabled: Boolean(document.getElementById("cfg-memory-disabled")?.checked),
+            persona_disabled: Boolean(document.getElementById("cfg-persona-disabled")?.checked),
+            diary_disabled: Boolean(document.getElementById("cfg-diary-disabled")?.checked),
             diary_local_only: Boolean(document.getElementById("cfg-diary-local-only")?.checked),
             ops_logs_enabled: Boolean(document.getElementById("cfg-ops-logs-enabled")?.checked),
             ops_logs_local_only: Boolean(document.getElementById("cfg-ops-logs-local-only")?.checked),
@@ -7549,6 +7773,7 @@
           loadStickers(),
           loadIssueTemplates(),
           loadRuntimeSettings(),
+          discoverSettingsOptions(true),
           loadInfoSources(),
           loadCockpitOverview()
         ]);

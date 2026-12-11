@@ -279,6 +279,11 @@ func (e *SelfEvolveEngine) RunDailyDiaryReview(ctx context.Context, opts RunDiar
 		res.Message = "daily diary is disabled in self-evolve settings"
 		return res, nil
 	}
+	if e.isDiaryFrozen() {
+		res.Status = "skipped_disabled"
+		res.Message = "daily diary is currently disabled (frozen) in Cockpit settings"
+		return res, nil
+	}
 
 	loc, _, err := resolveSelfEvolveLocation(settings.Timezone)
 	if err != nil {

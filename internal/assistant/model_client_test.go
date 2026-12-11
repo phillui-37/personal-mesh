@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -417,5 +418,144 @@ func TestTriageKeepsStableSystemAndContextPrefixes(t *testing.T) {
 		!strings.Contains(calls[0].Messages[2].Content, "volatile-1") ||
 		!strings.Contains(calls[0].Messages[2].Content, "EPHEMERAL PERSONA AFFECT STATE") {
 		t.Fatalf("stable/volatile context message order: %+v", calls[0].Messages)
+	}
+}
+
+func TestOpenAIModelClientPersonaFreezeAndFallback(t *testing.T) {
+	ctx := context.Background()
+	var callModels []string
+	var systemPrompts []string
+	var failPrimary atomic.Bool
+	failPrimary.Store(true)
+
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		callModels = append(callModels, req.Model)
+		if len(req.Messages) > 0 {
+			systemPrompts = append(systemPrompts, req.Messages[0].Content)
+		}
+		if req.Model == "primary-model" && failPrimary.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"decision\":\"fast_reply\",\"reply_text\":\"ok\",\"complete_task\":true}"}}]}`))
+	}))
+	defer hub.Close()
+
+	client := assistant.NewOpenAIModelClient(hub.URL, "", "primary-model")
+	client.SetFallbackModel("fallback-model")
+	client.SetPersonaPrompt("Secret Persona Voice")
+	client.SetPersonaDisabled(true)
+
+	// 1. Primary fails -> falls back to fallback-model; frozen persona is omitted.
+	dec, err := client.Triage(ctx, assistant.TriageRequest{
+		Signal: contracts.Signal{Source: "web:cockpit", EventID: "fb-1", Kind: "user.message"},
+	})
+	if err != nil {
+		t.Fatalf("expected fallback Triage to succeed, got: %v", err)
+	}
+	if dec.ReplyText != "ok" {
+		t.Fatalf("unexpected reply: %+v", dec)
+	}
+	if len(callModels) != 2 || callModels[0] != "primary-model" || callModels[1] != "fallback-model" {
+		t.Fatalf("unexpected model sequence: %v", callModels)
+	}
+	if strings.Contains(systemPrompts[1], "Secret Persona Voice") {
+		t.Fatal("expected frozen persona to be excluded from system prompt")
+	}
+
+	// 2. Updates while persona is frozen are preserved when unfrozen.
+	client.SetPersonaPrompt("Updated Persona Voice")
+	client.SetPersonaDisabled(false)
+	failPrimary.Store(false)
+	callModels = nil
+	systemPrompts = nil
+
+	if _, err := client.Triage(ctx, assistant.TriageRequest{
+		Signal: contracts.Signal{Source: "web:cockpit", EventID: "fb-2", Kind: "user.message"},
+	}); err != nil {
+		t.Fatalf("expected primary Triage to succeed: %v", err)
+	}
+	if len(callModels) != 1 || callModels[0] != "primary-model" {
+		t.Fatalf("expected single primary call, got %v", callModels)
+	}
+	if !strings.Contains(systemPrompts[0], "Updated Persona Voice") {
+		t.Fatal("expected updated persona prompt to be restored after unfreezing")
+	}
+
+	// 3. ModelOverride pins the call and never falls back silently.
+	failPrimary.Store(true)
+	callModels = nil
+	if _, err := client.Triage(ctx, assistant.TriageRequest{
+		Signal:        contracts.Signal{Source: "web:cockpit", EventID: "fb-3", Kind: "user.message"},
+		ModelOverride: "primary-model",
+	}); err == nil {
+		t.Fatal("expected error when ModelOverride primary fails")
+	}
+	if len(callModels) != 1 {
+		t.Fatalf("expected no fallback when ModelOverride is pinned, got %v", callModels)
+	}
+
+	// 4. Cancelled caller context must not attempt fallback.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	callModels = nil
+	if _, err := client.Triage(cctx, assistant.TriageRequest{
+		Signal: contracts.Signal{Source: "web:cockpit", EventID: "fb-4", Kind: "user.message"},
+	}); err == nil {
+		t.Fatal("expected cancelled context error")
+	}
+	if len(callModels) != 0 {
+		t.Fatalf("expected zero calls on cancelled context, got %v", callModels)
+	}
+
+	// 5. CompleteJSON also falls back from primary to fallback-model.
+	callModels = nil
+	var out struct {
+		Decision string `json:"decision"`
+	}
+	if err := client.CompleteJSON(ctx, "sys", "user", &out); err != nil {
+		t.Fatalf("CompleteJSON fallback failed: %v", err)
+	}
+	if len(callModels) != 2 || callModels[0] != "primary-model" || callModels[1] != "fallback-model" {
+		t.Fatalf("unexpected CompleteJSON model sequence: %v", callModels)
+	}
+
+	// 6. Primary HTTP timeout with active caller context triggers fallback.
+	slowHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Model == "primary-model" {
+			time.Sleep(120 * time.Millisecond)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"decision\":\"fast_reply\",\"reply_text\":\"from-fallback\",\"complete_task\":true}"}}]}`))
+	}))
+	defer slowHub.Close()
+
+	timeoutClient := assistant.NewOpenAIModelClient(slowHub.URL, "", "primary-model")
+	timeoutClient.SetFallbackModel("fallback-model")
+	timeoutClient.HTTPClient = &http.Client{Timeout: 40 * time.Millisecond}
+	timeoutDec, err := timeoutClient.Triage(ctx, assistant.TriageRequest{
+		Signal: contracts.Signal{Source: "web:cockpit", EventID: "fb-5", Kind: "user.message"},
+	})
+	if err != nil {
+		t.Fatalf("expected fallback after primary HTTP timeout, got: %v", err)
+	}
+	if timeoutDec.ReplyText != "from-fallback" {
+		t.Fatalf("unexpected timeout fallback reply: %+v", timeoutDec)
 	}
 }

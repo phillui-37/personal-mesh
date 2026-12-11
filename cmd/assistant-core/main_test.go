@@ -2598,3 +2598,72 @@ func TestRuntimeHotReloadRefs_NotificationsAndHoldAllNonOwner(t *testing.T) {
 		t.Fatal("expected effectiveHoldAllNonOwner to hot-reload back to false")
 	}
 }
+
+func TestRuntimeHotReloadRefs_FallbackModelAndContextFreeze(t *testing.T) {
+	ctx := context.Background()
+	modelClient := assistant.NewOpenAIModelClient("http://127.0.0.1:14000", "", "pool/local-fast")
+	triageClient := assistant.NewOpenAIModelClient("http://127.0.0.1:14000", "", "pool/local-fast")
+	deepClient := assistant.NewOpenAIModelClient("http://127.0.0.1:14000", "", "pool/local-strong")
+	mechClient := assistant.NewOpenAIModelClient("http://127.0.0.1:14000", "", "pool/local-fast")
+
+	var freezeMu sync.RWMutex
+	var memoryDisabled, personaDisabled, diaryDisabled bool
+
+	refs := &runtimeHotReloadRefs{
+		modelClient:     modelClient,
+		triageClient:    triageClient,
+		deepClient:      deepClient,
+		mechClient:      mechClient,
+		contextFreezeMu: &freezeMu,
+		memoryDisabled:  &memoryDisabled,
+		personaDisabled: &personaDisabled,
+		diaryDisabled:   &diaryDisabled,
+	}
+
+	eff := assistant.Config{
+		FallbackModel:   "group/workhorse",
+		MemoryDisabled:  true,
+		PersonaDisabled: true,
+		DiaryDisabled:   true,
+	}
+	hot, restart := refs.apply(ctx, eff, []string{"fallback_model", "memory_disabled", "persona_disabled", "diary_disabled"})
+	if len(restart) != 0 {
+		t.Fatalf("expected zero restartRequired keys, got %+v", restart)
+	}
+	if len(hot) != 4 {
+		t.Fatalf("expected 4 hotReloaded keys, got %+v", hot)
+	}
+	for label, cl := range map[string]*assistant.OpenAIModelClient{
+		"model":  modelClient,
+		"triage": triageClient,
+		"deep":   deepClient,
+		"mech":   mechClient,
+	} {
+		if got := cl.CurrentFallbackModel(); got != "group/workhorse" {
+			t.Fatalf("%s fallback_model = %q, want group/workhorse", label, got)
+		}
+	}
+	if !triageClient.PersonaDisabled() || !modelClient.PersonaDisabled() {
+		t.Fatal("expected PersonaDisabled=true on triageClient and modelClient")
+	}
+	freezeMu.RLock()
+	if !memoryDisabled || !personaDisabled || !diaryDisabled {
+		t.Fatalf("expected all freeze booleans true, got mem=%v persona=%v diary=%v", memoryDisabled, personaDisabled, diaryDisabled)
+	}
+	freezeMu.RUnlock()
+
+	// Unfreeze and clear fallback_model.
+	effClear := assistant.Config{}
+	hot2, _ := refs.apply(ctx, effClear, []string{"*"})
+	if len(hot2) < 4 {
+		t.Fatalf("expected wildcard reset to hot-reload keys, got %+v", hot2)
+	}
+	if triageClient.CurrentFallbackModel() != "" || triageClient.PersonaDisabled() {
+		t.Fatalf("expected cleared fallback and unfrozen persona, got fb=%q disabled=%v", triageClient.CurrentFallbackModel(), triageClient.PersonaDisabled())
+	}
+	freezeMu.RLock()
+	if memoryDisabled || personaDisabled || diaryDisabled {
+		t.Fatalf("expected all freeze booleans false after reset, got mem=%v persona=%v diary=%v", memoryDisabled, personaDisabled, diaryDisabled)
+	}
+	freezeMu.RUnlock()
+}

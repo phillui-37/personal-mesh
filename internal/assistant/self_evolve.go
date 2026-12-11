@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -1034,12 +1035,15 @@ func (RuleSleepConsolidator) Consolidate(_ context.Context, state SelfEvolvePers
 // SelfEvolveEngine orchestrates idle-gated N-1 sleep consolidation, scheduled daily diary reflection,
 // and Lane 1 diary/summary hooks.
 type SelfEvolveEngine struct {
-	store         *SelfEvolveStore
-	consolidator  SleepConsolidator
-	isIdle        func(ctx context.Context, cooldown time.Duration) (bool, error)
-	nowFn         func() time.Time
-	diaryReviewer DiaryReviewer
-	diaryFetcher  DiaryConversationFetcher
+	store           *SelfEvolveStore
+	consolidator    SleepConsolidator
+	isIdle          func(ctx context.Context, cooldown time.Duration) (bool, error)
+	nowFn           func() time.Time
+	diaryReviewer   DiaryReviewer
+	diaryFetcher    DiaryConversationFetcher
+	freezeMu        sync.RWMutex
+	diaryFrozenFn   func() bool
+	personaFrozenFn func() bool
 }
 
 // NewSelfEvolveEngine creates a SelfEvolveEngine with a safe rule-based default consolidator.
@@ -1056,6 +1060,37 @@ func NewSelfEvolveEngine(store *SelfEvolveStore, consolidator SleepConsolidator,
 }
 
 func (e *SelfEvolveEngine) Store() *SelfEvolveStore { return e.store }
+
+// SetFreezeChecks configures optional runtime freeze predicates for diary and persona context/mutations.
+func (e *SelfEvolveEngine) SetFreezeChecks(diaryFrozen, personaFrozen func() bool) {
+	if e == nil {
+		return
+	}
+	e.freezeMu.Lock()
+	e.diaryFrozenFn = diaryFrozen
+	e.personaFrozenFn = personaFrozen
+	e.freezeMu.Unlock()
+}
+
+func (e *SelfEvolveEngine) isDiaryFrozen() bool {
+	if e == nil {
+		return false
+	}
+	e.freezeMu.RLock()
+	fn := e.diaryFrozenFn
+	e.freezeMu.RUnlock()
+	return fn != nil && fn()
+}
+
+func (e *SelfEvolveEngine) isPersonaFrozen() bool {
+	if e == nil {
+		return false
+	}
+	e.freezeMu.RLock()
+	fn := e.personaFrozenFn
+	e.freezeMu.RUnlock()
+	return fn != nil && fn()
+}
 
 // SetClock overrides time on both engine and underlying store for deterministic tests.
 func (e *SelfEvolveEngine) SetClock(fn func() time.Time) {
@@ -1088,6 +1123,11 @@ func (e *SelfEvolveEngine) RunSleep(ctx context.Context, opts RunSleepOptions) (
 	settings, err := e.store.GetSettings(ctx, owner)
 	if err != nil {
 		return res, err
+	}
+	if e.isDiaryFrozen() {
+		res.Status = "skipped_disabled"
+		res.Message = "daily diary is currently disabled (frozen) in Cockpit settings"
+		return res, nil
 	}
 	if !settings.SleepEnabled && !opts.ForceIdle {
 		res.Status = "skipped_disabled"
@@ -1265,7 +1305,7 @@ func (e *SelfEvolveEngine) RunSleep(ctx context.Context, opts RunSleepOptions) (
 		status := "pending"
 		appliedVersion := 0
 		var decidedAt any
-		if settings.AutoApplyPersonaNotes && p.TargetLayer == "persona_notes" {
+		if settings.AutoApplyPersonaNotes && !e.isPersonaFrozen() && p.TargetLayer == "persona_notes" {
 			status = "approved"
 			appliedVersion = state.Version + 1
 			decidedAt = now
@@ -1351,7 +1391,7 @@ func (e *SelfEvolveEngine) RunSleep(ctx context.Context, opts RunSleepOptions) (
 
 // ContextNotes returns bounded persona evolution notes and private recent diary tails for Lane 1.
 func (e *SelfEvolveEngine) ContextNotes(ctx context.Context, ownerID, personaID string) ([]string, bool, error) {
-	if e == nil || e.store == nil || strings.TrimSpace(ownerID) == "" {
+	if e == nil || e.store == nil || strings.TrimSpace(ownerID) == "" || e.isDiaryFrozen() {
 		return nil, false, nil
 	}
 	settings, err := e.store.GetSettings(ctx, ownerID)
@@ -1366,8 +1406,10 @@ func (e *SelfEvolveEngine) ContextNotes(ctx context.Context, ownerID, personaID 
 	if sum := strings.TrimSpace(state.DiarySummary); sum != "" {
 		parts = append(parts, "Persona diary summary: "+sum)
 	}
-	if obs := strings.TrimSpace(state.Observations); obs != "" {
-		parts = append(parts, fmt.Sprintf("Evolving persona observations (v%d):\n%s", state.Version, obs))
+	if !e.isPersonaFrozen() {
+		if obs := strings.TrimSpace(state.Observations); obs != "" {
+			parts = append(parts, fmt.Sprintf("Evolving persona observations (v%d):\n%s", state.Version, obs))
+		}
 	}
 	now := e.nowFn().UTC()
 	location, locErr := time.LoadLocation(settings.Timezone)
@@ -1528,6 +1570,9 @@ func (s *DiaryQuerySkill) Execute(ctx context.Context, input json.RawMessage) (s
 	}
 	if !settings.DiaryEnabled {
 		return "AI diary is currently disabled in Cockpit self-evolve settings.", nil
+	}
+	if s.engine.isDiaryFrozen() {
+		return "AI diary is currently disabled (frozen) in Cockpit settings.", nil
 	}
 	var req struct {
 		Action string `json:"action,omitempty"`
