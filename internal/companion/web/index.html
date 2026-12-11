@@ -2630,7 +2630,8 @@
                   <form id="emb-settings-form">
                     <div class="toolbar" style="margin-top: 0;">
                       <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;"><input id="emb-enabled" type="checkbox"><span>Enable embedding search</span></label>
-                      <label style="flex: 1 1 180px; margin: 0;">Model<select id="emb-model"></select></label>
+                      <label style="flex: 1 1 180px; margin: 0;">Model<select id="emb-model"><option value="">Custom model…</option></select></label>
+                      <input id="emb-model-custom" aria-label="Custom embedding model" placeholder="pool/local-embed">
                       <label style="width: 140px; margin: 0;">Min similarity<input id="emb-min-sim" type="number" min="0" max="1" step="0.05" value="0.35"></label>
                       <button type="submit" style="margin: 0;">Save</button>
                       <button id="emb-reindex-btn" class="secondary" type="button" style="margin: 0;">Backfill / Reindex</button>
@@ -3598,17 +3599,39 @@
         return { status: response.status, data };
       };
       const request = async (path, options) => (await requestWithMeta(path, options)).data;
+      const embModelSelect = document.getElementById("emb-model");
+      const embCustomModel = document.getElementById("emb-model-custom");
+      const syncCustomModelInput = () => {
+        embCustomModel.hidden = !!embModelSelect.value;
+      };
+      embModelSelect.addEventListener("change", syncCustomModelInput);
+      const renderEmbeddingModels = current => {
+        populateModelSelect(embModelSelect, settingsDiscoveredModels.filter(Boolean), current, false);
+        const custom = document.createElement("option");
+        custom.value = "";
+        custom.textContent = "Custom model…";
+        embModelSelect.appendChild(custom);
+        embModelSelect.value = current || "";
+        syncCustomModelInput();
+      };
       const loadMemoryEmbeddings = async () => {
         const data = await request("/local/memory/embeddings");
         if (!data) return;
         document.getElementById("emb-enabled").checked = !!data.settings.enabled;
-        populateModelSelect(document.getElementById("emb-model"), settingsDiscoveredModels, data.settings.model, false);
+        embCustomModel.value = "";
+        renderEmbeddingModels(data.settings.model);
         document.getElementById("emb-min-sim").value = data.settings.min_similarity;
         document.getElementById("emb-meta").textContent = `${data.settings.enabled ? "Enabled" : "Disabled"} · ${data.indexed_count} indexed`;
       };
       document.getElementById("emb-settings-form").addEventListener("submit", async event => {
         event.preventDefault();
-        await request("/local/memory/embeddings/settings", {method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({enabled:document.getElementById("emb-enabled").checked,model:document.getElementById("emb-model").value,min_similarity:Number(document.getElementById("emb-min-sim").value)})});
+        const enabled = document.getElementById("emb-enabled").checked;
+        const model = (embModelSelect.value || embCustomModel.value).trim();
+        if (enabled && !model) {
+          showMessage("Choose or enter an embedding model to enable Semantic Memory.", true);
+          return;
+        }
+        await request("/local/memory/embeddings/settings", {method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({enabled,model,min_similarity:Number(document.getElementById("emb-min-sim").value)})});
         await loadMemoryEmbeddings();
       });
       document.getElementById("emb-reindex-btn").addEventListener("click", async () => {
@@ -7009,8 +7032,7 @@
         try {
           const disc = await request("/local/settings/discovery");
           settingsDiscoveredModels = Array.isArray(disc.models) ? disc.models.map(String) : [];
-          const embSelect = document.getElementById("emb-model");
-          populateModelSelect(embSelect, settingsDiscoveredModels, embSelect.value, false);
+          renderEmbeddingModels(embModelSelect.value);
           const list = document.getElementById("settings-discovered-models");
           if (list) {
             const opts = settingsDiscoveredModels.map((m) => {
