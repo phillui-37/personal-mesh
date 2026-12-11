@@ -81,6 +81,16 @@ req_schemas = sys.argv[6].split()
 req_configs = sys.argv[7].split()
 
 ipv4_re = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}")
+prefilter_re = re.compile(
+    "|".join((
+        f"(?:{secret_re.pattern})",
+        f"(?:{ipv4_re.pattern})",
+        f"(?:{private_domain_re.pattern})",
+        f"(?:{local_tld_re.pattern})",
+        f"(?:{user_home_re.pattern})",
+    )),
+    re.IGNORECASE | re.MULTILINE,
+)
 ci_re = re.compile(
     r"(?:^|/)(?:\.github/workflows/|\.gitlab-ci\.ya?ml$|Jenkinsfile$|\.circleci/|azure-pipelines\.ya?ml$)"
 )
@@ -121,6 +131,8 @@ for dirpath, dirnames, filenames in os.walk(root):
             continue
         scanned += 1
         text = raw.decode("utf-8", errors="replace")
+        if not prefilter_re.search(text):
+            continue
         for idx, line in enumerate(text.splitlines(), 1):
             if secret_re.search(line):
                 fail(f"{rel}:{idx}: potential secret or private key literal")
