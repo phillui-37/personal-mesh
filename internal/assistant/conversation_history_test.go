@@ -7,20 +7,24 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 type historyModel struct {
-	request  TriageRequest
-	decision TriageDecision
+	request          TriageRequest
+	decision         TriageDecision
+	personaUpdatedAt time.Time
 }
 
 func (m *historyModel) Triage(_ context.Context, req TriageRequest) (TriageDecision, error) {
 	m.request = req
 	return m.decision, nil
 }
+
+func (m *historyModel) PersonaUpdatedAt() time.Time { return m.personaUpdatedAt }
 
 func TestConversationHistoryAtReceptionist(t *testing.T) {
 	ctx := context.Background()
@@ -223,6 +227,105 @@ func TestConversationHistoryPreservesFullRecentCantoneseOptions(t *testing.T) {
 			}
 			if out2.Task == nil || out2.Task.Status != contracts.TaskWaitingUser {
 				t.Fatalf("expected existing waiting_user task to remain waiting_user when complete_task=false, got %+v", out2.Task)
+			}
+		})
+	}
+}
+
+func TestConversationHistoryDropsTurnsBeforePersonaUpdate(t *testing.T) {
+	ctx := context.Background()
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			var store PriorityQueueStore = NewMemoryStore()
+			if backend == "sqlite" {
+				db, _, err := OpenDatabase(ctx, filepath.Join(t.TempDir(), "test.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { db.Close() })
+				store, err = NewSQLStore(db)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			model := &historyModel{}
+			rec := DefaultReceptionist(store, model, nil, nil)
+
+			baseSig := contracts.Signal{
+				Source:         "telegram:bot",
+				Provider:       "telegram",
+				AccountID:      "bot",
+				Actor:          "100001",
+				ConversationID: "telegram:bot:100001",
+				ReplyTarget:    &contracts.ReplyTarget{Channel: "telegram", Address: "100001"},
+				Kind:           "user.message",
+				Lane:           contracts.LaneInteractive,
+			}
+
+			t1 := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+			commitTurn := func(eventID, userText, replyText string, committedAt time.Time) {
+				t.Helper()
+				payload, _ := json.Marshal(map[string]string{"text": userText})
+				sig := baseSig
+				sig.EventID = eventID
+				sig.Payload = payload
+				seq, _, err := store.IngestPrioritySignal(ctx, sig)
+				if err != nil {
+					t.Fatal(err)
+				}
+				model.decision = TriageDecision{
+					Decision:  DecisionFastReply,
+					TaskTitle: "Chat",
+					ReplyText: replyText,
+				}
+				out, err := rec(ctx, StoredSignal{Seq: seq, Signal: sig})
+				if err != nil {
+					t.Fatal(err)
+				}
+				act, err := buildReplyOutboxAction(out.Task.ID, sig, *out.Reply, committedAt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.CommitDecision(ctx, DecisionCommit{
+					SignalSource:  sig.Source,
+					SignalEventID: sig.EventID,
+					Task:          out.Task,
+					IsNewTask:     out.IsNewTask,
+					Events:        out.Events,
+					OutboxActions: []contracts.OutboxAction{act},
+					CommittedAt:   committedAt,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Turn 1 committed before persona switch.
+			commitTurn("tg-old-1", "hi", "本喵在線😼", t1)
+
+			// Persona updated after Turn 1.
+			model.personaUpdatedAt = t1.Add(time.Minute)
+
+			// Turn 2 runs after persona switch: Turn 1 must be excluded from recent_turns.
+			commitTurn("tg-new-2", "test", "無意揣測動機，只是維持紀錄準確。", t1.Add(2*time.Minute))
+			if len(model.request.RecentTurns) != 0 {
+				t.Fatalf("expected pre-switch turns to be filtered out, got %+v", model.request.RecentTurns)
+			}
+
+			// Turn 3 runs after Turn 2: Turn 2 (post-switch) must be retained.
+			p3, _ := json.Marshal(map[string]string{"text": "follow-up"})
+			sig3 := baseSig
+			sig3.EventID = "tg-new-3"
+			sig3.Payload = p3
+			seq3, _, err := store.IngestPrioritySignal(ctx, sig3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			model.decision = TriageDecision{Decision: DecisionFastReply, TaskTitle: "Chat", ReplyText: "收到。"}
+			if _, err := rec(ctx, StoredSignal{Seq: seq3, Signal: sig3}); err != nil {
+				t.Fatal(err)
+			}
+			if len(model.request.RecentTurns) != 1 || model.request.RecentTurns[0].Assistant != "無意揣測動機，只是維持紀錄準確。" {
+				t.Fatalf("expected only post-switch turn in recent_turns, got %+v", model.request.RecentTurns)
 			}
 		})
 	}

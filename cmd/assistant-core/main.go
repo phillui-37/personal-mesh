@@ -579,18 +579,25 @@ func runContext(ctx context.Context, args []string) error {
 	var triageClient, deepClient, mechClient *assistant.OpenAIModelClient
 	var skillRegistry *assistant.SkillRegistry
 	if cfg.TwoLaneEnabled {
-		personaText, perr := assistant.LoadPrivatePersona(cfg.PersonaFile)
-		if perr != nil {
-			return fmt.Errorf("load persona_file: %w", perr)
+		var personaDoc assistant.PersonaDocument
+		if strings.TrimSpace(cfg.PersonaFile) != "" {
+			var perr error
+			personaDoc, perr = assistant.ReadPrivatePersonaDoc(cfg.PersonaFile)
+			if perr != nil {
+				return fmt.Errorf("load persona_file: %w", perr)
+			}
 		}
 		triageClient = assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.TriageModel)
 		triageClient.HTTPClient = &http.Client{Timeout: 15 * time.Second}
 		// Persona applies ONLY to Lane 1 interactive user replies; never to Lane 2 workers or Git/code.
-		if personaText != "" {
-			triageClient.SetPersonaPrompt(personaText)
+		if strings.TrimSpace(personaDoc.Content) != "" {
+			triageClient.SetPersonaPromptWithUpdatedAt(personaDoc.Content, personaDoc.UpdatedAt)
 		}
 		if cfg.PersonaFile != "" {
-			apiServer.SetPersonaStore(cfg.PersonaFile, singleOwnerID(deviceTokens), triageClient.SetPersonaPrompt)
+			apiServer.SetPersonaStore(cfg.PersonaFile, singleOwnerID(deviceTokens), nil)
+			apiServer.SetPersonaDocUpdateHook(func(doc assistant.PersonaDocument) {
+				triageClient.SetPersonaPromptWithUpdatedAt(doc.Content, doc.UpdatedAt)
+			})
 		}
 		deepClient = assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.DeepModel)
 		deepClient.HTTPClient = &http.Client{Timeout: 2 * time.Minute}

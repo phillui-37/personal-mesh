@@ -64,6 +64,9 @@ func TestPrivateBasePersonaAPIAndHotReload(t *testing.T) {
 		nil,
 	)
 	srv.SetPersonaStore(personaPath, "phil", lane1Client.SetPersonaPrompt)
+	srv.SetPersonaDocUpdateHook(func(doc assistant.PersonaDocument) {
+		lane1Client.SetPersonaPromptWithUpdatedAt(doc.Content, doc.UpdatedAt)
+	})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -150,6 +153,12 @@ func TestPrivateBasePersonaAPIAndHotReload(t *testing.T) {
 	}
 	if !strings.Contains(capturedSystem, "calm Cantonese peer") {
 		t.Fatalf("expected hot-reloaded persona in Lane 1 prompt, got %q", capturedSystem)
+	}
+	if !strings.Contains(capturedSystem, "NEVER imitate older persona voice") {
+		t.Fatalf("expected active voice override instruction in Lane 1 prompt, got %q", capturedSystem)
+	}
+	if lane1Client.PersonaUpdatedAt().IsZero() {
+		t.Fatal("expected PersonaUpdatedAt to be populated by SetPersonaDocUpdateHook")
 	}
 
 	// Verify on-disk persistence matches updated content.

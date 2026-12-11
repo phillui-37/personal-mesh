@@ -419,6 +419,9 @@ func DefaultReceptionistWithOptions(
 			if err != nil {
 				return TriageOutcome{}, fmt.Errorf("read recent conversation turns: %w", err)
 			}
+			if pm, ok := triageModel.(interface{ PersonaUpdatedAt() time.Time }); ok {
+				turns = filterTurnsAfterPersonaUpdate(turns, pm.PersonaUpdatedAt())
+			}
 		}
 		decision, err := triageWithWorkingMemory(turnCtx, triageModel, opts.WorkingMemory, TriageRequest{
 			Signal:                 sig,
