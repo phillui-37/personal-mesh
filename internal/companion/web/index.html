@@ -1745,6 +1745,14 @@
             </button>
           </div>
           <div class="topbar-actions">
+            <label for="cockpit-language">Language
+              <select id="cockpit-language">
+                <option value="en" lang="en">English</option>
+                <option value="ja" lang="ja">日本語</option>
+                <option value="zh-CN" lang="zh-CN">简体中文</option>
+                <option value="zh-TW" lang="zh-TW">繁體中文</option>
+              </select>
+            </label>
             <span id="cockpit-monitor-slot"></span>
             <button id="quick-jump-btn" class="secondary" type="button" style="margin: 0;">Jump <span class="badge" style="padding: 0 5px;">Ctrl+K</span></button>
             <button id="appearance-pop-btn" class="ghost" type="button" aria-expanded="false" aria-controls="appearance-popover">Palette &amp; Shift</button>
@@ -3145,6 +3153,519 @@
         if (node && typeof node.removeAttribute === "function") node.removeAttribute(name);
       };
 
+      // English source strings double as fallback keys. Columns follow locale order.
+      const locales = ["ja", "zh-CN", "zh-TW"];
+      const translations = {
+        "Language": ["言語", "语言", "語言"],
+        "Assistant Cockpit": ["アシスタント管理画面", "助手控制台", "助理控制台"],
+        "Loading status…": ["状態を読み込み中…", "正在加载状态…", "正在載入狀態…"],
+        "Jump": ["移動", "跳转", "跳轉"],
+        "Palette & Shift": ["配色と昼夜設定", "配色与昼夜切换", "配色與日夜切換"],
+        "Sync Now": ["今すぐ同期", "立即同步", "立即同步"],
+        "Use light theme": ["ライトテーマに変更", "使用浅色主题", "使用淺色主題"],
+        "Use dark theme": ["ダークテーマに変更", "使用深色主题", "使用深色主題"],
+        "Daily Cadence": ["日々の運用", "日常工作", "日常工作"],
+        "Operate": ["操作", "操作", "操作"],
+        "Companion & Memory": ["コンパニオンと記憶", "伙伴与记忆", "夥伴與記憶"],
+        "Companion": ["コンパニオン", "伙伴", "夥伴"],
+        "Memory": ["記憶", "记忆", "記憶"],
+        "Mesh & System": ["メッシュとシステム", "网格与系统", "網格與系統"],
+        "Mesh": ["メッシュ", "网格", "網格"],
+        "System": ["システム", "系统", "系統"],
+        "Desk": ["デスク", "工作台", "工作台"],
+        "Unified Inbox": ["統合受信箱", "统一收件箱", "整合收件匣"],
+        "Workflows": ["ワークフロー", "工作流", "工作流程"],
+        "Assistant Chat": ["アシスタントチャット", "助手对话", "助理對話"],
+        "Tasks & Approvals": ["タスクと承認", "任务与审批", "任務與審核"],
+        "Jump to Tasks & Approvals": ["タスクと承認へ移動", "跳转到任务与审批", "跳至任務與審核"],
+        "Quick /status": ["状態を確認 (/status)", "查看状态 (/status)", "查看狀態 (/status)"],
+        "Dismiss all replies": ["すべての返信を閉じる", "清除所有回复", "清除所有回覆"],
+        "Refresh": ["更新", "刷新", "重新整理"],
+        "Send": ["送信", "发送", "傳送"],
+        "Message or command (e.g. /status, /issue, /approve <task_id>)": ["メッセージまたはコマンド（例：/status、/issue、/approve <task_id>）", "消息或命令（例如 /status、/issue、/approve <task_id>）", "訊息或指令（例如 /status、/issue、/approve <task_id>）"],
+        "Message your assistant…": ["アシスタントにメッセージを入力…", "给助手发消息…", "傳訊息給助理…"],
+        "Command Cheatsheet (click to insert)": ["コマンド一覧（クリックして挿入）", "命令速查（点击插入）", "指令速查（點選插入）"],
+        "All nodes": ["すべてのノード", "所有节点", "所有節點"],
+        "Active & Pending": ["実行中・保留中", "运行中和待处理", "執行中與待處理"],
+        "All": ["すべて", "全部", "全部"],
+        "Mesh Flow": ["メッシュフロー", "网格流程", "網格流程"],
+        "Ack all completed/cancelled": ["完了・キャンセル済みをすべて確認", "确认所有已完成或已取消的任务", "確認所有已完成或已取消的任務"],
+        "Filter tasks by mesh node": ["メッシュノードでタスクを絞り込み", "按网格节点筛选任务", "依網格節點篩選任務"],
+        "Cockpit workspaces": ["管理画面のワークスペース", "控制台工作区", "控制台工作區"],
+        "Needs Decision": ["判断待ち", "待决策", "待決策"],
+        "Sync Conflicts": ["同期の競合", "同步冲突", "同步衝突"],
+        "Candidate Confirmations": ["候補の確認", "候选项确认", "候選項確認"],
+        "Mutation Epoch Review": ["変更エポックの確認", "审查变更时期", "審查變更時期"],
+        "Pending Aspect Proposals": ["保留中のアスペクト提案", "待处理的维度提案", "待處理的面向提案"],
+        "Unread Events": ["未読イベント", "未读事件", "未讀事件"],
+        "Handoffs": ["引き継ぎ", "交接", "交接"],
+        "Handoff Detail": ["引き継ぎ詳細", "交接详情", "交接詳情"],
+        "Submit handoff": ["引き継ぎを送信", "提交交接", "提交交接"],
+        "Routines": ["定期処理", "例行任务", "例行任務"],
+        "Create routine": ["定期処理を作成", "创建例行任务", "建立例行任務"],
+        "Topology & Workers": ["トポロジーとワーカー", "拓扑与工作节点", "拓撲與工作節點"],
+        "Devices": ["デバイス", "设备", "裝置"],
+        "GitHub & Templates": ["GitHub とテンプレート", "GitHub 与模板", "GitHub 與範本"],
+        "Observe & Logs": ["監視とログ", "监控与日志", "監控與日誌"],
+        "Overview": ["概要", "概览", "總覽"],
+        "Persona": ["ペルソナ", "人格", "人格"],
+        "Evolution & Dreaming": ["進化と夢", "演化与梦境", "演化與夢境"],
+        "Stickers": ["スタンプ", "贴纸", "貼圖"],
+        "Recall & Embeddings": ["想起と埋め込み", "记忆检索与嵌入", "記憶檢索與嵌入"],
+        "Info Sources": ["情報源", "信息来源", "資訊來源"],
+        "History & Trace": ["履歴とトレース", "历史与追踪", "歷程與追蹤"],
+        "Appearance & Shift": ["外観と昼夜設定", "外观与昼夜切换", "外觀與日夜切換"],
+        "Color Palette": ["カラーパレット", "调色板", "調色盤"],
+        "Day–Night Shift": ["昼夜の切り替え", "昼夜切换", "日夜切換"],
+        "Always Day (Washi)": ["常に昼（和紙）", "始终白天（和纸）", "一律白天（和紙）"],
+        "Always Night (Sumi)": ["常に夜（墨）", "始终夜间（墨色）", "一律夜間（墨色）"],
+        "Auto Shift (Solar / OS)": ["自動（太陽時／OS）", "自动切换（日照 / 系统）", "自動切換（日照 / 系統）"],
+        "Wabi-Sabi Appearance": ["わびさびの外観", "侘寂外观", "侘寂外觀"],
+        "Configure schedule hours under System → Appearance.": ["時間帯は「システム → 外観」で設定できます。", "在「系统 → 外观」中设置时段。", "在「系統 → 外觀」中設定時段。"],
+        "Models & Capabilities": ["モデルと機能", "模型与功能", "模型與功能"],
+        "Channels & Quiet Hours": ["チャネルと通知停止時間", "渠道与免打扰时段", "管道與勿擾時段"],
+        "Schedules & Housekeeping": ["スケジュールと保守", "计划与维护", "排程與維護"],
+        "Cockpit & Tuning": ["管理画面と調整", "控制台与调优", "控制台與調校"],
+        "Write-Only Secrets": ["書き込み専用の認証情報", "只写凭据", "唯寫憑證"],
+        "Audit & Boundary": ["監査と境界", "审计与边界", "稽核與邊界"],
+        "System Control Plane": ["システム管理", "系统管理", "系統管理"],
+        "Reset Overrides": ["上書き設定をリセット", "重置覆盖设置", "重設覆寫設定"],
+        "Companion & Memory Overview": ["コンパニオンと記憶の概要", "伙伴与记忆概览", "夥伴與記憶總覽"],
+        "Semantic Memory": ["意味記憶", "语义记忆", "語意記憶"],
+        "Memory Store": ["記憶ストア", "记忆库", "記憶庫"],
+        "Sticker Library": ["スタンプ一覧", "贴纸库", "貼圖庫"],
+        "Issue Templates": ["Issue テンプレート", "议题模板", "議題範本"],
+        "Code Workers Status": ["コードワーカーの状態", "代码工作节点状态", "程式碼工作節點狀態"],
+        "Service Telemetry & Probes": ["サービス計測とプローブ", "服务遥测与探测", "服務遙測與探測"],
+        "Live Mesh Topology & Task Flow": ["メッシュ構成とタスクフロー", "实时网格拓扑与任务流", "即時網格拓撲與任務流程"],
+        "Refresh Mesh": ["メッシュを更新", "刷新网格", "重新整理網格"],
+        "Name": ["名前", "名称", "名稱"],
+        "Operating system": ["オペレーティングシステム", "操作系统", "作業系統"],
+        "Model": ["モデル", "模型", "模型"],
+        "Mode": ["モード", "模式", "模式"],
+        "Size": ["サイズ", "大小", "大小"],
+        "Enabled": ["有効", "已启用", "已啟用"],
+        "Reload": ["再読み込み", "重新加载", "重新載入"],
+        "Add device": ["デバイスを追加", "添加设备", "新增裝置"],
+        "Save device": ["デバイスを保存", "保存设备", "儲存裝置"],
+        "Cancel": ["キャンセル", "取消", "取消"],
+        "Save": ["保存", "保存", "儲存"],
+        "Save locally": ["ローカルに保存", "保存到本地", "儲存至本機"],
+        "Remember": ["記憶する", "记住", "記住"],
+        "Close": ["閉じる", "关闭", "關閉"],
+        "Edit": ["編集", "编辑", "編輯"],
+        "Delete": ["削除", "删除", "刪除"],
+        "Remove": ["削除", "移除", "移除"],
+        "Copy": ["コピー", "复制", "複製"],
+        "Forget": ["忘れる", "遗忘", "遺忘"],
+        "Approve": ["承認", "批准", "核准"],
+        "Reject": ["却下", "拒绝", "拒絕"],
+        "Dismiss": ["閉じる", "忽略", "略過"],
+        "Resolve conflict": ["競合を解消", "解决冲突", "解決衝突"],
+        "Inspect Trace": ["トレースを表示", "查看追踪", "查看追蹤"],
+        "Ack & Hide": ["確認して非表示", "确认并隐藏", "確認並隱藏"],
+        "pending": ["保留中", "待处理", "待處理"],
+        "running": ["実行中", "运行中", "執行中"],
+        "completed": ["完了", "已完成", "已完成"],
+        "failed": ["失敗", "失败", "失敗"],
+        "cancelled": ["キャンセル済み", "已取消", "已取消"],
+        "waiting_approval": ["承認待ち", "待审批", "待審核"],
+        "unknown": ["不明", "未知", "未知"],
+        "Sync complete.": ["同期が完了しました。", "同步完成。", "同步完成。"],
+        "Owner profile saved.": ["所有者プロフィールを保存しました。", "已保存所有者资料。", "已儲存擁有者資料。"],
+        "Self-evolve settings saved.": ["自己進化の設定を保存しました。", "已保存自我演化设置。", "已儲存自我演化設定。"],
+        "Affect engine settings saved.": ["感情エンジンの設定を保存しました。", "已保存情绪引擎设置。", "已儲存情緒引擎設定。"],
+        "Sticker settings saved.": ["スタンプ設定を保存しました。", "已保存贴纸设置。", "已儲存貼圖設定。"],
+        "Sticker deleted.": ["スタンプを削除しました。", "已删除贴纸。", "已刪除貼圖。"],
+        "Requested /status.": ["/status を要求しました。", "已请求 /status。", "已請求 /status。"],
+        "Review Task Approvals in Desk": ["デスクで承認依頼を確認", "在工作台查看审批", "在工作台查看審核"],
+        "Ack All Unread": ["未読をすべて確認", "确认所有未读事件", "確認所有未讀事件"],
+        "Look up / Refresh": ["検索・更新", "查找 / 刷新", "查詢 / 重新整理"],
+        "Submit new handoff": ["新しい引き継ぎを送信", "提交新交接", "提交新交接"],
+        "Client request ID": ["クライアント要求 ID", "客户端请求 ID", "用戶端請求 ID"],
+        "Generate new request ID": ["新しい要求 ID を生成", "生成新请求 ID", "產生新請求 ID"],
+        "Task ID (required if no promise ID)": ["タスク ID（約束 ID がない場合は必須）", "任务 ID（无承诺 ID 时必填）", "任務 ID（無承諾 ID 時必填）"],
+        "Promise ID (required if no task ID)": ["約束 ID（タスク ID がない場合は必須）", "承诺 ID（无任务 ID 时必填）", "承諾 ID（無任務 ID 時必填）"],
+        "Workflow DAG": ["ワークフロー DAG", "工作流 DAG", "工作流程 DAG"],
+        "Allowed tools (comma-separated)": ["許可するツール（カンマ区切り）", "允许的工具（逗号分隔）", "允許的工具（以逗號分隔）"],
+        "Allowed destinations (comma-separated)": ["許可する宛先（カンマ区切り）", "允许的目标（逗号分隔）", "允許的目的地（以逗號分隔）"],
+        "Acceptance checks (comma-separated)": ["受け入れ条件（カンマ区切り）", "验收检查（逗号分隔）", "驗收檢查（以逗號分隔）"],
+        "Retry last request": ["前回の要求を再試行", "重试上次请求", "重試上次請求"],
+        "Create new routine": ["新しい定期処理を作成", "创建例行任务", "建立例行任務"],
+        "Schedule (daily HH:MM)": ["スケジュール（daily HH:MM）", "计划（daily HH:MM）", "排程（daily HH:MM）"],
+        "Timezone (UTC or IANA name)": ["タイムゾーン（UTC または IANA 名）", "时区（UTC 或 IANA 名称）", "時區（UTC 或 IANA 名稱）"],
+        "Deadline in seconds": ["期限（秒）", "时限（秒）", "時限（秒）"],
+        "Overlap policy": ["重複時の処理", "重叠策略", "重疊策略"],
+        "Missed run policy": ["未実行時の処理", "错过执行的处理方式", "錯過執行的處理方式"],
+        "Worker unavailable policy": ["ワーカー不在時の処理", "工作节点不可用时的策略", "工作節點無法使用時的策略"],
+        "Manage Devices": ["デバイス管理", "管理设备", "管理裝置"],
+        "Device ID": ["デバイス ID", "设备 ID", "裝置 ID"],
+        "Display name": ["表示名", "显示名称", "顯示名稱"],
+        "IP address or hostname": ["IP アドレスまたはホスト名", "IP 地址或主机名", "IP 位址或主機名稱"],
+        "Unspecified": ["未指定", "未指定", "未指定"],
+        "Linux distribution": ["Linux ディストリビューション", "Linux 发行版", "Linux 發行版"],
+        "Sandbox runtime": ["サンドボックスランタイム", "沙箱运行时", "沙箱執行環境"],
+        "Maximum active runs": ["最大同時実行数", "最大并发运行数", "最大同時執行數"],
+        "Notes": ["メモ", "备注", "備註"],
+        "GitHub Integration & Issue Templates": ["GitHub 連携と Issue テンプレート", "GitHub 集成与议题模板", "GitHub 整合與議題範本"],
+        "Personal access token": ["個人用アクセストークン", "个人访问令牌", "個人存取權杖"],
+        "Save token": ["トークンを保存", "保存令牌", "儲存權杖"],
+        "Clear token": ["トークンを消去", "清除令牌", "清除權杖"],
+        "Load repositories": ["リポジトリを読み込み", "加载仓库", "載入儲存庫"],
+        "All states": ["すべての状態", "所有状态", "所有狀態"],
+        "New Template": ["新しいテンプレート", "新建模板", "新增範本"],
+        "Restore Built-in Defaults": ["組み込みの既定値に戻す", "恢复内置默认值", "還原內建預設值"],
+        "Refresh Templates": ["テンプレートを更新", "刷新模板", "重新整理範本"],
+        "New Issue Template": ["新しい Issue テンプレート", "新建议题模板", "新增議題範本"],
+        "Save Template": ["テンプレートを保存", "保存模板", "儲存範本"],
+        "Save GitHub Settings": ["GitHub 設定を保存", "保存 GitHub 设置", "儲存 GitHub 設定"],
+        "Refresh Probes": ["プローブを更新", "刷新探测结果", "重新整理探測結果"],
+        "Service Log Tail": ["サービスの最新ログ", "服务日志尾部", "服務最新日誌"],
+        "Wrap lines": ["行を折り返す", "自动换行", "自動換行"],
+        "Copy logs": ["ログをコピー", "复制日志", "複製日誌"],
+        "Load Logs": ["ログを読み込み", "加载日志", "載入日誌"],
+        "Context Freeze (Non-Destructive)": ["コンテキストの凍結（データ保持）", "冻结上下文（保留数据）", "凍結上下文（保留資料）"],
+        "All Active": ["すべて有効", "全部启用", "全部啟用"],
+        "Active": ["有効", "已启用", "已啟用"],
+        "active": ["実行中", "进行中", "進行中"],
+        "Diary": ["日記", "日记", "日記"],
+        "Loading…": ["読み込み中…", "正在加载…", "正在載入…"],
+        "Open Persona": ["ペルソナを開く", "打开人格", "開啟人格"],
+        "Open Profile": ["プロフィールを開く", "打开资料", "開啟個人資料"],
+        "Open Memory": ["記憶を開く", "打开记忆", "開啟記憶"],
+        "Open Evolution": ["進化を開く", "打开演化", "開啟演化"],
+        "Private Base Persona (Lane 1 only)": ["非公開の基本ペルソナ（レーン 1 のみ）", "私有基础人格（仅通道 1）", "私人基礎人格（僅通道 1）"],
+        "Save & Hot-Reload": ["保存して即時反映", "保存并热重载", "儲存並即時重載"],
+        "Reload from server": ["サーバーから再読み込み", "从服务器重新加载", "從伺服器重新載入"],
+        "Private Owner Profile (USER.md)": ["非公開の所有者プロフィール（USER.md）", "私有所有者资料（USER.md）", "私人擁有者資料（USER.md）"],
+        "Save Owner Profile": ["所有者プロフィールを保存", "保存所有者资料", "儲存擁有者資料"],
+        "Persona Templates & Versions": ["ペルソナのテンプレートとバージョン", "人格模板与版本", "人格範本與版本"],
+        "Save Template / Version": ["テンプレート・バージョンを保存", "保存模板 / 版本", "儲存範本 / 版本"],
+        "Reload Templates": ["テンプレートを再読み込み", "重新加载模板", "重新載入範本"],
+        "Self-Evolve (Daily Diary & Sleep Consolidation)": ["自己進化（日記と睡眠時の記憶整理）", "自我演化（日记与睡眠巩固）", "自我演化（日記與睡眠鞏固）"],
+        "Timezone": ["タイムゾーン", "时区", "時區"],
+        "Review time": ["レビュー時刻", "复核时间", "檢閱時間"],
+        "Search Diary": ["日記を検索", "搜索日记", "搜尋日記"],
+        "Save Self-Evolve Settings": ["自己進化の設定を保存", "保存自我演化设置", "儲存自我演化設定"],
+        "Persona Affect Engine (Decaying Mood State)": ["ペルソナの感情エンジン（時間とともに減衰）", "人格情绪引擎（情绪随时间衰减）", "人格情緒引擎（情緒隨時間衰減）"],
+        "Save Affect Settings": ["感情設定を保存", "保存情绪设置", "儲存情緒設定"],
+        "Import Image": ["画像をインポート", "导入图片", "匯入圖片"],
+        "Import ZIP Pack": ["ZIP パックをインポート", "导入 ZIP 包", "匯入 ZIP 套件"],
+        "Generate Sticker": ["スタンプを生成", "生成贴纸", "產生貼圖"],
+        "Sticker Settings": ["スタンプ設定", "贴纸设置", "貼圖設定"],
+        "Save Sticker Settings": ["スタンプ設定を保存", "保存贴纸设置", "儲存貼圖設定"],
+        "Search / Refresh": ["検索・更新", "搜索 / 刷新", "搜尋 / 重新整理"],
+        "Enable embedding search": ["埋め込み検索を有効化", "启用嵌入搜索", "啟用嵌入搜尋"],
+        "Backfill / Reindex": ["補完・再索引", "回填 / 重建索引", "回填 / 重建索引"],
+        "Scope": ["範囲", "范围", "範圍"],
+        "Subject": ["件名", "主题", "主題"],
+        "Record type": ["記録の種類", "记录类型", "記錄類型"],
+        "Fact": ["事実", "事实", "事實"],
+        "Preference": ["好み", "偏好", "偏好"],
+        "Project": ["プロジェクト", "项目", "專案"],
+        "Lesson": ["教訓", "经验教训", "經驗教訓"],
+        "Promise": ["約束", "承诺", "承諾"],
+        "Event": ["イベント", "事件", "事件"],
+        "Clear filters": ["絞り込みを解除", "清除筛选", "清除篩選"],
+        "Add Source": ["情報源を追加", "添加来源", "新增來源"],
+        "Snapshot": ["スナップショット", "快照", "快照"],
+        "Changes & Turn Trace": ["変更とターンのトレース", "变更与轮次追踪", "變更與回合追蹤"],
+        "Rollback": ["ロールバック", "回滚", "回復版本"],
+        "Turn Trace": ["ターントレース", "轮次追踪", "回合追蹤"],
+        "Model Routing & Capabilities": ["モデルのルーティングと機能", "模型路由与功能", "模型路由與功能"],
+        "Discover Models & DAGs": ["モデルと DAG を検出", "发现模型与 DAG", "探索模型與 DAG"],
+        "Save Main & Fallback": ["メインと予備設定を保存", "保存主模型与备用模型", "儲存主模型與備用模型"],
+        "Refresh Model List": ["モデル一覧を更新", "刷新模型列表", "重新整理模型清單"],
+        "Default Model": ["既定のモデル", "默认模型", "預設模型"],
+        "Vision": ["画像認識", "视觉识别", "影像辨識"],
+        "Image Generation": ["画像生成", "图像生成", "影像生成"],
+        "Web Search": ["ウェブ検索", "网页搜索", "網頁搜尋"],
+        "Save Model & Capability Settings": ["モデルと機能の設定を保存", "保存模型与功能设置", "儲存模型與功能設定"],
+        "Channels, Notifications & Quiet Hours": ["チャネル、通知、通知停止時間", "渠道、通知与免打扰时段", "管道、通知與勿擾時段"],
+        "Save Channel & Notification Settings": ["チャネルと通知の設定を保存", "保存渠道与通知设置", "儲存管道與通知設定"],
+        "Schedules, Dreaming, Info Sources & Housekeeping": ["スケジュール、夢、情報源、保守", "计划、梦境、信息来源与维护", "排程、夢境、資訊來源與維護"],
+        "Database Housekeeping": ["データベースの保守", "数据库维护", "資料庫維護"],
+        "Save Schedule & Housekeeping Settings": ["スケジュールと保守の設定を保存", "保存计划与维护设置", "儲存排程與維護設定"],
+        "Cockpit, Workflows & Runtime Tuning": ["管理画面、ワークフロー、実行時の調整", "控制台、工作流与运行时调优", "控制台、工作流程與執行環境調校"],
+        "Runtime Tuning": ["実行時の調整", "运行时调优", "執行環境調校"],
+        "Save Cockpit & Runtime Settings": ["管理画面と実行時の設定を保存", "保存控制台与运行时设置", "儲存控制台與執行環境設定"],
+        "Write-Only Integration Secrets": ["書き込み専用の連携認証情報", "只写集成凭据", "唯寫整合憑證"],
+        "Settings Audit Log & Server-Only Security Boundary": ["設定監査ログとサーバー専用の保護範囲", "设置审计日志与服务器安全边界", "設定稽核日誌與伺服器安全邊界"],
+        "Recent Changes": ["最近の変更", "最近更改", "最近變更"],
+        "Wabi-Sabi Palette & Day–Night Shift": ["わびさびの配色と昼夜の切り替え", "侘寂配色与昼夜切换", "侘寂配色與日夜切換"],
+        "Day–Night Shift Mode": ["昼夜の切り替えモード", "昼夜切换模式", "日夜切換模式"],
+        "Auto Day–Night Shift": ["昼夜の自動切り替え", "自动切换昼夜", "自動切換日夜"],
+        "Auto Shift Source": ["自動切り替えの基準", "自动切换依据", "自動切換依據"],
+        "Solar Schedule": ["日照スケジュール", "日照时间表", "日照時程"],
+        "Follow OS Preference": ["OS の設定に従う", "跟随系统设置", "跟隨系統設定"],
+        "Task Audit Trace": ["タスク監査トレース", "任务审计追踪", "任務稽核追蹤"],
+        "Audit Event Timeline": ["監査イベントの時系列", "审计事件时间线", "稽核事件時間軸"],
+        "Outbox & Worker Runs": ["送信キューとワーカーの実行履歴", "发件箱与工作节点运行记录", "寄件匣與工作節點執行紀錄"],
+        "Online": ["オンライン", "在线", "線上"],
+        "Offline": ["オフライン", "离线", "離線"],
+        "Device": ["デバイス", "设备", "裝置"],
+        "Connection": ["接続", "连接", "連線"],
+        "Ledger Epoch": ["台帳エポック", "账本时期", "帳本時期"],
+        "Revision": ["リビジョン", "修订版本", "修訂版本"],
+        "Pending Outbox": ["送信待ち", "待发送", "待傳送"],
+        "Conflicts": ["競合", "冲突", "衝突"],
+        "Review": ["確認", "审查", "檢閱"],
+        "Candidates": ["候補", "候选项", "候選項"],
+        "Frozen": ["凍結中", "已冻结", "已凍結"],
+        "Copied": ["コピー済み", "已复制", "已複製"],
+        "Companion views": ["コンパニオンのビュー", "伙伴视图", "夥伴檢視"],
+        "Device status summary": ["デバイス状態の概要", "设备状态摘要", "裝置狀態摘要"],
+        "Filter memories by type": ["記憶を種類で絞り込み", "按类型筛选记忆", "依類型篩選記憶"],
+        "Filter stickers by pack": ["スタンプをパックで絞り込み", "按包筛选贴纸", "依套件篩選貼圖"],
+        "Memory views": ["記憶のビュー", "记忆视图", "記憶檢視"],
+        "Mesh views": ["メッシュのビュー", "网格视图", "網格檢視"],
+        "Operate views": ["操作ビュー", "操作视图", "操作檢視"],
+        "Quick Jump": ["クイック移動", "快速跳转", "快速跳轉"],
+        "System setting categories": ["システム設定の分類", "系统设置类别", "系統設定類別"],
+        "Copied ledger epoch to clipboard.": ["台帳エポックをコピーしました。", "已复制账本时期。", "已複製帳本時期。"],
+        "Clipboard unavailable; full epoch shown for manual selection.": ["クリップボードを使用できません。表示されたエポックを選択してください。", "剪贴板不可用。请手动选择完整时期值。", "剪貼簿無法使用。請手動選取完整時期值。"],
+        "Reload base persona before applying a template version.": ["テンプレート適用前に基本ペルソナを再読み込みしてください。", "应用模板版本前请重新加载基础人格。", "套用範本版本前請重新載入基礎人格。"],
+        "Max items must be an integer between 1 and 100 (or blank for default).": ["最大件数は 1～100 の整数で指定してください（空欄で既定値）。", "最大条数须为 1 到 100 的整数（留空使用默认值）。", "最大筆數須為 1 到 100 的整數（留白使用預設值）。"],
+        "Max items must be an integer between 1 and 100.": ["最大件数は 1～100 の整数で指定してください。", "最大条数须为 1 到 100 的整数。", "最大筆數須為 1 到 100 的整數。"],
+        "Enter a public URL or @handle.": ["公開 URL または @ハンドルを入力してください。", "请输入公开网址或 @账号。", "請輸入公開網址或 @帳號。"],
+        "Reload base persona before saving.": ["保存する前に基本ペルソナを再読み込みしてください。", "保存前请重新加载基础人格。", "儲存前請重新載入基礎人格。"],
+        "Base persona saved and hot-reloaded in Lane 1.": ["基本ペルソナを保存し、レーン 1 に反映しました。", "已保存基础人格并在通道 1 热重载。", "已儲存基礎人格並在通道 1 即時重載。"],
+        "Reload persona templates before saving.": ["保存する前にペルソナテンプレートを再読み込みしてください。", "保存前请重新加载人格模板。", "儲存前請重新載入人格範本。"],
+        "Enter a valid template name (1-128 chars, no slashes).": ["テンプレート名はスラッシュを含まない 1～128 文字で入力してください。", "模板名称须为 1 到 128 个字符，不能包含斜杠。", "範本名稱須為 1 到 128 個字元，不得包含斜線。"],
+        "Affect state reset to calm baseline.": ["感情状態を平静に戻しました。", "情绪状态已重置为平静。", "情緒狀態已重設為平靜。"],
+        "Sticker metadata updated.": ["スタンプのメタデータを更新しました。", "已更新贴纸元数据。", "已更新貼圖中繼資料。"],
+        "Sticker generation queued.": ["スタンプ生成をキューに追加しました。", "贴纸生成已排队。", "貼圖產生工作已排入佇列。"],
+        "Select a pack in the filter dropdown first.": ["先にフィルターでパックを選択してください。", "请先在筛选菜单中选择贴纸包。", "請先在篩選選單中選擇貼圖套件。"],
+        "Secret value must not be empty.": ["認証情報を入力してください。", "凭据值不能为空。", "憑證值不可留白。"],
+        "Assistant main model is required.": ["アシスタントのメインモデルを指定してください。", "必须指定助手主模型。", "必須指定助理主模型。"],
+        "Runtime overrides reset to static config.json defaults.": ["実行時の上書き設定を config.json の既定値に戻しました。", "运行时设置已重置为 config.json 默认值。", "執行環境設定已重設為 config.json 預設值。"],
+        "Clipboard unavailable in this browser.": ["このブラウザーではクリップボードを使用できません。", "此浏览器无法使用剪贴板。", "此瀏覽器無法使用剪貼簿。"],
+        "Search memories (subject, scope, body, tags)…": ["記憶を検索（件名、範囲、本文、タグ）…", "搜索记忆（主题、范围、正文、标签）…", "搜尋記憶（主題、範圍、內文、標籤）…"],
+        "Filter repositories by name…": ["リポジトリ名で絞り込み…", "按名称筛选仓库…", "依名稱篩選儲存庫…"],
+        "Search diary entries (literal text)…": ["日記を検索（文字列の一致）…", "搜索日记（按原文匹配）…", "搜尋日記（以原文比對）…"],
+        "tags (comma-separated)": ["タグ（カンマ区切り）", "标签（逗号分隔）", "標籤（以逗號分隔）"],
+        "short description": ["短い説明", "简短描述", "簡短描述"],
+        "Look up by client request ID or handoff ID": ["クライアント要求 ID または引き継ぎ ID で検索", "按客户端请求 ID 或交接 ID 查找", "依用戶端請求 ID 或交接 ID 查詢"],
+        "Deadline (UTC, YYYY-MM-DDTHH:MM:SSZ)": ["期限（UTC、YYYY-MM-DDTHH:MM:SSZ）", "截止时间（UTC，YYYY-MM-DDTHH:MM:SSZ）", "截止時間（UTC，YYYY-MM-DDTHH:MM:SSZ）"],
+        "Input references (JSON array with uri and sha256)": ["入力参照（uri と sha256 の JSON 配列）", "输入引用（含 uri 和 sha256 的 JSON 数组）", "輸入參照（含 uri 與 sha256 的 JSON 陣列）"],
+        "Supplied memory revisions (JSON array with memory_id and server_revision)": ["記憶のリビジョン（memory_id と server_revision の JSON 配列）", "提供的记忆版本（含 memory_id 和 server_revision 的 JSON 数组）", "提供的記憶版本（含 memory_id 與 server_revision 的 JSON 陣列）"],
+        "skip": ["スキップ", "跳过", "略過"],
+        "queue": ["キューに追加", "加入队列", "加入佇列"],
+        "cancel previous": ["前の実行をキャンセル", "取消上次运行", "取消上次執行"],
+        "run once": ["一度だけ実行", "运行一次", "執行一次"],
+        "catch up": ["未実行分を実行", "补跑", "補跑"],
+        "defer": ["延期", "推迟", "延後"],
+        "fail": ["失敗として終了", "标记失败", "標記失敗"],
+        "fallback": ["代替先を使用", "使用备用节点", "使用備用節點"],
+        "Permitted fallback (required for fallback policy)": ["許可する代替先（代替先を使用する場合は必須）", "允许的备用节点（备用策略必填）", "允許的備用節點（採用備用策略時必填）"],
+        "1. Identity & Network": ["1. 識別情報とネットワーク", "1. 标识与网络", "1. 識別資料與網路"],
+        "2. OS & Tooling": ["2. OS とツール", "2. 系统与工具", "2. 系統與工具"],
+        "Package manager presets": ["パッケージマネージャーのプリセット", "预设软件包管理器", "預設套件管理器"],
+        "Additional package managers (comma-separated)": ["追加のパッケージマネージャー（カンマ区切り）", "其他软件包管理器（逗号分隔）", "其他套件管理器（以逗號分隔）"],
+        "AUR helpers (comma-separated)": ["AUR ヘルパー（カンマ区切り）", "AUR 辅助工具（逗号分隔）", "AUR 輔助工具（以逗號分隔）"],
+        "Model providers (comma-separated)": ["モデルプロバイダー（カンマ区切り）", "模型提供商（逗号分隔）", "模型供應商（以逗號分隔）"],
+        "Headless clients (comma-separated)": ["ヘッドレスクライアント（カンマ区切り）", "无界面客户端（逗号分隔）", "無介面用戶端（以逗號分隔）"],
+        "3. Worker Sandbox": ["3. ワーカーのサンドボックス", "3. 工作节点沙箱", "3. 工作節點沙箱"],
+        "Coding worker capability": ["コードワーカー機能", "代码工作节点功能", "程式碼工作節點功能"],
+        "LayerFS available": ["LayerFS 利用可", "LayerFS 可用", "LayerFS 可用"],
+        "Git workspace mode": ["Git ワークスペースのモード", "Git 工作区模式", "Git 工作區模式"],
+        "Owner allowlist (optional)": ["所有者の許可リスト（任意）", "所有者允许列表（可选）", "擁有者允許清單（選填）"],
+        "Allow owner pattern": ["所有者パターンを許可", "允许所有者模式", "允許擁有者模式"],
+        "Watched only": ["監視中のみ", "仅监控中", "僅監控中"],
+        "Unwatched only": ["監視対象外のみ", "仅未监控", "僅未監控"],
+        "Slug": ["スラッグ", "短标识", "短識別碼"],
+        "Repo scope (blank = Global)": ["対象リポジトリ（空欄ですべて）", "仓库范围（留空表示全局）", "儲存庫範圍（留白表示全域）"],
+        "Title prefix": ["タイトルの接頭辞", "标题前缀", "標題前綴"],
+        "Default labels (comma-separated)": ["既定のラベル（カンマ区切り）", "默认标签（逗号分隔）", "預設標籤（以逗號分隔）"],
+        "Order": ["順序", "顺序", "順序"],
+        "Description (helps assistant pick the right template)": ["説明（アシスタントのテンプレート選択に使用）", "描述（帮助助手选择模板）", "描述（協助助理選擇範本）"],
+        "Body template (Markdown)": ["本文テンプレート（Markdown）", "正文模板（Markdown）", "內文範本（Markdown）"],
+        "Webhook Events & Release DAG Mappings": ["Webhook イベントとリリース DAG の対応", "Webhook 事件与发布 DAG 映射", "Webhook 事件與發布 DAG 對應"],
+        "Back to Repo Picker ↑": ["リポジトリ選択に戻る ↑", "返回仓库选择器 ↑", "返回儲存庫選擇器 ↑"],
+        "Webhook Allowed Events (comma-separated)": ["許可する Webhook イベント（カンマ区切り）", "允许的 Webhook 事件（逗号分隔）", "允許的 Webhook 事件（以逗號分隔）"],
+        "Release DAG Mappings (JSON)": ["リリース DAG の対応（JSON）", "发布 DAG 映射（JSON）", "發布 DAG 對應（JSON）"],
+        "Freeze Memory (ledger, USER.md, working memory)": ["記憶を凍結（台帳、USER.md、作業記憶）", "冻结记忆（账本、USER.md、工作记忆）", "凍結記憶（帳本、USER.md、工作記憶）"],
+        "Freeze Persona (base.md, affect mood, observations)": ["ペルソナを凍結（base.md、気分、観察）", "冻结人格（base.md、情绪、观察记录）", "凍結人格（base.md、情緒、觀察記錄）"],
+        "Freeze Diary (self-evolve entries, reviews, sleep)": ["日記を凍結（自己進化の記録、レビュー、睡眠）", "冻结日记（演化条目、复核、睡眠）", "凍結日記（演化條目、檢閱、睡眠）"],
+        "Base Persona (base.md)": ["基本ペルソナ（base.md）", "基础人格（base.md）", "基礎人格（base.md）"],
+        "Owner Profile (USER.md)": ["所有者プロフィール（USER.md）", "所有者资料（USER.md）", "擁有者資料（USER.md）"],
+        "Long-Term Memory & Proposals": ["長期記憶と提案", "长期记忆与提案", "長期記憶與提案"],
+        "Daily Diary (self-evolve)": ["日記（自己進化）", "日记（自我演化）", "日記（自我演化）"],
+        "Owner-authored context": ["所有者が記述したコンテキスト", "所有者编写的上下文", "擁有者撰寫的上下文"],
+        "Dreaming Cadence (System) →": ["夢の実行間隔（システム）→", "梦境周期（系统）→", "夢境週期（系統）→"],
+        "Daily Diary (append-only)": ["日記（追記専用）", "日记（只可追加）", "日記（僅可附加）"],
+        "Sleep Consolidation (N-1 idle)": ["睡眠時の記憶整理（N-1 アイドル時）", "睡眠巩固（N-1 空闲时）", "睡眠鞏固（N-1 閒置時）"],
+        "Auto-apply persona notes": ["ペルソナのメモを自動適用", "自动应用人格笔记", "自動套用人格筆記"],
+        "Scheduled Daily Review (non-forced)": ["毎日の定期レビュー（強制なし）", "每日定时复核（非强制）", "每日定時檢閱（非強制）"],
+        "Idle cooldown (seconds)": ["アイドル時の待機時間（秒）", "空闲冷却时间（秒）", "閒置冷卻時間（秒）"],
+        "Review Today Now": ["今日の記録を今すぐ確認", "立即复核今天的记录", "立即檢閱今日記錄"],
+        "Run Sleep Now (N-1)": ["睡眠処理を今すぐ実行（N-1）", "立即执行睡眠巩固（N-1）", "立即執行睡眠鞏固（N-1）"],
+        "Enable Affect Engine": ["感情エンジンを有効化", "启用情绪引擎", "啟用情緒引擎"],
+        "Reset to Calm": ["平静に戻す", "重置为平静", "重設為平靜"],
+        "Generate (Lane 2)": ["生成（レーン 2）", "生成（通道 2）", "產生（通道 2）"],
+        "Import Single Image": ["画像を 1 枚インポート", "导入单张图片", "匯入單張圖片"],
+        "Image (PNG/JPEG/WebP/GIF)": ["画像（PNG/JPEG/WebP/GIF）", "图片（PNG/JPEG/WebP/GIF）", "圖片（PNG/JPEG/WebP/GIF）"],
+        "Pack": ["パック", "贴纸包", "貼圖套件"],
+        "Tags (comma-separated, optional)": ["タグ（カンマ区切り、任意）", "标签（逗号分隔，可选）", "標籤（以逗號分隔，選填）"],
+        "Short Description (optional)": ["短い説明（任意）", "简短描述（可选）", "簡短描述（選填）"],
+        "ZIP Archive (up to 60 MiB, 100 images)": ["ZIP アーカイブ（最大 60 MiB、画像 100 枚）", "ZIP 压缩包（最多 60 MiB、100 张图片）", "ZIP 壓縮檔（最多 60 MiB、100 張圖片）"],
+        "Pack Name (optional, defaults to ZIP name)": ["パック名（任意、既定は ZIP 名）", "包名（可选，默认为 ZIP 文件名）", "套件名稱（選填，預設為 ZIP 檔名）"],
+        "Generate New Sticker (Lane 2)": ["新しいスタンプを生成（レーン 2）", "生成新贴纸（通道 2）", "產生新貼圖（通道 2）"],
+        "Enable Stickers": ["スタンプを有効化", "启用贴纸", "啟用貼圖"],
+        "Allow Self-Generation": ["自動生成を許可", "允许自行生成", "允許自行產生"],
+        "Vision Auto-Tag": ["画像認識による自動タグ付け", "自动识图标记", "自動辨識圖片標籤"],
+        "Daily Cap": ["1 日の上限", "每日上限", "每日上限"],
+        "Cooldown (min)": ["待機時間（分）", "冷却时间（分钟）", "冷卻時間（分鐘）"],
+        "All packs": ["すべてのパック", "所有贴纸包", "所有貼圖套件"],
+        "Delete Selected Pack": ["選択したパックを削除", "删除所选贴纸包", "刪除所選貼圖套件"],
+        "Min similarity": ["最低類似度", "最低相似度", "最低相似度"],
+        "Import": ["インポート", "导入", "匯入"],
+        "All types": ["すべての種類", "所有类型", "所有類型"],
+        "Daily Personal Info Sources (Public Blog / RSS / X → Memory)": ["日々の個人情報源（公開ブログ / RSS / X → 記憶）", "每日个人信息源（公开博客 / RSS / X → 记忆）", "每日個人資訊來源（公開部落格 / RSS / X → 記憶）"],
+        "Global Crawl Defaults (System) →": ["クロールの既定値（システム）→", "全局抓取默认设置（系统）→", "全域擷取預設值（系統）→"],
+        "Source Type": ["情報源の種類", "来源类型", "來源類型"],
+        "Public URL or @handle": ["公開 URL または @ハンドル", "公开网址或 @账号", "公開網址或 @帳號"],
+        "Max items per crawl (1–100, optional)": ["クロールあたりの上限（1～100、任意）", "每次抓取条数（1–100，可选）", "每次擷取筆數（1–100，選填）"],
+        "Crawl Now into Memory": ["今すぐ収集して記憶に保存", "立即抓取到记忆", "立即擷取至記憶"],
+        "Aspect": ["側面", "维度", "面向"],
+        "Purpose": ["目的", "用途", "用途"],
+        "Model route": ["モデル経路", "模型路由", "模型路由"],
+        "Load live snapshot": ["現在のスナップショットを読み込み", "加载实时快照", "載入即時快照"],
+        "Aspect Proposals (Inbox) →": ["側面の提案（受信箱）→", "维度提案（收件箱）→", "面向提案（收件匣）→"],
+        "Digests after version": ["指定バージョン以降の要約", "此版本之后的摘要", "此版本之後的摘要"],
+        "Load digests": ["要約を読み込み", "加载摘要", "載入摘要"],
+        "Target version": ["対象バージョン", "目标版本", "目標版本"],
+        "Turn ID": ["ターン ID", "轮次 ID", "回合 ID"],
+        "Optional passage": ["任意の文章", "可选段落", "選填段落"],
+        "Load live trace": ["最新のトレースを読み込み", "加载实时追踪", "載入即時追蹤"],
+        "No active tasks or pending approvals.": ["実行中のタスクや承認待ちの項目はありません。", "没有进行中的任务或待审批项。", "沒有進行中的任務或待審核項目。"],
+        "No memories stored yet.": ["記憶はまだありません。", "尚未保存记忆。", "尚未儲存記憶。"],
+        "No memories match the active filters.": ["条件に一致する記憶はありません。", "没有符合筛选条件的记忆。", "沒有符合篩選條件的記憶。"],
+        "No pending candidate confirmations.": ["確認待ちの候補はありません。", "没有待确认的候选项。", "沒有待確認的候選項。"],
+        "No open sync conflicts.": ["未解決の同期競合はありません。", "没有未解决的同步冲突。", "沒有未解決的同步衝突。"],
+        "No unread routine or handoff events.": ["未読の定期処理・引き継ぎイベントはありません。", "没有未读的例行任务或交接事件。", "沒有未讀的例行任務或交接事件。"],
+        "No handoffs recorded.": ["引き継ぎ記録はありません。", "没有交接记录。", "沒有交接記錄。"],
+        "No scheduled routines.": ["予定された定期処理はありません。", "没有已安排的例行任务。", "沒有已排程的例行任務。"],
+        "No mutations require epoch review.": ["エポックの確認が必要な変更はありません。", "没有需要审查时期的变更。", "沒有需要審查時期的變更。"],
+        "No pending aspect proposals.": ["保留中の提案はありません。", "没有待处理的维度提案。", "沒有待處理的面向提案。"],
+        "Assistant Models (Main & Fallback)": ["アシスタントモデル（メイン・予備）", "助手模型（主模型与备用模型）", "助理模型（主模型與備用模型）"],
+        "Assistant Main Model (hot-reload)": ["メインモデル（即時反映）", "助手主模型（热重载）", "助理主模型（即時重載）"],
+        "Assistant Fallback Model (hot-reload)": ["予備モデル（即時反映）", "助手备用模型（热重载）", "助理備用模型（即時重載）"],
+        "None (disabled)": ["なし（無効）", "无（禁用）", "無（停用）"],
+        "Deep Model (Lane 2)": ["深層モデル（レーン 2）", "深度模型（通道 2）", "深度模型（通道 2）"],
+        "Dream Model": ["夢のモデル", "梦境模型", "夢境模型"],
+        "Issue Guard Models (comma-separated)": ["Issue 検査モデル（カンマ区切り）", "议题防护模型（逗号分隔）", "議題防護模型（以逗號分隔）"],
+        "Enable Vision Recognition": ["画像認識を有効化", "启用图像识别", "啟用影像辨識"],
+        "Vision Models (comma-separated)": ["画像認識モデル（カンマ区切り）", "视觉模型（逗号分隔）", "視覺模型（以逗號分隔）"],
+        "Timeout (s)": ["タイムアウト（秒）", "超时（秒）", "逾時（秒）"],
+        "Max Image Bytes": ["画像の最大バイト数", "最大图像字节数", "影像位元組上限"],
+        "Max Output Bytes": ["出力の最大バイト数", "最大输出字节数", "輸出位元組上限"],
+        "Enable Image Gen": ["画像生成を有効化", "启用图像生成", "啟用影像生成"],
+        "Magpie Fallback": ["予備の Magpie", "Magpie 后备服务", "Magpie 備援服務"],
+        "Magpie Model": ["Magpie モデル", "Magpie 模型", "Magpie 模型"],
+        "Enable Web Search Skill": ["ウェブ検索スキルを有効化", "启用网页搜索技能", "啟用網頁搜尋技能"],
+        "Default Count": ["既定の件数", "默认数量", "預設數量"],
+        "Max Result Bytes": ["結果の最大バイト数", "最大结果字节数", "結果位元組上限"],
+        "Telegram Poller": ["Telegram ポーリング", "Telegram 轮询", "Telegram 輪詢"],
+        "Enable Telegram Poller": ["Telegram ポーリングを有効化", "启用 Telegram 轮询", "啟用 Telegram 輪詢"],
+        "Account ID": ["アカウント ID", "账号 ID", "帳號 ID"],
+        "Allowed User IDs (comma-separated)": ["許可するユーザー ID（カンマ区切り）", "允许的用户 ID（逗号分隔）", "允許的使用者 ID（以逗號分隔）"],
+        "Poll Timeout (s)": ["ポーリングのタイムアウト（秒）", "轮询超时（秒）", "輪詢逾時（秒）"],
+        "Lifecycle Notifications": ["ライフサイクル通知", "生命周期通知", "生命週期通知"],
+        "Enable Notifications": ["通知を有効化", "启用通知", "啟用通知"],
+        "Subscribed Events (comma-separated)": ["購読するイベント（カンマ区切り）", "订阅的事件（逗号分隔）", "訂閱的事件（以逗號分隔）"],
+        "Notification Targets (JSON array)": ["通知先（JSON 配列）", "通知目标（JSON 数组）", "通知對象（JSON 陣列）"],
+        "Quiet Hours & Reply Webhooks": ["通知停止時間と返信 Webhook", "免打扰时段与回复 Webhook", "勿擾時段與回覆 Webhook"],
+        "Quiet Hours Start (HH:MM)": ["通知停止の開始（HH:MM）", "免打扰开始时间（HH:MM）", "勿擾開始時間（HH:MM）"],
+        "Quiet Hours End (HH:MM)": ["通知停止の終了（HH:MM）", "免打扰结束时间（HH:MM）", "勿擾結束時間（HH:MM）"],
+        "Nightly Persona Digest": ["夜間のペルソナ要約", "每晚人格摘要", "每晚人格摘要"],
+        "Enable Persona Digest": ["ペルソナ要約を有効化", "启用人格摘要", "啟用人格摘要"],
+        "Owner ID": ["所有者 ID", "所有者 ID", "擁有者 ID"],
+        "Telegram Chat ID": ["Telegram チャット ID", "Telegram 聊天 ID", "Telegram 聊天 ID"],
+        "Cron Jobs (JSON array)": ["Cron ジョブ（JSON 配列）", "定时任务（JSON 数组）", "排程工作（JSON 陣列）"],
+        "Dream Min Interval (s)": ["夢の最短間隔（秒）", "梦境最短间隔（秒）", "夢境最短間隔（秒）"],
+        "Dream Min Signals": ["夢に必要な最少シグナル数", "梦境所需最少信号数", "夢境所需最少訊號數"],
+        "Enable Info Sources Crawl": ["情報源のクロールを有効化", "启用信息源抓取", "啟用資訊來源擷取"],
+        "X Feed Base URL": ["X フィードのベース URL", "X 订阅源基础网址", "X 摘要來源基底網址"],
+        "Default Scope": ["既定の範囲", "默认范围", "預設範圍"],
+        "Max Items/Source": ["情報源あたりの最大件数", "每个来源的最大条数", "每個來源的最大筆數"],
+        "Enable Scheduled Housekeep": ["定期保守を有効化", "启用定期维护", "啟用排程維護"],
+        "Run Vacuum": ["Vacuum を実行", "运行 Vacuum", "執行 Vacuum"],
+        "Interval (h)": ["間隔（時間）", "间隔（小时）", "間隔（小時）"],
+        "Signals (d)": ["シグナル（日）", "信号（天）", "訊號（天）"],
+        "DLQ (d)": ["デッドレターキュー（日）", "死信队列（天）", "死信佇列（天）"],
+        "Outbox (d)": ["送信キュー（日）", "发件箱（天）", "寄件匣（天）"],
+        "Tasks (d)": ["タスク（日）", "任务（天）", "任務（天）"],
+        "Audit (d)": ["監査（日）", "审计（天）", "稽核（天）"],
+        "Dev Outbox (d)": ["デバイス送信キュー（日）", "设备发件箱（天）", "裝置寄件匣（天）"],
+        "Allowed Dagu DAGs (comma-separated; or pick discovered DAGs below)": ["許可する Dagu DAG（カンマ区切り、または下の一覧から選択）", "允许的 Dagu DAG（逗号分隔，或从下方列表选择）", "允許的 Dagu DAG（以逗號分隔，或從下方清單選取）"],
+        "Monitor Label": ["モニターの表示名", "监控标签", "監控標籤"],
+        "Monitor URL": ["モニター URL", "监控网址", "監控網址"],
+        "Service Probes (JSON map, loopback URLs only)": ["サービスプローブ（JSON マップ、ループバック URL のみ）", "服务探测（JSON 映射，仅限回环网址）", "服務探測（JSON 對應，僅限迴路網址）"],
+        "Allowed Log Files (JSON map)": ["許可するログファイル（JSON マップ）", "允许的日志文件（JSON 映射）", "允許的日誌檔（JSON 對應）"],
+        "Handoff Routes (JSON array)": ["引き継ぎ経路（JSON 配列）", "交接路由（JSON 数组）", "交接路由（JSON 陣列）"],
+        "Route Probe URLs (JSON map)": ["経路プローブ URL（JSON マップ）", "路由探测网址（JSON 映射）", "路由探測網址（JSON 對應）"],
+        "Log Level (hot-reload)": ["ログレベル（即時反映）", "日志级别（热重载）", "日誌層級（即時重載）"],
+        "Poll (ms)": ["ポーリング間隔（ミリ秒）", "轮询间隔（毫秒）", "輪詢間隔（毫秒）"],
+        "Dispatch (ms)": ["配信間隔（ミリ秒）", "派发间隔（毫秒）", "派送間隔（毫秒）"],
+        "Max Outbox Attempts": ["送信の最大試行回数", "最大发送尝试次数", "傳送嘗試次數上限"],
+        "Routine Tick (ms)": ["定期処理の間隔（ミリ秒）", "例行任务检查间隔（毫秒）", "例行任務檢查間隔（毫秒）"],
+        "Day Start (HH:MM)": ["昼の開始（HH:MM）", "白天开始时间（HH:MM）", "白天開始時間（HH:MM）"],
+        "Night Start (HH:MM)": ["夜の開始（HH:MM）", "夜间开始时间（HH:MM）", "夜間開始時間（HH:MM）"],
+      };
+      const localeStorageKey = "assistant-cockpit-language";
+      const normalizeLocale = (value) => {
+        const aliases = { jpn: "ja", "zh-cn": "zh-CN", "zh-tw": "zh-TW", ja: "ja" };
+        const key = String(value || "").toLowerCase().replace("_", "-");
+        return Object.hasOwn(aliases, key) ? aliases[key] : "en";
+      };
+      const readLocale = () => {
+        try { return normalizeLocale(localStorage.getItem(localeStorageKey)); }
+        catch { return "en"; }
+      };
+      let locale = readLocale();
+      const translate = (key) => Object.hasOwn(translations, key)
+        ? translations[key][locales.indexOf(locale)] ?? key : key;
+
+      // Capture only authored markup before any server data or form edits arrive.
+      // Retain text nodes so translating a label leaves its controls and listeners intact.
+      const staticLabels = [];
+      for (const node of document.querySelectorAll("#cockpit-shell *")) {
+        for (const child of node.childNodes) {
+          if (child.nodeType !== 3) continue;
+          const source = child.textContent;
+          const key = source.trim();
+          if (Object.hasOwn(translations, key)) {
+            staticLabels.push(() => { child.textContent = source.replace(key, () => translate(key)); });
+          }
+        }
+        for (const attr of ["placeholder", "aria-label", "title"]) {
+          const key = node.getAttribute(attr);
+          if (Object.hasOwn(translations, key)) staticLabels.push(() => node.setAttribute(attr, translate(key)));
+        }
+      }
+      const setLocalizedText = (node, key, suffix = "") => {
+        node.dataset.i18nKey = key;
+        node.dataset.i18nSuffix = suffix;
+        node.textContent = translate(key) + suffix;
+        return node;
+      };
+      const languageSelect = document.getElementById("cockpit-language");
+      const applyLocale = () => {
+        document.documentElement.lang = locale;
+        languageSelect.value = locale;
+        for (const update of staticLabels) update();
+        for (const node of document.querySelectorAll("[data-i18n-key]")) {
+          node.textContent = translate(node.dataset.i18nKey) + node.dataset.i18nSuffix;
+        }
+      };
+      applyLocale();
+      languageSelect.addEventListener("change", () => {
+        locale = normalizeLocale(languageSelect.value);
+        applyLocale();
+        try { localStorage.setItem(localeStorageKey, locale); } catch { /* Storage may be disabled. */ }
+      });
+
       const element = (tag, text = "", className = "") => {
         const node = document.createElement(tag);
         node.textContent = text;
@@ -3152,13 +3673,17 @@
         return node;
       };
 
+      const localizedElement = (tag, key, className = "", suffix = "") =>
+        setLocalizedText(element(tag, "", className), key, suffix);
+
       const labeledValue = (label, value) => {
         const row = element("div");
         row.replaceChildren(element("strong", label + ":"), element("span", " " + (value ?? "")));
         return row;
       };
 
-      const emptyBox = (text) => element("div", text, "empty-state");
+      const emptyBox = (text) => Object.hasOwn(translations, text)
+        ? localizedElement("div", text, "empty-state") : element("div", text, "empty-state");
 
       const copyText = async (text) => {
         if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -3257,7 +3782,7 @@
           shellEl.dataset.shiftPhase = phase;
         }
         if (themeToggleBtn) {
-          themeToggleBtn.textContent = polarity === "dark" ? "Use light theme" : "Use dark theme";
+          setLocalizedText(themeToggleBtn, polarity === "dark" ? "Use light theme" : "Use dark theme");
         }
         syncAppearanceControls();
         try {
@@ -3618,7 +4143,11 @@
 
       const showMessage = (message, isError = false) => {
         const target = document.getElementById("message");
-        target.textContent = message;
+        if (Object.hasOwn(translations, message)) setLocalizedText(target, message);
+        else {
+          delete target.dataset.i18nKey;
+          target.textContent = message;
+        }
         target.className = isError ? "error" : "";
       };
 
@@ -3632,19 +4161,19 @@
 
       const makeKpiCell = (label, value, opts = {}) => {
         const cell = element("div", "", "kpi-cell" + (opts.variant ? " " + opts.variant : ""));
-        const lbl = element("span", label, "kpi-label");
+        const lbl = localizedElement("span", label, "kpi-label");
         const valRow = element("div", "", "kpi-value-row");
         const val = element("span", String(value ?? ""), "kpi-value" + (opts.mono ? " mono" : ""));
         if (opts.title) val.title = String(opts.title);
         const rowChildren = [val];
         if (opts.copyValue) {
-          const copyBtn = element("button", "Copy", "kpi-copy-btn");
+          const copyBtn = localizedElement("button", "Copy", "kpi-copy-btn");
           copyBtn.type = "button";
           copyBtn.addEventListener("click", async () => {
             try {
               const ok = await copyText(String(opts.copyValue));
               if (ok) {
-                copyBtn.textContent = "Copied";
+                setLocalizedText(copyBtn, "Copied");
                 showMessage("Copied ledger epoch to clipboard.");
               } else {
                 const fb = element("div", String(opts.copyValue), "kpi-epoch-fallback");
@@ -3660,7 +4189,7 @@
           rowChildren.push(copyBtn);
         }
         if (opts.onAction && opts.actionLabel) {
-          const btn = element("button", opts.actionLabel, "kpi-copy-btn");
+          const btn = localizedElement("button", opts.actionLabel, "kpi-copy-btn");
           btn.type = "button";
           btn.addEventListener("click", opts.onAction);
           rowChildren.push(btn);
@@ -3689,7 +4218,7 @@
         const summaryTextEl = document.getElementById("status-summary-text");
         if (summaryTextEl) {
           const triageTotal = conflicts + candidates;
-          summaryTextEl.textContent = `${online ? "Online" : "Offline"} · ${status?.device_id || "unknown"} · rev ${status?.cursor_revision ?? 0}/${status?.latest_revision ?? 0} · ${pending} outbox · ${triageTotal} triage`;
+          setLocalizedText(summaryTextEl, online ? "Online" : "Offline", ` · ${status?.device_id || "unknown"} · rev ${status?.cursor_revision ?? 0}/${status?.latest_revision ?? 0} · ${pending} outbox · ${triageTotal} triage`);
         }
 
         const cells = [
@@ -3827,7 +4356,7 @@
             children.push(tagRow);
           }
           const meta = element("div", `${memory.memory_id || ""} · rev ${memory.current_revision ?? 0}`, "card-meta");
-          const btn = element("button", "Forget", "secondary forget");
+          const btn = localizedElement("button", "Forget", "secondary forget");
           btn.type = "button";
           btn.dataset.id = String(memory.memory_id || "");
           btn.addEventListener("click", async () => {
@@ -3902,7 +4431,7 @@
           const body = element("p", `${candidate.subject || ""}: ${candidate.statement || ""}`);
           const meta = element("div", String(candidate.rationale || ""), "card-meta");
           const bar = element("div", "", "toolbar");
-          const confirmBtn = element("button", "Approve", "confirm-candidate");
+          const confirmBtn = localizedElement("button", "Approve", "confirm-candidate");
           confirmBtn.type = "button";
           confirmBtn.dataset.id = String(candidate.id || candidate.candidate_id || "");
           confirmBtn.addEventListener("click", async () => {
@@ -3916,7 +4445,7 @@
               showMessage(error.message, true);
             }
           });
-          const dismissBtn = element("button", "Dismiss", "secondary dismiss-candidate");
+          const dismissBtn = localizedElement("button", "Dismiss", "secondary dismiss-candidate");
           dismissBtn.type = "button";
           dismissBtn.dataset.id = String(candidate.id || candidate.candidate_id || "");
           dismissBtn.addEventListener("click", async () => {
@@ -3980,7 +4509,7 @@
           const noteLabel = element("label", "Resolution note");
           const noteInput = element("input");
           noteInput.name = "resolution_note";
-          const submitBtn = element("button", "Resolve conflict");
+          const submitBtn = localizedElement("button", "Resolve conflict");
           submitBtn.type = "submit";
           form.replaceChildren(contentLabel, textarea, noteLabel, noteInput, submitBtn);
           form.addEventListener("submit", async (event) => {
@@ -4535,7 +5064,7 @@
         document.getElementById("managed-device-list").replaceChildren(...cachedDevicesSnapshot.devices.map((d) => {
           const row = element("div", "", "svc-row");
           const caps = d.worker_capabilities || {};
-          const edit = element("button", "Edit");
+          const edit = localizedElement("button", "Edit");
           const toggle = element("button", d.detached ? "Re-attach" : "Detach");
           edit.addEventListener("click", () => editDevice(d));
           toggle.addEventListener("click", async () => {
@@ -5111,7 +5640,7 @@
             const ts = element("span", String(rep.delivered_at || ""), "card-meta");
             const headRight = [ts];
             if (rep.action_id) {
-              const dismissBtn = element("button", "Dismiss", "kpi-copy-btn");
+              const dismissBtn = localizedElement("button", "Dismiss", "kpi-copy-btn");
               dismissBtn.type = "button";
               dismissBtn.addEventListener("click", () => ackWebReply(String(rep.action_id)));
               headRight.push(dismissBtn);
@@ -5196,10 +5725,10 @@
           approvalsBadge.hidden = waitingCount <= 0;
         }
         if (filterActiveBtn) {
-          filterActiveBtn.textContent = `Active & Pending (${activeCount})`;
+          setLocalizedText(filterActiveBtn, "Active & Pending", ` (${activeCount})`);
         }
         if (filterAllBtn) {
-          filterAllBtn.textContent = `All (${cachedTasks.length})`;
+          setLocalizedText(filterAllBtn, "All", ` (${cachedTasks.length})`);
         }
         const mobileBtn = document.getElementById("mobile-jump-approvals");
         if (mobileBtn) {
@@ -5247,7 +5776,7 @@
               : task.status === "failed"
                 ? "badge badge-down"
                 : "badge";
-          const badge = element("span", String(task.status || "unknown") + (task.pool ? " · " + String(task.pool) : ""), badgeClass);
+          const badge = localizedElement("span", String(task.status || "unknown"), badgeClass, task.pool ? " · " + String(task.pool) : "");
           head.replaceChildren(titleBtn, badge);
 
           const summary = element("pre", String(task.summary || ""));
@@ -5261,27 +5790,27 @@
           const bar = element("div", "", "toolbar");
           const barBtns = [];
           if (id) {
-            const traceBtn = element("button", "Inspect Trace", "ghost inspect-trace");
+            const traceBtn = localizedElement("button", "Inspect Trace", "ghost inspect-trace");
             traceBtn.type = "button";
             traceBtn.dataset.id = id;
             traceBtn.addEventListener("click", () => openTaskTrace(id));
             barBtns.push(traceBtn);
           }
           if (isWaiting) {
-            const approveBtn = element("button", "Approve");
+            const approveBtn = localizedElement("button", "Approve");
             approveBtn.type = "button";
             approveBtn.addEventListener("click", () => sendTaskAction(id, "approve"));
-            const rejectBtn = element("button", "Reject", "secondary");
+            const rejectBtn = localizedElement("button", "Reject", "secondary");
             rejectBtn.type = "button";
             rejectBtn.addEventListener("click", () => sendTaskAction(id, "reject"));
             barBtns.push(approveBtn, rejectBtn);
           } else if (!isTerminal) {
-            const cancelBtn = element("button", "Cancel", "secondary");
+            const cancelBtn = localizedElement("button", "Cancel", "secondary");
             cancelBtn.type = "button";
             cancelBtn.addEventListener("click", () => sendTaskAction(id, "cancel"));
             barBtns.push(cancelBtn);
           } else if (id) {
-            const ackBtn = element("button", "Ack & Hide", "secondary");
+            const ackBtn = localizedElement("button", "Ack & Hide", "secondary");
             ackBtn.type = "button";
             ackBtn.addEventListener("click", () => ackTask(id));
             barBtns.push(ackBtn);
@@ -5818,7 +6347,7 @@
             }
           });
 
-          const rmBtn = element("button", "Remove", "ghost");
+          const rmBtn = localizedElement("button", "Remove", "ghost");
           rmBtn.type = "button";
           rmBtn.style.margin = "0";
           rmBtn.addEventListener("click", async () => {
@@ -6162,7 +6691,7 @@
               }
               if (p.status === "pending") {
                 const bar = element("div", "", "toolbar");
-                const approveBtn = element("button", "Approve", "");
+                const approveBtn = localizedElement("button", "Approve", "");
                 approveBtn.type = "button";
                 approveBtn.addEventListener("click", async () => {
                   try {
@@ -6173,7 +6702,7 @@
                     showMessage(error.message, true);
                   }
                 });
-                const rejectBtn = element("button", "Reject", "secondary");
+                const rejectBtn = localizedElement("button", "Reject", "secondary");
                 rejectBtn.type = "button";
                 rejectBtn.addEventListener("click", async () => {
                   try {
@@ -6427,7 +6956,7 @@
             descInput.value = String(st.short_desc || "");
             descInput.placeholder = "short description";
 
-            const saveBtn = element("button", "Save", "secondary");
+            const saveBtn = localizedElement("button", "Save", "secondary");
             saveBtn.type = "button";
             saveBtn.addEventListener("click", async () => {
               try {
@@ -6459,7 +6988,7 @@
               }
             });
 
-            const delBtn = element("button", "Delete", "secondary");
+            const delBtn = localizedElement("button", "Delete", "secondary");
             delBtn.type = "button";
             delBtn.addEventListener("click", async () => {
               try {
@@ -6780,7 +7309,7 @@
         if (allowEmpty) {
           const noneOpt = document.createElement("option");
           noneOpt.value = "";
-          noneOpt.textContent = "None (disabled)";
+          setLocalizedText(noneOpt, "None (disabled)");
           items.push(noneOpt);
         }
         const merged = [...models];
@@ -6879,7 +7408,7 @@
           settingsSetCheck(item.cfgId, isFrozen);
           const badge = document.getElementById(item.badgeId);
           if (badge) {
-            badge.textContent = isFrozen ? "Frozen" : "Active";
+            setLocalizedText(badge, isFrozen ? "Frozen" : "Active");
             badge.className = isFrozen ? "badge badge-warn" : "badge badge-ok";
           }
           if (isFrozen) activeFrozen.push(item.label);
@@ -7885,7 +8414,7 @@
                 showMessage(error.message, true);
               }
             });
-            const rejectBtn = element("button", "Reject", "proposal-decision secondary");
+            const rejectBtn = localizedElement("button", "Reject", "proposal-decision secondary");
             rejectBtn.type = "button";
             rejectBtn.addEventListener("click", async () => {
               try {
