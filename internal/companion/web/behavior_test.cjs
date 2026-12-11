@@ -127,7 +127,7 @@ const defaults = new Map([
     subject: "reply_style", statement: "Prefers clear concise replies",
     rationale: "Repeated direct requests", durability: "temporary", evidence_count: 3
   }] }],
-  ["/local/memory/embeddings", {settings:{enabled:false,model:"",min_similarity:0.35},indexed_count:0,active_model_indexed_count:0}],
+  ["/local/memory/embeddings", {settings:{enabled:false,model:"custom/embed",min_similarity:0.35},indexed_count:0,active_model_indexed_count:0}],
   ["/local/conflicts", {}],
   ["/local/outbox", {}],
   ["/local/handoffs", { handoffs: [] }],
@@ -1339,7 +1339,7 @@ const run = async () => {
 
   // Assistant Main & Fallback model picker UI checks
   enqueue("GET", "/local/settings/discovery", response(200, {
-    models: ["pool/local-fast", "group/workhorse", hostile],
+    models: ["pool/local-fast", "group/workhorse", "pool/local-embed", hostile],
     dagu_dags: ["github-issue-fix"]
   }));
   await get("settings-refresh-models-btn").dispatch("click");
@@ -1431,8 +1431,15 @@ const run = async () => {
   assert.ok(get("affect-meta").textContent.includes("calm"));
 
   // Semantic Memory Embeddings opt-in UI checks
+  assert.match(html, /<select id="emb-model">/);
+  const embSelect = get("emb-model");
+  assert.equal(embSelect.value, "custom/embed");
+  assert.deepEqual(embSelect.children.map(option => option.value), [
+    "custom/embed", "pool/local-fast", "group/workhorse", "pool/local-embed", hostile
+  ]);
+  assert.equal(embSelect.children.at(-1).textContent, hostile);
   get("emb-enabled").checked = true;
-  get("emb-model").value = "pool/local-embed";
+  embSelect.value = "pool/local-embed";
   get("emb-min-sim").value = "0.4";
   enqueue("PUT", "/local/memory/embeddings/settings", response(200, {
     settings: { enabled: true, model: "pool/local-embed", min_similarity: 0.4 },
@@ -1447,6 +1454,7 @@ const run = async () => {
   await get("emb-settings-form").dispatch("submit");
   const embPut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/memory/embeddings/settings");
   assert.deepEqual(JSON.parse(embPut.body), { enabled: true, model: "pool/local-embed", min_similarity: 0.4 });
+  assert.equal(embSelect.value, "pool/local-embed");
   assert.ok(get("emb-meta").textContent.includes("Enabled"));
 
   enqueue("POST", "/local/memory/embeddings/reindex", response(200, { embedded: 3, skipped: 0, errors: 0 }));

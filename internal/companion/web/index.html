@@ -2630,7 +2630,7 @@
                   <form id="emb-settings-form">
                     <div class="toolbar" style="margin-top: 0;">
                       <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;"><input id="emb-enabled" type="checkbox"><span>Enable embedding search</span></label>
-                      <label style="flex: 1 1 180px; margin: 0;">Model<input id="emb-model" placeholder="pool/local-embed"></label>
+                      <label style="flex: 1 1 180px; margin: 0;">Model<select id="emb-model"></select></label>
                       <label style="width: 140px; margin: 0;">Min similarity<input id="emb-min-sim" type="number" min="0" max="1" step="0.05" value="0.35"></label>
                       <button type="submit" style="margin: 0;">Save</button>
                       <button id="emb-reindex-btn" class="secondary" type="button" style="margin: 0;">Backfill / Reindex</button>
@@ -3602,7 +3602,7 @@
         const data = await request("/local/memory/embeddings");
         if (!data) return;
         document.getElementById("emb-enabled").checked = !!data.settings.enabled;
-        document.getElementById("emb-model").value = data.settings.model || "";
+        populateModelSelect(document.getElementById("emb-model"), settingsDiscoveredModels, data.settings.model, false);
         document.getElementById("emb-min-sim").value = data.settings.min_similarity;
         document.getElementById("emb-meta").textContent = `${data.settings.enabled ? "Enabled" : "Disabled"} · ${data.indexed_count} indexed`;
       };
@@ -7009,6 +7009,8 @@
         try {
           const disc = await request("/local/settings/discovery");
           settingsDiscoveredModels = Array.isArray(disc.models) ? disc.models.map(String) : [];
+          const embSelect = document.getElementById("emb-model");
+          populateModelSelect(embSelect, settingsDiscoveredModels, embSelect.value, false);
           const list = document.getElementById("settings-discovered-models");
           if (list) {
             const opts = settingsDiscoveredModels.map((m) => {
