@@ -40,6 +40,7 @@ type Server struct {
 	personaPath          string
 	personaOwnerID       string
 	personaOnUpdate      func(string)
+	personaOnDocUpdate   func(PersonaDocument)
 	webReplies           *WebReplyFeed
 	taskAcks             *TaskAckStore
 	githubWebhook        http.Handler
@@ -212,6 +213,14 @@ func (s *Server) SetPersonaStore(path, ownerID string, onUpdate func(string)) {
 	s.personaPath = strings.TrimSpace(path)
 	s.personaOwnerID = strings.TrimSpace(ownerID)
 	s.personaOnUpdate = onUpdate
+	s.personaMu.Unlock()
+}
+
+// SetPersonaDocUpdateHook attaches an optional live reload callback receiving the full
+// saved PersonaDocument (including UpdatedAt) after PUT /v1/persona/base or template apply.
+func (s *Server) SetPersonaDocUpdateHook(onUpdate func(PersonaDocument)) {
+	s.personaMu.Lock()
+	s.personaOnDocUpdate = onUpdate
 	s.personaMu.Unlock()
 }
 
@@ -632,6 +641,9 @@ func (s *Server) savePersonaBase(w http.ResponseWriter, content, expectedSHA256 
 	}
 	if s.personaOnUpdate != nil {
 		s.personaOnUpdate(doc.Content)
+	}
+	if s.personaOnDocUpdate != nil {
+		s.personaOnDocUpdate(doc)
 	}
 	s.logger.Info("private base persona updated", "bytes", doc.Bytes, "sha256", doc.SHA256[:12])
 	writeJSON(w, http.StatusOK, doc)

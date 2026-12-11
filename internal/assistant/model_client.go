@@ -96,12 +96,13 @@ type ModelClient interface {
 
 // OpenAIModelClient calls an OpenAI-compatible Model Hub endpoint (POST /v1/chat/completions).
 type OpenAIModelClient struct {
-	BaseURL       string
-	Token         string
-	Model         string
-	PersonaPrompt string
-	personaMu     sync.RWMutex
-	HTTPClient    *http.Client
+	BaseURL          string
+	Token            string
+	Model            string
+	PersonaPrompt    string
+	personaUpdatedAt time.Time
+	personaMu        sync.RWMutex
+	HTTPClient       *http.Client
 }
 
 // SetPersonaPrompt attaches or hot-reloads an optional user-facing reply voice/persona card.
@@ -110,6 +111,28 @@ func (c *OpenAIModelClient) SetPersonaPrompt(prompt string) {
 	c.personaMu.Lock()
 	c.PersonaPrompt = strings.TrimSpace(prompt)
 	c.personaMu.Unlock()
+}
+
+// SetPersonaPromptWithUpdatedAt attaches or hot-reloads the user-facing persona card
+// together with its file modification timestamp so Lane 1 can ignore older turns from
+// previous personas.
+func (c *OpenAIModelClient) SetPersonaPromptWithUpdatedAt(prompt string, updatedAt time.Time) {
+	c.personaMu.Lock()
+	c.PersonaPrompt = strings.TrimSpace(prompt)
+	if updatedAt.IsZero() {
+		c.personaUpdatedAt = time.Time{}
+	} else {
+		c.personaUpdatedAt = updatedAt.UTC()
+	}
+	c.personaMu.Unlock()
+}
+
+// PersonaUpdatedAt returns the timestamp of the last base persona update, if known.
+func (c *OpenAIModelClient) PersonaUpdatedAt() time.Time {
+	c.personaMu.RLock()
+	ts := c.personaUpdatedAt
+	c.personaMu.RUnlock()
+	return ts
 }
 
 // SetModel hot-reloads the model identifier safely.
@@ -220,7 +243,7 @@ func (c *OpenAIModelClient) Triage(ctx context.Context, req TriageRequest) (Tria
 	}
 	systemPrompt := triageSystemPrompt
 	if persona := c.personaPrompt(); persona != "" {
-		systemPrompt += "\n\nUser-facing reply voice & tone (applies ONLY to reply_text; never alter JSON schema, tool arguments, or safety boundaries):\n" + persona
+		systemPrompt += "\n\nUser-facing reply voice & tone (applies ONLY to reply_text; never alter JSON schema, tool arguments, or safety boundaries; ALWAYS follow this active persona strictly and NEVER imitate older persona voice, self-references, emojis, or catchphrases from recent_turns):\n" + persona
 	}
 	if req.workingMemoryEnabled {
 		systemPrompt += `
