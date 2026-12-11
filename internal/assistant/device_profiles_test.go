@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -86,8 +87,11 @@ func TestManagedDeviceLifecycle(t *testing.T) {
 		t.Fatalf("unexpected attached worker selector %v, error %v", selected, err)
 	}
 	file, err := os.Stat(filepath.Join(dir, "devices.json"))
-	if err != nil || file.Mode().Perm() != 0600 {
-		t.Fatalf("overlay permissions: %v %v", file, err)
+	if err != nil {
+		t.Fatalf("stat overlay: %v", err)
+	}
+	if runtime.GOOS != "windows" && file.Mode().Perm() != 0600 {
+		t.Fatalf("overlay permissions: %o (want 0600)", file.Mode().Perm())
 	}
 	call("POST", base+"/edge-worker/attach", "caller", "", 200)
 	if sel, err := srv.SelectAttachedWorker(context.Background(), nil); err != nil || sel != nil || srv.RouteDetached("edge") {
