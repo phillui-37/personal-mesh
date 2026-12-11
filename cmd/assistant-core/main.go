@@ -309,11 +309,18 @@ func runContext(ctx context.Context, args []string) error {
 	var opsLogsMu sync.RWMutex
 	opsLogsEnabled := true
 	opsLogsLocalOnly := false
+	var contextFreezeMu sync.RWMutex
+	memoryDisabled := cfg.MemoryDisabled
+	personaDisabled := cfg.PersonaDisabled
+	diaryDisabled := cfg.DiaryDisabled
 	runtimeSettingsStore := assistant.NewRuntimeSettingsStore(sqlDB)
 	if savedRec, serr := runtimeSettingsStore.Load(ctx); serr != nil {
 		logger.Warn("runtime settings store unavailable; running with static config.json defaults", "error", serr.Error())
 	} else if savedRec.Version > 0 {
 		cfg = assistant.ApplyRuntimeOverrides(baseCfg, savedRec.Overrides)
+		memoryDisabled = cfg.MemoryDisabled
+		personaDisabled = cfg.PersonaDisabled
+		diaryDisabled = cfg.DiaryDisabled
 		if savedRec.Overrides.DiaryLocalOnly != nil {
 			diaryLocalOnly = *savedRec.Overrides.DiaryLocalOnly
 		}
@@ -344,10 +351,32 @@ func runContext(ctx context.Context, args []string) error {
 		}
 		ledger.SetRouteResolver(assistant.RouteEnvelopeResolver{Routes: routes})
 	}
+	isMemoryDisabled := func() bool {
+		contextFreezeMu.RLock()
+		v := memoryDisabled
+		contextFreezeMu.RUnlock()
+		return v
+	}
+	isPersonaDisabled := func() bool {
+		contextFreezeMu.RLock()
+		v := personaDisabled
+		contextFreezeMu.RUnlock()
+		return v
+	}
+	isDiaryDisabled := func() bool {
+		contextFreezeMu.RLock()
+		v := diaryDisabled
+		contextFreezeMu.RUnlock()
+		return v
+	}
+
 	var contextNotesFn assistant.ContextNotesProvider
 	var dreamHandler assistant.DreamHandler
 	modelClient := assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.DefaultModel)
+	modelClient.SetFallbackModel(cfg.FallbackModel)
+	modelClient.SetPersonaDisabled(isPersonaDisabled())
 	engine := assistant.NewEngine(store, modelClient, logger)
+	engine.SetMemoryDisabledFn(isMemoryDisabled)
 	draftRedactor := logging.NewRedactor(secrets...)
 	working, workingErr := assistant.NewWorkingMemory(cfg.StateDir, logging.NewRedactor(secrets...))
 	if workingErr != nil {
@@ -588,6 +617,8 @@ func runContext(ctx context.Context, args []string) error {
 			}
 		}
 		triageClient = assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.TriageModel)
+		triageClient.SetFallbackModel(cfg.FallbackModel)
+		triageClient.SetPersonaDisabled(isPersonaDisabled())
 		triageClient.HTTPClient = &http.Client{Timeout: 15 * time.Second}
 		// Persona applies ONLY to Lane 1 interactive user replies; never to Lane 2 workers or Git/code.
 		if strings.TrimSpace(personaDoc.Content) != "" {
@@ -600,8 +631,10 @@ func runContext(ctx context.Context, args []string) error {
 			})
 		}
 		deepClient = assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.DeepModel)
+		deepClient.SetFallbackModel(cfg.FallbackModel)
 		deepClient.HTTPClient = &http.Client{Timeout: 2 * time.Minute}
 		mechClient = assistant.NewOpenAIModelClient(cfg.ModelHubURL, hubToken, cfg.TriageModel)
+		mechClient.SetFallbackModel(cfg.FallbackModel)
 		mechClient.HTTPClient = &http.Client{Timeout: 45 * time.Second}
 
 		workerBreaker := assistant.NewWorkerCircuitBreaker(assistant.CircuitBreakerConfig{})
@@ -675,6 +708,7 @@ func runContext(ctx context.Context, args []string) error {
 					}
 					return true, nil
 				})
+				selfEvolveEngine.SetFreezeChecks(isDiaryDisabled, isPersonaDisabled)
 				apiServer.SetSelfEvolveEngine(selfEvolveEngine, memoryOwner)
 				diarySkill = assistant.NewDiaryQuerySkill(selfEvolveEngine, memoryOwner, "")
 			}
@@ -871,6 +905,7 @@ func runContext(ctx context.Context, args []string) error {
 			StickerOwnerID:       memoryOwner,
 			SelfEvolve:           selfEvolveEngine,
 			SelfEvolveOwnerID:    memoryOwner,
+			MemoryDisabledFn:     isMemoryDisabled,
 			IssueDraftModel:      draftModel,
 			IssueTemplates:       issueTemplateStore,
 			IssueTemplateOwnerID: memoryOwner,
@@ -1152,6 +1187,9 @@ func runContext(ctx context.Context, args []string) error {
 					return !localOnly || assistant.IsLocalModelRoute(route)
 				},
 				AllowedTelegramActors: tgAllowedActors,
+				MemoryDisabled:        isMemoryDisabled,
+				PersonaDisabled:       isPersonaDisabled,
+				DiaryDisabled:         isDiaryDisabled,
 			}),
 			assistant.RuleFirstClassifier{},
 			pools,
@@ -1187,6 +1225,10 @@ func runContext(ctx context.Context, args []string) error {
 		notificationsCfg:      &notificationsCfg,
 		holdAllNonOwnerMu:     &holdAllNonOwnerMu,
 		holdAllNonOwnerIssues: &holdAllNonOwnerIssues,
+		contextFreezeMu:       &contextFreezeMu,
+		memoryDisabled:        &memoryDisabled,
+		personaDisabled:       &personaDisabled,
+		diaryDisabled:         &diaryDisabled,
 		settingsStore:         runtimeSettingsStore,
 	}
 	apiServer.SetRuntimeSettings(assistant.RuntimeSettingsOptions{
@@ -1630,6 +1672,7 @@ type backendPoolOptions struct {
 	StickerOwnerID       string
 	SelfEvolve           *assistant.SelfEvolveEngine
 	SelfEvolveOwnerID    string
+	MemoryDisabledFn     func() bool
 	IssueDraftModel      assistant.IssueDraftModel
 	IssueTemplates       *assistant.IssueTemplateStore
 	IssueTemplateOwnerID string
@@ -2456,10 +2499,14 @@ func buildBackendPoolHandlerWithOptions(
 		if assistant.MatchCronJobKind(sig, "dream_cycle") {
 			var outcome assistant.BackendOutcome
 			if opts.Dream != nil && assistant.IsTrustedCronSignal(sig) {
-				var err error
-				outcome, err = opts.Dream.BackendOutcome(ctx, sig, now)
-				if err != nil {
-					return assistant.BackendOutcome{}, err
+				if opts.MemoryDisabledFn != nil && opts.MemoryDisabledFn() {
+					logger.Info("dream_cycle memory consolidation skipped while memory is frozen")
+				} else {
+					var err error
+					outcome, err = opts.Dream.BackendOutcome(ctx, sig, now)
+					if err != nil {
+						return assistant.BackendOutcome{}, err
+					}
 				}
 			}
 			if opts.SelfEvolve != nil && opts.SelfEvolveOwnerID != "" && assistant.IsTrustedCronSignal(sig) {

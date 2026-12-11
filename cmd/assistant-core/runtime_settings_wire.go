@@ -130,6 +130,10 @@ type runtimeHotReloadRefs struct {
 	notificationsCfg      *assistant.NotificationsConfig
 	holdAllNonOwnerMu     *sync.RWMutex
 	holdAllNonOwnerIssues *bool
+	contextFreezeMu       *sync.RWMutex
+	memoryDisabled        *bool
+	personaDisabled       *bool
+	diaryDisabled         *bool
 	settingsStore         *assistant.RuntimeSettingsStore
 }
 
@@ -175,6 +179,14 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 			r.mechClient.SetModel(eff.TriageModel)
 		}
 		hotReloaded = append(hotReloaded, "triage_model")
+	}
+	if hasKey("fallback_model") {
+		for _, client := range []*assistant.OpenAIModelClient{r.modelClient, r.triageClient, r.mechClient, r.deepClient} {
+			if client != nil {
+				client.SetFallbackModel(eff.FallbackModel)
+			}
+		}
+		hotReloaded = append(hotReloaded, "fallback_model")
 	}
 	if hasKey("deep_model") {
 		if r.deepClient != nil {
@@ -225,6 +237,36 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 			r.diaryLocalOnlyMu.Unlock()
 		}
 		hotReloaded = append(hotReloaded, "diary_local_only")
+	}
+	if hasKey("memory_disabled") {
+		if r.contextFreezeMu != nil && r.memoryDisabled != nil {
+			r.contextFreezeMu.Lock()
+			*r.memoryDisabled = eff.MemoryDisabled
+			r.contextFreezeMu.Unlock()
+		}
+		hotReloaded = append(hotReloaded, "memory_disabled")
+	}
+	if hasKey("persona_disabled") {
+		if r.contextFreezeMu != nil && r.personaDisabled != nil {
+			r.contextFreezeMu.Lock()
+			*r.personaDisabled = eff.PersonaDisabled
+			r.contextFreezeMu.Unlock()
+		}
+		if r.triageClient != nil {
+			r.triageClient.SetPersonaDisabled(eff.PersonaDisabled)
+		}
+		if r.modelClient != nil {
+			r.modelClient.SetPersonaDisabled(eff.PersonaDisabled)
+		}
+		hotReloaded = append(hotReloaded, "persona_disabled")
+	}
+	if hasKey("diary_disabled") {
+		if r.contextFreezeMu != nil && r.diaryDisabled != nil {
+			r.contextFreezeMu.Lock()
+			*r.diaryDisabled = eff.DiaryDisabled
+			r.contextFreezeMu.Unlock()
+		}
+		hotReloaded = append(hotReloaded, "diary_disabled")
 	}
 	if hasKey("ops_logs_enabled") {
 		if r.opsLogsMu != nil && r.opsLogsEnabled != nil && r.settingsStore != nil {

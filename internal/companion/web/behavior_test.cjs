@@ -43,7 +43,7 @@ class Element {
 
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "stickers-meta", "stickers-feedback", "stickers-list", "github-issue-templates-list", "github-issue-templates-status", "status-summary-text", "inbox-approvals-summary", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
+    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "stickers-meta", "stickers-feedback", "stickers-list", "github-issue-templates-list", "github-issue-templates-status", "status-summary-text", "inbox-approvals-summary", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-models-picker", "settings-models-count", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "context-freeze-summary", "freeze-memory-badge", "freeze-persona-badge", "freeze-diary-badge", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
     assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
     this.textContent = "";
   }
@@ -162,6 +162,7 @@ const defaults = new Map([
       github_webhook: { enabled: true, allowed_events: ["issues", "release"], release_dags: {}, hold_all_non_owner_issues: false },
       default_model: "pool/local-fast",
       triage_model: "pool/local-fast",
+      fallback_model: "",
       deep_model: "pool/local-strong",
       dream_model: "pool/local-strong",
       issue_guard_models: [],
@@ -180,6 +181,9 @@ const defaults = new Map([
       cockpit: { enabled: true, allowed_dagu_dags: ["github-issue-fix"], service_probes: {}, monitor_label: "", monitor_url: "", log_files: {} },
       handoff_routes: [],
       route_probe_urls: {},
+      memory_disabled: false,
+      persona_disabled: false,
+      diary_disabled: false,
       log_level: "info",
       poll_interval_ms: 500,
       dispatch_interval_ms: 500,
@@ -191,6 +195,7 @@ const defaults = new Map([
     server_only_fields: ["listen_addr", "cockpit.log_dir"],
     audit: []
   }],
+  ["/local/settings/discovery", { models: ["pool/local-fast", "pool/local-strong", "group/workhorse"], dagu_dags: ["github-issue-fix"] }],
   ["/local/cockpit/overview", {
     enabled: true,
     monitor_label: "Fleet Monitor",
@@ -1331,6 +1336,78 @@ const run = async () => {
   await get("settings-reset-btn").dispatch("click");
   assert.equal(get("cfg-log-level").value, "info");
   assert.equal(get("cfg-gh-hold-non-owner").checked, false);
+
+  // Assistant Main & Fallback model picker UI checks
+  enqueue("GET", "/local/settings/discovery", response(200, {
+    models: ["pool/local-fast", "group/workhorse", hostile],
+    dagu_dags: ["github-issue-fix"]
+  }));
+  await get("settings-refresh-models-btn").dispatch("click");
+  assert.ok(get("settings-models-picker").textContent.includes(hostile));
+  const modelCards = get("settings-models-picker").children;
+  const workhorseCard = modelCards.find((c) => c.children[0].children[0].children[0].textContent === "group/workhorse");
+  const fastCard = modelCards.find((c) => c.children[0].children[0].children[0].textContent === "pool/local-fast");
+  assert.ok(workhorseCard && fastCard);
+  // Set group/workhorse as Main and pool/local-fast as Fallback
+  workhorseCard.children[0].children[1].children[0].dispatch("click");
+  assert.equal(get("cfg-triage-model").value, "group/workhorse");
+  assert.equal(get("cfg-default-model").value, "group/workhorse");
+  const fastCardAfterMain = get("settings-models-picker").children.find((c) => c.children[0].children[0].children[0].textContent === "pool/local-fast");
+  fastCardAfterMain.children[0].children[1].children[1].dispatch("click");
+  assert.equal(get("cfg-fallback-model").value, "pool/local-fast");
+  enqueue("PUT", "/local/settings", response(200, settingsFixture(4, "info", ["default_model", "triage_model", "fallback_model"], {
+    default_model: "group/workhorse",
+    triage_model: "group/workhorse",
+    fallback_model: "pool/local-fast"
+  })));
+  await get("settings-save-assistant-models").dispatch("click");
+  const modelsPatchBody = JSON.parse(calls.findLast((c) => c.method === "PUT" && c.url === "/local/settings").body);
+  assert.equal(modelsPatchBody.triage_model, "group/workhorse");
+  assert.equal(modelsPatchBody.default_model, "group/workhorse");
+  assert.equal(modelsPatchBody.fallback_model, "pool/local-fast");
+
+  // Clear fallback via picker button and save empty fallback_model
+  const fastCardClear = get("settings-models-picker").children.find((c) => c.children[0].children[0].children[0].textContent === "pool/local-fast");
+  assert.equal(fastCardClear.children[0].children[1].children[1].textContent, "Clear Fallback");
+  fastCardClear.children[0].children[1].children[1].dispatch("click");
+  assert.equal(get("cfg-fallback-model").value, "");
+  enqueue("PUT", "/local/settings", response(200, settingsFixture(5, "info", ["fallback_model"], {
+    default_model: "group/workhorse",
+    triage_model: "group/workhorse",
+    fallback_model: ""
+  })));
+  await get("settings-save-assistant-models").dispatch("click");
+  const clearFbBody = JSON.parse(calls.findLast((c) => c.method === "PUT" && c.url === "/local/settings").body);
+  assert.equal(clearFbBody.fallback_model, "");
+
+  // Non-destructive Context Freeze toggles (Memory / Persona / Diary) sync Overview & System views
+  get("freeze-memory-toggle").checked = true;
+  enqueue("PUT", "/local/settings", response(200, settingsFixture(6, "info", ["memory_disabled"], {
+    memory_disabled: true, persona_disabled: false, diary_disabled: false
+  })));
+  await get("freeze-memory-toggle").dispatch("change");
+  assert.equal(JSON.parse(calls.findLast((c) => c.method === "PUT" && c.url === "/local/settings").body).memory_disabled, true);
+  assert.equal(get("freeze-memory-badge").textContent, "Frozen");
+  assert.equal(get("cfg-memory-disabled").checked, true);
+
+  get("freeze-persona-toggle").checked = true;
+  enqueue("PUT", "/local/settings", response(200, settingsFixture(7, "info", ["persona_disabled"], {
+    memory_disabled: true, persona_disabled: true, diary_disabled: false
+  })));
+  await get("freeze-persona-toggle").dispatch("change");
+  assert.equal(JSON.parse(calls.findLast((c) => c.method === "PUT" && c.url === "/local/settings").body).persona_disabled, true);
+  assert.equal(get("freeze-persona-badge").textContent, "Frozen");
+  assert.equal(get("cfg-persona-disabled").checked, true);
+
+  get("freeze-diary-toggle").checked = true;
+  enqueue("PUT", "/local/settings", response(200, settingsFixture(8, "info", ["diary_disabled"], {
+    memory_disabled: true, persona_disabled: true, diary_disabled: true
+  })));
+  await get("freeze-diary-toggle").dispatch("change");
+  assert.equal(JSON.parse(calls.findLast((c) => c.method === "PUT" && c.url === "/local/settings").body).diary_disabled, true);
+  assert.equal(get("freeze-diary-badge").textContent, "Frozen");
+  assert.equal(get("cfg-diary-disabled").checked, true);
+  assert.equal(get("context-freeze-summary").textContent, "Frozen: Memory, Persona, Diary");
 
   // Persona Affect Engine UI checks
   get("affect-enabled").checked = true;

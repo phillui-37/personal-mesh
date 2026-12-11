@@ -100,16 +100,28 @@ func (e *Engine) SetWorkingMemory(working *WorkingMemory) {
 	e.workingMemory = working
 }
 
+// SetMemoryDisabledFn configures an optional predicate that freezes memory context and writes without clearing data.
+func (e *Engine) SetMemoryDisabledFn(fn func() bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.memoryDisabledFn = fn
+}
+
+func (e *Engine) isMemoryDisabled() bool {
+	return e.memoryDisabledFn != nil && e.memoryDisabledFn()
+}
+
 // Engine implements the Single Logical Decision Loop for assistant-core.
 type Engine struct {
-	workingMemory *WorkingMemory
-	contextNotes  ContextNotesProvider
-	dream         DreamHandler
-	store         Store
-	model         ModelClient
-	logger        *slog.Logger
-	nowFn         func() time.Time
-	mu            sync.Mutex
+	workingMemory    *WorkingMemory
+	memoryDisabledFn func() bool
+	contextNotes     ContextNotesProvider
+	dream            DreamHandler
+	store            Store
+	model            ModelClient
+	logger           *slog.Logger
+	nowFn            func() time.Time
+	mu               sync.Mutex
 }
 
 // NewEngine constructs an Engine wired to store and model.
@@ -192,6 +204,13 @@ func (e *Engine) ValidateTransition(from, to contracts.TaskStatus) error {
 func (e *Engine) processOne(ctx context.Context, sig contracts.Signal) (bool, error) {
 	if MatchCronJobKind(sig, "dream_cycle") && e.dream != nil {
 		now := e.nowFn()
+		if e.isMemoryDisabled() {
+			return e.store.CommitDecision(ctx, DecisionCommit{
+				SignalSource:  sig.Source,
+				SignalEventID: sig.EventID,
+				CommittedAt:   now,
+			})
+		}
 		outcome, err := e.dream.BackendOutcome(ctx, sig, now)
 		if err != nil {
 			return false, err
@@ -583,14 +602,19 @@ func (e *Engine) handleTriageSignal(ctx context.Context, sig contracts.Signal) (
 	if err != nil {
 		return false, fmt.Errorf("load active tasks: %w", err)
 	}
+	memoryDisabled := e.isMemoryDisabled()
 	var notes []string
-	if e.contextNotes != nil {
+	if !memoryDisabled && e.contextNotes != nil {
 		notes, err = e.contextNotes(ctx, sig)
 		if err != nil {
 			return false, fmt.Errorf("load context notes: %w", err)
 		}
 	}
-	decision, err := triageWithWorkingMemory(ctx, e.model, e.workingMemory, TriageRequest{
+	var turnWM *WorkingMemory
+	if !memoryDisabled {
+		turnWM = e.workingMemory
+	}
+	decision, err := triageWithWorkingMemory(ctx, e.model, turnWM, TriageRequest{
 		Signal:      sig,
 		ActiveTasks: activeTasks, ContextNotes: notes,
 	})
@@ -603,8 +627,8 @@ func (e *Engine) handleTriageSignal(ctx context.Context, sig contracts.Signal) (
 
 	commitTriage := func(commit DecisionCommit) (bool, error) {
 		committed, err := e.store.CommitDecision(ctx, commit)
-		if err == nil && committed && len(decision.WorkingMemoryOps) != 0 {
-			_ = e.workingMemory.apply(sig, decision.WorkingMemoryOps)
+		if err == nil && committed && !memoryDisabled && turnWM != nil && len(decision.WorkingMemoryOps) != 0 {
+			_ = turnWM.apply(sig, decision.WorkingMemoryOps)
 		}
 		return committed, err
 	}

@@ -609,3 +609,84 @@ func TestGitHubWebhookHoldAllNonOwnerIssuesOverride(t *testing.T) {
 		t.Fatal("expected sanitized HoldAllNonOwnerIssues=false")
 	}
 }
+
+func TestFallbackModelAndContextFreezeOverrides(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	base := newTestRuntimeSettingsBaseConfig(dir)
+	base.FallbackModel = "pool/local-strong"
+
+	db, _, err := OpenDatabase(ctx, filepath.Join(dir, "assistant.db"))
+	if err != nil {
+		t.Fatalf("OpenDatabase: %v", err)
+	}
+	defer db.Close()
+	store := NewRuntimeSettingsStore(db)
+
+	patchRaw := []byte(`{"fallback_model":"group/workhorse","memory_disabled":true,"persona_disabled":true,"diary_disabled":true}`)
+	ov, keys, err := ParseRuntimeSettingsOverride(patchRaw)
+	if err != nil {
+		t.Fatalf("ParseRuntimeSettingsOverride: %v", err)
+	}
+	if len(keys) != 4 {
+		t.Fatalf("changed keys = %v, want 4", keys)
+	}
+	eff, err := ValidateRuntimeSettingsOverride(base, ov, nil)
+	if err != nil {
+		t.Fatalf("ValidateRuntimeSettingsOverride: %v", err)
+	}
+	if eff.FallbackModel != "group/workhorse" || !eff.MemoryDisabled || !eff.PersonaDisabled || !eff.DiaryDisabled {
+		t.Fatalf("unexpected effective config: %+v", eff)
+	}
+	san := SanitizeEffectiveConfig(eff)
+	if san.FallbackModel != "group/workhorse" || !san.MemoryDisabled || !san.PersonaDisabled || !san.DiaryDisabled {
+		t.Fatalf("unexpected sanitized config: %+v", san)
+	}
+
+	if _, err := store.Save(ctx, "owner-1", ov, keys, "Enable freeze and fallback"); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := store.Load(ctx)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Overrides.FallbackModel == nil || *loaded.Overrides.FallbackModel != "group/workhorse" {
+		t.Fatalf("expected persisted fallback_model, got %+v", loaded.Overrides.FallbackModel)
+	}
+
+	// Clearing fallback_model with empty string must override static base.FallbackModel.
+	clearOv, _, err := ParseRuntimeSettingsOverride([]byte(`{"fallback_model":""}`))
+	if err != nil {
+		t.Fatalf("parse clear fallback: %v", err)
+	}
+	mergedClear := MergeRuntimeSettingsOverride(loaded.Overrides, clearOv)
+	effCleared, err := ValidateRuntimeSettingsOverride(base, mergedClear, nil)
+	if err != nil {
+		t.Fatalf("ValidateRuntimeSettingsOverride clear: %v", err)
+	}
+	if effCleared.FallbackModel != "" {
+		t.Fatalf("expected cleared fallback_model, got %q", effCleared.FallbackModel)
+	}
+
+	// Reject unsafe fallback_model values.
+	badOv, _, err := ParseRuntimeSettingsOverride([]byte(`{"fallback_model":"bad model;rm"}`))
+	if err != nil {
+		t.Fatalf("parse bad fallback: %v", err)
+	}
+	if _, err := ValidateRuntimeSettingsOverride(base, badOv, nil); err == nil {
+		t.Fatal("expected ValidateRuntimeSettingsOverride to reject unsafe fallback_model")
+	}
+
+	// Reset restores static defaults.
+	if _, err := store.Reset(ctx, "owner-1"); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	afterReset, err := store.Load(ctx)
+	if err != nil {
+		t.Fatalf("Load after reset: %v", err)
+	}
+	effReset := ApplyRuntimeOverrides(base, afterReset.Overrides)
+	if effReset.FallbackModel != "pool/local-strong" || effReset.MemoryDisabled || effReset.PersonaDisabled || effReset.DiaryDisabled {
+		t.Fatalf("unexpected effective config after reset: %+v", effReset)
+	}
+}

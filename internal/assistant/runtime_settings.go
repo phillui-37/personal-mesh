@@ -182,6 +182,7 @@ type RuntimeSettingsOverride struct {
 	// Category 2: Model Routing & Capabilities
 	DefaultModel     *string                   `json:"default_model,omitempty"`
 	TriageModel      *string                   `json:"triage_model,omitempty"`
+	FallbackModel    *string                   `json:"fallback_model,omitempty"`
 	DeepModel        *string                   `json:"deep_model,omitempty"`
 	DreamModel       *string                   `json:"dream_model,omitempty"`
 	IssueGuardModels *[]string                 `json:"issue_guard_models,omitempty"`
@@ -206,6 +207,9 @@ type RuntimeSettingsOverride struct {
 	Cockpit               *RuntimeCockpitOverride `json:"cockpit,omitempty"`
 	HandoffRoutes         *[]RoutePolicy          `json:"handoff_routes,omitempty"`
 	RouteProbeURLs        map[string]string       `json:"route_probe_urls,omitempty"`
+	MemoryDisabled        *bool                   `json:"memory_disabled,omitempty"`
+	PersonaDisabled       *bool                   `json:"persona_disabled,omitempty"`
+	DiaryDisabled         *bool                   `json:"diary_disabled,omitempty"`
 	DiaryLocalOnly        *bool                   `json:"diary_local_only,omitempty"`
 	OpsLogsEnabled        *bool                   `json:"ops_logs_enabled,omitempty"`
 	OpsLogsLocalOnly      *bool                   `json:"ops_logs_local_only,omitempty"`
@@ -227,6 +231,7 @@ type RuntimeSettingsEffective struct {
 	} `json:"github_webhook"`
 	DefaultModel     string   `json:"default_model"`
 	TriageModel      string   `json:"triage_model"`
+	FallbackModel    string   `json:"fallback_model"`
 	DeepModel        string   `json:"deep_model"`
 	DreamModel       string   `json:"dream_model"`
 	IssueGuardModels []string `json:"issue_guard_models"`
@@ -300,6 +305,9 @@ type RuntimeSettingsEffective struct {
 	} `json:"cockpit"`
 	HandoffRoutes         []RoutePolicy     `json:"handoff_routes"`
 	RouteProbeURLs        map[string]string `json:"route_probe_urls"`
+	MemoryDisabled        bool              `json:"memory_disabled"`
+	PersonaDisabled       bool              `json:"persona_disabled"`
+	DiaryDisabled         bool              `json:"diary_disabled"`
 	DiaryLocalOnly        bool              `json:"diary_local_only"`
 	OpsLogsEnabled        bool              `json:"ops_logs_enabled"`
 	OpsLogsLocalOnly      bool              `json:"ops_logs_local_only"`
@@ -418,6 +426,10 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 	if patch.TriageModel != nil {
 		v := *patch.TriageModel
 		out.TriageModel = &v
+	}
+	if patch.FallbackModel != nil {
+		v := *patch.FallbackModel
+		out.FallbackModel = &v
 	}
 	if patch.DeepModel != nil {
 		v := *patch.DeepModel
@@ -712,6 +724,18 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 	if patch.RouteProbeURLs != nil {
 		out.RouteProbeURLs = cloneStringMap(patch.RouteProbeURLs)
 	}
+	if patch.MemoryDisabled != nil {
+		v := *patch.MemoryDisabled
+		out.MemoryDisabled = &v
+	}
+	if patch.PersonaDisabled != nil {
+		v := *patch.PersonaDisabled
+		out.PersonaDisabled = &v
+	}
+	if patch.DiaryDisabled != nil {
+		v := *patch.DiaryDisabled
+		out.DiaryDisabled = &v
+	}
 	if patch.DiaryLocalOnly != nil {
 		v := *patch.DiaryLocalOnly
 		out.DiaryLocalOnly = &v
@@ -769,6 +793,9 @@ func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
 	}
 	if ov.TriageModel != nil && strings.TrimSpace(*ov.TriageModel) != "" {
 		cfg.TriageModel = strings.TrimSpace(*ov.TriageModel)
+	}
+	if ov.FallbackModel != nil {
+		cfg.FallbackModel = strings.TrimSpace(*ov.FallbackModel)
 	}
 	if ov.DeepModel != nil && strings.TrimSpace(*ov.DeepModel) != "" {
 		cfg.DeepModel = strings.TrimSpace(*ov.DeepModel)
@@ -986,6 +1013,15 @@ func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
 	if ov.RoutineTickIntervalMs != nil {
 		cfg.RoutineTickIntervalMs = *ov.RoutineTickIntervalMs
 	}
+	if ov.MemoryDisabled != nil {
+		cfg.MemoryDisabled = *ov.MemoryDisabled
+	}
+	if ov.PersonaDisabled != nil {
+		cfg.PersonaDisabled = *ov.PersonaDisabled
+	}
+	if ov.DiaryDisabled != nil {
+		cfg.DiaryDisabled = *ov.DiaryDisabled
+	}
 
 	// Re-assert immutable server-only bootstrap fields from base.
 	cfg.ListenAddr = base.ListenAddr
@@ -1022,6 +1058,11 @@ func ValidateRuntimeSettingsOverride(base Config, ov RuntimeSettingsOverride, ha
 		"dream_model":   eff.DreamModel,
 	} {
 		if err := validateSafeModelName(label, val); err != nil {
+			return Config{}, err
+		}
+	}
+	if strings.TrimSpace(eff.FallbackModel) != "" {
+		if err := validateSafeModelName("fallback_model", eff.FallbackModel); err != nil {
 			return Config{}, err
 		}
 	}
@@ -1269,6 +1310,7 @@ func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 
 	out.DefaultModel = cfg.DefaultModel
 	out.TriageModel = cfg.TriageModel
+	out.FallbackModel = cfg.FallbackModel
 	out.DeepModel = cfg.DeepModel
 	out.DreamModel = cfg.DreamModel
 	out.IssueGuardModels = nonNilStrings(cfg.IssueGuardModels)
@@ -1366,6 +1408,9 @@ func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 		out.RouteProbeURLs = map[string]string{}
 	}
 	out.OpsLogsEnabled = true
+	out.MemoryDisabled = cfg.MemoryDisabled
+	out.PersonaDisabled = cfg.PersonaDisabled
+	out.DiaryDisabled = cfg.DiaryDisabled
 
 	out.LogLevel = cfg.LogLevel
 	out.PollIntervalMS = cfg.PollIntervalMS
