@@ -102,6 +102,23 @@ $privateDomainRx  = '(?i)\b[a-z0-9][a-z0-9-]*\.(lan|home|home\.arpa|internal|cor
 $localTldRx       = '(?i)(?<![:/])\b[a-z0-9][a-z0-9-]*\.local\b'
 $userHomePathRx   = '(?i)(' + 'C:\\Users\\' + '|/Users/|/home/)(?!<)[A-Za-z0-9._-]+'
 
+$rxCompiled   = [System.Text.RegularExpressions.RegexOptions]::Compiled
+$rxCompiledIC = $rxCompiled -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+foreach ($pat in $secretPatterns) {
+    $pat['Rx'] = [regex]::new($pat.Regex, $rxCompiled)
+}
+$ipv4Rx             = [regex]::new($ipv4Regex, $rxCompiled)
+$privateDomainRxObj = [regex]::new($privateDomainRx, $rxCompiledIC)
+$localTldRxObj      = [regex]::new($localTldRx, $rxCompiledIC)
+$userHomePathRxObj  = [regex]::new($userHomePathRx, $rxCompiledIC)
+$prefilterBranches  = @($secretPatterns | ForEach-Object { "(?:$($_.Regex))" }) + @(
+    "(?:$ipv4Regex)",
+    "(?:$privateDomainRx)",
+    "(?:$localTldRx)",
+    "(?:$userHomePathRx)"
+)
+$prefilterRx        = [regex]::new(($prefilterBranches -join '|'), $rxCompiledIC)
+
 $scannedTextFiles = 0
 foreach ($file in $allFiles) {
     $rel = Get-RelativePosixPath -BaseDir $FrameworkDir -FullPath $file.FullName
@@ -109,24 +126,33 @@ foreach ($file in $allFiles) {
         Add-Violation "Binary file prohibited: $rel (extension)"
         continue
     }
-    if ([Array]::IndexOf([System.IO.File]::ReadAllBytes($file.FullName), [byte]0) -ge 0) {
+    $rawBytes = [System.IO.File]::ReadAllBytes($file.FullName)
+    if ([Array]::IndexOf($rawBytes, [byte]0) -ge 0) {
         Add-Violation "Binary file prohibited: $rel (NUL bytes)"
         continue
     }
 
     $scannedTextFiles++
-    $lines = @(Get-Content -LiteralPath $file.FullName -Encoding UTF8 -ErrorAction Stop)
-    for ($i = 0; $i -lt $lines.Count; $i++) {
+    $text = [System.Text.Encoding]::UTF8.GetString($rawBytes)
+    if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) {
+        $text = $text.Substring(1)
+    }
+    if (-not $prefilterRx.IsMatch($text)) {
+        continue
+    }
+
+    $lines = $text -split "\r?\n"
+    for ($i = 0; $i -lt $lines.Length; $i++) {
         $lineNo = $i + 1
         $line = $lines[$i]
 
         foreach ($pat in $secretPatterns) {
-            if ($line -match $pat.Regex) {
+            if ($pat['Rx'].IsMatch($line)) {
                 Add-Violation ("{0}:{1}: potential secret match ({2})" -f $rel, $lineNo, $pat.Name)
             }
         }
 
-        foreach ($m in [regex]::Matches($line, $ipv4Regex)) {
+        foreach ($m in $ipv4Rx.Matches($line)) {
             $a = [int]$m.Groups[1].Value
             $b = [int]$m.Groups[2].Value
             $c = [int]$m.Groups[3].Value
@@ -138,16 +164,19 @@ foreach ($file in $allFiles) {
             }
         }
 
-        if ($line -match $privateDomainRx) {
-            Add-Violation ("{0}:{1}: private/internal domain reference '{2}'" -f $rel, $lineNo, $Matches[0])
+        $pdm = $privateDomainRxObj.Match($line)
+        if ($pdm.Success) {
+            Add-Violation ("{0}:{1}: private/internal domain reference '{2}'" -f $rel, $lineNo, $pdm.Value)
         }
 
-        if ($line -match $localTldRx) {
-            Add-Violation ("{0}:{1}: .local hostname reference '{2}'" -f $rel, $lineNo, $Matches[0])
+        $ltm = $localTldRxObj.Match($line)
+        if ($ltm.Success) {
+            Add-Violation ("{0}:{1}: .local hostname reference '{2}'" -f $rel, $lineNo, $ltm.Value)
         }
 
-        if ($line -match $userHomePathRx) {
-            Add-Violation ("{0}:{1}: hardcoded user home path '{2}'" -f $rel, $lineNo, $Matches[0])
+        $uhm = $userHomePathRxObj.Match($line)
+        if ($uhm.Success) {
+            Add-Violation ("{0}:{1}: hardcoded user home path '{2}'" -f $rel, $lineNo, $uhm.Value)
         }
     }
 }

@@ -2336,7 +2336,7 @@ func TestScreenReviewNotificationAlertAndHoldAllNonOwner(t *testing.T) {
 func TestNonOwnerIssueHeldThenTelegramCallbackApprovedEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	store := assistant.NewMemoryStore()
-	now := time.Date(2026, 12, 10, 14, 15, 0, 0, time.UTC)
+	now := time.Now().UTC()
 
 	var statusCalls []string
 	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2383,7 +2383,7 @@ func TestNonOwnerIssueHeldThenTelegramCallbackApprovedEndToEnd(t *testing.T) {
 	if _, _, err := store.IngestPrioritySignal(ctx, issueSig); err != nil {
 		t.Fatal(err)
 	}
-	leased, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w-code", time.Minute, now.Add(time.Second))
+	leased, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "w-code", time.Minute, now.Add(time.Minute))
 	if err != nil || leased == nil {
 		t.Fatalf("claim issue signal: %v %v", leased, err)
 	}
