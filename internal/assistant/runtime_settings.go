@@ -96,13 +96,14 @@ type RuntimeVisionOverride struct {
 
 // RuntimeImageGenOverride holds Cockpit-editable image generation settings (excluding binary/workflow paths).
 type RuntimeImageGenOverride struct {
-	Enabled           *bool   `json:"enabled,omitempty"`
-	ComfyUIGatewayURL *string `json:"comfyui_gateway_url,omitempty"`
-	ComfyUIURL        *string `json:"comfyui_url,omitempty"`
-	ComfyUIGuardURL   *string `json:"comfyui_guard_url,omitempty"`
-	MagpieFallback    *bool   `json:"magpie_fallback,omitempty"`
-	MagpieModel       *string `json:"magpie_model,omitempty"`
-	TimeoutSeconds    *int    `json:"timeout_seconds,omitempty"`
+	Enabled             *bool   `json:"enabled,omitempty"`
+	ComfyUIGatewayURL   *string `json:"comfyui_gateway_url,omitempty"`
+	ComfyUIURL          *string `json:"comfyui_url,omitempty"`
+	ComfyUIGuardURL     *string `json:"comfyui_guard_url,omitempty"`
+	MagpieFallback      *bool   `json:"magpie_fallback,omitempty"`
+	MagpieModel         *string `json:"magpie_model,omitempty"`
+	MagpieFallbackModel *string `json:"magpie_fallback_model,omitempty"`
+	TimeoutSeconds      *int    `json:"timeout_seconds,omitempty"`
 }
 
 // RuntimeWebSearchOverride holds Cockpit-editable read-only web search parameters (excluding binary paths).
@@ -243,13 +244,14 @@ type RuntimeSettingsEffective struct {
 		MaxOutputBytes int      `json:"max_output_bytes"`
 	} `json:"vision"`
 	ImageGen struct {
-		Enabled           bool   `json:"enabled"`
-		ComfyUIGatewayURL string `json:"comfyui_gateway_url"`
-		ComfyUIURL        string `json:"comfyui_url"`
-		ComfyUIGuardURL   string `json:"comfyui_guard_url"`
-		MagpieFallback    bool   `json:"magpie_fallback"`
-		MagpieModel       string `json:"magpie_model"`
-		TimeoutSeconds    int    `json:"timeout_seconds"`
+		Enabled             bool   `json:"enabled"`
+		ComfyUIGatewayURL   string `json:"comfyui_gateway_url"`
+		ComfyUIURL          string `json:"comfyui_url"`
+		ComfyUIGuardURL     string `json:"comfyui_guard_url"`
+		MagpieFallback      bool   `json:"magpie_fallback"`
+		MagpieModel         string `json:"magpie_model"`
+		MagpieFallbackModel string `json:"magpie_fallback_model"`
+		TimeoutSeconds      int    `json:"timeout_seconds"`
 	} `json:"image_gen"`
 	WebSearch struct {
 		Enabled        bool `json:"enabled"`
@@ -501,6 +503,10 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 		if patch.ImageGen.MagpieModel != nil {
 			v := *patch.ImageGen.MagpieModel
 			out.ImageGen.MagpieModel = &v
+		}
+		if patch.ImageGen.MagpieFallbackModel != nil {
+			v := *patch.ImageGen.MagpieFallbackModel
+			out.ImageGen.MagpieFallbackModel = &v
 		}
 		if patch.ImageGen.TimeoutSeconds != nil {
 			v := *patch.ImageGen.TimeoutSeconds
@@ -842,6 +848,9 @@ func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
 		if ov.ImageGen.MagpieModel != nil {
 			cfg.ImageGen.MagpieModel = strings.TrimSpace(*ov.ImageGen.MagpieModel)
 		}
+		if ov.ImageGen.MagpieFallbackModel != nil {
+			cfg.ImageGen.MagpieFallbackModel = strings.TrimSpace(*ov.ImageGen.MagpieFallbackModel)
+		}
 		if ov.ImageGen.TimeoutSeconds != nil {
 			cfg.ImageGen.TimeoutSeconds = *ov.ImageGen.TimeoutSeconds
 		}
@@ -1095,6 +1104,11 @@ func ValidateRuntimeSettingsOverride(base Config, ov RuntimeSettingsOverride, ha
 			return Config{}, err
 		}
 	}
+	if eff.ImageGen.MagpieFallbackModel != "" {
+		if err := validateSafeModelName("image_gen.magpie_fallback_model", eff.ImageGen.MagpieFallbackModel); err != nil {
+			return Config{}, err
+		}
+	}
 
 	// Category 3: Quiet hours & Telegram.
 	if err := validateQuietHours(eff.Consumers.QuietHoursStart, eff.Consumers.QuietHoursEnd); err != nil {
@@ -1327,6 +1341,7 @@ func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 	out.ImageGen.ComfyUIGuardURL = cfg.ImageGen.ComfyUIGuardURL
 	out.ImageGen.MagpieFallback = cfg.ImageGen.MagpieFallback
 	out.ImageGen.MagpieModel = cfg.ImageGen.MagpieModel
+	out.ImageGen.MagpieFallbackModel = cfg.ImageGen.MagpieFallbackModel
 	out.ImageGen.TimeoutSeconds = cfg.ImageGen.TimeoutSeconds
 
 	out.WebSearch.Enabled = cfg.WebSearch.Enabled

@@ -137,17 +137,18 @@ type VisionConfig struct {
 // ImageGenConfig configures async Lane 2 image generation with ComfyUI primary (B)
 // and Magpie CLI fallback (A) when the primary GPU worker is offline or gaming-guarded.
 type ImageGenConfig struct {
-	Enabled           bool   `json:"enabled,omitempty"`
-	ComfyUIGatewayURL string `json:"comfyui_gateway_url,omitempty"`
-	ComfyUIURL        string `json:"comfyui_url,omitempty"`
-	ComfyUIGuardURL   string `json:"comfyui_guard_url,omitempty"`
-	ComfyUITokenEnv   string `json:"comfyui_token_env,omitempty"`
-	ComfyUIWorkflow   string `json:"comfyui_workflow_file,omitempty"`
-	MagpieFallback    bool   `json:"magpie_fallback,omitempty"`
-	MagpieBin         string `json:"magpie_bin,omitempty"`
-	MagpieGatewayURL  string `json:"magpie_gateway_url,omitempty"`
-	MagpieModel       string `json:"magpie_model,omitempty"`
-	TimeoutSeconds    int    `json:"timeout_seconds,omitempty"`
+	Enabled             bool   `json:"enabled,omitempty"`
+	ComfyUIGatewayURL   string `json:"comfyui_gateway_url,omitempty"`
+	ComfyUIURL          string `json:"comfyui_url,omitempty"`
+	ComfyUIGuardURL     string `json:"comfyui_guard_url,omitempty"`
+	ComfyUITokenEnv     string `json:"comfyui_token_env,omitempty"`
+	ComfyUIWorkflow     string `json:"comfyui_workflow_file,omitempty"`
+	MagpieFallback      bool   `json:"magpie_fallback,omitempty"`
+	MagpieBin           string `json:"magpie_bin,omitempty"`
+	MagpieGatewayURL    string `json:"magpie_gateway_url,omitempty"`
+	MagpieModel         string `json:"magpie_model,omitempty"`
+	MagpieFallbackModel string `json:"magpie_fallback_model,omitempty"`
+	TimeoutSeconds      int    `json:"timeout_seconds,omitempty"`
 }
 
 // Config defines strict fail-fast configuration for assistant-core.
