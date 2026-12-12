@@ -140,6 +140,13 @@ func (m *MemoryStore) CommitDecision(_ context.Context, commit DecisionCommit) (
 			}
 			events := commit.eventsFor(u.Task.ID)
 			if err := checkIssueReviewRevision(u.Task, events, existing.Revision); err != nil {
+				if commit.consumeStaleIssueReview && len(updates) == 1 {
+					sig.ProcessedAt = &now
+					sig.DecisionTaskID = u.Task.ID
+					sig.LeaseOwner = ""
+					sig.LeaseExpiresAt = nil
+					return false, nil
+				}
 				return false, err
 			}
 			if err := validateTransitionChain(existing.Status, false, events, u.Task.Status); err != nil {

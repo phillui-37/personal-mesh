@@ -359,7 +359,7 @@ func TestIssueTelegramReplyTargetsCurrentQuestion(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg := contracts.ChannelMessage{Provider: "telegram", AccountID: "bot", PrincipalID: "owner", IsDirect: true,
-		ConversationID: "telegram:bot:owner", ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "owner"}, Text: "the second one"}
+		ConversationID: "telegram:bot:owner", ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "owner"}, Text: "logs from startup"}
 	const question = "Which repository, example/lib or example/app?"
 	for _, id := range []string{"one", "two"} {
 		msg.SourceEventID = id
@@ -387,8 +387,17 @@ func TestIssueTelegramReplyTargetsCurrentQuestion(t *testing.T) {
 		if err != nil || revision == 1 && (out.Task != nil || out.Offload != nil) {
 			t.Fatalf("unexpected continuation: %+v, %v", out, err)
 		}
-		if revision == 3 && (out.Offload == nil || out.Task.ID != "two" || !strings.Contains(out.Task.IssueDraft.Text, question+"\nOwner answer: the second one")) {
+		if revision == 3 && (out.Offload == nil || out.Task.ID != "two" || !strings.Contains(out.Task.IssueDraft.Text, question+"\nOwner answer: logs from startup")) {
 			t.Fatalf("missing targeted answer: %+v", out)
 		}
+	}
+	msg.Text = "/help"
+	sig, err := agg.normalizeMessage(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := rec(ctx, StoredSignal{Signal: sig})
+	if err != nil || out.Task != nil || out.Offload != nil || out.Reply == nil || !strings.Contains(out.Reply.Text, "/status") {
+		t.Fatalf("quoted slash command: %+v, %v", out, err)
 	}
 }

@@ -604,6 +604,11 @@ func (s *SQLStore) CompleteLeasedSignal(ctx context.Context, seq int64, leaseOwn
 
 	for _, u := range updates {
 		if err := upsertTaskWithMetadataTx(ctx, tx, u.Task, u.IsNewTask, commit.eventsFor(u.Task.ID), now); err != nil {
+			// The interactive decision has one task. Keep only the processed
+			// marker so lease expiry cannot apply this answer to a new question.
+			if commit.consumeStaleIssueReview && len(updates) == 1 && errors.Is(err, errIssueRevisionChanged) {
+				return false, tx.Commit()
+			}
 			return false, err
 		}
 	}

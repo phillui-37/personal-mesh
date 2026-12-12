@@ -280,15 +280,15 @@ func DefaultReceptionistWithOptions(
 		}
 		_ = json.Unmarshal(sig.Payload, &body)
 
-		if isInteractiveOwnerSignal(sig) {
+		reply := body.Metadata.ReplyTo
+		quoted := reply.FromBot && strings.HasPrefix(reply.Text, "Issue draft ")
+		if isInteractiveOwnerSignal(sig) && (!quoted || strings.HasPrefix(strings.TrimSpace(body.Text), "/")) {
 			if cmd, ok := ParseOwnerCommand(body.Text); ok {
 				return handleOwnerCommand(ctx, store, sig, cmd, now, opts)
 			}
 		}
 
 		// Only explicit continuations or a quote of our current prompt belong to a draft.
-		reply := body.Metadata.ReplyTo
-		quoted := reply.FromBot && strings.HasPrefix(reply.Text, "Issue draft ")
 		changes, explicit := strings.CutPrefix(strings.TrimSpace(body.Text), "issue:")
 		changes = strings.TrimSpace(changes)
 		if (quoted || explicit) && changes != "" && sig.ConversationID != "" && opts.GitHubIssueCreationEnabled && CanReadOwnerMemory(sig, opts) {

@@ -329,6 +329,23 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{SignalSource: delayed.Source, SignalEventID: delayed.EventID, Task: old.Task, Events: old.Events}); err == nil || !strings.Contains(err.Error(), "revision changed") {
 		t.Fatalf("expected stale reply rejection, got %v", err)
 	}
+	// Complete the delayed interactive decision, then try to reclaim it after its lease expires.
+	orch, err := assistant.NewTwoLaneOrchestrator(store, assistant.TwoLaneConfig{LeaseTTL: time.Minute}, func(_ context.Context, claimed assistant.StoredSignal) (assistant.TriageOutcome, error) {
+		if claimed.Signal.EventID != delayed.EventID {
+			t.Fatalf("claimed %s", claimed.Signal.EventID)
+		}
+		return old, nil
+	}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if worked, err := orch.StepLane(ctx, contracts.LaneInteractive, "first"); err != nil || !worked {
+		t.Fatalf("complete delayed reply: %v, %v", worked, err)
+	}
+	orch.SetClock(func() time.Time { return time.Now().Add(time.Hour) })
+	if worked, err := orch.StepLane(ctx, contracts.LaneInteractive, "retry"); err != nil || worked {
+		t.Fatalf("stale reply reclaimed: %v, %v", worked, err)
+	}
 	model.replyJSON = finalDraft
 	clarification := ownerTurn("clarify-platform", "issue: desktop")
 	if clarification.Offload == nil || clarification.Task.ID != next.Task.ID {

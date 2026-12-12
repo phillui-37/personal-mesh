@@ -45,14 +45,15 @@ type TaskCommitUpdate struct {
 }
 
 type DecisionCommit struct {
-	AdditionalTasks []TaskCommitUpdate
-	SignalSource    string
-	SignalEventID   string
-	Task            *contracts.Task
-	IsNewTask       bool
-	Events          []contracts.TaskEvent
-	OutboxActions   []contracts.OutboxAction
-	CommittedAt     time.Time
+	consumeStaleIssueReview bool
+	AdditionalTasks         []TaskCommitUpdate
+	SignalSource            string
+	SignalEventID           string
+	Task                    *contracts.Task
+	IsNewTask               bool
+	Events                  []contracts.TaskEvent
+	OutboxActions           []contracts.OutboxAction
+	CommittedAt             time.Time
 }
 
 func (c DecisionCommit) updates() ([]TaskCommitUpdate, error) {
@@ -177,6 +178,8 @@ func normalizeResultSignal(sig *contracts.Signal) error {
 	return nil
 }
 
+var errIssueRevisionChanged = errors.New("issue review revision changed")
+
 // A draft can return to the same status with a new question or approval
 // payload while a reply is in flight. Check under the transition lock.
 func checkIssueReviewRevision(task *contracts.Task, events []contracts.TaskEvent, currentRevision int) error {
@@ -185,7 +188,7 @@ func checkIssueReviewRevision(task *contracts.Task, events []contracts.TaskEvent
 	}
 	issueReview := task.IssueDraft != nil || (task.ApprovalBinding != nil && task.ApprovalBinding.Action == "create_issue")
 	if issueReview && task.Revision != currentRevision+1 {
-		return fmt.Errorf("issue review revision changed for task %s", task.ID)
+		return fmt.Errorf("%w for task %s", errIssueRevisionChanged, task.ID)
 	}
 	return nil
 }
