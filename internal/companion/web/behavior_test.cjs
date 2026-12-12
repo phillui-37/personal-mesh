@@ -1352,6 +1352,22 @@ const run = async () => {
     assert.ok(picker.children.some(option => option.textContent === hostile));
   }
   assert.ok(imageFallback.children.some(option => option.value === "" && option.textContent === "None (disabled)"));
+  for (const [picker, inputId, model] of [
+    [imagePrimary, "cfg-img-magpie-model-custom", "gateway/new-primary"],
+    [imageFallback, "cfg-img-magpie-fallback-model-custom", "gateway/new-fallback"]
+  ]) {
+    const custom = picker.children.find(option => option.textContent === "Custom model…");
+    assert.ok(custom);
+    picker.value = custom.value;
+    await picker.dispatch("change");
+    assert.equal(get(inputId).hidden, false);
+    get(inputId).value = model;
+  }
+  enqueue("PUT", "/local/settings", response(200, settingsFixture(3, "info", ["image_gen"])));
+  await get("settings-models-form").dispatch("submit");
+  const customPatch = JSON.parse(calls.findLast(c => c.method === "PUT" && c.url === "/local/settings").body).image_gen;
+  assert.equal(customPatch.magpie_model, "gateway/new-primary");
+  assert.equal(customPatch.magpie_fallback_model, "gateway/new-fallback");
   imagePrimary.value = "group/workhorse";
   imageFallback.value = "";
   enqueue("PUT", "/local/settings", response(200, settingsFixture(3, "info", ["image_gen"])));

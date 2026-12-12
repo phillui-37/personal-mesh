@@ -2878,8 +2878,8 @@
                       <label style="flex: 1 1 200px;">ComfyUI Gateway URL<input id="cfg-img-gateway-url" name="img_gateway_url"></label>
                       <label style="flex: 1 1 200px;">ComfyUI URL<input id="cfg-img-comfy-url" name="img_comfy_url"></label>
                       <label style="flex: 1 1 200px;">ComfyUI Guard URL<input id="cfg-img-guard-url" name="img_guard_url"></label>
-                      <label style="flex: 1 1 140px;">Magpie Primary Model<select id="cfg-img-magpie-model" name="img_magpie_model"></select></label>
-                      <label style="flex: 1 1 140px;">Magpie Fallback Model<select id="cfg-img-magpie-fallback-model" name="img_magpie_fallback_model"></select></label>
+                      <label style="flex: 1 1 140px;">Magpie Primary Model<select id="cfg-img-magpie-model" name="img_magpie_model"></select><input id="cfg-img-magpie-model-custom" type="text" aria-label="Custom primary image model" placeholder="Enter model ID" hidden></label>
+                      <label style="flex: 1 1 140px;">Magpie Fallback Model<select id="cfg-img-magpie-fallback-model" name="img_magpie_fallback_model"></select><input id="cfg-img-magpie-fallback-model-custom" type="text" aria-label="Custom fallback image model" placeholder="Enter model ID" hidden></label>
                       <label style="flex: 1 1 100px;">Timeout (s)<input id="cfg-img-timeout" name="img_timeout" type="number" min="1"></label>
                     </div>
 
@@ -6819,11 +6819,33 @@
         selectEl.value = cur;
       };
 
+      // Model IDs are trimmed, so a single space distinguishes custom entry from the empty default.
+      const customImageModelOption = " ";
+      const imageModelPicker = (id, emptyLabel) => {
+        const select = document.getElementById(id);
+        const input = document.getElementById(id + "-custom");
+        const isCustom = () => select.value === customImageModelOption;
+        select.addEventListener("change", () => { input.hidden = !isCustom(); });
+        return {
+          value: () => (isCustom() ? input.value : select.value).trim(),
+          render(saved) {
+            const editing = saved === undefined && isCustom();
+            populateModelSelect(select, settingsDiscoveredModels, saved ?? select.value, true, emptyLabel);
+            const option = document.createElement("option");
+            option.value = customImageModelOption;
+            option.textContent = "Custom model…";
+            select.appendChild(option);
+            if (editing) select.value = customImageModelOption;
+            if (saved !== undefined) input.value = "";
+            input.hidden = !editing;
+          }
+        };
+      };
+      const imagePrimaryPicker = imageModelPicker("cfg-img-magpie-model", "Magpie default");
+      const imageFallbackPicker = imageModelPicker("cfg-img-magpie-fallback-model", "None (disabled)");
       const renderImageModels = (primary, fallback) => {
-        const main = document.getElementById("cfg-img-magpie-model");
-        const fb = document.getElementById("cfg-img-magpie-fallback-model");
-        populateModelSelect(main, settingsDiscoveredModels, primary ?? main?.value, true, "Magpie default");
-        populateModelSelect(fb, settingsDiscoveredModels, fallback ?? fb?.value, true);
+        imagePrimaryPicker.render(primary);
+        imageFallbackPicker.render(fallback);
       };
 
       const renderModelSelectors = (preferredMain, preferredFallback) => {
@@ -7170,8 +7192,8 @@
             comfyui_url: String(document.getElementById("cfg-img-comfy-url")?.value || "").trim(),
             comfyui_guard_url: String(document.getElementById("cfg-img-guard-url")?.value || "").trim(),
             magpie_fallback: Boolean(document.getElementById("cfg-img-magpie-fallback")?.checked),
-            magpie_fallback_model: String(document.getElementById("cfg-img-magpie-fallback-model")?.value || "").trim(),
-            magpie_model: String(document.getElementById("cfg-img-magpie-model")?.value || "").trim(),
+            magpie_fallback_model: imageFallbackPicker.value(),
+            magpie_model: imagePrimaryPicker.value(),
             timeout_seconds: settingsNum("cfg-img-timeout", 120)
           },
           web_search: {
