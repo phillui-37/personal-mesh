@@ -4697,6 +4697,7 @@
       };
 
       let cachedTasks = [];
+      let cockpitIdentity = null;
       let cachedDevicesSnapshot = { devices: [], total_working: 0, total_pending: 0, partial: false };
       let taskFilterMode = "active";
       let taskNodeFilter = "";
@@ -5297,11 +5298,15 @@
             const revision = isIssue ? `r${task.revision}` : undefined;
             approveBtn.addEventListener("click", () => sendTaskAction(id, "approve", revision));
             barBtns.push(approveBtn);
-            if (isIssue) {
+            const origin = task.origin_channel;
+            if (isIssue && cockpitIdentity?.conversation && task.conversation_id === cockpitIdentity.conversation &&
+                origin?.channel === "web" && origin.address === cockpitIdentity.device) {
               const editBtn = element("button", "Edit", "secondary");
               editBtn.type = "button";
               editBtn.addEventListener("click", () => sendTaskAction(id, "edit", revision));
               barBtns.push(editBtn);
+            } else if (isIssue) {
+              children.push(element("div", origin?.channel === "telegram" ? "Edit in Telegram" : "Edit in the original conversation", "card-meta"));
             }
             const rejectBtn = element("button", "Reject", "secondary");
             rejectBtn.type = "button";
@@ -7810,6 +7815,11 @@
           loadInfoSources(),
           loadCockpitOverview()
         ]);
+        const conversation = status?.device_id && status?.owner_id ? `web:${status.device_id}:${status.owner_id}` : "";
+        if (conversation !== cockpitIdentity?.conversation) {
+          cockpitIdentity = { conversation, device: status?.device_id };
+          renderTasks(cachedTasks);
+        }
         renderStatus(status);
         renderMemories(memories.memories || []);
         renderCandidates([...(candidates.candidates || []), ...(serverCandidates.candidates || [])]);

@@ -1626,8 +1626,10 @@ const run = async () => {
   assert.ok(["light", "dark"].includes(get("cockpit-shell").dataset.theme));
   assert.equal(JSON.parse(storageMap.get("assistant-cockpit-appearance")).palette, "moss-celadon");
 
-  defaults.set("/local/status", { online: true, device_id: "vps-core", cursor_revision: 42, latest_revision: 42 });
-  defaults.set("/local/tasks", { tasks: [{ id: "t-wait-1", title: "Draft issue", status: "waiting_approval", revision: 7, approval_binding: { action: "create_issue" } }] });
+  defaults.set("/local/status", { online: true, device_id: "vps-core", owner_id: "owner", cursor_revision: 42, latest_revision: 42 });
+  const issueTask = { id: "t-wait-1", title: "Draft issue", status: "waiting_approval", revision: 7,
+    conversation_id: "web:vps-core:owner", origin_channel: { channel: "web", address: "vps-core" }, approval_binding: { action: "create_issue" } };
+  defaults.set("/local/tasks", { tasks: [issueTask] });
   defaults.set("/local/conflicts", { conflicts: [{ conflict: { conflict_id: "c-1" }, server_claim: {}, proposed_payload: {} }] });
   defaults.set("/local/candidates", { candidates: [{ candidate_id: "cand-1", status: "pending", subject: "s", statement: "b" }] });
   defaults.set("/local/memory-candidates", { candidates: [] });
@@ -1650,6 +1652,17 @@ const run = async () => {
     await findSEButtons(get("tasks-list"), label)[0].dispatch("click");
     assert.deepEqual(JSON.parse(calls.filter(c => c.url === url).at(-1).body), {action: label.toLowerCase(), note: "r7"});
   }
+
+  defaults.set("/local/tasks", { tasks: [
+    { ...issueTask, id: "telegram-draft", conversation_id: "telegram:bot:owner", origin_channel: { channel: "telegram", address: "owner" } },
+    { ...issueTask, id: "other-draft", conversation_id: "web:vps-core:other" }
+  ] });
+  enqueue("POST", "/local/sync/now", response(200, { ok: true }));
+  await get("sync-now").dispatch("click");
+  assert.equal(findSEButtons(get("tasks-list"), "Edit").length, 0);
+  assert.equal(findSEButtons(get("tasks-list"), "Approve").length, 2);
+  assert.equal(findSEButtons(get("tasks-list"), "Reject").length, 2);
+  assert.match(get("tasks-list").textContent, /Edit in Telegram/);
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");

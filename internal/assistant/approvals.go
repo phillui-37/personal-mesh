@@ -1495,6 +1495,20 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		// Buttons must identify the displayed revision. Typed /edit can also
 		// target the current draft directly, with optional inline instructions.
 		if existing.IssueDraft != nil || (existing.ApprovalBinding != nil && existing.ApprovalBinding.Action == "create_issue") {
+			// Pre-upgrade controls carried no revision. Redisplay the bound
+			// payload in its original conversation without consuming approval.
+			if cmd.Note == "" && (cmd.Kind == "approve" || sig.EventKind == contracts.EventApproval) &&
+				existing.Status == contracts.TaskWaitingApproval && sameIssueConversation(*existing, sig) && CanReadOwnerMemory(sig, opts) {
+				data, ok := boundIssuePayload(existing)
+				var draft CreateIssueApprovalPayload
+				if !ok || json.Unmarshal(data, &draft) != nil {
+					return TriageOutcome{Reply: &ReplyPayload{Text: "Issue draft binding is invalid."}}, nil
+				}
+				return TriageOutcome{Reply: &ReplyPayload{
+					Text:    FormatIssueDraftPreview(existing.ApprovalBinding.Repo, "unknown", draft.Title, draft.Labels, draft.Body, existing.ID, existing.Revision),
+					Buttons: ApprovalButtonsForTask(existing.ID, existing.Revision),
+				}}, nil
+			}
 			expected := fmt.Sprintf("r%d", existing.Revision)
 			tag := issueRevisionTag.FindStringSubmatch(cmd.Note)
 			if (sig.EventKind == contracts.EventApproval || cmd.Kind == "approve") && cmd.Note != expected ||
@@ -1518,11 +1532,11 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		}
 		if cmd.Kind == "edit" {
 			b := existing.ApprovalBinding
-			if !opts.GitHubIssueCreationEnabled || !sameIssueConversation(*existing, sig) || b == nil || b.Action != "create_issue" || b.TaskRevision != existing.Revision {
+			if !opts.GitHubIssueCreationEnabled || !sameIssueConversation(*existing, sig) {
 				return TriageOutcome{Reply: &ReplyPayload{Text: "This issue draft cannot be edited."}}, nil
 			}
-			data, err := base64.StdEncoding.DecodeString(b.PayloadBase64)
-			if err != nil || !json.Valid(data) || VerifyApprovalBinding(*b, b.Repo, "", "create_issue", data) != nil {
+			data, ok := boundIssuePayload(existing)
+			if !ok {
 				return TriageOutcome{Reply: &ReplyPayload{Text: "Issue draft binding is invalid."}}, nil
 			}
 			task := *existing
@@ -1724,6 +1738,29 @@ func authorizeApprovalCommand(sig contracts.Signal, opts ReceptionistOptions) bo
 	return strings.TrimSpace(sig.Actor) != ""
 }
 
+// ApprovalButtonsForTask binds issue actions to the displayed revision.
+// A zero revision preserves the two controls for non-issue approvals.
+func ApprovalButtonsForTask(taskID string, issueRevision int) [][]ReplyButton {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil
+	}
+	target := taskID
+	if issueRevision > 0 {
+		target += fmt.Sprintf(" r%d", issueRevision)
+	}
+	approveData := "/approve " + target
+	rejectData := "/reject " + target
+	if len(approveData) > 64 || len(rejectData) > 64 {
+		return nil
+	}
+	row := []ReplyButton{{Label: "Approve", Data: approveData}}
+	if issueRevision > 0 {
+		row = append(row, ReplyButton{Label: "Edit", Data: "/edit " + target})
+	}
+	return [][]ReplyButton{append(row, ReplyButton{Label: "Reject", Data: rejectData})}
+}
+
 var issueRevisionTag = regexp.MustCompile(`^(r[0-9]+)(?:\s|$)`)
 
 func issuePromptHeader(id string, revision int) string {
@@ -1732,6 +1769,15 @@ func issuePromptHeader(id string, revision int) string {
 
 func IssueClarificationPrompt(id string, revision int, question string) string {
 	return issuePromptHeader(id, revision) + question + "\nQuote this prompt, type issue: <details>, or use /edit " + id + " <details>."
+}
+
+func boundIssuePayload(task *contracts.Task) ([]byte, bool) {
+	b := task.ApprovalBinding
+	if b == nil || b.Action != "create_issue" || b.TaskRevision != task.Revision || task.Revision <= 0 {
+		return nil, false
+	}
+	data, err := base64.StdEncoding.DecodeString(b.PayloadBase64)
+	return data, err == nil && json.Valid(data) && VerifyApprovalBinding(*b, b.Repo, "", "create_issue", data) == nil
 }
 
 func sameIssueConversation(task contracts.Task, sig contracts.Signal) bool {

@@ -403,3 +403,39 @@ func TestIssueButtonsRequireDisplayedRevision(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyTelegramApprovalRefreshesBoundPreview(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	binding := assistant.ComputeApprovalBinding("example/app", "", "", "create_issue", []byte(`{"title":"Update","body":"Fix sorting","labels":["bug"]}`), 4)
+	direct := true
+	sig := contracts.Signal{Source: "telegram:bot", IsDirect: &direct, EventID: "seed", Actor: "owner", EventKind: contracts.EventApproval,
+		Lane: contracts.LaneInteractive, ConversationID: "telegram:bot:owner", ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "owner"}}
+	task := &contracts.Task{ID: "draft", Revision: 4, Status: contracts.TaskWaitingApproval, ApprovalBinding: &binding,
+		ConversationID: sig.ConversationID, OriginChannel: sig.ReplyTarget}
+	if _, err := store.IngestSignal(ctx, sig); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{SignalSource: sig.Source, SignalEventID: sig.EventID, Task: task, IsNewTask: true}); err != nil {
+		t.Fatal(err)
+	}
+	rec := assistant.DefaultReceptionistWithOptions(store, nil, nil, time.Now, assistant.ReceptionistOptions{AllowedTelegramActors: []string{"owner"}, GitHubIssueCreationEnabled: true})
+	for _, kind := range []string{contracts.EventApproval, contracts.EventMessage} {
+		sig.EventKind = kind
+		sig.Payload = []byte(`{"text":"/approve draft"}`)
+		out, err := rec(ctx, assistant.StoredSignal{Signal: sig})
+		if err != nil || out.Task != nil || out.Offload != nil || out.Reply == nil || len(out.Reply.Buttons) != 1 || len(out.Reply.Buttons[0]) != 3 {
+			t.Fatalf("legacy approval should only refresh the preview: %+v, %v", out.Reply, err)
+		}
+		for _, want := range []string{"example/app", "Update", "Fix sorting", "bug", "/approve draft r4"} {
+			if !strings.Contains(out.Reply.Text, want) {
+				t.Fatalf("missing %q in %s", want, out.Reply.Text)
+			}
+		}
+		for i, action := range []string{"approve", "edit", "reject"} {
+			if out.Reply.Buttons[0][i].Data != "/"+action+" draft r4" {
+				t.Fatalf("unexpected controls: %+v", out.Reply.Buttons)
+			}
+		}
+	}
+}

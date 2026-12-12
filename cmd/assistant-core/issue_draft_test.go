@@ -310,13 +310,32 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	if waiting.Task.Status != contracts.TaskWaitingUser {
 		t.Fatalf("expected clarification: %+v", waiting.Task)
 	}
+	// Two replies read the same question. Delay one commit until the next question.
+	delayed := inSig
+	delayed.EventID = "delayed"
+	delayed.Payload = []byte(`{"text":"issue: the first one"}`)
+	if _, err := store.IngestSignal(ctx, delayed); err != nil {
+		t.Fatal(err)
+	}
+	old, err := rec(ctx, assistant.StoredSignal{Signal: delayed})
+	if err != nil || old.Offload == nil {
+		t.Fatalf("missing delayed reply: %+v, %v", old, err)
+	}
+	model.replyJSON = `{"needs_clarification":true,"clarification_question":"Which platform?"}`
+	clarified := runDraft(ownerTurn("first-reply", "issue: the second one").Offload)
+	if clarified.Task.Status != contracts.TaskWaitingUser {
+		t.Fatal("expected another clarification")
+	}
+	if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{SignalSource: delayed.Source, SignalEventID: delayed.EventID, Task: old.Task, Events: old.Events}); err == nil || !strings.Contains(err.Error(), "revision changed") {
+		t.Fatalf("expected stale reply rejection, got %v", err)
+	}
 	model.replyJSON = finalDraft
-	clarification := ownerTurn("clarify-repo", "issue: the second one")
+	clarification := ownerTurn("clarify-platform", "issue: desktop")
 	if clarification.Offload == nil || clarification.Task.ID != next.Task.ID {
 		t.Fatalf("missing continuation: %+v", clarification)
 	}
 	ready := runDraft(clarification.Offload)
-	if ready.Task.Status != contracts.TaskWaitingApproval || !strings.Contains(model.prompt, "broken keyboard shortcut") || !strings.Contains(model.prompt, "Which repository, example/lib or example/app?") || !strings.Contains(model.prompt, "the second one") {
+	if ready.Task.Status != contracts.TaskWaitingApproval || !strings.Contains(model.prompt, "broken keyboard shortcut") || !strings.Contains(model.prompt, "Which repository, example/lib or example/app?") || !strings.Contains(model.prompt, "the second one") || !strings.Contains(model.prompt, "Which platform?") {
 		t.Fatalf("incomplete follow-up: %+v, %s", ready.Task, model.prompt)
 	}
 	assertDraftApprovalButtons(t, ready.Outbox, ready.Task.ID, ready.Task.Revision)

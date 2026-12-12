@@ -177,10 +177,10 @@ func normalizeResultSignal(sig *contracts.Signal) error {
 	return nil
 }
 
-// A draft can return to waiting_approval with a different payload while an owner
-// command is in flight. Check the revision under the same lock as the transition.
+// A draft can return to the same status with a new question or approval
+// payload while a reply is in flight. Check under the transition lock.
 func checkIssueReviewRevision(task *contracts.Task, events []contracts.TaskEvent, currentRevision int) error {
-	if len(events) == 0 || events[0].FromStatus != contracts.TaskWaitingApproval {
+	if len(events) == 0 || (events[0].FromStatus != contracts.TaskWaitingApproval && events[0].FromStatus != contracts.TaskWaitingUser) {
 		return nil
 	}
 	issueReview := task.IssueDraft != nil || (task.ApprovalBinding != nil && task.ApprovalBinding.Action == "create_issue")

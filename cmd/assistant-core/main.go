@@ -1692,27 +1692,6 @@ func effectiveHoldAllNonOwner(opts backendPoolOptions) bool {
 	return opts.HoldAllNonOwnerIssuesFn != nil && opts.HoldAllNonOwnerIssuesFn()
 }
 
-func approvalButtonsForTask(taskID string, issueRevision int) [][]assistant.ReplyButton {
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return nil
-	}
-	target := taskID
-	if issueRevision > 0 {
-		target += fmt.Sprintf(" r%d", issueRevision)
-	}
-	approveData := "/approve " + target
-	rejectData := "/reject " + target
-	if len(approveData) > 64 || len(rejectData) > 64 {
-		return nil
-	}
-	row := []assistant.ReplyButton{{Label: "Approve", Data: approveData}}
-	if issueRevision > 0 {
-		row = append(row, assistant.ReplyButton{Label: "Edit", Data: "/edit " + target})
-	}
-	return [][]assistant.ReplyButton{append(row, assistant.ReplyButton{Label: "Reject", Data: rejectData})}
-}
-
 func buildReconcilerHoldSignal(iss assistant.GitHubIssueSnapshot, now time.Time) (contracts.Signal, error) {
 	repo := strings.TrimSpace(iss.Repo)
 	repoLower := strings.ToLower(repo)
@@ -2462,7 +2441,7 @@ func handleLane2DraftGitHubIssue(
 			Urgency: "normal",
 		}
 		if cur == contracts.TaskWaitingApproval && binding != nil {
-			rp.Buttons = approvalButtonsForTask(taskID, nextRevision)
+			rp.Buttons = assistant.ApprovalButtonsForTask(taskID, nextRevision)
 		}
 		inputBytes, err := json.Marshal(rp)
 		if err != nil {
@@ -3104,7 +3083,7 @@ func buildBackendPoolHandlerWithOptions(
 						notifyText += "\n" + assistant.SanitizeNotificationLine(ghMeta.HTMLURL, 200)
 					}
 					notifyText += fmt.Sprintf("\nTask: %s — Use /approve %s or /reject %s", taskID, taskID, taskID)
-					buttons := approvalButtonsForTask(taskID, 0)
+					buttons := assistant.ApprovalButtonsForTask(taskID, 0)
 					notifyOutbox := assistant.BuildNotificationOutboxActionsWithButtons(
 						effectiveNotifications(opts),
 						assistant.NotifyEventApprovalRequested,
