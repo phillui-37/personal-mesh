@@ -398,13 +398,14 @@ func (o *TwoLaneOrchestrator) executeInteractive(ctx context.Context, workerID s
 	}
 
 	commit := DecisionCommit{
-		SignalSource:  stored.Signal.Source,
-		SignalEventID: stored.Signal.EventID,
-		Task:          task,
-		IsNewTask:     isNew,
-		Events:        events,
-		OutboxActions: outbox,
-		CommittedAt:   now,
+		consumeStaleIssueReview: true,
+		SignalSource:            stored.Signal.Source,
+		SignalEventID:           stored.Signal.EventID,
+		Task:                    task,
+		IsNewTask:               isNew,
+		Events:                  events,
+		OutboxActions:           outbox,
+		CommittedAt:             now,
 	}
 	committed, err := o.store.CompleteLeasedSignal(ctx, stored.Seq, workerID, commit, outcome.Offload)
 	// Completion is idempotent by signal identity. Only the winning lease

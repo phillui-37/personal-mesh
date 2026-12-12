@@ -419,6 +419,15 @@ func (r *CapabilityRegistry) ValidateDelegate(spec *DelegateSpec) (bool, string)
 	return r.ValidateDelegateContext(context.Background(), spec)
 }
 
+// NormalizeConsumer maps bare delegate names to registered consumer identifiers.
+func NormalizeConsumer(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name != "" && !strings.Contains(name, ".") {
+		return "consumer." + name
+	}
+	return name
+}
+
 // ValidateDelegateContext verifies DelegateSpec against enabled consumers and live-discovered workflows.
 func (r *CapabilityRegistry) ValidateDelegateContext(ctx context.Context, spec *DelegateSpec) (bool, string) {
 	if r == nil {
@@ -427,7 +436,7 @@ func (r *CapabilityRegistry) ValidateDelegateContext(ctx context.Context, spec *
 	if spec == nil || strings.TrimSpace(spec.Consumer) == "" {
 		return false, "no registered consumer or workflow was specified"
 	}
-	consumerKey := strings.ToLower(strings.TrimSpace(spec.Consumer))
+	consumerKey := NormalizeConsumer(spec.Consumer)
 	capSpec, ok := r.consumers[consumerKey]
 	if !ok {
 		return false, fmt.Sprintf("consumer %q is not registered on this control plane", spec.Consumer)

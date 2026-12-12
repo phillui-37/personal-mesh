@@ -149,7 +149,7 @@ func TestLane1Delegate_CreateIssuePersonaIsolationAndGuards(t *testing.T) {
 			Rationale: "PERSONA_RATIONALE_MARKER",
 			ReplyText: "PERSONA_REPLY_MARKER",
 			Delegate: &DelegateSpec{
-				Consumer:  "consumer.github",
+				Consumer:  "github",
 				Operation: "create_issue",
 				Input:     json.RawMessage(`{"repo":"example/app","template":"bug-report","title":"PERSONA_PROSE_LEAK","body":"LEAKED_BODY"}`),
 			},
@@ -262,6 +262,7 @@ func TestApproveReject_OwnerGuard(t *testing.T) {
 	unauthorized := []contracts.Signal{
 		makeOwnerWebSignal("intruder", "/approve task-wait-1").Signal,
 		makeOwnerWebSignal("intruder", "/reject task-wait-1").Signal,
+		makeOwnerWebSignal("intruder", "/edit task-wait-1 change the title").Signal,
 		{
 			SchemaVersion: "1", Source: "telegram:bot", EventID: "tg-grp", EmittedAt: now,
 			Actor: "100001", IsDirect: &isFalse, Kind: "message", Lane: contracts.LaneInteractive,
@@ -285,5 +286,118 @@ func TestApproveReject_OwnerGuard(t *testing.T) {
 	got, _ := store.GetTask(ctx, "task-wait-1")
 	if got.Status != contracts.TaskWaitingApproval {
 		t.Fatalf("expected task to remain waiting_approval, got %s", got.Status)
+	}
+}
+
+type issueTurnStore struct{ *MemoryStore }
+
+func (issueTurnStore) RecentConversationTurns(context.Context, StoredSignal) ([]ConversationTurn, error) {
+	return []ConversationTurn{{User: "private reminder"}, {User: "Report the startup crash in example/app", Assistant: "PERSONA_MARKER"}}, nil
+}
+
+func TestIssueConfirmationCarriesOnlyOwnerHistory(t *testing.T) {
+	model := &stubIssueLane1Model{decision: TriageDecision{Decision: DecisionDelegate, Delegate: &DelegateSpec{Consumer: "github", Operation: "create_issue", Input: json.RawMessage(`{"request_turns":[2]}`)}}}
+	rec := DefaultReceptionistWithOptions(issueTurnStore{NewMemoryStore()}, model, nil, time.Now, ReceptionistOptions{AuthorizedOwnerID: "owner", GitHubIssueCreationEnabled: true})
+	out, err := rec(context.Background(), makeOwnerWebSignal("owner", "yes go ahead"))
+	if err != nil || out.Offload == nil {
+		t.Fatalf("missing offload: %+v, %v", out, err)
+	}
+	var payload struct{ Text string }
+	if err := json.Unmarshal(out.Offload.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Text != "Report the startup crash in example/app\n\nyes go ahead" || strings.Contains(string(out.Offload.Payload), "PERSONA_MARKER") {
+		t.Fatalf("unexpected offload: %s", out.Offload.Payload)
+	}
+	model.decision.Delegate.Input = nil
+	out, err = rec(context.Background(), makeOwnerWebSignal("owner", "File a new issue about sorting"))
+	if err != nil || out.Offload == nil {
+		t.Fatal(out, err)
+	}
+	if err := json.Unmarshal(out.Offload.Payload, &payload); err != nil || payload.Text != "File a new issue about sorting" {
+		t.Fatalf("unexpected standalone request: %s", out.Offload.Payload)
+	}
+}
+
+func TestAmbiguousIssueClarificationRequiresSelection(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	sig := makeOwnerWebSignal("owner", "issue: use example/app")
+	for _, id := range []string{"draft-one", "draft-two"} {
+		seed := makeOwnerWebSignal("owner", id).Signal
+		if _, err := store.IngestSignal(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+		task := contracts.Task{ID: id, Status: contracts.TaskWaitingUser, Revision: 1, ConversationID: seed.ConversationID, OriginChannel: seed.ReplyTarget, IssueDraft: &contracts.IssueDraftContext{Text: id}}
+		if _, err := store.CommitDecision(ctx, DecisionCommit{SignalSource: seed.Source, SignalEventID: seed.EventID, Task: &task, IsNewTask: true}); err != nil {
+			t.Fatal(err)
+		}
+		if id == "draft-one" {
+			rec := DefaultReceptionistWithOptions(store, nil, nil, time.Now, ReceptionistOptions{AuthorizedOwnerID: "owner", GitHubIssueCreationEnabled: true})
+			out, err := rec(ctx, makeOwnerWebSignal("owner", "remember my private appointment"))
+			if err != nil || out.Offload != nil || out.Task != nil {
+				t.Fatalf("private chat captured by waiting draft: %+v, %v", out, err)
+			}
+		}
+	}
+	rec := DefaultReceptionistWithOptions(store, nil, nil, time.Now, ReceptionistOptions{AuthorizedOwnerID: "owner", GitHubIssueCreationEnabled: true})
+	out, err := rec(ctx, sig)
+	if err != nil || out.Task != nil || out.Offload != nil || out.Reply == nil || !strings.Contains(out.Reply.Text, "/edit draft-one") || !strings.Contains(out.Reply.Text, "/edit draft-two") {
+		t.Fatalf("ambiguous clarification: %+v, %v", out, err)
+	}
+	out, err = rec(ctx, makeOwnerWebSignal("owner", "/edit draft-two use example/app"))
+	if err != nil || out.Offload == nil || out.Task.ID != "draft-two" || out.Task.IssueDraft.Text != "draft-two\n\nuse example/app" {
+		t.Fatalf("selected clarification: %+v, %v", out, err)
+	}
+}
+
+func TestIssueTelegramReplyTargetsCurrentQuestion(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	agg, err := NewMessageAggregator(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := contracts.ChannelMessage{Provider: "telegram", AccountID: "bot", PrincipalID: "owner", IsDirect: true,
+		ConversationID: "telegram:bot:owner", ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "owner"}, Text: "logs from startup"}
+	const question = "Which repository, example/lib or example/app?"
+	for _, id := range []string{"one", "two"} {
+		msg.SourceEventID = id
+		sig, err := agg.normalizeMessage(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.IngestSignal(ctx, sig); err != nil {
+			t.Fatal(err)
+		}
+		task := contracts.Task{ID: id, Status: contracts.TaskWaitingUser, Revision: 3, ConversationID: sig.ConversationID, OriginChannel: sig.ReplyTarget, IssueDraft: &contracts.IssueDraftContext{Text: id, Question: question}}
+		if _, err := store.CommitDecision(ctx, DecisionCommit{SignalSource: sig.Source, SignalEventID: sig.EventID, Task: &task, IsNewTask: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := DefaultReceptionistWithOptions(store, nil, nil, time.Now, ReceptionistOptions{AllowedTelegramActors: []string{"owner"}, GitHubIssueCreationEnabled: true})
+	msg.SourceEventID = "reply"
+	for _, revision := range []int{1, 3} {
+		msg.Metadata = map[string]any{"reply_to": map[string]any{"from_bot": true, "text": IssueClarificationPrompt("two", revision, question)}}
+		sig, err := agg.normalizeMessage(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := rec(ctx, StoredSignal{Signal: sig})
+		if err != nil || revision == 1 && (out.Task != nil || out.Offload != nil) {
+			t.Fatalf("unexpected continuation: %+v, %v", out, err)
+		}
+		if revision == 3 && (out.Offload == nil || out.Task.ID != "two" || !strings.Contains(out.Task.IssueDraft.Text, question+"\nOwner answer: logs from startup")) {
+			t.Fatalf("missing targeted answer: %+v", out)
+		}
+	}
+	msg.Text = "/help"
+	sig, err := agg.normalizeMessage(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := rec(ctx, StoredSignal{Signal: sig})
+	if err != nil || out.Task != nil || out.Offload != nil || out.Reply == nil || !strings.Contains(out.Reply.Text, "/status") {
+		t.Fatalf("quoted slash command: %+v, %v", out, err)
 	}
 }
