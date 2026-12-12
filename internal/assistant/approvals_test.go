@@ -367,3 +367,13 @@ func TestCancelTransitionsWaitingConsumerTask(t *testing.T) {
 		t.Fatalf("revision = %d, want 2", updated.Revision)
 	}
 }
+
+func TestEditCommandWithInlineChanges(t *testing.T) {
+	cmd, ok := assistant.ParseOwnerCommand("/edit@bot task-1 revise the title")
+	if !ok || cmd.Kind != "edit" || cmd.TaskID != "task-1" || cmd.Note != "revise the title" {
+		t.Fatalf("unexpected command: %+v", cmd)
+	}
+	if _, ok := assistant.ParseOwnerCommand("edit the issue title"); ok {
+		t.Fatal("ordinary prose parsed as an edit command")
+	}
+}

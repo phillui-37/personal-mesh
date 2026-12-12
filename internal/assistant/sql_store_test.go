@@ -52,6 +52,7 @@ type fakeTaskRow struct {
 	supersededBy      string
 	cancelRequestedAt *time.Time
 	pool              string
+	issueDraft        driver.Value
 	approvalBinding   string
 	createdAt         time.Time
 	updatedAt         time.Time
@@ -154,11 +155,11 @@ func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver
 
 	taskCols := []string{
 		"id", "title", "status", "origin_channel", "summary",
-		"conversation_id", "turn_id", "revision", "superseded_by", "cancel_requested_at", "pool", "approval_binding",
+		"conversation_id", "turn_id", "revision", "superseded_by", "cancel_requested_at", "pool", "approval_binding", "issue_draft",
 		"created_at", "updated_at",
 	}
 	switch {
-	case q == "SELECT id, title, status, origin_channel, summary, conversation_id, turn_id, revision, superseded_by, cancel_requested_at, pool, approval_binding, created_at, updated_at FROM tasks WHERE status NOT IN ('completed', 'failed', 'cancelled') ORDER BY updated_at DESC, id LIMIT $1" && len(args) == 1 && args[0].Value == int64(50):
+	case q == "SELECT id, title, status, origin_channel, summary, conversation_id, turn_id, revision, superseded_by, cancel_requested_at, pool, approval_binding, issue_draft, created_at, updated_at FROM tasks WHERE status NOT IN ('completed', 'failed', 'cancelled') ORDER BY updated_at DESC, id LIMIT $1" && len(args) == 1 && args[0].Value == int64(50):
 		rows := &fakeRows{cols: taskCols}
 		for _, t := range c.state.tasks {
 			switch t.status {
@@ -177,7 +178,7 @@ func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver
 			}
 			rows.data = append(rows.data, []driver.Value{
 				t.id, t.title, t.status, origin, t.summary,
-				t.conversationID, t.turnID, t.revision, t.supersededBy, cancelAt, t.pool, binding,
+				t.conversationID, t.turnID, t.revision, t.supersededBy, cancelAt, t.pool, binding, t.issueDraft,
 				t.createdAt, t.updatedAt,
 			})
 		}
@@ -215,7 +216,7 @@ func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver
 		}
 		return &fakeRows{cols: []string{"processed_at"}, data: [][]driver.Value{{val}}}, nil
 
-	case strings.HasPrefix(q, "SELECT id, title, status, origin_channel, summary, conversation_id, turn_id, revision, superseded_by, cancel_requested_at, pool, approval_binding, created_at, updated_at FROM tasks WHERE id ="):
+	case strings.HasPrefix(q, "SELECT id, title, status, origin_channel, summary, conversation_id, turn_id, revision, superseded_by, cancel_requested_at, pool, approval_binding, issue_draft, created_at, updated_at FROM tasks WHERE id ="):
 		id := args[0].Value.(string)
 		t, ok := c.state.tasks[id]
 		if !ok {
@@ -235,7 +236,7 @@ func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver
 			cols: taskCols,
 			data: [][]driver.Value{{
 				t.id, t.title, t.status, origin, t.summary,
-				t.conversationID, t.turnID, t.revision, t.supersededBy, cancelAt, t.pool, binding,
+				t.conversationID, t.turnID, t.revision, t.supersededBy, cancelAt, t.pool, binding, t.issueDraft,
 				t.createdAt, t.updatedAt,
 			}},
 		}, nil
@@ -295,6 +296,10 @@ func (c *fakePGConn) ExecContext(_ context.Context, query string, args []driver.
 				row.cancelRequestedAt = &ts
 			}
 			row.pool = args[6].Value.(string)
+			row.issueDraft = args[8].Value
+			if row.issueDraft != nil {
+				row.approvalBinding = ""
+			}
 			if args[7].Value != nil {
 				row.approvalBinding = args[7].Value.(string)
 			}

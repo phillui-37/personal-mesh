@@ -272,7 +272,7 @@ func (s *SQLStore) CommitDecision(ctx context.Context, commit DecisionCommit) (b
 	return true, nil
 }
 
-const taskSelectColumns = `id, title, status, origin_channel, summary, conversation_id, turn_id, revision, superseded_by, cancel_requested_at, pool, approval_binding, created_at, updated_at`
+const taskSelectColumns = `id, title, status, origin_channel, summary, conversation_id, turn_id, revision, superseded_by, cancel_requested_at, pool, approval_binding, issue_draft, created_at, updated_at`
 
 func scanTaskRow(scan func(dest ...any) error) (contracts.Task, error) {
 	var (
@@ -285,11 +285,12 @@ func scanTaskRow(scan func(dest ...any) error) (contracts.Task, error) {
 		superseded sql.NullString
 		cancelAt   sql.NullTime
 		pool       sql.NullString
+		draftRaw   sql.NullString
 		bindingRaw sql.NullString
 	)
 	if err := scan(
 		&t.ID, &t.Title, &status, &originRaw, &t.Summary,
-		&convID, &turnID, &revision, &superseded, &cancelAt, &pool, &bindingRaw,
+		&convID, &turnID, &revision, &superseded, &cancelAt, &pool, &bindingRaw, &draftRaw,
 		&t.CreatedAt, &t.UpdatedAt,
 	); err != nil {
 		return contracts.Task{}, err
@@ -317,6 +318,11 @@ func scanTaskRow(scan func(dest ...any) error) (contracts.Task, error) {
 		t.CancelRequestedAt = &ts
 	}
 	t.Pool = pool.String
+	if draftRaw.Valid {
+		if err := json.Unmarshal([]byte(draftRaw.String), &t.IssueDraft); err != nil {
+			return contracts.Task{}, fmt.Errorf("unmarshal issue draft: %w", err)
+		}
+	}
 	if bindingRaw.Valid && strings.TrimSpace(bindingRaw.String) != "" {
 		var ab contracts.ApprovalBinding
 		if err := json.Unmarshal([]byte(bindingRaw.String), &ab); err != nil {
@@ -365,6 +371,10 @@ func (s *SQLStore) ListTasks(ctx context.Context, filter TaskFilter) ([]contract
 	if filter.Status != "" {
 		predicates = append(predicates, "status = $1")
 		args = append(args, string(filter.Status))
+	}
+	if filter.ConversationID != "" {
+		args = append(args, filter.ConversationID)
+		predicates = append(predicates, fmt.Sprintf("conversation_id = $%d", len(args)))
 	}
 	if filter.ExcludeTerminal {
 		predicates = append(predicates, "status NOT IN ('completed', 'failed', 'cancelled')")

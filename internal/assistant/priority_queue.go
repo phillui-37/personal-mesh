@@ -683,12 +683,16 @@ func upsertTaskWithMetadataTx(ctx context.Context, tx *sql.Tx, task *contracts.T
 		}
 	} else {
 		var currentStatus string
-		err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id = $1 FOR UPDATE`, task.ID).Scan(&currentStatus)
+		var currentRevision int
+		err := tx.QueryRowContext(ctx, `SELECT status, revision FROM tasks WHERE id = $1 FOR UPDATE`, task.ID).Scan(&currentStatus, &currentRevision)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: task %q", ErrNotFound, task.ID)
 		}
 		if err != nil {
 			return fmt.Errorf("lock task %q: %w", task.ID, err)
+		}
+		if err := checkIssueReviewRevision(task, events, currentRevision); err != nil {
+			return err
 		}
 		if err := validateTransitionChain(contracts.TaskStatus(currentStatus), false, events, task.Status); err != nil {
 			return err
@@ -724,6 +728,14 @@ VALUES ($1, $2, $3, $4, $5, $6, $7)`,
 			return fmt.Errorf("update task %q: %w", task.ID, err)
 		}
 	}
+	var draftJSON any
+	if task.IssueDraft != nil {
+		data, err := json.Marshal(task.IssueDraft)
+		if err != nil {
+			return err
+		}
+		draftJSON = string(data)
+	}
 	var bindingJSON any
 	if task.ApprovalBinding != nil {
 		b, err := json.Marshal(task.ApprovalBinding)
@@ -748,9 +760,10 @@ SET conversation_id = $2,
     superseded_by = $5,
     cancel_requested_at = COALESCE($6, cancel_requested_at),
     pool = $7,
-    approval_binding = COALESCE($8, approval_binding)
+    approval_binding = CASE WHEN CAST($9 AS TEXT) IS NULL THEN COALESCE($8, approval_binding) ELSE $8 END,
+    issue_draft = $9
 WHERE id = $1`,
-		task.ID, task.ConversationID, task.TurnID, rev, task.SupersededBy, cancelAt, task.Pool, bindingJSON,
+		task.ID, task.ConversationID, task.TurnID, rev, task.SupersededBy, cancelAt, task.Pool, bindingJSON, draftJSON,
 	)
 	if err != nil {
 		return fmt.Errorf("update task metadata %s: %w", task.ID, err)

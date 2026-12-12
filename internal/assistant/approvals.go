@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,6 +86,11 @@ func OwnerCommandCatalog() []OwnerCommandSpec {
 			Command:     "approve",
 			Usage:       "/approve <task_id> [note]",
 			Description: "Approve a task waiting for confirmation",
+		},
+		{
+			Command:     "edit",
+			Usage:       "/edit <task_id> [changes]",
+			Description: "Revise a drafted GitHub issue",
 		},
 		{
 			Command:     "reject",
@@ -171,11 +177,16 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 		return OwnerCommand{Kind: "dispatch", TaskID: strings.TrimPrefix(fields[1], "#"), Note: repo}, true
 	case "issue", "issues":
 		return OwnerCommand{Kind: "issue", Note: strings.Join(fields[1:], " ")}, true
-	case "approve":
-		if len(fields) < 2 {
-			return OwnerCommand{Kind: "approve"}, true
+	case "edit", "approve":
+		if head == "edit" && !strings.HasPrefix(trimmed, "/") {
+			return OwnerCommand{}, false
 		}
-		return OwnerCommand{Kind: "approve", TaskID: fields[1], Note: strings.Join(fields[2:], " ")}, true
+		if len(fields) < 2 {
+			return OwnerCommand{Kind: head}, true
+		}
+		args := strings.TrimSpace(strings.TrimPrefix(trimmed, fields[0]))
+ note := strings.TrimSpace(strings.TrimPrefix(args, fields[1]))
+		return OwnerCommand{Kind: head, TaskID: fields[1], Note: note}, true
 	case "reject":
 		if len(fields) < 2 {
 			return OwnerCommand{Kind: "reject"}, true
@@ -268,6 +279,17 @@ func DefaultReceptionistWithOptions(
 			}
 		}
 
+		if body.Text != "" && sig.ConversationID != "" && opts.GitHubIssueCreationEnabled && CanReadOwnerMemory(sig, opts) {
+			waiting, err := store.ListTasks(ctx, TaskFilter{Status: contracts.TaskWaitingUser, ConversationID: sig.ConversationID})
+			if err != nil {
+				return TriageOutcome{}, err
+			}
+			for _, task := range waiting {
+				if task.IssueDraft != nil && sameIssueConversation(task, sig) {
+					return reviseIssue(task, sig, body.Text, now, opts), nil
+				}
+			}
+		}
 		if triageModel == nil {
 			return TriageOutcome{
 				Reply: &ReplyPayload{Text: "Received. No triage model is configured yet; use /status to inspect tasks."},
@@ -455,12 +477,13 @@ func DefaultReceptionistWithOptions(
 			turnWM = opts.WorkingMemory
 		}
 
-		var turns []ConversationTurn
+		var turns, ownerTurns []ConversationTurn
 		if isInteractiveOwnerSignal(sig) && strings.TrimSpace(sig.ConversationID) != "" {
 			turns, err = store.RecentConversationTurns(ctx, stored)
 			if err != nil {
 				return TriageOutcome{}, fmt.Errorf("read recent conversation turns: %w", err)
 			}
+			ownerTurns = turns
 			if pm, ok := triageModel.(interface{ PersonaUpdatedAt() time.Time }); ok {
 				turns = filterTurnsAfterPersonaUpdate(turns, pm.PersonaUpdatedAt())
 			}
@@ -895,6 +918,11 @@ func DefaultReceptionistWithOptions(
 			return resOutcome, nil
 
 		case DecisionDelegate:
+			if decision.Delegate != nil {
+				normalized := *decision.Delegate
+				normalized.Consumer = NormalizeConsumer(normalized.Consumer)
+				decision.Delegate = &normalized
+			}
 			isStickerGenDelegate := decision.Delegate != nil && strings.EqualFold(strings.TrimSpace(decision.Delegate.Consumer), StickerGenConsumerName)
 			isCreateIssueDelegate := decision.Delegate != nil &&
 				strings.EqualFold(strings.TrimSpace(decision.Delegate.Consumer), "consumer.github") &&
@@ -916,7 +944,8 @@ func DefaultReceptionistWithOptions(
 				if !opts.GitHubIssueCreationEnabled {
 					return directCompletedOutcome(sig, now, "GitHub issue creation disabled", "GitHub issue creation is not enabled; configure a GitHub PAT and allowlisted repo in Cockpit first.", "declined disabled create_issue delegate"), nil
 				}
-			} else if opts.Capabilities != nil {
+			}
+			if !isStickerGenDelegate && opts.Capabilities != nil {
 				if ok, reason := opts.Capabilities.ValidateDelegateContext(ctx, decision.Delegate); !ok {
 					if liveFleetSummary != "" {
 						return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Fleet status"), liveFleetSummary, "answered directly from live fleet status without worker offload"), nil
@@ -927,6 +956,37 @@ func DefaultReceptionistWithOptions(
 					unsupportedText := fmt.Sprintf("目前未支援呢個背景操作（%s）。現時可用功能：%s（輸入 /tools 睇完整清單）。", reason, opts.Capabilities.SupportedSummary())
 					return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Unsupported action"), unsupportedText, "declined unsupported delegate in lane1: "+reason), nil
 				}
+			}
+			if isCreateIssueDelegate {
+				var issueIn struct {
+					Repo     string `json:"repo"`
+					Template string `json:"template"`
+				}
+				_ = json.Unmarshal(decision.Delegate.Input, &issueIn)
+				repoHint := strings.TrimSpace(issueIn.Repo)
+				if repoHint != "" && (strings.Contains(repoHint, "..") || !issueTemplateRepoRe.MatchString(repoHint)) {
+					repoHint = ""
+				}
+				tplHint, terr := ValidateIssueTemplateSlug(issueIn.Template)
+				if terr != nil {
+					tplHint = ""
+				}
+				issueOwner := strings.TrimSpace(opts.IssueTemplateOwnerID)
+				if issueOwner == "" {
+					issueOwner = strings.TrimSpace(opts.AuthorizedOwnerID)
+				}
+				var ownerMessages []string
+				for _, turn := range ownerTurns {
+					ownerMessages = append(ownerMessages, turn.User)
+				}
+				ownerMessages = append(ownerMessages, body.Text)
+				draft := contracts.IssueDraftContext{Text: strings.Join(ownerMessages, "\n\n"), Repo: repoHint, Template: tplHint}
+				out := startIssueDraft(sig, issueOwner, draft, now)
+				if reply := strings.TrimSpace(decision.ReplyText); reply != "" {
+					out.Reply.Text = reply
+				}
+				out.Reply.Urgency = decision.Urgency
+				return out, nil
 			}
 			// Immediately ACK the owner in outbox_actions and offload heavy work to Lane 2.
 			// Persona isolation: NEVER forward prose generated by the persona-bearing Lane 1 model
@@ -963,30 +1023,6 @@ func DefaultReceptionistWithOptions(
 				offloadMap["short_desc"] = sanitizeStickerDesc(sIn.ShortDesc)
 				offloadMap["pack"] = SanitizeStickerPack(nonEmptyOr(sIn.Pack, "generated"))
 				offloadMap["autonomous"] = false
-			} else if isCreateIssueDelegate {
-				var issueIn struct {
-					Repo     string `json:"repo"`
-					Template string `json:"template"`
-				}
-				_ = json.Unmarshal(decision.Delegate.Input, &issueIn)
-				repoHint := strings.TrimSpace(issueIn.Repo)
-				if repoHint != "" && (strings.Contains(repoHint, "..") || !issueTemplateRepoRe.MatchString(repoHint)) {
-					repoHint = ""
-				}
-				tplHint, terr := ValidateIssueTemplateSlug(issueIn.Template)
-				if terr != nil {
-					tplHint = ""
-				}
-				issueOwner := strings.TrimSpace(opts.IssueTemplateOwnerID)
-				if issueOwner == "" {
-					issueOwner = strings.TrimSpace(opts.AuthorizedOwnerID)
-				}
-				offloadMap["action"] = "draft_github_issue"
-				offloadMap["pool_hint"] = contracts.PoolCodingStandard
-				offloadMap["owner_id"] = issueOwner
-				offloadMap["repo"] = repoHint
-				offloadMap["template"] = tplHint
-				title = "Draft GitHub issue"
 			} else if decision.Delegate != nil && strings.EqualFold(strings.TrimSpace(decision.Delegate.Consumer), ImageGenConsumerName) {
 				var imgIn struct {
 					Prompt string `json:"prompt"`
@@ -1408,10 +1444,10 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		}
 		return TriageOutcome{Reply: &ReplyPayload{Text: b.String()}}, nil
 
-	case "approve", "reject":
-		if !authorizeApprovalCommand(sig, opts) {
+	case "edit", "approve", "reject":
+		if !authorizeApprovalCommand(sig, opts) || (cmd.Kind == "edit" && !CanReadOwnerMemory(sig, opts)) {
 			return TriageOutcome{
-				Reply: &ReplyPayload{Text: "Unauthorized: /approve and /reject are restricted to a private owner conversation."},
+				Reply: &ReplyPayload{Text: "Unauthorized: approval commands are restricted to a private owner conversation."},
 			}, nil
 		}
 		if cmd.TaskID == "" {
@@ -1430,6 +1466,19 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 			return TriageOutcome{
 				Reply: &ReplyPayload{Text: fmt.Sprintf("任務 %s 目前狀態係 %s（唔係 waiting_approval）。", existing.ID, existing.Status)},
 			}, nil
+		}
+		if cmd.Kind == "edit" {
+			b := existing.ApprovalBinding
+			if !opts.GitHubIssueCreationEnabled || !sameIssueConversation(*existing, sig) || b == nil || b.Action != "create_issue" || b.TaskRevision != existing.Revision {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "This issue draft cannot be edited."}}, nil
+			}
+			data, err := base64.StdEncoding.DecodeString(b.PayloadBase64)
+			if err != nil || !json.Valid(data) || VerifyApprovalBinding(*b, b.Repo, "", "create_issue", data) != nil {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "Issue draft binding is invalid."}}, nil
+			}
+			task := *existing
+			task.IssueDraft = &contracts.IssueDraftContext{PreviousDraft: string(data), Repo: b.Repo}
+			return reviseIssue(task, sig, cmd.Note, now, opts), nil
 		}
 		cp := *existing
 		cp.UpdatedAt = now
@@ -1626,6 +1675,40 @@ func authorizeApprovalCommand(sig contracts.Signal, opts ReceptionistOptions) bo
 	return strings.TrimSpace(sig.Actor) != ""
 }
 
+func sameIssueConversation(task contracts.Task, sig contracts.Signal) bool {
+	return task.CancelRequestedAt == nil && task.SupersededBy == "" &&
+		task.ConversationID != "" && task.ConversationID == sig.ConversationID &&
+		task.OriginChannel != nil && sig.ReplyTarget != nil && *task.OriginChannel == *sig.ReplyTarget
+}
+
+func reviseIssue(task contracts.Task, sig contracts.Signal, changes string, now time.Time, opts ReceptionistOptions) TriageOutcome {
+	from := task.Status
+	task.Status = contracts.TaskWaitingUser
+	task.Revision++
+	task.UpdatedAt = now
+	task.ApprovalBinding = nil
+	out := TriageOutcome{Task: &task, Reply: &ReplyPayload{Text: "What would you like to change in the issue?"}}
+	if changes != "" {
+		task.Status = contracts.TaskActive
+		draft := *task.IssueDraft
+		draft.Text = strings.TrimSpace(historyTextLimit(draft.Text, 2*MaxDraftIssueBodyBytes) + "\n\n" + changes)
+		task.IssueDraft = &draft
+		out.Offload = issueDraftSignal(sig, task.ID, nonEmptyOr(opts.IssueTemplateOwnerID, opts.AuthorizedOwnerID), draft, task.Revision, now)
+		out.Reply.Text = "Updating the issue draft for review."
+	}
+	out.Events = []contracts.TaskEvent{{
+		ID:            deterministicID("ev", task.ID, sig.Source, sig.EventID, string(task.Status)),
+		TaskID:        task.ID,
+		SignalSource:  sig.Source,
+		SignalEventID: sig.EventID,
+		FromStatus:    from,
+		ToStatus:      task.Status,
+		Rationale:     "owner requested issue draft revision",
+		CreatedAt:     now,
+	}}
+	return out
+}
+
 func handleIssueOwnerCommand(ctx context.Context, sig contracts.Signal, note string, now time.Time, opts ReceptionistOptions) TriageOutcome {
 	if (opts.RequireSingleOwner && strings.TrimSpace(opts.AuthorizedOwnerID) == "") || !isInteractiveOwnerSignal(sig) || !canReadOwnerMemory(sig, opts) {
 		return TriageOutcome{
@@ -1711,34 +1794,12 @@ func handleIssueOwnerCommand(ctx context.Context, sig contracts.Signal, note str
 		}
 	}
 
+	return startIssueDraft(sig, owner, contracts.IssueDraftContext{Text: rawDesc, Repo: repoHint, Template: templateHint}, now)
+}
+
+func startIssueDraft(sig contracts.Signal, owner string, draft contracts.IssueDraftContext, now time.Time) TriageOutcome {
 	taskID := deterministicID("task", sig.Source, sig.EventID)
-	offloadPayload, _ := json.Marshal(map[string]any{
-		"action":          "draft_github_issue",
-		"pool_hint":       contracts.PoolCodingStandard,
-		"task_id":         taskID,
-		"conversation_id": sig.ConversationID,
-		"owner_id":        owner,
-		"text":            rawDesc,
-		"repo":            repoHint,
-		"template":        templateHint,
-	})
-	p2 := contracts.PriorityEvent
-	offload := &contracts.Signal{
-		SchemaVersion:  "1",
-		Source:         "assistant:offload",
-		EventID:        deterministicID("offload", sig.Source, sig.EventID),
-		EmittedAt:      now,
-		Actor:          sig.Actor,
-		ReplyTarget:    cloneReplyTarget(sig.ReplyTarget),
-		Kind:           "backend.job",
-		Payload:        offloadPayload,
-		Priority:       &p2,
-		Lane:           contracts.LaneBackend,
-		Provider:       "assistant",
-		AccountID:      "lane1",
-		ConversationID: sig.ConversationID,
-		EventKind:      contracts.EventAgentResult,
-	}
+	offload := issueDraftSignal(sig, taskID, owner, draft, 1, now)
 	ackText := fmt.Sprintf("收到，正交後台草擬 GitHub issue #%s，完成後會先畀你 `/approve`。", taskID)
 	task := &contracts.Task{
 		ID:             taskID,
@@ -1759,7 +1820,7 @@ func handleIssueOwnerCommand(ctx context.Context, sig contracts.Signal, note str
 			SignalEventID: sig.EventID,
 			FromStatus:    contracts.TaskNew,
 			ToStatus:      contracts.TaskActive,
-			Rationale:     "owner /issue command accepted",
+			Rationale:     "owner issue draft requested",
 			CreatedAt:     now,
 		},
 		{
@@ -1787,4 +1848,35 @@ func nonEmptyOr(a, b string) string {
 		return strings.TrimSpace(a)
 	}
 	return strings.TrimSpace(b)
+}
+
+func issueDraftSignal(sig contracts.Signal, taskID, owner string, draft contracts.IssueDraftContext, revision int, now time.Time) *contracts.Signal {
+	offloadPayload, _ := json.Marshal(map[string]any{
+		"action":            "draft_github_issue",
+		"pool_hint":         contracts.PoolCodingStandard,
+		"task_id":           taskID,
+		"conversation_id":   sig.ConversationID,
+		"owner_id":          owner,
+		"expected_revision": revision,
+		"text":              draft.Text,
+		"repo":              draft.Repo,
+		"template":          draft.Template,
+	})
+	p2 := contracts.PriorityEvent
+	return &contracts.Signal{
+		SchemaVersion:  "1",
+		Source:         "assistant:offload",
+		EventID:        deterministicID("offload", sig.Source, sig.EventID),
+		EmittedAt:      now,
+		Actor:          sig.Actor,
+		ReplyTarget:    cloneReplyTarget(sig.ReplyTarget),
+		Kind:           "backend.job",
+		Payload:        offloadPayload,
+		Priority:       &p2,
+		Lane:           contracts.LaneBackend,
+		Provider:       "assistant",
+		AccountID:      "lane1",
+		ConversationID: sig.ConversationID,
+		EventKind:      contracts.EventAgentResult,
+	}
 }

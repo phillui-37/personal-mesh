@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
@@ -87,6 +88,7 @@ func (c DecisionCommit) eventsFor(id string) []contracts.TaskEvent {
 
 // TaskFilter constrains ListTasks queries.
 type TaskFilter struct {
+	ConversationID  string
 	ParentTaskID    string
 	ExcludeTerminal bool
 	Status          contracts.TaskStatus
@@ -171,6 +173,19 @@ func normalizeResultSignal(sig *contracts.Signal) error {
 	}
 	if !json.Valid(sig.Payload) {
 		return errors.New("result signal payload must be valid JSON")
+	}
+	return nil
+}
+
+// A draft can return to waiting_approval with a different payload while an owner
+// command is in flight. Check the revision under the same lock as the transition.
+func checkIssueReviewRevision(task *contracts.Task, events []contracts.TaskEvent, currentRevision int) error {
+	if len(events) == 0 || events[0].FromStatus != contracts.TaskWaitingApproval {
+		return nil
+	}
+	issueReview := task.IssueDraft != nil || (task.ApprovalBinding != nil && task.ApprovalBinding.Action == "create_issue")
+	if issueReview && task.Revision != currentRevision+1 {
+		return fmt.Errorf("issue review revision changed for task %s", task.ID)
 	}
 	return nil
 }

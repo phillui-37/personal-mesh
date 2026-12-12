@@ -149,7 +149,7 @@ func TestLane1Delegate_CreateIssuePersonaIsolationAndGuards(t *testing.T) {
 			Rationale: "PERSONA_RATIONALE_MARKER",
 			ReplyText: "PERSONA_REPLY_MARKER",
 			Delegate: &DelegateSpec{
-				Consumer:  "consumer.github",
+				Consumer:  "github",
 				Operation: "create_issue",
 				Input:     json.RawMessage(`{"repo":"example/app","template":"bug-report","title":"PERSONA_PROSE_LEAK","body":"LEAKED_BODY"}`),
 			},
@@ -262,6 +262,7 @@ func TestApproveReject_OwnerGuard(t *testing.T) {
 	unauthorized := []contracts.Signal{
 		makeOwnerWebSignal("intruder", "/approve task-wait-1").Signal,
 		makeOwnerWebSignal("intruder", "/reject task-wait-1").Signal,
+		makeOwnerWebSignal("intruder", "/edit task-wait-1 change the title").Signal,
 		{
 			SchemaVersion: "1", Source: "telegram:bot", EventID: "tg-grp", EmittedAt: now,
 			Actor: "100001", IsDirect: &isFalse, Kind: "message", Lane: contracts.LaneInteractive,
@@ -285,5 +286,27 @@ func TestApproveReject_OwnerGuard(t *testing.T) {
 	got, _ := store.GetTask(ctx, "task-wait-1")
 	if got.Status != contracts.TaskWaitingApproval {
 		t.Fatalf("expected task to remain waiting_approval, got %s", got.Status)
+	}
+}
+
+type issueTurnStore struct{ *MemoryStore }
+
+func (issueTurnStore) RecentConversationTurns(context.Context, StoredSignal) ([]ConversationTurn, error) {
+	return []ConversationTurn{{User: "Report the startup crash in example/app", Assistant: "PERSONA_MARKER"}}, nil
+}
+
+func TestIssueConfirmationCarriesOnlyOwnerHistory(t *testing.T) {
+	model := &stubIssueLane1Model{decision: TriageDecision{Decision: DecisionDelegate, Delegate: &DelegateSpec{Consumer: "github", Operation: "create_issue"}}}
+	rec := DefaultReceptionistWithOptions(issueTurnStore{NewMemoryStore()}, model, nil, time.Now, ReceptionistOptions{AuthorizedOwnerID: "owner", GitHubIssueCreationEnabled: true})
+	out, err := rec(context.Background(), makeOwnerWebSignal("owner", "yes go ahead"))
+	if err != nil || out.Offload == nil {
+		t.Fatalf("missing offload: %+v, %v", out, err)
+	}
+	var payload struct{ Text string }
+	if err := json.Unmarshal(out.Offload.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Text != "Report the startup crash in example/app\n\nyes go ahead" || strings.Contains(string(out.Offload.Payload), "PERSONA_MARKER") {
+		t.Fatalf("unexpected offload: %s", out.Offload.Payload)
 	}
 }

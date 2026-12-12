@@ -64,13 +64,22 @@ func ValidTaskTransition(from, to TaskStatus) bool {
 	case TaskWaitingWorker:
 		return to == TaskWaitingConsumer || to == TaskActive || to == TaskFailed || to == TaskCancelled
 	case TaskWaitingApproval:
-		return to == TaskActive || to == TaskCancelled || to == TaskFailed
+		return to == TaskWaitingUser || to == TaskActive || to == TaskCancelled || to == TaskFailed
 	default:
 		return false
 	}
 }
 
+// IssueDraftContext retains the inputs needed while a draft awaits owner changes.
+type IssueDraftContext struct {
+	PreviousDraft string `json:"previous_draft,omitempty"`
+	Text          string `json:"text"`
+	Repo          string `json:"repo"`
+	Template      string `json:"template"`
+}
+
 type Task struct {
+	IssueDraft        *IssueDraftContext `json:"-"`
 	ParentTaskID      string           `json:"parent_task_id,omitempty"`
 	ID                string           `json:"id"`
 	Title             string           `json:"title"`

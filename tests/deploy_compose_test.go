@@ -792,7 +792,7 @@ func validateShippedMigrations(mounts []string, names []string, contents map[str
 	if err := validateMigrations(mounts, names, contents); err != nil {
 		return err
 	}
-	want := []string{"001_init.sql", "002_shared_memory_ledger.sql", "003_snapshot_and_provenance.sql", "004_handoff_and_routines.sql", "005_priority_queue_and_aggregator.sql", "006_memory_tags.sql", "007_dream_observation.sql", "008_github_watches.sql", "009_self_evolve.sql", "010_runtime_settings.sql", "011_persona_affect.sql", "012_stickers.sql", "013_memory_candidates.sql", "014_owner_profiles.sql", "015_memory_search_tokens.sql", "016_memory_embeddings.sql", "017_github_issue_templates.sql", "018_self_evolve_diary_review.sql"}
+	want := []string{"001_init.sql", "002_shared_memory_ledger.sql", "003_snapshot_and_provenance.sql", "004_handoff_and_routines.sql", "005_priority_queue_and_aggregator.sql", "006_memory_tags.sql", "007_dream_observation.sql", "008_github_watches.sql", "009_self_evolve.sql", "010_runtime_settings.sql", "011_persona_affect.sql", "012_stickers.sql", "013_memory_candidates.sql", "014_owner_profiles.sql", "015_memory_search_tokens.sql", "016_memory_embeddings.sql", "017_github_issue_templates.sql", "018_self_evolve_diary_review.sql", "019_issue_draft_context.sql"}
 	sorted := slices.Clone(names)
 	slices.Sort(sorted)
 	if !slices.Equal(sorted, want) {

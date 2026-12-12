@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,25 +20,41 @@ import (
 
 type stubCoreDraftModel struct {
 	replyJSON string
+	prompt    string
 }
 
-func (m *stubCoreDraftModel) CompleteJSON(_ context.Context, _, _ string, out any) error {
+func (m *stubCoreDraftModel) CompleteJSON(_ context.Context, _, prompt string, out any) error {
+	m.prompt = prompt
 	return json.Unmarshal([]byte(m.replyJSON), out)
 }
 
 func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	ctx := context.Background()
-	store := assistant.NewMemoryStore()
+	db, _, err := assistant.OpenDatabase(ctx, filepath.Join(t.TempDir(), "assistant.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := assistant.NewSQLStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tplStore := assistant.NewIssueTemplateStore(nil)
 
 	// 1. Verify Cockpit-only buildRuntimeCapabilityRegistryWithOptions exposes create_issue even when static GitHubPublisher.Enabled is false.
 	reg := buildRuntimeCapabilityRegistryWithOptions(assistant.Config{}, daguCredentials{}, nil, true)
 	if ok, reason := reg.ValidateDelegate(&assistant.DelegateSpec{
-		Consumer:  ghpub.ConsumerName,
+		Consumer:  "github",
 		Operation: "create_issue",
 		Input:     json.RawMessage(`{"repo":"example/app","template":"bug-report"}`),
 	}); !ok {
 		t.Fatalf("expected create_issue valid when hasGitHubPublisher=true, got %q", reason)
+	}
+
+	for _, spec := range []assistant.DelegateSpec{{Consumer: "unknown", Operation: "create_issue"}, {Consumer: "github", Operation: "unknown"}} {
+		if ok, _ := reg.ValidateDelegate(&spec); ok {
+			t.Fatalf("accepted unregistered delegate: %+v", spec)
+		}
 	}
 
 	// 2. Mock GitHub REST API and initialize Publisher.
@@ -158,6 +175,56 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Editing consumes the first binding. A plain owner follow-up revises the same task.
+	ownerTurn := func(event, text string) assistant.TriageOutcome {
+		t.Helper()
+		sig := inSig
+		sig.EventID = event
+		sig.Payload, _ = json.Marshal(map[string]string{"text": text})
+		_, err := store.IngestSignal(ctx, sig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := rec(ctx, assistant.StoredSignal{Signal: sig})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{SignalSource: sig.Source, SignalEventID: event, Task: out.Task, IsNewTask: out.IsNewTask, Events: out.Events}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	edit := ownerTurn("edit-draft", "/edit "+draftOut.Task.ID)
+	if edit.Task == nil || edit.Task.ApprovalBinding != nil || edit.Task.Status != contracts.TaskWaitingUser || edit.Offload != nil {
+		t.Fatalf("unexpected edit: %+v", edit)
+	}
+	persisted, err := store.GetTask(ctx, edit.Task.ID)
+	if err != nil || persisted.ApprovalBinding != nil || persisted.IssueDraft == nil {
+		t.Fatalf("edit did not invalidate stored approval: %+v, %v", persisted, err)
+	}
+	change := ownerTurn("change-draft", "include keyboard shortcuts")
+	if change.Task == nil || change.Task.ID != draftOut.Task.ID || change.Offload == nil {
+		t.Fatalf("unexpected revision: %+v", change)
+	}
+	model := poolOpts.IssueDraftModel.(*stubCoreDraftModel)
+	model.replyJSON = strings.Replace(model.replyJSON, "Saving triggers nil deref.", "Saving with keyboard shortcuts crashes.", 1)
+	if _, err := store.IngestSignal(ctx, *change.Offload); err != nil {
+		t.Fatal(err)
+	}
+	revised, err := codingHandler(ctx, assistant.StoredSignal{Signal: *change.Offload}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(model.prompt, "Saving triggers nil deref.") || !strings.Contains(model.prompt, "include keyboard shortcuts") {
+		t.Fatalf("missing revision context: %s", model.prompt)
+	}
+	if revised.Task == nil || revised.Task.Status != contracts.TaskWaitingApproval || revised.Task.ApprovalBinding == nil || revised.Task.ApprovalBinding.PayloadSHA256 == draftOut.Task.ApprovalBinding.PayloadSHA256 || revised.Task.ApprovalBinding.TaskRevision != revised.Task.Revision {
+		t.Fatalf("expected fresh binding: %+v", revised.Task)
+	}
+	if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{SignalSource: change.Offload.Source, SignalEventID: change.Offload.EventID, Task: revised.Task, Events: revised.Events}); err != nil {
+		t.Fatal(err)
+	}
+
 	// 5. Owner runs /approve <task_id> -> PoolDeterministic enqueues consumer.github -> Dispatch creates issue #88.
 	approvePayload, _ := json.Marshal(map[string]any{"text": "/approve " + draftOut.Task.ID})
 	appSig := contracts.Signal{
@@ -205,54 +272,54 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pub.Dispatch failed: %v", err)
 	}
-	if postCount != 1 || createdTitle != "fix(ui): crash on save" || !strings.Contains(createdBody, "ai-infra-approval:") {
+	if !strings.Contains(createdBody, "keyboard shortcuts") || postCount != 1 || createdTitle != "fix(ui): crash on save" || !strings.Contains(createdBody, "ai-infra-approval:") {
 		t.Fatalf("unexpected GitHub POST: count=%d title=%q body=%q", postCount, createdTitle, createdBody)
 	}
 	if !strings.Contains(cRes.Summary, "https://github.com/example/app/issues/88") {
 		t.Fatalf("expected issue URL in consumer result summary, got %q", cRes.Summary)
 	}
 
-	// 6. Verify TaskWaitingUser clarification follow-up transitions waiting_user -> active -> waiting_approval.
-	waitUserPayload, _ := json.Marshal(map[string]any{
-		"action":   "draft_github_issue",
-		"task_id":  "task-wait-user-1",
-		"owner_id": "owner-1",
-		"text":     "it is example/app, crash on save",
-		"repo":     "example/app",
-	})
-	_, _ = store.IngestSignal(ctx, contracts.Signal{Source: "web:dev-1", EventID: "ev-wu-seed", Kind: "message", Payload: []byte(`{}`), EmittedAt: time.Now().UTC()})
-	_, _ = store.CommitDecision(ctx, assistant.DecisionCommit{
-		SignalSource:  "web:dev-1",
-		SignalEventID: "ev-wu-seed",
-		Task: &contracts.Task{
-			ID:             "task-wait-user-1",
-			Title:          "Draft GitHub issue",
-			Status:         contracts.TaskWaitingUser,
-			OriginChannel:  &contracts.ReplyTarget{Channel: "web", Address: "dev-1"},
-			ConversationID: "web:dev-1",
-			Revision:       1,
-			CreatedAt:      time.Now().UTC(),
-			UpdatedAt:      time.Now().UTC(),
-		},
-		IsNewTask:   true,
-		CommittedAt: time.Now().UTC(),
-	})
-	wuSig := contracts.Signal{
-		SchemaVersion: "1", Source: "assistant:offload", EventID: "ev-wu-offload",
-		EmittedAt: time.Now().UTC(), Actor: "owner-1",
-		ReplyTarget: &contracts.ReplyTarget{Channel: "web", Address: "dev-1"},
-		Kind:        "backend.job", Payload: waitUserPayload, Lane: contracts.LaneBackend,
-		ConversationID: "web:dev-1",
+	// A missing repository prompts for clarification on the same task.
+	next := ownerTurn("new-draft", "/issue report a broken keyboard shortcut")
+	runDraft := func(signal *contracts.Signal) assistant.BackendOutcome {
+		t.Helper()
+		if _, err := store.IngestSignal(ctx, *signal); err != nil {
+			t.Fatal(err)
+		}
+		out, err := codingHandler(ctx, assistant.StoredSignal{Signal: *signal}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{SignalSource: signal.Source, SignalEventID: signal.EventID, Task: out.Task, Events: out.Events}); err != nil {
+			t.Fatal(err)
+		}
+		return out
 	}
-	_, _ = store.IngestSignal(ctx, wuSig)
-	wuOut, err := codingHandler(ctx, assistant.StoredSignal{Seq: 5, Signal: wuSig}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
-	if err != nil {
-		t.Fatalf("waiting_user follow-up draft failed: %v", err)
+	finalDraft := model.replyJSON
+	model.replyJSON = `{"needs_clarification":true,"clarification_question":"Which repository?"}`
+	waiting := runDraft(next.Offload)
+	if waiting.Task.Status != contracts.TaskWaitingUser {
+		t.Fatalf("expected clarification: %+v", waiting.Task)
 	}
-	if wuOut.Task == nil || wuOut.Task.Status != contracts.TaskWaitingApproval || wuOut.Task.ApprovalBinding == nil {
-		t.Fatalf("expected waiting_user to transition to waiting_approval with binding, got %+v", wuOut.Task)
+	model.replyJSON = finalDraft
+	clarification := ownerTurn("clarify-repo", "Use example/app")
+	if clarification.Offload == nil || clarification.Task.ID != next.Task.ID {
+		t.Fatalf("missing continuation: %+v", clarification)
 	}
-	assertDraftApprovalButtons(t, wuOut.Outbox, wuOut.Task.ID)
+	ready := runDraft(clarification.Offload)
+	if ready.Task.Status != contracts.TaskWaitingApproval || !strings.Contains(model.prompt, "broken keyboard shortcut") || !strings.Contains(model.prompt, "Use example/app") {
+		t.Fatalf("incomplete follow-up: %+v, %s", ready.Task, model.prompt)
+	}
+	assertDraftApprovalButtons(t, ready.Outbox, ready.Task.ID)
+	inline := ownerTurn("inline-edit", "/edit "+ready.Task.ID+" adjust the labels")
+	if inline.Offload == nil || inline.Task.ApprovalBinding != nil {
+		t.Fatalf("expected direct re-draft: %+v", inline)
+	}
+	ready = runDraft(inline.Offload)
+	if ready.Task.ApprovalBinding == nil || !strings.Contains(model.prompt, "adjust the labels") {
+		t.Fatalf("missing revised approval: %+v", ready.Task)
+	}
+
 }
 
 func assertDraftApprovalButtons(t *testing.T, outbox []contracts.OutboxAction, taskID string) {
@@ -268,13 +335,16 @@ func assertDraftApprovalButtons(t *testing.T, outbox []contracts.OutboxAction, t
 	if err := json.Unmarshal(intent.Input, &rp); err != nil {
 		t.Fatalf("unmarshal ReplyPayload: %v", err)
 	}
-	if len(rp.Buttons) != 1 || len(rp.Buttons[0]) != 2 {
-		t.Fatalf("expected 1 row of 2 approval buttons, got %+v", rp.Buttons)
+	if len(rp.Buttons) != 1 || len(rp.Buttons[0]) != 3 {
+		t.Fatalf("expected 1 row of 3 approval buttons, got %+v", rp.Buttons)
 	}
 	if rp.Buttons[0][0].Label != "Approve" || rp.Buttons[0][0].Data != "/approve "+taskID {
 		t.Fatalf("unexpected approve button: %+v", rp.Buttons[0][0])
 	}
-	if rp.Buttons[0][1].Label != "Reject" || rp.Buttons[0][1].Data != "/reject "+taskID {
-		t.Fatalf("unexpected reject button: %+v", rp.Buttons[0][1])
+	if rp.Buttons[0][1].Data != "/edit "+taskID {
+		t.Fatal(rp.Buttons)
+	}
+	if rp.Buttons[0][2].Label != "Reject" || rp.Buttons[0][2].Data != "/reject "+taskID {
+		t.Fatalf("unexpected reject button: %+v", rp.Buttons[0][2])
 	}
 }

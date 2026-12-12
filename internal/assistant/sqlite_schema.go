@@ -75,6 +75,23 @@ func EnsureSQLiteSchema(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
+	var hasIssueDraft bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'issue_draft')`).Scan(&hasIssueDraft); err != nil {
+		return err
+	}
+	if !hasIssueDraft {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE tasks ADD COLUMN issue_draft TEXT;
+UPDATE tasks SET issue_draft = (
+    SELECT json_object('text', payload->>'text', 'repo', payload->>'repo', 'template', payload->>'template')
+    FROM signals
+    WHERE source = 'assistant:offload' AND decision_task_id = tasks.id
+      AND conversation_id = tasks.conversation_id AND payload->>'task_id' = tasks.id
+      AND payload->>'action' = 'draft_github_issue'
+    ORDER BY id DESC LIMIT 1
+) WHERE status = 'waiting_user' AND issue_draft IS NULL;`); err != nil {
+			return err
+		}
+	}
 	var hasSearchTokens bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('memory_claims') WHERE name = 'search_tokens')`).Scan(&hasSearchTokens); err != nil {
 		return err
@@ -257,6 +274,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     cancel_requested_at TIMESTAMP,
     pool                TEXT NOT NULL DEFAULT '',
     approval_binding    TEXT,
+    issue_draft TEXT,
     created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

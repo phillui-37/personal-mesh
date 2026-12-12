@@ -138,7 +138,11 @@ func (m *MemoryStore) CommitDecision(_ context.Context, commit DecisionCommit) (
 			if !exists {
 				return false, fmt.Errorf("%w: task %q", ErrNotFound, u.Task.ID)
 			}
-			if err := validateTransitionChain(existing.Status, false, commit.eventsFor(u.Task.ID), u.Task.Status); err != nil {
+			events := commit.eventsFor(u.Task.ID)
+			if err := checkIssueReviewRevision(u.Task, events, existing.Revision); err != nil {
+				return false, err
+			}
+			if err := validateTransitionChain(existing.Status, false, events, u.Task.Status); err != nil {
 				return false, err
 			}
 		}
@@ -242,6 +246,9 @@ func (m *MemoryStore) ListTasks(_ context.Context, filter TaskFilter) ([]contrac
 
 	out := make([]contracts.Task, 0, len(m.tasks))
 	for _, t := range m.tasks {
+		if filter.ConversationID != "" && t.ConversationID != filter.ConversationID {
+			continue
+		}
 		if filter.ParentTaskID != "" && t.ParentTaskID != filter.ParentTaskID {
 			continue
 		}
@@ -453,6 +460,10 @@ func cloneStoredSignal(s StoredSignal) StoredSignal {
 
 func cloneTask(t contracts.Task) contracts.Task {
 	t.OriginChannel = cloneReplyTarget(t.OriginChannel)
+	if t.IssueDraft != nil {
+		draft := *t.IssueDraft
+		t.IssueDraft = &draft
+	}
 	if t.CancelRequestedAt != nil {
 		ts := *t.CancelRequestedAt
 		t.CancelRequestedAt = &ts
