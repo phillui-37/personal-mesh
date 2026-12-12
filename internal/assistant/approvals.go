@@ -284,10 +284,22 @@ func DefaultReceptionistWithOptions(
 			if err != nil {
 				return TriageOutcome{}, err
 			}
+			var matches []contracts.Task
 			for _, task := range waiting {
 				if task.IssueDraft != nil && sameIssueConversation(task, sig) {
-					return reviseIssue(task, sig, body.Text, now, opts), nil
+					matches = append(matches, task)
 				}
+			}
+			if len(matches) == 1 {
+				return reviseIssue(matches[0], sig, body.Text, now, opts), nil
+			}
+			if len(matches) > 1 {
+				var choices strings.Builder
+				choices.WriteString("Which issue draft should receive this reply?")
+				for _, task := range matches {
+					fmt.Fprintf(&choices, "\n/edit %s <details> — %s", task.ID, task.Summary)
+				}
+				return TriageOutcome{Reply: &ReplyPayload{Text: choices.String()}}, nil
 			}
 		}
 		if triageModel == nil {
@@ -477,13 +489,12 @@ func DefaultReceptionistWithOptions(
 			turnWM = opts.WorkingMemory
 		}
 
-		var turns, ownerTurns []ConversationTurn
+		var turns []ConversationTurn
 		if isInteractiveOwnerSignal(sig) && strings.TrimSpace(sig.ConversationID) != "" {
 			turns, err = store.RecentConversationTurns(ctx, stored)
 			if err != nil {
 				return TriageOutcome{}, fmt.Errorf("read recent conversation turns: %w", err)
 			}
-			ownerTurns = turns
 			if pm, ok := triageModel.(interface{ PersonaUpdatedAt() time.Time }); ok {
 				turns = filterTurnsAfterPersonaUpdate(turns, pm.PersonaUpdatedAt())
 			}
@@ -959,8 +970,9 @@ func DefaultReceptionistWithOptions(
 			}
 			if isCreateIssueDelegate {
 				var issueIn struct {
-					Repo     string `json:"repo"`
-					Template string `json:"template"`
+					RequestTurns []int  `json:"request_turns"`
+					Repo         string `json:"repo"`
+					Template     string `json:"template"`
 				}
 				_ = json.Unmarshal(decision.Delegate.Input, &issueIn)
 				repoHint := strings.TrimSpace(issueIn.Repo)
@@ -976,8 +988,10 @@ func DefaultReceptionistWithOptions(
 					issueOwner = strings.TrimSpace(opts.AuthorizedOwnerID)
 				}
 				var ownerMessages []string
-				for _, turn := range ownerTurns {
-					ownerMessages = append(ownerMessages, turn.User)
+				for i, turn := range turns {
+					if slices.Contains(issueIn.RequestTurns, i+1) {
+						ownerMessages = append(ownerMessages, turn.User)
+					}
 				}
 				ownerMessages = append(ownerMessages, body.Text)
 				draft := contracts.IssueDraftContext{Text: strings.Join(ownerMessages, "\n\n"), Repo: repoHint, Template: tplHint}
@@ -1462,6 +1476,12 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		if err != nil {
 			return TriageOutcome{}, err
 		}
+		if cmd.Kind == "edit" && existing.Status == contracts.TaskWaitingUser && opts.GitHubIssueCreationEnabled && existing.IssueDraft != nil && sameIssueConversation(*existing, sig) {
+			if cmd.Note == "" {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "Use /edit " + existing.ID + " <details> to update this draft."}}, nil
+			}
+			return reviseIssue(*existing, sig, cmd.Note, now, opts), nil
+		}
 		if existing.Status != contracts.TaskWaitingApproval {
 			return TriageOutcome{
 				Reply: &ReplyPayload{Text: fmt.Sprintf("任務 %s 目前狀態係 %s（唔係 waiting_approval）。", existing.ID, existing.Status)},
@@ -1496,6 +1516,9 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 				return TriageOutcome{
 					Reply: &ReplyPayload{Text: fmt.Sprintf("無法批准任務 %s：%s", existing.ID, err.Error())},
 				}, nil
+			}
+			if existing.ApprovalBinding.Action == "create_issue" && cmd.Note != fmt.Sprintf("r%d", existing.Revision) {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "Use the approval command on the latest issue preview."}}, nil
 			}
 			cp.Revision = existing.Revision + 1
 			consumedBinding := *existing.ApprovalBinding

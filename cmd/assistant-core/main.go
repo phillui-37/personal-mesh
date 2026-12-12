@@ -1692,18 +1692,21 @@ func effectiveHoldAllNonOwner(opts backendPoolOptions) bool {
 	return opts.HoldAllNonOwnerIssuesFn != nil && opts.HoldAllNonOwnerIssuesFn()
 }
 
-func approvalButtonsForTask(taskID string, editable bool) [][]assistant.ReplyButton {
+func approvalButtonsForTask(taskID string, issueRevision int) [][]assistant.ReplyButton {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return nil
 	}
 	approveData := "/approve " + taskID
+	if issueRevision > 0 {
+		approveData += fmt.Sprintf(" r%d", issueRevision)
+	}
 	rejectData := "/reject " + taskID
 	if len(approveData) > 64 || len(rejectData) > 64 {
 		return nil
 	}
 	row := []assistant.ReplyButton{{Label: "Approve", Data: approveData}}
-	if editable {
+	if issueRevision > 0 {
 		row = append(row, assistant.ReplyButton{Label: "Edit", Data: "/edit " + taskID})
 	}
 	return [][]assistant.ReplyButton{append(row, assistant.ReplyButton{Label: "Reject", Data: rejectData})}
@@ -2361,6 +2364,7 @@ func handleLane2DraftGitHubIssue(
 		replyText = "GitHub issue creation is not enabled; configure a GitHub PAT and allowlisted repo in Cockpit first."
 	} else {
 		draftOut, err := assistant.DraftGitHubIssue(ctx, assistant.IssueDraftRequest{
+			TaskRevision:  nextRevision,
 			PreviousDraft: draftContext.PreviousDraft,
 			OwnerID:       ownerID,
 			UserText:      rawText,
@@ -2455,7 +2459,7 @@ func handleLane2DraftGitHubIssue(
 			Urgency: "normal",
 		}
 		if cur == contracts.TaskWaitingApproval && binding != nil {
-			rp.Buttons = approvalButtonsForTask(taskID, true)
+			rp.Buttons = approvalButtonsForTask(taskID, nextRevision)
 		}
 		inputBytes, err := json.Marshal(rp)
 		if err != nil {
@@ -3097,7 +3101,7 @@ func buildBackendPoolHandlerWithOptions(
 						notifyText += "\n" + assistant.SanitizeNotificationLine(ghMeta.HTMLURL, 200)
 					}
 					notifyText += fmt.Sprintf("\nTask: %s — Use /approve %s or /reject %s", taskID, taskID, taskID)
-					buttons := approvalButtonsForTask(taskID, false)
+					buttons := approvalButtonsForTask(taskID, 0)
 					notifyOutbox := assistant.BuildNotificationOutboxActionsWithButtons(
 						effectiveNotifications(opts),
 						assistant.NotifyEventApprovalRequested,

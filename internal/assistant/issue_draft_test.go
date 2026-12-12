@@ -67,11 +67,11 @@ func TestCheckPublicIssueHygiene(t *testing.T) {
 
 func TestFormatIssueDraftPreview_TruncatesLongBodyPreservingFooter(t *testing.T) {
 	longBody := strings.Repeat("Line of reproduction details. ", 250) // >6000 runes
-	preview := FormatIssueDraftPreview("example/app", "bug-report", "fix(ui): crash", []string{"bug", "ui"}, longBody, "task-123")
+	preview := FormatIssueDraftPreview("example/app", "bug-report", "fix(ui): crash", []string{"bug", "ui"}, longBody, "task-123", 2)
 	if len([]rune(preview)) > 3800 {
 		t.Fatalf("expected preview <= 3800 runes, got %d", len([]rune(preview)))
 	}
-	for _, want := range []string{"example/app", "bug-report", "fix(ui): crash", "bug, ui", "/approve task-123", "/edit task-123 [changes]", "/reject task-123", "truncated"} {
+	for _, want := range []string{"example/app", "bug-report", "fix(ui): crash", "bug, ui", "/approve task-123 r2", "/edit task-123 [changes]", "/reject task-123", "truncated"} {
 		if !strings.Contains(preview, want) {
 			t.Fatalf("expected %q in preview:\n%s", want, preview)
 		}
@@ -256,5 +256,26 @@ func TestDraftGitHubIssue_FlowAndGuards(t *testing.T) {
 	}
 	if !strings.Contains(mMulti.lastUser, "APP_SPECIFIC_OVERRIDE_MARKER") {
 		t.Fatalf("expected targetRepo override template on re-draft, got: %s", mMulti.lastUser)
+	}
+}
+
+func TestIssueRevisionRepoDefaultAndReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		repo, want string
+		blocked    bool
+	}{
+		{"", "example/original", false},
+		{"example/other", "example/other", false},
+		{"example/disabled", "", true},
+	} {
+		model := &stubIssueDraftModel{replyJSON: `{"title":"Crash","body":"Reproduction","repo":"` + tc.repo + `"}`}
+		out, err := DraftGitHubIssue(context.Background(), IssueDraftRequest{
+			Model: model, UserText: "Move the issue to " + tc.repo,
+			PreviousDraft: `{"title":"Crash","body":"Reproduction"}`, RepoHint: "example/original",
+			IsRepoAllowed: func(repo string) bool { return repo == "example/original" || repo == "example/other" },
+		})
+		if err != nil || out.Repo != tc.want || out.Blocked != tc.blocked {
+			t.Fatalf("replacement %q: %+v, %v", tc.repo, out, err)
+		}
 	}
 }

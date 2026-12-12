@@ -292,11 +292,11 @@ func TestApproveReject_OwnerGuard(t *testing.T) {
 type issueTurnStore struct{ *MemoryStore }
 
 func (issueTurnStore) RecentConversationTurns(context.Context, StoredSignal) ([]ConversationTurn, error) {
-	return []ConversationTurn{{User: "Report the startup crash in example/app", Assistant: "PERSONA_MARKER"}}, nil
+	return []ConversationTurn{{User: "private reminder"}, {User: "Report the startup crash in example/app", Assistant: "PERSONA_MARKER"}}, nil
 }
 
 func TestIssueConfirmationCarriesOnlyOwnerHistory(t *testing.T) {
-	model := &stubIssueLane1Model{decision: TriageDecision{Decision: DecisionDelegate, Delegate: &DelegateSpec{Consumer: "github", Operation: "create_issue"}}}
+	model := &stubIssueLane1Model{decision: TriageDecision{Decision: DecisionDelegate, Delegate: &DelegateSpec{Consumer: "github", Operation: "create_issue", Input: json.RawMessage(`{"request_turns":[2]}`)}}}
 	rec := DefaultReceptionistWithOptions(issueTurnStore{NewMemoryStore()}, model, nil, time.Now, ReceptionistOptions{AuthorizedOwnerID: "owner", GitHubIssueCreationEnabled: true})
 	out, err := rec(context.Background(), makeOwnerWebSignal("owner", "yes go ahead"))
 	if err != nil || out.Offload == nil {
@@ -308,5 +308,38 @@ func TestIssueConfirmationCarriesOnlyOwnerHistory(t *testing.T) {
 	}
 	if payload.Text != "Report the startup crash in example/app\n\nyes go ahead" || strings.Contains(string(out.Offload.Payload), "PERSONA_MARKER") {
 		t.Fatalf("unexpected offload: %s", out.Offload.Payload)
+	}
+	model.decision.Delegate.Input = nil
+	out, err = rec(context.Background(), makeOwnerWebSignal("owner", "File a new issue about sorting"))
+	if err != nil || out.Offload == nil {
+		t.Fatal(out, err)
+	}
+	if err := json.Unmarshal(out.Offload.Payload, &payload); err != nil || payload.Text != "File a new issue about sorting" {
+		t.Fatalf("unexpected standalone request: %s", out.Offload.Payload)
+	}
+}
+
+func TestAmbiguousIssueClarificationRequiresSelection(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	sig := makeOwnerWebSignal("owner", "use example/app")
+	for _, id := range []string{"draft-one", "draft-two"} {
+		seed := makeOwnerWebSignal("owner", id).Signal
+		if _, err := store.IngestSignal(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+		task := contracts.Task{ID: id, Status: contracts.TaskWaitingUser, Revision: 1, ConversationID: seed.ConversationID, OriginChannel: seed.ReplyTarget, IssueDraft: &contracts.IssueDraftContext{Text: id}}
+		if _, err := store.CommitDecision(ctx, DecisionCommit{SignalSource: seed.Source, SignalEventID: seed.EventID, Task: &task, IsNewTask: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := DefaultReceptionistWithOptions(store, nil, nil, time.Now, ReceptionistOptions{AuthorizedOwnerID: "owner", GitHubIssueCreationEnabled: true})
+	out, err := rec(ctx, sig)
+	if err != nil || out.Task != nil || out.Offload != nil || out.Reply == nil || !strings.Contains(out.Reply.Text, "/edit draft-one") || !strings.Contains(out.Reply.Text, "/edit draft-two") {
+		t.Fatalf("ambiguous clarification: %+v, %v", out, err)
+	}
+	out, err = rec(ctx, makeOwnerWebSignal("owner", "/edit draft-two use example/app"))
+	if err != nil || out.Offload == nil || out.Task.ID != "draft-two" || out.Task.IssueDraft.Text != "draft-two\n\nuse example/app" {
+		t.Fatalf("selected clarification: %+v, %v", out, err)
 	}
 }

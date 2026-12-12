@@ -1627,7 +1627,7 @@ const run = async () => {
   assert.equal(JSON.parse(storageMap.get("assistant-cockpit-appearance")).palette, "moss-celadon");
 
   defaults.set("/local/status", { online: true, device_id: "vps-core", cursor_revision: 42, latest_revision: 42 });
-  defaults.set("/local/tasks", { tasks: [{ id: "t-wait-1", title: "Draft issue", status: "waiting_approval" }] });
+  defaults.set("/local/tasks", { tasks: [{ id: "t-wait-1", title: "Draft issue", status: "waiting_approval", revision: 7, approval_binding: { action: "create_issue" } }] });
   defaults.set("/local/conflicts", { conflicts: [{ conflict: { conflict_id: "c-1" }, server_claim: {}, proposed_payload: {} }] });
   defaults.set("/local/candidates", { candidates: [{ candidate_id: "cand-1", status: "pending", subject: "s", statement: "b" }] });
   defaults.set("/local/memory-candidates", { candidates: [] });
@@ -1643,6 +1643,11 @@ const run = async () => {
   assert.equal(get("subtab-inbox-badge").hidden, false);
   assert.ok(get("inbox-approvals-summary").textContent.includes("1 pending task approval"));
   assert.ok(get("status-summary-text").textContent.includes("Online"));
+
+  assert.equal(findSEButtons(get("tasks-list"), "Edit").length, 1);
+  enqueue("POST", "/local/tasks/t-wait-1/action", response(202, {}));
+  await findSEButtons(get("tasks-list"), "Approve")[0].dispatch("click");
+  assert.deepEqual(JSON.parse(calls.find(c => c.url === "/local/tasks/t-wait-1/action").body), {action: "approve", note: "r7"});
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");

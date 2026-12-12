@@ -5191,11 +5191,11 @@
         feed.replaceChildren(...nodes);
       };
 
-      const sendTaskAction = async (taskID, action) => {
+      const sendTaskAction = async (taskID, action, note) => {
         try {
           await request(`/local/tasks/${encodeURIComponent(taskID)}/action`, {
             method: "POST",
-            body: JSON.stringify({ action })
+            body: JSON.stringify({ action, note })
           });
           showMessage(`Sent /${action} for ${taskID}.`);
           await refreshTasks();
@@ -5293,11 +5293,19 @@
           if (isWaiting) {
             const approveBtn = element("button", "Approve");
             approveBtn.type = "button";
-            approveBtn.addEventListener("click", () => sendTaskAction(id, "approve"));
+            const isIssue = task.approval_binding?.action === "create_issue";
+            approveBtn.addEventListener("click", () => sendTaskAction(id, "approve", isIssue ? `r${task.revision}` : undefined));
+            barBtns.push(approveBtn);
+            if (isIssue) {
+              const editBtn = element("button", "Edit", "secondary");
+              editBtn.type = "button";
+              editBtn.addEventListener("click", () => sendTaskAction(id, "edit"));
+              barBtns.push(editBtn);
+            }
             const rejectBtn = element("button", "Reject", "secondary");
             rejectBtn.type = "button";
             rejectBtn.addEventListener("click", () => sendTaskAction(id, "reject"));
-            barBtns.push(approveBtn, rejectBtn);
+            barBtns.push(rejectBtn);
           } else if (!isTerminal) {
             const cancelBtn = element("button", "Cancel", "secondary");
             cancelBtn.type = "button";

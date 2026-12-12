@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -163,7 +164,7 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	if draftOut.Task.Revision != 2 || draftOut.Task.ApprovalBinding.TaskRevision != 2 {
 		t.Fatalf("expected Revision=2 and TaskRevision=2, got rev=%d bindRev=%d", draftOut.Task.Revision, draftOut.Task.ApprovalBinding.TaskRevision)
 	}
-	assertDraftApprovalButtons(t, draftOut.Outbox, draftOut.Task.ID)
+	assertDraftApprovalButtons(t, draftOut.Outbox, draftOut.Task.ID, draftOut.Task.Revision)
 	if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{
 		SignalSource:  lane1Out.Offload.Source,
 		SignalEventID: lane1Out.Offload.EventID,
@@ -226,7 +227,12 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	}
 
 	// 5. Owner runs /approve <task_id> -> PoolDeterministic enqueues consumer.github -> Dispatch creates issue #88.
-	approvePayload, _ := json.Marshal(map[string]any{"text": "/approve " + draftOut.Task.ID})
+	stale := ownerTurn("stale", fmt.Sprintf("/approve %s r%d", draftOut.Task.ID, draftOut.Task.Revision))
+	if stale.Task != nil || stale.Offload != nil {
+		t.Fatal("stale approval advanced the draft")
+	}
+	assertDraftApprovalButtons(t, revised.Outbox, revised.Task.ID, revised.Task.Revision)
+	approvePayload, _ := json.Marshal(map[string]any{"text": fmt.Sprintf("/approve %s r%d", revised.Task.ID, revised.Task.Revision)})
 	appSig := contracts.Signal{
 		SchemaVersion:  "1",
 		Source:         "web:dev-1",
@@ -310,7 +316,7 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	if ready.Task.Status != contracts.TaskWaitingApproval || !strings.Contains(model.prompt, "broken keyboard shortcut") || !strings.Contains(model.prompt, "Use example/app") {
 		t.Fatalf("incomplete follow-up: %+v, %s", ready.Task, model.prompt)
 	}
-	assertDraftApprovalButtons(t, ready.Outbox, ready.Task.ID)
+	assertDraftApprovalButtons(t, ready.Outbox, ready.Task.ID, ready.Task.Revision)
 	inline := ownerTurn("inline-edit", "/edit "+ready.Task.ID+" adjust the labels")
 	if inline.Offload == nil || inline.Task.ApprovalBinding != nil {
 		t.Fatalf("expected direct re-draft: %+v", inline)
@@ -322,7 +328,7 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 
 }
 
-func assertDraftApprovalButtons(t *testing.T, outbox []contracts.OutboxAction, taskID string) {
+func assertDraftApprovalButtons(t *testing.T, outbox []contracts.OutboxAction, taskID string, revision int) {
 	t.Helper()
 	if len(outbox) != 1 {
 		t.Fatalf("expected 1 reply outbox action, got %d", len(outbox))
@@ -338,7 +344,7 @@ func assertDraftApprovalButtons(t *testing.T, outbox []contracts.OutboxAction, t
 	if len(rp.Buttons) != 1 || len(rp.Buttons[0]) != 3 {
 		t.Fatalf("expected 1 row of 3 approval buttons, got %+v", rp.Buttons)
 	}
-	if rp.Buttons[0][0].Label != "Approve" || rp.Buttons[0][0].Data != "/approve "+taskID {
+	if rp.Buttons[0][0].Label != "Approve" || rp.Buttons[0][0].Data != fmt.Sprintf("/approve %s r%d", taskID, revision) {
 		t.Fatalf("unexpected approve button: %+v", rp.Buttons[0][0])
 	}
 	if rp.Buttons[0][1].Data != "/edit "+taskID {
