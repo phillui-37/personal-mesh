@@ -167,7 +167,7 @@ const defaults = new Map([
       dream_model: "pool/local-strong",
       issue_guard_models: [],
       vision: { enabled: false, models: [], timeout_seconds: 15, max_image_bytes: 4194304, max_output_bytes: 2000 },
-      image_gen: { enabled: false, comfyui_gateway_url: "", comfyui_url: "", comfyui_guard_url: "", magpie_fallback: false, magpie_model: "", timeout_seconds: 120 },
+      image_gen: { enabled: false, comfyui_gateway_url: "", comfyui_url: "", comfyui_guard_url: "", magpie_fallback: false, magpie_model: "custom/image", magpie_fallback_model: "custom/backup", timeout_seconds: 120 },
       web_search: { enabled: false, default_count: 4, timeout_seconds: 15, max_result_bytes: 4000 },
       telegram_poller: { enabled: false, account_id: "", allowed_user_ids: [], poll_timeout_seconds: 0 },
       notifications: { enabled: false, targets: [], events: [] },
@@ -1344,6 +1344,21 @@ const run = async () => {
   }));
   await get("settings-refresh-models-btn").dispatch("click");
   assert.ok(get("settings-models-picker").textContent.includes(hostile));
+  const imagePrimary = get("cfg-img-magpie-model");
+  const imageFallback = get("cfg-img-magpie-fallback-model");
+  for (const [picker, saved] of [[imagePrimary, "custom/image"], [imageFallback, "custom/backup"]]) {
+    assert.equal(picker.value, saved);
+    assert.ok(picker.children.some(option => option.value === saved));
+    assert.ok(picker.children.some(option => option.textContent === hostile));
+  }
+  assert.ok(imageFallback.children.some(option => option.value === "" && option.textContent === "None (disabled)"));
+  imagePrimary.value = "group/workhorse";
+  imageFallback.value = "";
+  enqueue("PUT", "/local/settings", response(200, settingsFixture(3, "info", ["image_gen"])));
+  await get("settings-models-form").dispatch("submit");
+  const imagePatch = JSON.parse(calls.findLast(c => c.method === "PUT" && c.url === "/local/settings").body).image_gen;
+  assert.equal(imagePatch.magpie_model, "group/workhorse");
+  assert.equal(imagePatch.magpie_fallback_model, "");
   const modelCards = get("settings-models-picker").children;
   const workhorseCard = modelCards.find((c) => c.children[0].children[0].children[0].textContent === "group/workhorse");
   const fastCard = modelCards.find((c) => c.children[0].children[0].children[0].textContent === "pool/local-fast");

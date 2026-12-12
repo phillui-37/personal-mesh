@@ -3,10 +3,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -388,4 +390,34 @@ func TestChainedImageGeneratorComfyUIGateway(t *testing.T) {
 			t.Fatalf("unexpected fallback result: %+v", res)
 		}
 	})
+}
+
+func TestMagpieModelRetryAfterReload(t *testing.T) {
+	dir := t.TempDir()
+	g := NewChainedImageGenerator(ImageGenConfig{MagpieFallback: true, MagpieModel: "old"}, "", dir, "")
+	g.SetModels("primary", "backup")
+	var attempts int
+	var deadline time.Time
+	g.runCmd = func(ctx context.Context, _ string, args, _ []string) ([]byte, []byte, error) {
+		attempts++
+		end, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("missing timeout")
+		}
+		if attempts == 1 {
+			deadline = end
+			if !slices.Contains(args, "--model=primary") {
+				t.Fatal(args)
+			}
+			return nil, nil, errors.New("primary unavailable")
+		}
+		if !end.Equal(deadline) || !slices.Contains(args, "--model=backup") {
+			t.Fatal(args, end)
+		}
+		return nil, nil, os.WriteFile(filepath.Join(dir, "sample.png"), minimalPNGBytes(), 0600)
+	}
+	res, err := g.Generate(context.Background(), ImageGenRequest{TaskID: "sample", Prompt: "tree"})
+	if err != nil || attempts != 2 || res.Backend != "magpie" || res.FallbackReason == "" {
+		t.Fatalf("attempts=%d result=%+v error=%v", attempts, res, err)
+	}
 }
