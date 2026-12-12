@@ -71,7 +71,7 @@ func TestFormatIssueDraftPreview_TruncatesLongBodyPreservingFooter(t *testing.T)
 	if len([]rune(preview)) > 3800 {
 		t.Fatalf("expected preview <= 3800 runes, got %d", len([]rune(preview)))
 	}
-	for _, want := range []string{"example/app", "bug-report", "fix(ui): crash", "bug, ui", "/approve task-123 r2", "/edit task-123 [changes]", "/reject task-123", "truncated"} {
+	for _, want := range []string{"example/app", "bug-report", "fix(ui): crash", "bug, ui", "/approve task-123 r2", "/edit task-123 r2 [changes]", "/reject task-123 r2", "truncated"} {
 		if !strings.Contains(preview, want) {
 			t.Fatalf("expected %q in preview:\n%s", want, preview)
 		}

@@ -168,7 +168,7 @@ func FormatIssueDraftPreview(repo, templateSlug, title string, labels []string, 
 	}
 	header := fmt.Sprintf("GitHub Issue Draft Ready for Approval\nRepo: %s\nTemplate: %s\nTitle: %s\nLabels: %s\n\n",
 		repo, tplDisplay, title, labelsDisplay)
-	footer := fmt.Sprintf("\n\nReview and confirm:\n/approve %s r%d\n/edit %s [changes]\n/reject %s", taskID, revision, taskID, taskID)
+	footer := fmt.Sprintf("\n\nReview and confirm:\n/approve %s r%d\n/edit %s r%d [changes]\n/reject %s r%d", taskID, revision, taskID, revision, taskID, revision)
 
 	budget := MaxDraftPreviewRunes - utf8.RuneCountInString(header) - utf8.RuneCountInString(footer)
 	if budget < 200 {
@@ -397,8 +397,8 @@ func DraftGitHubIssue(ctx context.Context, req IssueDraftRequest) (IssueDraftOut
 	payloadHex := hex.EncodeToString(sum[:])
 	payloadB64 := base64.StdEncoding.EncodeToString(payloadBytes)
 	preview := FormatIssueDraftPreview(targetRepo, tplSlug, title, normLabels, body, req.TaskID, req.TaskRevision)
-	summary := fmt.Sprintf("Drafted GitHub issue for %s (%s): %s. Use /approve %s r%d, /edit %s [changes], or /reject %s.",
-		targetRepo, nonEmptyOr(tplSlug, "free-form"), title, req.TaskID, req.TaskRevision, req.TaskID, req.TaskID)
+	summary := fmt.Sprintf("Drafted GitHub issue for %s (%s): %s. Use /approve %s r%d, /edit %s r%d [changes], or /reject %s r%d.",
+		targetRepo, nonEmptyOr(tplSlug, "free-form"), title, req.TaskID, req.TaskRevision, req.TaskID, req.TaskRevision, req.TaskID, req.TaskRevision)
 
 	return IssueDraftOutcome{
 		Repo:          targetRepo,

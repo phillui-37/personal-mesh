@@ -1644,10 +1644,12 @@ const run = async () => {
   assert.ok(get("inbox-approvals-summary").textContent.includes("1 pending task approval"));
   assert.ok(get("status-summary-text").textContent.includes("Online"));
 
-  assert.equal(findSEButtons(get("tasks-list"), "Edit").length, 1);
-  enqueue("POST", "/local/tasks/t-wait-1/action", response(202, {}));
-  await findSEButtons(get("tasks-list"), "Approve")[0].dispatch("click");
-  assert.deepEqual(JSON.parse(calls.find(c => c.url === "/local/tasks/t-wait-1/action").body), {action: "approve", note: "r7"});
+  for (const label of ["Approve", "Edit", "Reject"]) {
+    const url = "/local/tasks/t-wait-1/action";
+    enqueue("POST", url, response(202, {}));
+    await findSEButtons(get("tasks-list"), label)[0].dispatch("click");
+    assert.deepEqual(JSON.parse(calls.filter(c => c.url === url).at(-1).body), {action: label.toLowerCase(), note: "r7"});
+  }
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");

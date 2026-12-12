@@ -61,7 +61,8 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	// 2. Mock GitHub REST API and initialize Publisher.
 	var createdTitle, createdBody string
 	var postCount int
-	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := githubRoundTrip(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/example/app/issues":
@@ -80,14 +81,14 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
-	}))
-	defer ghAPI.Close()
+		return w.Result(), nil
+	})
 
 	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
-		APIBase:      ghAPI.URL,
+		APIBase:      "https://api.example.org",
 		Token:        "ghp-test",
 		AllowedRepos: []string{"example/app"},
-		HTTPClient:   ghAPI.Client(),
+		HTTPClient:   &http.Client{Transport: transport},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +177,7 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Editing consumes the first binding. A plain owner follow-up revises the same task.
+	// Editing consumes the first binding. An explicit owner follow-up revises the same task.
 	ownerTurn := func(event, text string) assistant.TriageOutcome {
 		t.Helper()
 		sig := inSig
@@ -195,7 +196,7 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 		}
 		return out
 	}
-	edit := ownerTurn("edit-draft", "/edit "+draftOut.Task.ID)
+	edit := ownerTurn("edit-draft", fmt.Sprintf("/edit %s r%d", draftOut.Task.ID, draftOut.Task.Revision))
 	if edit.Task == nil || edit.Task.ApprovalBinding != nil || edit.Task.Status != contracts.TaskWaitingUser || edit.Offload != nil {
 		t.Fatalf("unexpected edit: %+v", edit)
 	}
@@ -203,7 +204,7 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	if err != nil || persisted.ApprovalBinding != nil || persisted.IssueDraft == nil {
 		t.Fatalf("edit did not invalidate stored approval: %+v, %v", persisted, err)
 	}
-	change := ownerTurn("change-draft", "include keyboard shortcuts")
+	change := ownerTurn("change-draft", "issue: include keyboard shortcuts")
 	if change.Task == nil || change.Task.ID != draftOut.Task.ID || change.Offload == nil {
 		t.Fatalf("unexpected revision: %+v", change)
 	}
@@ -227,9 +228,11 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	}
 
 	// 5. Owner runs /approve <task_id> -> PoolDeterministic enqueues consumer.github -> Dispatch creates issue #88.
-	stale := ownerTurn("stale", fmt.Sprintf("/approve %s r%d", draftOut.Task.ID, draftOut.Task.Revision))
-	if stale.Task != nil || stale.Offload != nil {
-		t.Fatal("stale approval advanced the draft")
+	for _, action := range []string{"approve", "edit", "reject"} {
+		stale := ownerTurn("stale-"+action, fmt.Sprintf("/%s %s r%d", action, draftOut.Task.ID, draftOut.Task.Revision))
+		if stale.Task != nil || stale.Offload != nil {
+			t.Fatalf("stale %s advanced the draft", action)
+		}
 	}
 	assertDraftApprovalButtons(t, revised.Outbox, revised.Task.ID, revised.Task.Revision)
 	approvePayload, _ := json.Marshal(map[string]any{"text": fmt.Sprintf("/approve %s r%d", revised.Task.ID, revised.Task.Revision)})
@@ -302,18 +305,18 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 		return out
 	}
 	finalDraft := model.replyJSON
-	model.replyJSON = `{"needs_clarification":true,"clarification_question":"Which repository?"}`
+	model.replyJSON = `{"needs_clarification":true,"clarification_question":"Which repository, example/lib or example/app?"}`
 	waiting := runDraft(next.Offload)
 	if waiting.Task.Status != contracts.TaskWaitingUser {
 		t.Fatalf("expected clarification: %+v", waiting.Task)
 	}
 	model.replyJSON = finalDraft
-	clarification := ownerTurn("clarify-repo", "Use example/app")
+	clarification := ownerTurn("clarify-repo", "issue: the second one")
 	if clarification.Offload == nil || clarification.Task.ID != next.Task.ID {
 		t.Fatalf("missing continuation: %+v", clarification)
 	}
 	ready := runDraft(clarification.Offload)
-	if ready.Task.Status != contracts.TaskWaitingApproval || !strings.Contains(model.prompt, "broken keyboard shortcut") || !strings.Contains(model.prompt, "Use example/app") {
+	if ready.Task.Status != contracts.TaskWaitingApproval || !strings.Contains(model.prompt, "broken keyboard shortcut") || !strings.Contains(model.prompt, "Which repository, example/lib or example/app?") || !strings.Contains(model.prompt, "the second one") {
 		t.Fatalf("incomplete follow-up: %+v, %s", ready.Task, model.prompt)
 	}
 	assertDraftApprovalButtons(t, ready.Outbox, ready.Task.ID, ready.Task.Revision)
@@ -347,10 +350,10 @@ func assertDraftApprovalButtons(t *testing.T, outbox []contracts.OutboxAction, t
 	if rp.Buttons[0][0].Label != "Approve" || rp.Buttons[0][0].Data != fmt.Sprintf("/approve %s r%d", taskID, revision) {
 		t.Fatalf("unexpected approve button: %+v", rp.Buttons[0][0])
 	}
-	if rp.Buttons[0][1].Data != "/edit "+taskID {
+	if rp.Buttons[0][1].Data != fmt.Sprintf("/edit %s r%d", taskID, revision) {
 		t.Fatal(rp.Buttons)
 	}
-	if rp.Buttons[0][2].Label != "Reject" || rp.Buttons[0][2].Data != "/reject "+taskID {
+	if rp.Buttons[0][2].Label != "Reject" || rp.Buttons[0][2].Data != fmt.Sprintf("/reject %s r%d", taskID, revision) {
 		t.Fatalf("unexpected reject button: %+v", rp.Buttons[0][2])
 	}
 }

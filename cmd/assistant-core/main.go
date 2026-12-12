@@ -1697,17 +1697,18 @@ func approvalButtonsForTask(taskID string, issueRevision int) [][]assistant.Repl
 	if taskID == "" {
 		return nil
 	}
-	approveData := "/approve " + taskID
+	target := taskID
 	if issueRevision > 0 {
-		approveData += fmt.Sprintf(" r%d", issueRevision)
+		target += fmt.Sprintf(" r%d", issueRevision)
 	}
-	rejectData := "/reject " + taskID
+	approveData := "/approve " + target
+	rejectData := "/reject " + target
 	if len(approveData) > 64 || len(rejectData) > 64 {
 		return nil
 	}
 	row := []assistant.ReplyButton{{Label: "Approve", Data: approveData}}
 	if issueRevision > 0 {
-		row = append(row, assistant.ReplyButton{Label: "Edit", Data: "/edit " + taskID})
+		row = append(row, assistant.ReplyButton{Label: "Edit", Data: "/edit " + target})
 	}
 	return [][]assistant.ReplyButton{append(row, assistant.ReplyButton{Label: "Reject", Data: rejectData})}
 }
@@ -2438,7 +2439,9 @@ func handleLane2DraftGitHubIssue(
 
 	task.IssueDraft = nil
 	if cur == contracts.TaskWaitingUser {
+		draftContext.Question = replyText
 		task.IssueDraft = &draftContext
+		replyText = assistant.IssueClarificationPrompt(taskID, nextRevision, replyText)
 	}
 	task.Status = cur
 	task.Summary = summary

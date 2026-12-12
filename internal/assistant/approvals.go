@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -270,6 +271,12 @@ func DefaultReceptionistWithOptions(
 		now := nowFn()
 		var body struct {
 			Text string `json:"text"`
+			Metadata struct {
+				ReplyTo struct {
+					Text    string `json:"text"`
+					FromBot bool   `json:"from_bot"`
+				} `json:"reply_to"`
+			} `json:"metadata"`
 		}
 		_ = json.Unmarshal(sig.Payload, &body)
 
@@ -279,19 +286,28 @@ func DefaultReceptionistWithOptions(
 			}
 		}
 
-		if body.Text != "" && sig.ConversationID != "" && opts.GitHubIssueCreationEnabled && CanReadOwnerMemory(sig, opts) {
+		// Only explicit continuations or a quote of our current prompt belong to a draft.
+		reply := body.Metadata.ReplyTo
+		quoted := reply.FromBot && strings.HasPrefix(reply.Text, "Issue draft ")
+		changes, explicit := strings.CutPrefix(strings.TrimSpace(body.Text), "issue:")
+		changes = strings.TrimSpace(changes)
+		if (quoted || explicit) && changes != "" && sig.ConversationID != "" && opts.GitHubIssueCreationEnabled && CanReadOwnerMemory(sig, opts) {
 			waiting, err := store.ListTasks(ctx, TaskFilter{Status: contracts.TaskWaitingUser, ConversationID: sig.ConversationID})
 			if err != nil {
 				return TriageOutcome{}, err
 			}
 			var matches []contracts.Task
 			for _, task := range waiting {
-				if task.IssueDraft != nil && sameIssueConversation(task, sig) {
+				if task.IssueDraft != nil && sameIssueConversation(task, sig) &&
+					(!quoted || strings.HasPrefix(reply.Text, issuePromptHeader(task.ID, task.Revision))) {
 					matches = append(matches, task)
 				}
 			}
 			if len(matches) == 1 {
-				return reviseIssue(matches[0], sig, body.Text, now, opts), nil
+				return reviseIssue(matches[0], sig, changes, now, opts), nil
+			}
+			if quoted && len(matches) == 0 {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "Reply to the latest issue draft prompt."}}, nil
 			}
 			if len(matches) > 1 {
 				var choices strings.Builder
@@ -1476,6 +1492,19 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		if err != nil {
 			return TriageOutcome{}, err
 		}
+		// Buttons must identify the displayed revision. Typed /edit can also
+		// target the current draft directly, with optional inline instructions.
+		if existing.IssueDraft != nil || (existing.ApprovalBinding != nil && existing.ApprovalBinding.Action == "create_issue") {
+			expected := fmt.Sprintf("r%d", existing.Revision)
+			tag := issueRevisionTag.FindStringSubmatch(cmd.Note)
+			if (sig.EventKind == contracts.EventApproval || cmd.Kind == "approve") && cmd.Note != expected ||
+				tag != nil && (tag[1] != expected || existing.Status != contracts.TaskWaitingApproval) {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "Use the latest issue preview."}}, nil
+			}
+			if tag != nil && cmd.Kind == "edit" {
+				cmd.Note = strings.TrimSpace(cmd.Note[len(expected):])
+			}
+		}
 		if cmd.Kind == "edit" && existing.Status == contracts.TaskWaitingUser && opts.GitHubIssueCreationEnabled && existing.IssueDraft != nil && sameIssueConversation(*existing, sig) {
 			if cmd.Note == "" {
 				return TriageOutcome{Reply: &ReplyPayload{Text: "Use /edit " + existing.ID + " <details> to update this draft."}}, nil
@@ -1516,9 +1545,6 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 				return TriageOutcome{
 					Reply: &ReplyPayload{Text: fmt.Sprintf("無法批准任務 %s：%s", existing.ID, err.Error())},
 				}, nil
-			}
-			if existing.ApprovalBinding.Action == "create_issue" && cmd.Note != fmt.Sprintf("r%d", existing.Revision) {
-				return TriageOutcome{Reply: &ReplyPayload{Text: "Use the approval command on the latest issue preview."}}, nil
 			}
 			cp.Revision = existing.Revision + 1
 			consumedBinding := *existing.ApprovalBinding
@@ -1698,6 +1724,16 @@ func authorizeApprovalCommand(sig contracts.Signal, opts ReceptionistOptions) bo
 	return strings.TrimSpace(sig.Actor) != ""
 }
 
+var issueRevisionTag = regexp.MustCompile(`^(r[0-9]+)(?:\s|$)`)
+
+func issuePromptHeader(id string, revision int) string {
+	return fmt.Sprintf("Issue draft %s r%d\n", id, revision)
+}
+
+func IssueClarificationPrompt(id string, revision int, question string) string {
+	return issuePromptHeader(id, revision) + question + "\nQuote this prompt, type issue: <details>, or use /edit " + id + " <details>."
+}
+
 func sameIssueConversation(task contracts.Task, sig contracts.Signal) bool {
 	return task.CancelRequestedAt == nil && task.SupersededBy == "" &&
 		task.ConversationID != "" && task.ConversationID == sig.ConversationID &&
@@ -1710,10 +1746,17 @@ func reviseIssue(task contracts.Task, sig contracts.Signal, changes string, now 
 	task.Revision++
 	task.UpdatedAt = now
 	task.ApprovalBinding = nil
-	out := TriageOutcome{Task: &task, Reply: &ReplyPayload{Text: "What would you like to change in the issue?"}}
-	if changes != "" {
+	out := TriageOutcome{Task: &task, Reply: &ReplyPayload{}}
+	if changes == "" {
+		task.IssueDraft.Question = "What would you like to change in the issue?"
+		out.Reply.Text = IssueClarificationPrompt(task.ID, task.Revision, task.IssueDraft.Question)
+	} else {
 		task.Status = contracts.TaskActive
 		draft := *task.IssueDraft
+		if draft.Question != "" {
+			changes = "Draft clarification: " + draft.Question + "\nOwner answer: " + changes
+			draft.Question = ""
+		}
 		draft.Text = strings.TrimSpace(historyTextLimit(draft.Text, 2*MaxDraftIssueBodyBytes) + "\n\n" + changes)
 		task.IssueDraft = &draft
 		out.Offload = issueDraftSignal(sig, task.ID, nonEmptyOr(opts.IssueTemplateOwnerID, opts.AuthorizedOwnerID), draft, task.Revision, now)

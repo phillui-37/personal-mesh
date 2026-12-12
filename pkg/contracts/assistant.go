@@ -72,6 +72,7 @@ func ValidTaskTransition(from, to TaskStatus) bool {
 
 // IssueDraftContext retains the inputs needed while a draft awaits owner changes.
 type IssueDraftContext struct {
+	Question      string `json:"question,omitempty"`
 	PreviousDraft string `json:"previous_draft,omitempty"`
 	Text          string `json:"text"`
 	Repo          string `json:"repo"`

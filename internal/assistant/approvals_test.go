@@ -377,3 +377,29 @@ func TestEditCommandWithInlineChanges(t *testing.T) {
 		t.Fatal("ordinary prose parsed as an edit command")
 	}
 }
+
+func TestIssueButtonsRequireDisplayedRevision(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	binding := assistant.ComputeApprovalBinding("example/app", "", "", "create_issue", []byte(`{"title":"Update"}`), 4)
+	sig := contracts.Signal{Source: "web:device", EventID: "seed", Actor: "owner", EventKind: contracts.EventApproval,
+		Lane: contracts.LaneInteractive, ConversationID: "web:device", ReplyTarget: &contracts.ReplyTarget{Channel: "web", Address: "device"}}
+	task := &contracts.Task{ID: "draft", Revision: 4, Status: contracts.TaskWaitingApproval, ApprovalBinding: &binding,
+		ConversationID: sig.ConversationID, OriginChannel: sig.ReplyTarget}
+	if _, err := store.IngestSignal(ctx, sig); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{SignalSource: sig.Source, SignalEventID: sig.EventID, Task: task, IsNewTask: true}); err != nil {
+		t.Fatal(err)
+	}
+	rec := assistant.DefaultReceptionistWithOptions(store, nil, nil, time.Now, assistant.ReceptionistOptions{AuthorizedOwnerID: "owner", GitHubIssueCreationEnabled: true})
+	for _, action := range []string{"edit", "reject"} {
+		for _, revision := range []string{"", " r2", " r4"} {
+			sig.Payload, _ = json.Marshal(map[string]string{"text": "/" + action + " draft" + revision})
+			out, err := rec(ctx, assistant.StoredSignal{Signal: sig})
+			if err != nil || (out.Task != nil) != (revision == " r4") || out.Offload != nil {
+				t.Fatalf("%s%q: %+v, %v", action, revision, out, err)
+			}
+		}
+	}
+}

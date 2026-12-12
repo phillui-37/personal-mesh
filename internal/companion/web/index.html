@@ -5294,17 +5294,18 @@
             const approveBtn = element("button", "Approve");
             approveBtn.type = "button";
             const isIssue = task.approval_binding?.action === "create_issue";
-            approveBtn.addEventListener("click", () => sendTaskAction(id, "approve", isIssue ? `r${task.revision}` : undefined));
+            const revision = isIssue ? `r${task.revision}` : undefined;
+            approveBtn.addEventListener("click", () => sendTaskAction(id, "approve", revision));
             barBtns.push(approveBtn);
             if (isIssue) {
               const editBtn = element("button", "Edit", "secondary");
               editBtn.type = "button";
-              editBtn.addEventListener("click", () => sendTaskAction(id, "edit"));
+              editBtn.addEventListener("click", () => sendTaskAction(id, "edit", revision));
               barBtns.push(editBtn);
             }
             const rejectBtn = element("button", "Reject", "secondary");
             rejectBtn.type = "button";
-            rejectBtn.addEventListener("click", () => sendTaskAction(id, "reject"));
+            rejectBtn.addEventListener("click", () => sendTaskAction(id, "reject", revision));
             barBtns.push(rejectBtn);
           } else if (!isTerminal) {
             const cancelBtn = element("button", "Cancel", "secondary");
