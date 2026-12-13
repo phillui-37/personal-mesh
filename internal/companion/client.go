@@ -567,9 +567,10 @@ func (c *Client) UpdatePersonaBase(ctx context.Context, content, expectedSHA256 
 
 // InfoSourcesDoc mirrors assistant-core GET/PUT /v1/info-sources.
 type InfoSourcesDoc struct {
-	Enabled bool            `json:"enabled"`
-	Sources json.RawMessage `json:"sources"`
-	SHA256  string          `json:"sha256,omitempty"`
+	Enabled  bool            `json:"enabled"`
+	Sources  json.RawMessage `json:"sources"`
+	Statuses json.RawMessage `json:"statuses,omitempty"`
+	SHA256   string          `json:"sha256,omitempty"`
 }
 
 // GetInfoSources fetches the configured daily personal info sources from assistant-core.
