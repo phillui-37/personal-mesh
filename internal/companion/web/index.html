@@ -3265,12 +3265,17 @@
         "Inspect Trace": ["トレースを表示", "查看追踪", "查看追蹤"],
         "Ack & Hide": ["確認して非表示", "确认并隐藏", "確認並隱藏"],
         "pending": ["保留中", "待处理", "待處理"],
+        "new": ["新規", "新建", "新增"],
         "running": ["実行中", "运行中", "執行中"],
         "completed": ["完了", "已完成", "已完成"],
         "failed": ["失敗", "失败", "失敗"],
         "cancelled": ["キャンセル済み", "已取消", "已取消"],
+        "waiting_user": ["ユーザー入力待ち", "等待用户输入", "等待使用者輸入"],
+        "waiting_consumer": ["実行先待ち", "等待执行器", "等待執行器"],
+        "waiting_worker": ["ワーカー待ち", "等待工作节点", "等待工作節點"],
         "waiting_approval": ["承認待ち", "待审批", "待審核"],
         "unknown": ["不明", "未知", "未知"],
+        "Review pending approvals": ["承認待ちを確認", "查看待审批项", "檢視待審核項目"],
         "Sync complete.": ["同期が完了しました。", "同步完成。", "同步完成。"],
         "Owner profile saved.": ["所有者プロフィールを保存しました。", "已保存所有者资料。", "已儲存擁有者資料。"],
         "Self-evolve settings saved.": ["自己進化の設定を保存しました。", "已保存自我演化设置。", "已儲存自我演化設定。"],
@@ -5274,7 +5279,7 @@
           if (n) names.add(n);
         }
         const sorted = [...names].sort();
-        const opts = [(() => { const o = element("option", "All nodes"); o.value = ""; return o; })()];
+        const opts = [(() => { const o = localizedElement("option", "All nodes"); o.value = ""; return o; })()];
         for (const n of sorted) {
           const o = element("option", n);
           o.value = n;
@@ -5758,9 +5763,11 @@
         }
         const mobileBtn = document.getElementById("mobile-jump-approvals");
         if (mobileBtn) {
-          mobileBtn.textContent = waitingCount > 0
-            ? `Review ${waitingCount} pending approval${waitingCount === 1 ? "" : "s"}`
-            : "Jump to Tasks & Approvals";
+          if (waitingCount > 0) {
+            setLocalizedText(mobileBtn, "Review pending approvals", ` (${waitingCount})`);
+          } else {
+            setLocalizedText(mobileBtn, "Jump to Tasks & Approvals");
+          }
         }
 
         const baseVisible = taskFilterMode === "active"
@@ -6943,7 +6950,7 @@
           meta.textContent = `${settings.enabled ? "enabled" : "disabled"} · ${String(total)} stickers · ${String(packs.length)} packs`;
 
           if (packSel) {
-            const opts = [element("option", "All packs")];
+            const opts = [localizedElement("option", "All packs")];
             opts[0].value = "";
             for (const p of packs) {
               const o = element("option", String(p));

@@ -254,7 +254,18 @@ const context = vm.createContext({
     },
     querySelectorAll: (selector) => {
       if (selector === "#cockpit-shell *") return [staticNav, chatField];
-      if (selector === "[data-i18n-key]") return [...ids.values()].filter(node => "i18nKey" in node.dataset);
+      if (selector === "[data-i18n-key]") {
+        const seen = new Set();
+        const found = [];
+        const walk = (node) => {
+          if (!node || seen.has(node)) return;
+          seen.add(node);
+          if (node.dataset && "i18nKey" in node.dataset) found.push(node);
+          for (const child of node.children || []) walk(child);
+        };
+        for (const node of ids.values()) walk(node);
+        return found;
+      }
       return [];
     }
   },
@@ -369,11 +380,41 @@ const run = async () => {
   assert.equal(get("context-freeze-summary").textContent, "すべて有効");
   vm.runInContext("renderContextFreezeState({ memory_disabled: true, diary_disabled: true })", context);
   assert.equal(get("context-freeze-summary").textContent, "凍結中: 記憶, 日記");
+  // Refreshing tasks, node filter, sticker packs, and mobile approvals button stays localized and re-localizes on locale switch.
+  defaults.set("/local/tasks", {
+    tasks: [
+      { id: "t-i18n-1", title: "Clarify draft", status: "waiting_user" },
+      { id: "t-i18n-2", title: "Review draft", status: "waiting_approval" },
+      { id: "t-i18n-3", title: "Queued", status: "new" },
+      { id: "t-i18n-4", title: "Consumer", status: "waiting_consumer" },
+      { id: "t-i18n-5", title: "Worker", status: "waiting_worker" }
+    ]
+  });
+  defaults.set("/local/stickers", { settings: { enabled: true }, packs: ["demo"], total: 0, stickers: [] });
+  await refresh("refresh");
+  await get("stickers-refresh-btn").dispatch("click");
+  vm.runInContext("renderContextFreezeState({ memory_disabled: true, diary_disabled: true })", context);
+  assert.equal(get("context-freeze-summary").textContent, "凍結中: 記憶, 日記");
+  assert.equal(get("tasks-node-filter").children[0].textContent, "すべてのノード");
+  assert.equal(get("stickers-filter-pack").children[0].textContent, "すべてのパック");
+  assert.equal(get("mobile-jump-approvals").textContent, "承認待ちを確認 (1)");
+  for (const statusJa of ["ユーザー入力待ち", "承認待ち", "新規", "実行先待ち", "ワーカー待ち"]) {
+    assert.ok(get("tasks-list").textContent.includes(statusJa), "missing localized status: " + statusJa);
+  }
   language.value = "zh-CN";
   language.dispatch("change");
   assert.equal(get("context-freeze-summary").textContent, "已冻结: 记忆, 日记");
+  assert.equal(get("tasks-node-filter").children[0].textContent, "所有节点");
+  assert.equal(get("stickers-filter-pack").children[0].textContent, "所有贴纸包");
+  assert.equal(get("mobile-jump-approvals").textContent, "查看待审批项 (1)");
+  assert.ok(get("tasks-list").textContent.includes("等待用户输入"));
+  defaults.set("/local/tasks", { tasks: [] });
+  defaults.set("/local/stickers", { settings: { enabled: false }, packs: [], total: 0, stickers: [] });
+  await refresh("refresh");
+  assert.equal(get("mobile-jump-approvals").textContent, "跳转到任务与审批");
   language.value = "ja";
   language.dispatch("change");
+  assert.equal(get("mobile-jump-approvals").textContent, "タスクと承認へ移動");
   vm.runInContext("renderContextFreezeState({})", context);
   assert.equal(get("context-freeze-summary").textContent, "すべて有効");
   vm.runInContext('showMessage(' + JSON.stringify(hostile) + ', true)', context);
