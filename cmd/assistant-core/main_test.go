@@ -2667,3 +2667,20 @@ func TestRuntimeHotReloadRefs_FallbackModelAndContextFreeze(t *testing.T) {
 	}
 	freezeMu.RUnlock()
 }
+
+func TestIssueApprovalCallbackSize(t *testing.T) {
+	for _, editable := range []bool{true, false} {
+		revision, size := 0, 55
+		if editable {
+			revision, size = 12, 51
+		}
+		id := strings.Repeat("a", size)
+		rows := assistant.ApprovalButtonsForTask(id, revision)
+		if len(rows) != 1 || len(rows[0]) != map[bool]int{true: 3, false: 2}[editable] {
+			t.Fatalf("unexpected buttons: %+v", rows)
+		}
+		if rows := assistant.ApprovalButtonsForTask(id+"a", revision); len(rows) != 0 {
+			t.Fatalf("oversized callback: %+v", rows)
+		}
+	}
+}

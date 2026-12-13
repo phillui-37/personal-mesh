@@ -606,6 +606,7 @@ func runContext(ctx context.Context, args []string) error {
 
 	var twoLane *assistant.TwoLaneOrchestrator
 	var triageClient, deepClient, mechClient *assistant.OpenAIModelClient
+	var chainedImageGen *assistant.ChainedImageGenerator
 	var skillRegistry *assistant.SkillRegistry
 	if cfg.TwoLaneEnabled {
 		var personaDoc assistant.PersonaDocument
@@ -775,7 +776,8 @@ func runContext(ctx context.Context, args []string) error {
 			if strings.TrimSpace(cfg.StateDir) == "" {
 				mediaDir = filepath.Join(os.TempDir(), "assistant-media")
 			}
-			imageGen = assistant.NewChainedImageGenerator(cfg.ImageGen, imgGenComfyToken, mediaDir, cfg.ModelHubURL)
+			chainedImageGen = assistant.NewChainedImageGenerator(cfg.ImageGen, imgGenComfyToken, mediaDir, cfg.ModelHubURL)
+			imageGen = chainedImageGen
 		}
 		if memoryOwner != "" {
 			stickersDir := filepath.Join(cfg.StateDir, "stickers")
@@ -1202,6 +1204,8 @@ func runContext(ctx context.Context, args []string) error {
 
 	daguDiscoverURL, daguDiscoverTok := selectDaguStatusEndpoint(cfg, daguCreds)
 	hotReloadRefs := &runtimeHotReloadRefs{
+		imageGen:         chainedImageGen,
+		startupImageGen:  cfg.ImageGen,
 		logger:           logger,
 		modelClient:      modelClient,
 		triageClient:     triageClient,
@@ -1692,22 +1696,6 @@ func effectiveHoldAllNonOwner(opts backendPoolOptions) bool {
 	return opts.HoldAllNonOwnerIssuesFn != nil && opts.HoldAllNonOwnerIssuesFn()
 }
 
-func approvalButtonsForTask(taskID string) [][]assistant.ReplyButton {
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
-		return nil
-	}
-	approveData := "/approve " + taskID
-	rejectData := "/reject " + taskID
-	if len(approveData) > 64 || len(rejectData) > 64 {
-		return nil
-	}
-	return [][]assistant.ReplyButton{{
-		{Label: "Approve", Data: approveData},
-		{Label: "Reject", Data: rejectData},
-	}}
-}
-
 func buildReconcilerHoldSignal(iss assistant.GitHubIssueSnapshot, now time.Time) (contracts.Signal, error) {
 	repo := strings.TrimSpace(iss.Repo)
 	repoLower := strings.ToLower(repo)
@@ -1980,7 +1968,7 @@ func handleLane2ImageGen(
 			caption := fmt.Sprintf("畫好啦！（backend: %s）", res.Backend)
 			if res.FallbackReason != "" {
 				summary += " (fallback: " + res.FallbackReason + ")"
-				caption = fmt.Sprintf("畫好啦！（Windows ComfyUI 暫不可用：%s，已自動 fallback 去 %s）", res.FallbackReason, res.Backend)
+				caption = fmt.Sprintf("畫好啦！（%s，已自動 fallback 去 %s）", res.FallbackReason, res.Backend)
 			}
 			replyPayload = assistant.ReplyPayload{
 				Text:          caption,
@@ -2346,16 +2334,22 @@ func handleLane2DraftGitHubIssue(
 	}
 
 	var targetStatus contracts.TaskStatus
-	var replyText, summary string
+	var replyText, summary, draftTemplateSlug string
 	var binding *contracts.ApprovalBinding
 	nextRevision := task.Revision + 1
 
+	draftContext := contracts.IssueDraftContext{Text: rawText, Repo: repoHint, Template: templateHint}
+	if task.IssueDraft != nil {
+		draftContext.PreviousDraft = task.IssueDraft.PreviousDraft
+	}
 	if publisher == nil {
 		targetStatus = contracts.TaskCompleted
 		summary = "GitHub publisher is not configured"
 		replyText = "GitHub issue creation is not enabled; configure a GitHub PAT and allowlisted repo in Cockpit first."
 	} else {
 		draftOut, err := assistant.DraftGitHubIssue(ctx, assistant.IssueDraftRequest{
+			TaskRevision:  nextRevision,
+			PreviousDraft: draftContext.PreviousDraft,
 			OwnerID:       ownerID,
 			UserText:      rawText,
 			RepoHint:      repoHint,
@@ -2383,6 +2377,7 @@ func handleLane2DraftGitHubIssue(
 			targetStatus = contracts.TaskWaitingApproval
 			summary = draftOut.Summary
 			replyText = draftOut.ReplyText
+			draftTemplateSlug = draftOut.TemplateSlug
 			binding = &contracts.ApprovalBinding{
 				Repo:          draftOut.Repo,
 				Action:        "create_issue",
@@ -2426,6 +2421,17 @@ func handleLane2DraftGitHubIssue(
 		}
 	}
 
+	task.IssueDraft = nil
+	if cur == contracts.TaskWaitingUser {
+		draftContext.Question = replyText
+		task.IssueDraft = &draftContext
+		replyText = assistant.IssueClarificationPrompt(taskID, nextRevision, replyText)
+	} else if cur == contracts.TaskWaitingApproval && binding != nil {
+		task.IssueDraft = &contracts.IssueDraftContext{
+			Repo:     binding.Repo,
+			Template: draftTemplateSlug,
+		}
+	}
 	task.Status = cur
 	task.Summary = summary
 	task.Revision = nextRevision
@@ -2445,7 +2451,7 @@ func handleLane2DraftGitHubIssue(
 			Urgency: "normal",
 		}
 		if cur == contracts.TaskWaitingApproval && binding != nil {
-			rp.Buttons = approvalButtonsForTask(taskID)
+			rp.Buttons = assistant.ApprovalButtonsForTask(taskID, nextRevision)
 		}
 		inputBytes, err := json.Marshal(rp)
 		if err != nil {
@@ -3087,7 +3093,7 @@ func buildBackendPoolHandlerWithOptions(
 						notifyText += "\n" + assistant.SanitizeNotificationLine(ghMeta.HTMLURL, 200)
 					}
 					notifyText += fmt.Sprintf("\nTask: %s — Use /approve %s or /reject %s", taskID, taskID, taskID)
-					buttons := approvalButtonsForTask(taskID)
+					buttons := assistant.ApprovalButtonsForTask(taskID, 0)
 					notifyOutbox := assistant.BuildNotificationOutboxActionsWithButtons(
 						effectiveNotifications(opts),
 						assistant.NotifyEventApprovalRequested,
@@ -3232,6 +3238,9 @@ func buildBackendPoolHandlerWithOptions(
 		delegated := false
 		var extraEvents []contracts.TaskEvent
 		if decision.Delegate != nil && decision.Delegate.Consumer != "" {
+			normalized := *decision.Delegate
+			normalized.Consumer = assistant.NormalizeConsumer(normalized.Consumer)
+			decision.Delegate = &normalized
 			delegateInput := decision.Delegate.Input
 			canDelegate := true
 			if decision.Delegate.Consumer == dagu.ConsumerName {

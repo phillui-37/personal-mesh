@@ -41,7 +41,7 @@ func (d *Daemon) SendLocalChat(ctx context.Context, text string) (ChannelIngress
 	return d.client.SendChannelMessage(ctx, msg)
 }
 
-// SendLocalTaskAction submits a deterministic owner task command (approve, reject, cancel)
+// SendLocalTaskAction submits a deterministic owner task command (approve, edit, reject, cancel)
 // through assistant-core's fail-closed Lane 1 channel ingress.
 func (d *Daemon) SendLocalTaskAction(ctx context.Context, taskID, action, note string) (ChannelIngressReceipt, error) {
 	id := strings.TrimSpace(taskID)
@@ -50,7 +50,7 @@ func (d *Daemon) SendLocalTaskAction(ctx context.Context, taskID, action, note s
 	}
 	act := strings.ToLower(strings.TrimSpace(action))
 	switch act {
-	case "approve", "reject", "cancel":
+	case "approve", "edit", "reject", "cancel":
 	default:
 		return ChannelIngressReceipt{}, fmt.Errorf("unsupported task action %q", action)
 	}

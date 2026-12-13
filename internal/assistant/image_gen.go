@@ -13,18 +13,19 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 )
 
 const (
-	ImageGenConsumerName    = "consumer.image_gen"
-	defaultImageGenTimeout  = 120
-	maxImageGenTimeout      = 360
-	maxImageGenPromptBytes  = 2000
-	maxGeneratedImageBytes  = 15 << 20
-	comfyPollInterval       = 500 * time.Millisecond
+	ImageGenConsumerName   = "consumer.image_gen"
+	defaultImageGenTimeout = 120
+	maxImageGenTimeout     = 360
+	maxImageGenPromptBytes = 2000
+	maxGeneratedImageBytes = 15 << 20
+	comfyPollInterval      = 500 * time.Millisecond
 )
 
 // ImageGenRequest describes one image generation job routed through Lane 2.
@@ -49,13 +50,14 @@ type ImageGenerator interface {
 
 // ChainedImageGenerator tries local/remote ComfyUI (guarded) first and falls back to Magpie CLI.
 type ChainedImageGenerator struct {
-	cfg           ImageGenConfig
-	comfyToken    string
-	mediaDir      string
-	gatewayURL    string
-	httpClient    *http.Client
-	pollInterval  time.Duration
-	runCmd        func(ctx context.Context, bin string, args, env []string) (stdout, stderr []byte, err error)
+	modelsMu     sync.RWMutex
+	cfg          ImageGenConfig
+	comfyToken   string
+	mediaDir     string
+	gatewayURL   string
+	httpClient   *http.Client
+	pollInterval time.Duration
+	runCmd       func(ctx context.Context, bin string, args, env []string) (stdout, stderr []byte, err error)
 }
 
 // NewChainedImageGenerator constructs a B-then-A image generator writing artifacts under mediaDir.
@@ -85,6 +87,13 @@ func NewChainedImageGenerator(cfg ImageGenConfig, comfyToken, mediaDir, defaultG
 		pollInterval: comfyPollInterval,
 		runCmd:       runBoundedCommand,
 	}
+}
+
+// SetModels updates the pair used by subsequent Magpie attempts.
+func (g *ChainedImageGenerator) SetModels(primary, fallback string) {
+	g.modelsMu.Lock()
+	defer g.modelsMu.Unlock()
+	g.cfg.MagpieModel, g.cfg.MagpieFallbackModel = primary, fallback
 }
 
 // Generate attempts ComfyUI (primary B) if configured, falling back to Magpie (fallback A) on guard-block or error.
@@ -140,13 +149,24 @@ func (g *ChainedImageGenerator) Generate(ctx context.Context, req ImageGenReques
 	}
 
 	if g.cfg.MagpieFallback {
-		res, err := g.generateViaMagpie(runCtx, prompt, strings.TrimSpace(req.Size), outPath, filename)
+		g.modelsMu.RLock()
+		primary, fallback := strings.TrimSpace(g.cfg.MagpieModel), strings.TrimSpace(g.cfg.MagpieFallbackModel)
+		g.modelsMu.RUnlock()
+		size := strings.TrimSpace(req.Size)
+		res, err := g.generateViaMagpie(runCtx, prompt, size, outPath, filename, primary)
+		if err != nil && fallback != "" && fallback != primary && runCtx.Err() == nil {
+			if primaryReason != "" {
+				primaryReason += "; "
+			}
+			primaryReason += "primary Magpie model failed"
+			res, err = g.generateViaMagpie(runCtx, prompt, size, outPath, filename, fallback)
+		}
 		if err == nil {
 			res.FallbackReason = primaryReason
 			return res, nil
 		}
 		if primaryReason != "" {
-			return ImageGenResult{}, fmt.Errorf("comfyui failed (%s); magpie fallback failed (%s)", primaryReason, err.Error())
+			return ImageGenResult{}, fmt.Errorf("image generation failed (%s); magpie fallback failed (%s)", primaryReason, err.Error())
 		}
 		return ImageGenResult{}, err
 	}
@@ -498,7 +518,7 @@ func (g *ChainedImageGenerator) downloadComfyImage(ctx context.Context, base, fi
 	return data, nil
 }
 
-func (g *ChainedImageGenerator) generateViaMagpie(ctx context.Context, prompt, size, outPath, filename string) (ImageGenResult, error) {
+func (g *ChainedImageGenerator) generateViaMagpie(ctx context.Context, prompt, size, outPath, filename, model string) (ImageGenResult, error) {
 	_ = os.Remove(outPath)
 	args := []string{
 		"tool",
@@ -509,7 +529,7 @@ func (g *ChainedImageGenerator) generateViaMagpie(ctx context.Context, prompt, s
 	if size != "" && len(size) <= 32 && !strings.ContainsAny(size, " \t\r\n") {
 		args = append(args, "--size="+size)
 	}
-	if model := strings.TrimSpace(g.cfg.MagpieModel); model != "" {
+	if model != "" {
 		args = append(args, "--model="+model)
 	}
 	env := filteredSkillEnv(g.gatewayURL)

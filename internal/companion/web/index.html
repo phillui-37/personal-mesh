@@ -2638,7 +2638,8 @@
                   <form id="emb-settings-form">
                     <div class="toolbar" style="margin-top: 0;">
                       <label style="display: inline-flex; align-items: center; gap: 6px; margin: 0;"><input id="emb-enabled" type="checkbox"><span>Enable embedding search</span></label>
-                      <label style="flex: 1 1 180px; margin: 0;">Model<input id="emb-model" placeholder="pool/local-embed"></label>
+                      <label style="flex: 1 1 180px; margin: 0;">Model<select id="emb-model"><option value="">Custom model…</option></select></label>
+                      <input id="emb-model-custom" aria-label="Custom embedding model" placeholder="pool/local-embed">
                       <label style="width: 140px; margin: 0;">Min similarity<input id="emb-min-sim" type="number" min="0" max="1" step="0.05" value="0.35"></label>
                       <button type="submit" style="margin: 0;">Save</button>
                       <button id="emb-reindex-btn" class="secondary" type="button" style="margin: 0;">Backfill / Reindex</button>
@@ -2885,7 +2886,8 @@
                       <label style="flex: 1 1 200px;">ComfyUI Gateway URL<input id="cfg-img-gateway-url" name="img_gateway_url"></label>
                       <label style="flex: 1 1 200px;">ComfyUI URL<input id="cfg-img-comfy-url" name="img_comfy_url"></label>
                       <label style="flex: 1 1 200px;">ComfyUI Guard URL<input id="cfg-img-guard-url" name="img_guard_url"></label>
-                      <label style="flex: 1 1 140px;">Magpie Model<input id="cfg-img-magpie-model" name="img_magpie_model" list="settings-discovered-models"></label>
+                      <label style="flex: 1 1 140px;">Magpie Primary Model<select id="cfg-img-magpie-model" name="img_magpie_model"></select><input id="cfg-img-magpie-model-custom" type="text" aria-label="Custom primary image model" placeholder="Enter model ID" hidden></label>
+                      <label style="flex: 1 1 140px;">Magpie Fallback Model<select id="cfg-img-magpie-fallback-model" name="img_magpie_fallback_model"></select><input id="cfg-img-magpie-fallback-model-custom" type="text" aria-label="Custom fallback image model" placeholder="Enter model ID" hidden></label>
                       <label style="flex: 1 1 100px;">Timeout (s)<input id="cfg-img-timeout" name="img_timeout" type="number" min="1"></label>
                     </div>
 
@@ -3568,6 +3570,12 @@
         "Enable Image Gen": ["画像生成を有効化", "启用图像生成", "啟用影像生成"],
         "Magpie Fallback": ["予備の Magpie", "Magpie 后备服务", "Magpie 備援服務"],
         "Magpie Model": ["Magpie モデル", "Magpie 模型", "Magpie 模型"],
+        "Magpie Primary Model": ["Magpie メインモデル", "Magpie 主模型", "Magpie 主模型"],
+        "Magpie Fallback Model": ["Magpie 予備モデル", "Magpie 备用模型", "Magpie 備用模型"],
+        "Magpie default": ["Magpie 既定", "Magpie 默认", "Magpie 預設"],
+        "Custom model…": ["カスタムモデル…", "自定义模型…", "自訂模型…"],
+        "Edit in Telegram": ["Telegram で編集", "在 Telegram 中编辑", "在 Telegram 中編輯"],
+        "Edit in the original conversation": ["元の会話で編集", "在原对话中编辑", "在原對話中編輯"],
         "Enable Web Search Skill": ["ウェブ検索スキルを有効化", "启用网页搜索技能", "啟用網頁搜尋技能"],
         "Default Count": ["既定の件数", "默认数量", "預設數量"],
         "Max Result Bytes": ["結果の最大バイト数", "最大结果字节数", "結果位元組上限"],
@@ -4154,17 +4162,39 @@
         return { status: response.status, data };
       };
       const request = async (path, options) => (await requestWithMeta(path, options)).data;
+      const embModelSelect = document.getElementById("emb-model");
+      const embCustomModel = document.getElementById("emb-model-custom");
+      const syncCustomModelInput = () => {
+        embCustomModel.hidden = !!embModelSelect.value;
+      };
+      embModelSelect.addEventListener("change", syncCustomModelInput);
+      const renderEmbeddingModels = current => {
+        populateModelSelect(embModelSelect, settingsDiscoveredModels.filter(Boolean), current, false);
+        const custom = document.createElement("option");
+        custom.value = "";
+        custom.textContent = "Custom model…";
+        embModelSelect.appendChild(custom);
+        embModelSelect.value = current || "";
+        syncCustomModelInput();
+      };
       const loadMemoryEmbeddings = async () => {
         const data = await request("/local/memory/embeddings");
         if (!data) return;
         document.getElementById("emb-enabled").checked = !!data.settings.enabled;
-        document.getElementById("emb-model").value = data.settings.model || "";
+        embCustomModel.value = "";
+        renderEmbeddingModels(data.settings.model);
         document.getElementById("emb-min-sim").value = data.settings.min_similarity;
         document.getElementById("emb-meta").textContent = `${data.settings.enabled ? "Enabled" : "Disabled"} · ${data.indexed_count} indexed`;
       };
       document.getElementById("emb-settings-form").addEventListener("submit", async event => {
         event.preventDefault();
-        await request("/local/memory/embeddings/settings", {method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({enabled:document.getElementById("emb-enabled").checked,model:document.getElementById("emb-model").value,min_similarity:Number(document.getElementById("emb-min-sim").value)})});
+        const enabled = document.getElementById("emb-enabled").checked;
+        const model = (embModelSelect.value || embCustomModel.value).trim();
+        if (enabled && !model) {
+          showMessage("Choose or enter an embedding model to enable Semantic Memory.", true);
+          return;
+        }
+        await request("/local/memory/embeddings/settings", {method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({enabled,model,min_similarity:Number(document.getElementById("emb-min-sim").value)})});
         await loadMemoryEmbeddings();
       });
       document.getElementById("emb-reindex-btn").addEventListener("click", async () => {
@@ -5234,6 +5264,7 @@
       };
 
       let cachedTasks = [];
+      let cockpitIdentity = null;
       let cachedDevicesSnapshot = { devices: [], total_working: 0, total_pending: 0, partial: false };
       let taskFilterMode = "active";
       let taskNodeFilter = "";
@@ -5728,11 +5759,11 @@
         feed.replaceChildren(...nodes);
       };
 
-      const sendTaskAction = async (taskID, action) => {
+      const sendTaskAction = async (taskID, action, note) => {
         try {
           await request(`/local/tasks/${encodeURIComponent(taskID)}/action`, {
             method: "POST",
-            body: JSON.stringify({ action })
+            body: JSON.stringify({ action, note })
           });
           showMessage(`Sent /${action} for ${taskID}.`);
           await refreshTasks();
@@ -5832,11 +5863,24 @@
           if (isWaiting) {
             const approveBtn = localizedElement("button", "Approve");
             approveBtn.type = "button";
-            approveBtn.addEventListener("click", () => sendTaskAction(id, "approve"));
+            const isIssue = task.approval_binding?.action === "create_issue";
+            const revision = isIssue ? `r${task.revision}` : undefined;
+            approveBtn.addEventListener("click", () => sendTaskAction(id, "approve", revision));
+            barBtns.push(approveBtn);
+            const origin = task.origin_channel;
+            if (isIssue && cockpitIdentity?.conversation && task.conversation_id === cockpitIdentity.conversation &&
+                origin?.channel === "web" && origin.address === cockpitIdentity.device) {
+              const editBtn = localizedElement("button", "Edit", "secondary");
+              editBtn.type = "button";
+              editBtn.addEventListener("click", () => sendTaskAction(id, "edit", revision));
+              barBtns.push(editBtn);
+            } else if (isIssue) {
+              children.push(localizedElement("div", origin?.channel === "telegram" ? "Edit in Telegram" : "Edit in the original conversation", "card-meta"));
+            }
             const rejectBtn = localizedElement("button", "Reject", "secondary");
             rejectBtn.type = "button";
-            rejectBtn.addEventListener("click", () => sendTaskAction(id, "reject"));
-            barBtns.push(approveBtn, rejectBtn);
+            rejectBtn.addEventListener("click", () => sendTaskAction(id, "reject", revision));
+            barBtns.push(rejectBtn);
           } else if (!isTerminal) {
             const cancelBtn = localizedElement("button", "Cancel", "secondary");
             cancelBtn.type = "button";
@@ -7335,14 +7379,14 @@
         host.replaceChildren(...rows);
       };
 
-      const populateModelSelect = (selectEl, models, currentValue, allowEmpty) => {
+      const populateModelSelect = (selectEl, models, currentValue, allowEmpty, emptyLabel = "None (disabled)") => {
         if (!selectEl) return;
         const cur = String(currentValue || "").trim();
         const items = [];
         if (allowEmpty) {
           const noneOpt = document.createElement("option");
           noneOpt.value = "";
-          setLocalizedText(noneOpt, "None (disabled)");
+          setLocalizedText(noneOpt, emptyLabel);
           items.push(noneOpt);
         }
         const merged = [...models];
@@ -7355,6 +7399,34 @@
         }
         selectEl.replaceChildren(...items);
         selectEl.value = cur;
+      };
+
+      // Model IDs are trimmed, so a single space distinguishes custom entry from the empty default.
+      const customImageModelOption = " ";
+      const imageModelPicker = (id, emptyLabel) => {
+        const select = document.getElementById(id);
+        const input = document.getElementById(id + "-custom");
+        const isCustom = () => select.value === customImageModelOption;
+        select.addEventListener("change", () => { input.hidden = !isCustom(); });
+        return {
+          value: () => (isCustom() ? input.value : select.value).trim(),
+          render(saved) {
+            const editing = saved === undefined && isCustom();
+            populateModelSelect(select, settingsDiscoveredModels, saved ?? select.value, true, emptyLabel);
+            const option = localizedElement("option", "Custom model…");
+            option.value = customImageModelOption;
+            select.appendChild(option);
+            if (editing) select.value = customImageModelOption;
+            if (saved !== undefined) input.value = "";
+            input.hidden = !editing;
+          }
+        };
+      };
+      const imagePrimaryPicker = imageModelPicker("cfg-img-magpie-model", "Magpie default");
+      const imageFallbackPicker = imageModelPicker("cfg-img-magpie-fallback-model", "None (disabled)");
+      const renderImageModels = (primary, fallback) => {
+        imagePrimaryPicker.render(primary);
+        imageFallbackPicker.render(fallback);
       };
 
       const renderModelSelectors = (preferredMain, preferredFallback) => {
@@ -7497,7 +7569,7 @@
         settingsSetVal("cfg-img-gateway-url", eff.image_gen?.comfyui_gateway_url || "");
         settingsSetVal("cfg-img-comfy-url", eff.image_gen?.comfyui_url || "");
         settingsSetVal("cfg-img-guard-url", eff.image_gen?.comfyui_guard_url || "");
-        settingsSetVal("cfg-img-magpie-model", eff.image_gen?.magpie_model || "");
+        renderImageModels(eff.image_gen?.magpie_model || "", eff.image_gen?.magpie_fallback_model || "");
         settingsSetVal("cfg-img-timeout", eff.image_gen?.timeout_seconds || 120);
         settingsSetCheck("cfg-ws-enabled", eff.web_search?.enabled);
         settingsSetVal("cfg-ws-count", eff.web_search?.default_count || 4);
@@ -7575,6 +7647,8 @@
         try {
           const disc = await request("/local/settings/discovery");
           settingsDiscoveredModels = Array.isArray(disc.models) ? disc.models.map(String) : [];
+          renderImageModels();
+          renderEmbeddingModels(embModelSelect.value);
           const list = document.getElementById("settings-discovered-models");
           if (list) {
             const opts = settingsDiscoveredModels.map((m) => {
@@ -7703,7 +7777,8 @@
             comfyui_url: String(document.getElementById("cfg-img-comfy-url")?.value || "").trim(),
             comfyui_guard_url: String(document.getElementById("cfg-img-guard-url")?.value || "").trim(),
             magpie_fallback: Boolean(document.getElementById("cfg-img-magpie-fallback")?.checked),
-            magpie_model: String(document.getElementById("cfg-img-magpie-model")?.value || "").trim(),
+            magpie_fallback_model: imageFallbackPicker.value(),
+            magpie_model: imagePrimaryPicker.value(),
             timeout_seconds: settingsNum("cfg-img-timeout", 120)
           },
           web_search: {
@@ -8343,6 +8418,11 @@
           loadInfoSources(),
           loadCockpitOverview()
         ]);
+        const conversation = status?.device_id && status?.owner_id ? `web:${status.device_id}:${status.owner_id}` : "";
+        if (conversation !== cockpitIdentity?.conversation) {
+          cockpitIdentity = { conversation, device: status?.device_id };
+          renderTasks(cachedTasks);
+        }
         renderStatus(status);
         renderMemories(memories.memories || []);
         renderCandidates([...(candidates.candidates || []), ...(serverCandidates.candidates || [])]);

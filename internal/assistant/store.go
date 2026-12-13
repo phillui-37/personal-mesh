@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
@@ -44,14 +45,15 @@ type TaskCommitUpdate struct {
 }
 
 type DecisionCommit struct {
-	AdditionalTasks []TaskCommitUpdate
-	SignalSource    string
-	SignalEventID   string
-	Task            *contracts.Task
-	IsNewTask       bool
-	Events          []contracts.TaskEvent
-	OutboxActions   []contracts.OutboxAction
-	CommittedAt     time.Time
+	consumeStaleIssueReview bool
+	AdditionalTasks         []TaskCommitUpdate
+	SignalSource            string
+	SignalEventID           string
+	Task                    *contracts.Task
+	IsNewTask               bool
+	Events                  []contracts.TaskEvent
+	OutboxActions           []contracts.OutboxAction
+	CommittedAt             time.Time
 }
 
 func (c DecisionCommit) updates() ([]TaskCommitUpdate, error) {
@@ -87,6 +89,7 @@ func (c DecisionCommit) eventsFor(id string) []contracts.TaskEvent {
 
 // TaskFilter constrains ListTasks queries.
 type TaskFilter struct {
+	ConversationID  string
 	ParentTaskID    string
 	ExcludeTerminal bool
 	Status          contracts.TaskStatus
@@ -171,6 +174,30 @@ func normalizeResultSignal(sig *contracts.Signal) error {
 	}
 	if !json.Valid(sig.Payload) {
 		return errors.New("result signal payload must be valid JSON")
+	}
+	return nil
+}
+
+var errIssueRevisionChanged = errors.New("issue review revision changed")
+
+// A draft can return to or remain in the same status with a new question or approval
+// payload while another reply or draft is in flight. Check under the transition lock
+// for every issue-draft update, including same-status writes with no transition events.
+func checkIssueReviewRevision(task *contracts.Task, currentStatus contracts.TaskStatus, currentHasIssueDraft bool, currentBindingAction string, events []contracts.TaskEvent, currentRevision int) error {
+	issueReview := task.IssueDraft != nil ||
+		currentHasIssueDraft ||
+		(task.ApprovalBinding != nil && task.ApprovalBinding.Action == "create_issue") ||
+		currentBindingAction == "create_issue"
+	if !issueReview {
+		return nil
+	}
+	inReview := currentStatus == contracts.TaskWaitingApproval ||
+		currentStatus == contracts.TaskWaitingUser ||
+		task.Status == contracts.TaskWaitingApproval ||
+		task.Status == contracts.TaskWaitingUser ||
+		(len(events) > 0 && (events[0].FromStatus == contracts.TaskWaitingApproval || events[0].FromStatus == contracts.TaskWaitingUser))
+	if inReview && task.Revision != currentRevision+1 {
+		return fmt.Errorf("%w for task %s", errIssueRevisionChanged, task.ID)
 	}
 	return nil
 }

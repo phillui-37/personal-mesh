@@ -127,7 +127,7 @@ const defaults = new Map([
     subject: "reply_style", statement: "Prefers clear concise replies",
     rationale: "Repeated direct requests", durability: "temporary", evidence_count: 3
   }] }],
-  ["/local/memory/embeddings", {settings:{enabled:false,model:"",min_similarity:0.35},indexed_count:0,active_model_indexed_count:0}],
+  ["/local/memory/embeddings", {settings:{enabled:false,model:"custom/embed",min_similarity:0.35},indexed_count:0,active_model_indexed_count:0}],
   ["/local/conflicts", {}],
   ["/local/outbox", {}],
   ["/local/handoffs", { handoffs: [] }],
@@ -167,7 +167,7 @@ const defaults = new Map([
       dream_model: "pool/local-strong",
       issue_guard_models: [],
       vision: { enabled: false, models: [], timeout_seconds: 15, max_image_bytes: 4194304, max_output_bytes: 2000 },
-      image_gen: { enabled: false, comfyui_gateway_url: "", comfyui_url: "", comfyui_guard_url: "", magpie_fallback: false, magpie_model: "", timeout_seconds: 120 },
+      image_gen: { enabled: false, comfyui_gateway_url: "", comfyui_url: "", comfyui_guard_url: "", magpie_fallback: false, magpie_model: "custom/image", magpie_fallback_model: "custom/backup", timeout_seconds: 120 },
       web_search: { enabled: false, default_count: 4, timeout_seconds: 15, max_result_bytes: 4000 },
       telegram_poller: { enabled: false, account_id: "", allowed_user_ids: [], poll_timeout_seconds: 0 },
       notifications: { enabled: false, targets: [], events: [] },
@@ -1448,11 +1448,42 @@ const run = async () => {
 
   // Assistant Main & Fallback model picker UI checks
   enqueue("GET", "/local/settings/discovery", response(200, {
-    models: ["pool/local-fast", "group/workhorse", hostile],
+    models: ["pool/local-fast", "group/workhorse", "pool/local-embed", hostile],
     dagu_dags: ["github-issue-fix"]
   }));
   await get("settings-refresh-models-btn").dispatch("click");
   assert.ok(get("settings-models-picker").textContent.includes(hostile));
+  const imagePrimary = get("cfg-img-magpie-model");
+  const imageFallback = get("cfg-img-magpie-fallback-model");
+  for (const [picker, saved] of [[imagePrimary, "custom/image"], [imageFallback, "custom/backup"]]) {
+    assert.equal(picker.value, saved);
+    assert.ok(picker.children.some(option => option.value === saved));
+    assert.ok(picker.children.some(option => option.textContent === hostile));
+  }
+  assert.ok(imageFallback.children.some(option => option.value === "" && option.textContent === "None (disabled)"));
+  for (const [picker, inputId, model] of [
+    [imagePrimary, "cfg-img-magpie-model-custom", "gateway/new-primary"],
+    [imageFallback, "cfg-img-magpie-fallback-model-custom", "gateway/new-fallback"]
+  ]) {
+    const custom = picker.children.find(option => option.textContent === "Custom model…");
+    assert.ok(custom);
+    picker.value = custom.value;
+    await picker.dispatch("change");
+    assert.equal(get(inputId).hidden, false);
+    get(inputId).value = model;
+  }
+  enqueue("PUT", "/local/settings", response(200, settingsFixture(3, "info", ["image_gen"])));
+  await get("settings-models-form").dispatch("submit");
+  const customPatch = JSON.parse(calls.findLast(c => c.method === "PUT" && c.url === "/local/settings").body).image_gen;
+  assert.equal(customPatch.magpie_model, "gateway/new-primary");
+  assert.equal(customPatch.magpie_fallback_model, "gateway/new-fallback");
+  imagePrimary.value = "group/workhorse";
+  imageFallback.value = "";
+  enqueue("PUT", "/local/settings", response(200, settingsFixture(3, "info", ["image_gen"])));
+  await get("settings-models-form").dispatch("submit");
+  const imagePatch = JSON.parse(calls.findLast(c => c.method === "PUT" && c.url === "/local/settings").body).image_gen;
+  assert.equal(imagePatch.magpie_model, "group/workhorse");
+  assert.equal(imagePatch.magpie_fallback_model, "");
   const modelCards = get("settings-models-picker").children;
   const workhorseCard = modelCards.find((c) => c.children[0].children[0].children[0].textContent === "group/workhorse");
   const fastCard = modelCards.find((c) => c.children[0].children[0].children[0].textContent === "pool/local-fast");
@@ -1540,8 +1571,15 @@ const run = async () => {
   assert.ok(get("affect-meta").textContent.includes("calm"));
 
   // Semantic Memory Embeddings opt-in UI checks
+  assert.match(html, /<select id="emb-model">/);
+  const embSelect = get("emb-model");
+  assert.equal(embSelect.value, "custom/embed");
+  assert.deepEqual(embSelect.children.map(option => option.value), [
+    "custom/embed", "pool/local-fast", "group/workhorse", "pool/local-embed", hostile, ""
+  ]);
+  assert.equal(embSelect.children.at(-2).textContent, hostile);
   get("emb-enabled").checked = true;
-  get("emb-model").value = "pool/local-embed";
+  embSelect.value = "pool/local-embed";
   get("emb-min-sim").value = "0.4";
   enqueue("PUT", "/local/memory/embeddings/settings", response(200, {
     settings: { enabled: true, model: "pool/local-embed", min_similarity: 0.4 },
@@ -1556,6 +1594,7 @@ const run = async () => {
   await get("emb-settings-form").dispatch("submit");
   const embPut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/memory/embeddings/settings");
   assert.deepEqual(JSON.parse(embPut.body), { enabled: true, model: "pool/local-embed", min_similarity: 0.4 });
+  assert.equal(embSelect.value, "pool/local-embed");
   assert.ok(get("emb-meta").textContent.includes("Enabled"));
 
   enqueue("POST", "/local/memory/embeddings/reindex", response(200, { embedded: 3, skipped: 0, errors: 0 }));
@@ -1567,6 +1606,38 @@ const run = async () => {
   await get("emb-reindex-btn").dispatch("click");
   assert.ok(calls.some((c) => c.method === "POST" && c.url === "/local/memory/embeddings/reindex"));
   assert.ok(get("emb-meta").textContent.includes("3 indexed"));
+
+  // With no saved model, both empty and unavailable discovery allow manual entry.
+  const embeddingSettings = model => response(200, {
+    settings: { enabled: !!model, model, min_similarity: 0.4 }, indexed_count: 0
+  });
+  const customModel = get("emb-model-custom");
+  for (const status of [200, 503]) {
+    enqueue("GET", "/local/settings/discovery", response(status, { models: [] }));
+    await get("settings-discover-btn").dispatch("click");
+    enqueue("POST", "/local/memory/embeddings/reindex", response(200, {}));
+    enqueue("GET", "/local/memory/embeddings", embeddingSettings(""));
+    await get("emb-reindex-btn").dispatch("click");
+    assert.equal(embSelect.value, "");
+    assert.equal(customModel.hidden, false);
+    assert.equal(embSelect.children.at(-1).textContent, "Custom model…");
+    get("emb-enabled").checked = true;
+    const putCount = () => calls.filter(c => c.method === "PUT" && c.url === "/local/memory/embeddings/settings").length;
+    const before = putCount();
+    customModel.value = "  ";
+    await get("emb-settings-form").dispatch("submit");
+    assert.equal(putCount(), before);
+    customModel.value = "new/embed";
+    enqueue("PUT", "/local/memory/embeddings/settings", embeddingSettings("new/embed"));
+    enqueue("GET", "/local/memory/embeddings", embeddingSettings("new/embed"));
+    await get("emb-settings-form").dispatch("submit");
+    assert.equal(JSON.parse(calls.findLast(c => c.method === "PUT" && c.url === "/local/memory/embeddings/settings").body).model, "new/embed");
+    assert.equal(embSelect.value, "new/embed");
+    assert.equal(customModel.hidden, true);
+    embSelect.value = "";
+    await embSelect.dispatch("change");
+    assert.equal(customModel.hidden, false);
+  }
 
   // Info Sources configurable per-source max_items (1-100)
   get("info-source-kind").value = "x";
@@ -1695,8 +1766,10 @@ const run = async () => {
   assert.ok(["light", "dark"].includes(get("cockpit-shell").dataset.theme));
   assert.equal(JSON.parse(storageMap.get("assistant-cockpit-appearance")).palette, "moss-celadon");
 
-  defaults.set("/local/status", { online: true, device_id: "vps-core", cursor_revision: 42, latest_revision: 42 });
-  defaults.set("/local/tasks", { tasks: [{ id: "t-wait-1", title: "Draft issue", status: "waiting_approval" }] });
+  defaults.set("/local/status", { online: true, device_id: "vps-core", owner_id: "owner", cursor_revision: 42, latest_revision: 42 });
+  const issueTask = { id: "t-wait-1", title: "Draft issue", status: "waiting_approval", revision: 7,
+    conversation_id: "web:vps-core:owner", origin_channel: { channel: "web", address: "vps-core" }, approval_binding: { action: "create_issue" } };
+  defaults.set("/local/tasks", { tasks: [issueTask] });
   defaults.set("/local/conflicts", { conflicts: [{ conflict: { conflict_id: "c-1" }, server_claim: {}, proposed_payload: {} }] });
   defaults.set("/local/candidates", { candidates: [{ candidate_id: "cand-1", status: "pending", subject: "s", statement: "b" }] });
   defaults.set("/local/memory-candidates", { candidates: [] });
@@ -1712,6 +1785,24 @@ const run = async () => {
   assert.equal(get("subtab-inbox-badge").hidden, false);
   assert.ok(get("inbox-approvals-summary").textContent.includes("1 pending task approval"));
   assert.ok(get("status-summary-text").textContent.includes("Online"));
+
+  for (const label of ["Approve", "Edit", "Reject"]) {
+    const url = "/local/tasks/t-wait-1/action";
+    enqueue("POST", url, response(202, {}));
+    await findSEButtons(get("tasks-list"), label)[0].dispatch("click");
+    assert.deepEqual(JSON.parse(calls.filter(c => c.url === url).at(-1).body), {action: label.toLowerCase(), note: "r7"});
+  }
+
+  defaults.set("/local/tasks", { tasks: [
+    { ...issueTask, id: "telegram-draft", conversation_id: "telegram:bot:owner", origin_channel: { channel: "telegram", address: "owner" } },
+    { ...issueTask, id: "other-draft", conversation_id: "web:vps-core:other" }
+  ] });
+  enqueue("POST", "/local/sync/now", response(200, { ok: true }));
+  await get("sync-now").dispatch("click");
+  assert.equal(findSEButtons(get("tasks-list"), "Edit").length, 0);
+  assert.equal(findSEButtons(get("tasks-list"), "Approve").length, 2);
+  assert.equal(findSEButtons(get("tasks-list"), "Reject").length, 2);
+  assert.match(get("tasks-list").textContent, /Edit in Telegram/);
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");
