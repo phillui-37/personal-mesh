@@ -162,3 +162,45 @@ func TestCompanionPortalChatTasksAndPersonaEndToEnd(t *testing.T) {
 		t.Fatalf("PUT /local/persona/base = (%d, %+v, reloaded=%q)", pPut.StatusCode, updated, reloaded)
 	}
 }
+
+func TestCompanionInfoSourcesProxyPreservesStatuses(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/info-sources" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"enabled":true,"sha256":"abc123","sources":[{"id":"x-dev","kind":"x","handle":"dev"}],"statuses":{"x-dev":{"effective_interval_seconds":3600,"last_crawled_at":"2026-12-14T00:00:00Z"}}}`))
+	}))
+	defer backend.Close()
+
+	cfg := Config{
+		ListenAddr:     "127.0.0.1:0",
+		ServerURL:      backend.URL,
+		OwnerID:        "owner-1",
+		DeviceID:       "dev-1",
+		StateDir:       t.TempDir(),
+		SyncIntervalMS: 3600000,
+		HTTPTimeoutMS:  5000,
+	}
+	localStore, err := NewLocalStore(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := NewDaemon(cfg, localStore, NewClient(backend.URL, "tok", 5*time.Second))
+	localTS := httptest.NewServer(NewServer(d))
+	defer localTS.Close()
+
+	resp, err := http.Get(localTS.URL + "/local/info-sources")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var doc InfoSourcesDoc
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || !doc.Enabled || !bytes.Contains(doc.Statuses, []byte(`"effective_interval_seconds":3600`)) {
+		t.Fatalf("expected statuses preserved through companion proxy, got code=%d doc=%+v statuses=%s", resp.StatusCode, doc, string(doc.Statuses))
+	}
+}
