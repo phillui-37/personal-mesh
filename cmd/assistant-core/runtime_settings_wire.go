@@ -107,6 +107,8 @@ func discoverRuntimeSettings(ctx context.Context, modelHubURL, hubToken, daguURL
 }
 
 type runtimeHotReloadRefs struct {
+	imageGen           *assistant.ChainedImageGenerator
+	startupImageGen    assistant.ImageGenConfig
 	logger             *slog.Logger
 	modelClient        *assistant.OpenAIModelClient
 	triageClient       *assistant.OpenAIModelClient
@@ -308,6 +310,18 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 		}
 	}
 
+	if hasKey("image_gen") {
+		img := eff.ImageGen
+		if r.imageGen != nil {
+			r.imageGen.SetModels(img.MagpieModel, img.MagpieFallbackModel)
+			hotReloaded = append(hotReloaded, "image_gen.magpie_model", "image_gen.magpie_fallback_model")
+		}
+		img.MagpieModel, img.MagpieFallbackModel = r.startupImageGen.MagpieModel, r.startupImageGen.MagpieFallbackModel
+		if img != r.startupImageGen {
+			restartRequired = append(restartRequired, "image_gen")
+		}
+	}
+
 	restartKeys := []string{
 		"github_webhook",
 		"dream_model",
@@ -315,7 +329,6 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 		"dream_min_signals",
 		"issue_guard_models",
 		"vision",
-		"image_gen",
 		"web_search",
 		"telegram_poller",
 		"consumers",

@@ -690,3 +690,28 @@ func TestFallbackModelAndContextFreezeOverrides(t *testing.T) {
 		t.Fatalf("unexpected effective config after reset: %+v", effReset)
 	}
 }
+
+func TestImageModelRuntimeOverrides(t *testing.T) {
+	base := newTestRuntimeSettingsBaseConfig(t.TempDir())
+	base.ImageGen.MagpieFallbackModel = "static/backup"
+	var saved RuntimeSettingsOverride
+	for _, step := range []struct{ patch, primary, fallback string }{
+		{`{"image_gen":{"magpie_model":"custom/main"}}`, "custom/main", "static/backup"},
+		{`{"image_gen":{"magpie_fallback_model":"pool/backup"}}`, "custom/main", "pool/backup"},
+		{`{"image_gen":{"magpie_fallback_model":""}}`, "custom/main", ""},
+	} {
+		patch, _, err := ParseRuntimeSettingsOverride([]byte(step.patch))
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved = MergeRuntimeSettingsOverride(saved, patch)
+		eff, err := ValidateRuntimeSettingsOverride(base, saved, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img := SanitizeEffectiveConfig(eff).ImageGen
+		if img.MagpieModel != step.primary || img.MagpieFallbackModel != step.fallback {
+			t.Fatalf("after %s got models %q, %q", step.patch, img.MagpieModel, img.MagpieFallbackModel)
+		}
+	}
+}

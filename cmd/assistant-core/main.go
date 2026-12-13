@@ -606,6 +606,7 @@ func runContext(ctx context.Context, args []string) error {
 
 	var twoLane *assistant.TwoLaneOrchestrator
 	var triageClient, deepClient, mechClient *assistant.OpenAIModelClient
+	var chainedImageGen *assistant.ChainedImageGenerator
 	var skillRegistry *assistant.SkillRegistry
 	if cfg.TwoLaneEnabled {
 		var personaDoc assistant.PersonaDocument
@@ -775,7 +776,8 @@ func runContext(ctx context.Context, args []string) error {
 			if strings.TrimSpace(cfg.StateDir) == "" {
 				mediaDir = filepath.Join(os.TempDir(), "assistant-media")
 			}
-			imageGen = assistant.NewChainedImageGenerator(cfg.ImageGen, imgGenComfyToken, mediaDir, cfg.ModelHubURL)
+			chainedImageGen = assistant.NewChainedImageGenerator(cfg.ImageGen, imgGenComfyToken, mediaDir, cfg.ModelHubURL)
+			imageGen = chainedImageGen
 		}
 		if memoryOwner != "" {
 			stickersDir := filepath.Join(cfg.StateDir, "stickers")
@@ -1202,6 +1204,8 @@ func runContext(ctx context.Context, args []string) error {
 
 	daguDiscoverURL, daguDiscoverTok := selectDaguStatusEndpoint(cfg, daguCreds)
 	hotReloadRefs := &runtimeHotReloadRefs{
+		imageGen:         chainedImageGen,
+		startupImageGen:  cfg.ImageGen,
 		logger:           logger,
 		modelClient:      modelClient,
 		triageClient:     triageClient,
@@ -1980,7 +1984,7 @@ func handleLane2ImageGen(
 			caption := fmt.Sprintf("畫好啦！（backend: %s）", res.Backend)
 			if res.FallbackReason != "" {
 				summary += " (fallback: " + res.FallbackReason + ")"
-				caption = fmt.Sprintf("畫好啦！（Windows ComfyUI 暫不可用：%s，已自動 fallback 去 %s）", res.FallbackReason, res.Backend)
+				caption = fmt.Sprintf("畫好啦！（%s，已自動 fallback 去 %s）", res.FallbackReason, res.Backend)
 			}
 			replyPayload = assistant.ReplyPayload{
 				Text:          caption,
