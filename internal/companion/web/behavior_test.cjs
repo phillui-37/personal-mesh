@@ -355,6 +355,27 @@ const run = async () => {
   }
   language.value = "ja";
   language.dispatch("change");
+  // Quick Jump filters and renders localized destination labels (e.g. Japanese "デスク").
+  get("quick-jump-btn").dispatch("click");
+  get("quick-jump-input").value = "デスク";
+  get("quick-jump-input").dispatch("input");
+  const qjRows = get("quick-jump-results").children;
+  assert.equal(qjRows.length, 1);
+  assert.ok(qjRows[0].textContent.includes("操作 → デスク (チャットと承認)"));
+  assert.ok(qjRows[0].textContent.includes("移動"));
+  get("quick-jump-modal").hidden = true;
+  // Refreshing context freeze summary stays localized for both All Active and Frozen states, and re-localizes on locale switch.
+  vm.runInContext("renderContextFreezeState({})", context);
+  assert.equal(get("context-freeze-summary").textContent, "すべて有効");
+  vm.runInContext("renderContextFreezeState({ memory_disabled: true, diary_disabled: true })", context);
+  assert.equal(get("context-freeze-summary").textContent, "凍結中: 記憶, 日記");
+  language.value = "zh-CN";
+  language.dispatch("change");
+  assert.equal(get("context-freeze-summary").textContent, "已冻结: 记忆, 日记");
+  language.value = "ja";
+  language.dispatch("change");
+  vm.runInContext("renderContextFreezeState({})", context);
+  assert.equal(get("context-freeze-summary").textContent, "すべて有効");
   vm.runInContext('showMessage(' + JSON.stringify(hostile) + ', true)', context);
   assert.equal(message.textContent, hostile);
   assert.equal(message.children.length, 0);

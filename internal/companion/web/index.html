@@ -3612,6 +3612,15 @@
         "Routine Tick (ms)": ["定期処理の間隔（ミリ秒）", "例行任务检查间隔（毫秒）", "例行任務檢查間隔（毫秒）"],
         "Day Start (HH:MM)": ["昼の開始（HH:MM）", "白天开始时间（HH:MM）", "白天開始時間（HH:MM）"],
         "Night Start (HH:MM)": ["夜の開始（HH:MM）", "夜间开始时间（HH:MM）", "夜間開始時間（HH:MM）"],
+        "Jump to workspace, sub-view, GitHub templates, or switch palette…": ["ワークスペース、サブビュー、GitHub テンプレートへ移動、または配色を変更…", "跳转到工作区、子视图、GitHub 模板或切换配色…", "跳至工作區、子檢視、GitHub 範本或切換配色…"],
+        "Go": ["移動", "前往", "前往"],
+        "Palette": ["配色", "配色", "配色"],
+        "Chat & Approvals": ["チャットと承認", "对话与审批", "對話與審核"],
+        "Handoffs & Routines": ["引き継ぎと定期処理", "交接与例行任务", "交接與例行任務"],
+        "Persona & Profile": ["ペルソナとプロフィール", "人格与资料", "人格與個人資料"],
+        "History & Turn Trace": ["履歴とターントレース", "历史与轮次追踪", "歷程與回合追蹤"],
+        "GitHub & Issue Templates": ["GitHub と Issue テンプレート", "GitHub 与议题模板", "GitHub 與議題範本"],
+        "Appearance & Day-Night Shift": ["外観と昼夜の切り替え", "外观与昼夜切换", "外觀與日夜切換"],
       };
       const localeStorageKey = "assistant-cockpit-language";
       const normalizeLocale = (value) => {
@@ -3644,10 +3653,16 @@
           if (Object.hasOwn(translations, key)) staticLabels.push(() => node.setAttribute(attr, translate(key)));
         }
       }
-      const setLocalizedText = (node, key, suffix = "") => {
+      const setLocalizedText = (node, key, suffix = "", listKeys = null) => {
         node.dataset.i18nKey = key;
         node.dataset.i18nSuffix = suffix;
-        node.textContent = translate(key) + suffix;
+        if (Array.isArray(listKeys) && listKeys.length) {
+          node.dataset.i18nList = listKeys.join(",");
+        } else {
+          delete node.dataset.i18nList;
+        }
+        const list = node.dataset.i18nList ? `: ${node.dataset.i18nList.split(",").map(translate).join(", ")}` : "";
+        node.textContent = translate(key) + list + suffix;
         return node;
       };
       const languageSelect = document.getElementById("cockpit-language");
@@ -3656,13 +3671,16 @@
         languageSelect.value = locale;
         for (const update of staticLabels) update();
         for (const node of document.querySelectorAll("[data-i18n-key]")) {
-          node.textContent = translate(node.dataset.i18nKey) + node.dataset.i18nSuffix;
+          const list = node.dataset.i18nList ? `: ${node.dataset.i18nList.split(",").map(translate).join(", ")}` : "";
+          node.textContent = translate(node.dataset.i18nKey) + list + node.dataset.i18nSuffix;
         }
       };
       applyLocale();
       languageSelect.addEventListener("change", () => {
         locale = normalizeLocale(languageSelect.value);
         applyLocale();
+        const qjModal = document.getElementById("quick-jump-modal");
+        if (qjModal && !qjModal.hidden) renderQuickJumpList(document.getElementById("quick-jump-input")?.value || "");
         try { localStorage.setItem(localeStorageKey, locale); } catch { /* Storage may be disabled. */ }
       });
 
@@ -4039,39 +4057,47 @@
       }
 
       const quickJumpTargets = [
-        { label: "Operate → Desk (Chat & Approvals)", run: () => switchView("operate", "desk") },
-        { label: "Operate → Unified Inbox", run: () => switchView("operate", "inbox") },
-        { label: "Operate → Workflows (Handoffs & Routines)", run: () => switchView("operate", "workflows") },
-        { label: "Companion → Overview", run: () => switchView("companion", "overview") },
-        { label: "Companion → Persona & Profile", run: () => switchView("companion", "persona") },
-        { label: "Companion → Evolution & Dreaming", run: () => switchView("companion", "evolve") },
-        { label: "Companion → Sticker Library", run: () => switchView("companion", "stickers") },
-        { label: "Memory → Recall & Embeddings", run: () => switchView("knowledge", "recall") },
-        { label: "Memory → Info Sources", run: () => switchView("knowledge", "sources") },
-        { label: "Memory → History & Turn Trace", run: () => switchView("knowledge", "trace") },
-        { label: "Mesh → Topology & Workers", run: () => switchView("infra", "topology") },
-        { label: "Mesh → Devices", run: () => switchView("infra", "devices") },
-        { label: "Mesh → GitHub & Issue Templates", run: () => switchView("infra", "github") },
-        { label: "Mesh → Observe & Logs", run: () => switchView("infra", "observe") },
-        { label: "System → Models & Capabilities", run: () => { switchView("settings"); switchSettingsCategory("models"); } },
-        { label: "System → Channels & Quiet Hours", run: () => { switchView("settings"); switchSettingsCategory("channels"); } },
-        { label: "System → Schedules & Housekeeping", run: () => { switchView("settings"); switchSettingsCategory("schedules"); } },
-        { label: "System → Cockpit & Tuning", run: () => { switchView("settings"); switchSettingsCategory("cockpit"); } },
-        { label: "System → Write-Only Secrets", run: () => { switchView("settings"); switchSettingsCategory("secrets"); } },
-        { label: "System → Appearance & Day-Night Shift", run: () => { switchView("settings"); switchSettingsCategory("appearance"); } }
+        { section: "Operate", label: "Desk", detail: "Chat & Approvals", run: () => switchView("operate", "desk") },
+        { section: "Operate", label: "Unified Inbox", run: () => switchView("operate", "inbox") },
+        { section: "Operate", label: "Workflows", detail: "Handoffs & Routines", run: () => switchView("operate", "workflows") },
+        { section: "Companion", label: "Overview", run: () => switchView("companion", "overview") },
+        { section: "Companion", label: "Persona & Profile", run: () => switchView("companion", "persona") },
+        { section: "Companion", label: "Evolution & Dreaming", run: () => switchView("companion", "evolve") },
+        { section: "Companion", label: "Sticker Library", run: () => switchView("companion", "stickers") },
+        { section: "Memory", label: "Recall & Embeddings", run: () => switchView("knowledge", "recall") },
+        { section: "Memory", label: "Info Sources", run: () => switchView("knowledge", "sources") },
+        { section: "Memory", label: "History & Turn Trace", run: () => switchView("knowledge", "trace") },
+        { section: "Mesh", label: "Topology & Workers", run: () => switchView("infra", "topology") },
+        { section: "Mesh", label: "Devices", run: () => switchView("infra", "devices") },
+        { section: "Mesh", label: "GitHub & Issue Templates", run: () => switchView("infra", "github") },
+        { section: "Mesh", label: "Observe & Logs", run: () => switchView("infra", "observe") },
+        { section: "System", label: "Models & Capabilities", run: () => { switchView("settings"); switchSettingsCategory("models"); } },
+        { section: "System", label: "Channels & Quiet Hours", run: () => { switchView("settings"); switchSettingsCategory("channels"); } },
+        { section: "System", label: "Schedules & Housekeeping", run: () => { switchView("settings"); switchSettingsCategory("schedules"); } },
+        { section: "System", label: "Cockpit & Tuning", run: () => { switchView("settings"); switchSettingsCategory("cockpit"); } },
+        { section: "System", label: "Write-Only Secrets", run: () => { switchView("settings"); switchSettingsCategory("secrets"); } },
+        { section: "System", label: "Appearance & Day-Night Shift", run: () => { switchView("settings"); switchSettingsCategory("appearance"); } }
       ];
+      const formatQuickJumpLabel = (it) => {
+        const base = it.rawLabel ?? translate(it.label);
+        const detail = it.detail ? ` (${translate(it.detail)})` : "";
+        return `${translate(it.section)} → ${base}${detail}`;
+      };
       const renderQuickJumpList = (q) => {
         const box = document.getElementById("quick-jump-results");
         if (!box) return;
         const term = String(q || "").trim().toLowerCase();
+        const goLabel = translate("Go");
         const items = [
           ...quickJumpTargets,
-          ...COCKPIT_PALETTES.map((p) => ({ label: `Palette → ${p.label}`, run: () => applyAppearance({ palette: p.id }) }))
-        ].filter((it) => !term || it.label.toLowerCase().includes(term));
+          ...COCKPIT_PALETTES.map((p) => ({ section: "Palette", rawLabel: p.label, run: () => applyAppearance({ palette: p.id }) }))
+        ]
+          .map((it) => ({ ...it, displayLabel: formatQuickJumpLabel(it) }))
+          .filter((it) => !term || it.displayLabel.toLowerCase().includes(term));
         box.replaceChildren(...items.slice(0, 12).map((it) => {
           const btn = element("button", "", "quick-jump-row");
           btn.type = "button";
-          btn.replaceChildren(element("span", it.label), element("span", "Go", "badge"));
+          btn.replaceChildren(element("span", it.displayLabel), element("span", goLabel, "badge"));
           btn.addEventListener("click", () => {
             const modal = document.getElementById("quick-jump-modal");
             if (modal) modal.hidden = true;
@@ -7415,7 +7441,11 @@
         }
         const summary = document.getElementById("context-freeze-summary");
         if (summary) {
-          summary.textContent = activeFrozen.length ? `Frozen: ${activeFrozen.join(", ")}` : "All Active";
+          if (activeFrozen.length) {
+            setLocalizedText(summary, "Frozen", "", activeFrozen);
+          } else {
+            setLocalizedText(summary, "All Active");
+          }
           summary.className = activeFrozen.length ? "badge badge-warn" : "badge badge-ok";
         }
       };
