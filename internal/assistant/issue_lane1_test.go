@@ -2,7 +2,11 @@ package assistant
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -149,7 +153,7 @@ func TestLane1Delegate_CreateIssuePersonaIsolationAndGuards(t *testing.T) {
 			Rationale: "PERSONA_RATIONALE_MARKER",
 			ReplyText: "PERSONA_REPLY_MARKER",
 			Delegate: &DelegateSpec{
-				Consumer:  "consumer.github",
+				Consumer:  "github",
 				Operation: "create_issue",
 				Input:     json.RawMessage(`{"repo":"example/app","template":"bug-report","title":"PERSONA_PROSE_LEAK","body":"LEAKED_BODY"}`),
 			},
@@ -262,6 +266,7 @@ func TestApproveReject_OwnerGuard(t *testing.T) {
 	unauthorized := []contracts.Signal{
 		makeOwnerWebSignal("intruder", "/approve task-wait-1").Signal,
 		makeOwnerWebSignal("intruder", "/reject task-wait-1").Signal,
+		makeOwnerWebSignal("intruder", "/edit task-wait-1 change the title").Signal,
 		{
 			SchemaVersion: "1", Source: "telegram:bot", EventID: "tg-grp", EmittedAt: now,
 			Actor: "100001", IsDirect: &isFalse, Kind: "message", Lane: contracts.LaneInteractive,
@@ -285,5 +290,325 @@ func TestApproveReject_OwnerGuard(t *testing.T) {
 	got, _ := store.GetTask(ctx, "task-wait-1")
 	if got.Status != contracts.TaskWaitingApproval {
 		t.Fatalf("expected task to remain waiting_approval, got %s", got.Status)
+	}
+}
+
+type issueTurnStore struct{ *MemoryStore }
+
+func (issueTurnStore) RecentConversationTurns(context.Context, StoredSignal) ([]ConversationTurn, error) {
+	return []ConversationTurn{{User: "private reminder"}, {User: "Report the startup crash in example/app", Assistant: "PERSONA_MARKER"}}, nil
+}
+
+func TestIssueConfirmationCarriesOnlyOwnerHistory(t *testing.T) {
+	model := &stubIssueLane1Model{decision: TriageDecision{Decision: DecisionDelegate, Delegate: &DelegateSpec{Consumer: "github", Operation: "create_issue", Input: json.RawMessage(`{"request_turns":[2]}`)}}}
+	rec := DefaultReceptionistWithOptions(issueTurnStore{NewMemoryStore()}, model, nil, time.Now, ReceptionistOptions{AuthorizedOwnerID: "owner", GitHubIssueCreationEnabled: true})
+	out, err := rec(context.Background(), makeOwnerWebSignal("owner", "yes go ahead"))
+	if err != nil || out.Offload == nil {
+		t.Fatalf("missing offload: %+v, %v", out, err)
+	}
+	var payload struct{ Text string }
+	if err := json.Unmarshal(out.Offload.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Text != "Report the startup crash in example/app\n\nyes go ahead" || strings.Contains(string(out.Offload.Payload), "PERSONA_MARKER") {
+		t.Fatalf("unexpected offload: %s", out.Offload.Payload)
+	}
+	model.decision.Delegate.Input = nil
+	out, err = rec(context.Background(), makeOwnerWebSignal("owner", "File a new issue about sorting"))
+	if err != nil || out.Offload == nil {
+		t.Fatal(out, err)
+	}
+	if err := json.Unmarshal(out.Offload.Payload, &payload); err != nil || payload.Text != "File a new issue about sorting" {
+		t.Fatalf("unexpected standalone request: %s", out.Offload.Payload)
+	}
+}
+
+func TestAmbiguousIssueClarificationRequiresSelection(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	sig := makeOwnerWebSignal("owner", "issue: use example/app")
+	for _, id := range []string{"draft-one", "draft-two"} {
+		seed := makeOwnerWebSignal("owner", id).Signal
+		if _, err := store.IngestSignal(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+		task := contracts.Task{ID: id, Status: contracts.TaskWaitingUser, Revision: 1, ConversationID: seed.ConversationID, OriginChannel: seed.ReplyTarget, IssueDraft: &contracts.IssueDraftContext{Text: id}}
+		if _, err := store.CommitDecision(ctx, DecisionCommit{SignalSource: seed.Source, SignalEventID: seed.EventID, Task: &task, IsNewTask: true}); err != nil {
+			t.Fatal(err)
+		}
+		if id == "draft-one" {
+			rec := DefaultReceptionistWithOptions(store, nil, nil, time.Now, ReceptionistOptions{AuthorizedOwnerID: "owner", GitHubIssueCreationEnabled: true})
+			out, err := rec(ctx, makeOwnerWebSignal("owner", "remember my private appointment"))
+			if err != nil || out.Offload != nil || out.Task != nil {
+				t.Fatalf("private chat captured by waiting draft: %+v, %v", out, err)
+			}
+		}
+	}
+	rec := DefaultReceptionistWithOptions(store, nil, nil, time.Now, ReceptionistOptions{AuthorizedOwnerID: "owner", GitHubIssueCreationEnabled: true})
+	out, err := rec(ctx, sig)
+	if err != nil || out.Task != nil || out.Offload != nil || out.Reply == nil || !strings.Contains(out.Reply.Text, "/edit draft-one") || !strings.Contains(out.Reply.Text, "/edit draft-two") {
+		t.Fatalf("ambiguous clarification: %+v, %v", out, err)
+	}
+	out, err = rec(ctx, makeOwnerWebSignal("owner", "/edit draft-two use example/app"))
+	if err != nil || out.Offload == nil || out.Task.ID != "draft-two" || out.Task.IssueDraft.Text != "draft-two\n\nuse example/app" {
+		t.Fatalf("selected clarification: %+v, %v", out, err)
+	}
+}
+
+func TestIssueTelegramReplyTargetsCurrentQuestion(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	agg, err := NewMessageAggregator(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := contracts.ChannelMessage{Provider: "telegram", AccountID: "bot", PrincipalID: "owner", IsDirect: true,
+		ConversationID: "telegram:bot:owner", ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "owner"}, Text: "logs from startup"}
+	const question = "Which repository, example/lib or example/app?"
+	for _, id := range []string{"one", "two"} {
+		msg.SourceEventID = id
+		sig, err := agg.normalizeMessage(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.IngestSignal(ctx, sig); err != nil {
+			t.Fatal(err)
+		}
+		task := contracts.Task{ID: id, Status: contracts.TaskWaitingUser, Revision: 3, ConversationID: sig.ConversationID, OriginChannel: sig.ReplyTarget, IssueDraft: &contracts.IssueDraftContext{Text: id, Question: question}}
+		if _, err := store.CommitDecision(ctx, DecisionCommit{SignalSource: sig.Source, SignalEventID: sig.EventID, Task: &task, IsNewTask: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := DefaultReceptionistWithOptions(store, nil, nil, time.Now, ReceptionistOptions{AllowedTelegramActors: []string{"owner"}, GitHubIssueCreationEnabled: true})
+	msg.SourceEventID = "reply"
+	for _, revision := range []int{1, 3} {
+		msg.Metadata = map[string]any{"reply_to": map[string]any{"from_bot": true, "text": IssueClarificationPrompt("two", revision, question)}}
+		sig, err := agg.normalizeMessage(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := rec(ctx, StoredSignal{Signal: sig})
+		if err != nil || revision == 1 && (out.Task != nil || out.Offload != nil) {
+			t.Fatalf("unexpected continuation: %+v, %v", out, err)
+		}
+		if revision == 3 && (out.Offload == nil || out.Task.ID != "two" || !strings.Contains(out.Task.IssueDraft.Text, question+"\nOwner answer: logs from startup")) {
+			t.Fatalf("missing targeted answer: %+v", out)
+		}
+	}
+	msg.Text = "/help"
+	sig, err := agg.normalizeMessage(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := rec(ctx, StoredSignal{Signal: sig})
+	if err != nil || out.Task != nil || out.Offload != nil || out.Reply == nil || !strings.Contains(out.Reply.Text, "/status") {
+		t.Fatalf("quoted slash command: %+v, %v", out, err)
+	}
+}
+
+func TestIssueDraftMigration019BackfillsClarificationQuestion(t *testing.T) {
+	ctx := context.Background()
+	const question = "Which repository, example/lib or example/app?"
+
+	pgRaw, err := os.ReadFile(filepath.Join("..", "..", "migrations", "019_issue_draft_context.sql"))
+	if err != nil {
+		t.Fatalf("read 019 migration: %v", err)
+	}
+	pgSQL := string(pgRaw)
+	normPG := strings.Join(strings.Fields(strings.ToLower(pgSQL)), " ")
+	for _, want := range []string{
+		"alter table tasks add column if not exists issue_draft text",
+		"json_build_object(",
+		"'question'",
+		"from outbox_actions oa",
+		"oa.action_id like 'act-issue-draft-reply-%'",
+		"oa.payload->'input'->>'text'",
+		"::text",
+	} {
+		if !strings.Contains(normPG, want) {
+			t.Fatalf("migrations/019_issue_draft_context.sql missing %q:\n%s", want, pgSQL)
+		}
+	}
+
+	pre019Schema := strings.Replace(sqliteSchema, "    issue_draft TEXT,\n", "", 1)
+	if pre019Schema == sqliteSchema {
+		t.Fatal("failed to remove issue_draft column from sqliteSchema for pre-019 fixture")
+	}
+
+	seedPre019DB := func(t *testing.T) *sql.DB {
+		t.Helper()
+		db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "pre019.db"))
+		if err != nil {
+			t.Fatalf("sql.Open sqlite: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		if _, err := db.ExecContext(ctx, pre019Schema); err != nil {
+			t.Fatalf("init pre-019 schema: %v", err)
+		}
+		originJSON, _ := json.Marshal(contracts.ReplyTarget{Channel: "web", Address: "dev-1"})
+		offloadPayload, _ := json.Marshal(map[string]any{
+			"action":   "draft_github_issue",
+			"task_id":  "task-upgrade-1",
+			"text":     "fix dark mode contrast",
+			"repo":     "",
+			"template": "bug-report",
+		})
+		ackInput, _ := json.Marshal(ReplyPayload{Channel: "web", Address: "dev-1", Text: "Drafting started."})
+		ackIntent, _ := json.Marshal(contracts.WorkIntent{SchemaVersion: "1", ActionID: "act-reply-ack-1", TaskID: "task-upgrade-1", Consumer: "reply.web", Operation: "send", Input: ackInput})
+		clarifyInput, _ := json.Marshal(ReplyPayload{Channel: "web", Address: "dev-1", Text: question})
+		clarifyIntent, _ := json.Marshal(contracts.WorkIntent{SchemaVersion: "1", ActionID: "act-issue-draft-reply-0123456789abcdef", TaskID: "task-upgrade-1", Consumer: "reply.web", Operation: "send", Input: clarifyInput})
+
+		if _, err := db.ExecContext(ctx, `INSERT INTO tasks (id, title, status, origin_channel, summary, conversation_id, revision) VALUES ('task-upgrade-1', 'Draft GitHub issue', 'waiting_user', ?, 'Awaiting clarification', 'web:dev-1', 2)`, string(originJSON)); err != nil {
+			t.Fatalf("seed task: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO signals (source, event_id, emitted_at, actor, kind, payload, decision_task_id, conversation_id) VALUES ('assistant:offload', 'ev-offload-1', '2026-12-12T00:00:00Z', 'owner-1', 'backend.job', ?, 'task-upgrade-1', 'web:dev-1')`, string(offloadPayload)); err != nil {
+			t.Fatalf("seed signal: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO outbox_actions (action_id, task_id, consumer, operation, payload, status, created_at) VALUES ('act-reply-ack-1', 'task-upgrade-1', 'reply.web', 'send', ?, 'delivered', '2026-12-12T00:00:02Z')`, string(ackIntent)); err != nil {
+			t.Fatalf("seed unrelated ack outbox: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO outbox_actions (action_id, task_id, consumer, operation, payload, status, created_at) VALUES ('act-issue-draft-reply-0123456789abcdef', 'task-upgrade-1', 'reply.web', 'send', ?, 'delivered', '2026-12-12T00:00:01Z')`, string(clarifyIntent)); err != nil {
+			t.Fatalf("seed clarification outbox: %v", err)
+		}
+		return db
+	}
+
+	verifyContinuation := func(t *testing.T, db *sql.DB) {
+		t.Helper()
+		store, err := NewSQLStore(db)
+		if err != nil {
+			t.Fatalf("NewSQLStore: %v", err)
+		}
+		task, err := store.GetTask(ctx, "task-upgrade-1")
+		if err != nil {
+			t.Fatalf("GetTask: %v", err)
+		}
+		if task.IssueDraft == nil {
+			t.Fatal("expected backfilled IssueDraft, got nil")
+		}
+		if task.IssueDraft.Text != "fix dark mode contrast" || task.IssueDraft.Template != "bug-report" || task.IssueDraft.Question != question {
+			t.Fatalf("unexpected backfilled IssueDraft: %+v", task.IssueDraft)
+		}
+		rec := DefaultReceptionistWithOptions(store, nil, nil, time.Now, ReceptionistOptions{
+			AuthorizedOwnerID:          "owner-1",
+			RequireSingleOwner:         true,
+			GitHubIssueCreationEnabled: true,
+		})
+		out, err := rec(ctx, makeOwnerWebSignal("owner-1", "issue: the second one"))
+		if err != nil || out.Offload == nil || out.Task == nil || out.Task.ID != "task-upgrade-1" {
+			t.Fatalf("expected resumed draft offload, got out=%+v err=%v", out, err)
+		}
+		var payload struct {
+			Text     string `json:"text"`
+			Template string `json:"template"`
+		}
+		if err := json.Unmarshal(out.Offload.Payload, &payload); err != nil {
+			t.Fatalf("unmarshal offload payload: %v", err)
+		}
+		if !strings.Contains(payload.Text, "fix dark mode contrast") ||
+			!strings.Contains(payload.Text, "Draft clarification: "+question+"\nOwner answer: the second one") ||
+			payload.Template != "bug-report" {
+			t.Fatalf("resumed offload lost upgraded context: %+v", payload)
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		db := seedPre019DB(t)
+		if err := EnsureSQLiteSchema(ctx, db); err != nil {
+			t.Fatalf("EnsureSQLiteSchema upgrade: %v", err)
+		}
+		verifyContinuation(t, db)
+	})
+
+	t.Run("postgres_migration_sql", func(t *testing.T) {
+		db := seedPre019DB(t)
+		// Execute the exact SQL from migrations/019_issue_draft_context.sql, adapting only PG-only tokens.
+		adapted := strings.Replace(pgSQL, "ADD COLUMN IF NOT EXISTS issue_draft TEXT", "ADD COLUMN issue_draft TEXT", 1)
+		adapted = strings.Replace(adapted, "json_build_object(", "json_object(", 1)
+		adapted = strings.Replace(adapted, ")::text", ")", 1)
+		if _, err := db.ExecContext(ctx, adapted); err != nil {
+			t.Fatalf("execute adapted 019_issue_draft_context.sql: %v", err)
+		}
+		verifyContinuation(t, db)
+	})
+}
+
+func TestIssueReviewRejectsStaleSameStatusWriteWithoutEvents(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	newSQLiteStore := func(t *testing.T) Store {
+		t.Helper()
+		db, _, err := OpenDatabase(ctx, filepath.Join(t.TempDir(), "race.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		st, err := NewSQLStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+
+	for name, makeStore := range map[string]func(*testing.T) Store{
+		"memory": func(t *testing.T) Store { return NewMemoryStore() },
+		"sqlite": newSQLiteStore,
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := makeStore(t)
+			seedSig := contracts.Signal{Source: "web:dev-1", EventID: "seed", Kind: "message", Payload: []byte(`{}`), EmittedAt: now}
+			if _, err := store.IngestSignal(ctx, seedSig); err != nil {
+				t.Fatal(err)
+			}
+			bindingR2 := ComputeApprovalBinding("example/app", "", "", "create_issue", []byte(`{"title":"old r2","body":"old"}`), 2)
+			bindingR4 := ComputeApprovalBinding("example/app", "", "", "create_issue", []byte(`{"title":"new r4","body":"new"}`), 4)
+			current := &contracts.Task{
+				ID:              "task-race-1",
+				Title:           "Draft GitHub issue",
+				Status:          contracts.TaskWaitingApproval,
+				ConversationID:  "web:dev-1",
+				Revision:        4,
+				ApprovalBinding: &bindingR4,
+				IssueDraft:      &contracts.IssueDraftContext{Repo: "example/app", Template: "bug-report"},
+				CreatedAt:       now,
+				UpdatedAt:       now,
+			}
+			if _, err := store.CommitDecision(ctx, DecisionCommit{
+				SignalSource:  seedSig.Source,
+				SignalEventID: seedSig.EventID,
+				Task:          current,
+				IsNewTask:     true,
+				CommittedAt:   now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Simulate a delayed same-status write that read the pending draft at r2 and commits
+			// with no transition events after an edit has already moved the draft to r4.
+			staleSig := contracts.Signal{Source: "assistant:offload", EventID: "stale-r2", Kind: "backend.job", Payload: []byte(`{}`), EmittedAt: now}
+			if _, err := store.IngestSignal(ctx, staleSig); err != nil {
+				t.Fatal(err)
+			}
+			staleTask := *current
+			staleTask.Revision = 3
+			staleTask.ApprovalBinding = &bindingR2
+			if ok, err := store.CommitDecision(ctx, DecisionCommit{
+				SignalSource:  staleSig.Source,
+				SignalEventID: staleSig.EventID,
+				Task:          &staleTask,
+				Events:        nil,
+				CommittedAt:   now,
+			}); ok || !errors.Is(err, errIssueRevisionChanged) {
+				t.Fatalf("expected stale same-status write rejection, got ok=%v err=%v", ok, err)
+			}
+			got, err := store.GetTask(ctx, "task-race-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Revision != 4 || got.ApprovalBinding == nil || got.ApprovalBinding.PayloadSHA256 != bindingR4.PayloadSHA256 {
+				t.Fatalf("stale same-status write overwrote r4 draft: %+v", got)
+			}
+		})
 	}
 }
