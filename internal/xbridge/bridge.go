@@ -112,6 +112,12 @@ type cacheEntry struct {
 	body      []byte
 }
 
+type healthzCacheEntry struct {
+	expiresAt time.Time
+	status    int
+	payload   map[string]any
+}
+
 // Bridge serves RSS 2.0 feeds backed by a user's local OpenCLI Chrome bridge.
 type Bridge struct {
 	runner   Runner
@@ -119,9 +125,11 @@ type Bridge struct {
 	timeout  time.Duration
 	nowFn    func() time.Time
 
-	crawlMu sync.Mutex
-	cacheMu sync.Mutex
-	cache   map[string]cacheEntry
+	crawlMu      sync.Mutex
+	cacheMu      sync.Mutex
+	cache        map[string]cacheEntry
+	healthzMu    sync.Mutex
+	healthzCache *healthzCacheEntry
 }
 
 // New constructs a new loopback X RSS bridge handler.
@@ -178,6 +186,14 @@ type openCLIDaemonStatusEnvelope struct {
 	} `json:"data"`
 }
 
+type openCLIDoctorEnvelope struct {
+	OK   bool `json:"ok"`
+	Data struct {
+		DaemonRunning      bool `json:"daemonRunning"`
+		ExtensionConnected bool `json:"extensionConnected"`
+	} `json:"data"`
+}
+
 func (b *Bridge) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
@@ -191,16 +207,71 @@ func (b *Bridge) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	ok := env.OK && env.Data.Running && env.Data.ExtensionConnected
+	if env.OK && env.Data.Running {
+		ok := env.Data.ExtensionConnected
+		code := http.StatusOK
+		if !ok {
+			code = http.StatusServiceUnavailable
+		}
+		writeJSON(w, code, map[string]any{
+			"ok":                  ok,
+			"daemon_running":      true,
+			"extension_connected": env.Data.ExtensionConnected,
+		})
+		return
+	}
+	if !env.OK {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok":                  false,
+			"daemon_running":      false,
+			"extension_connected": false,
+		})
+		return
+	}
+
+	// OpenCLI v2 auto-stops its daemon when idle and restarts it on demand.
+	// Verify real Chrome extension connectivity via `opencli doctor` (cached for cacheTTL)
+	// so idle periods do not trigger false 503 health failures.
+	if b.cacheTTL > 0 {
+		now := b.nowFn()
+		b.healthzMu.Lock()
+		cached := b.healthzCache
+		b.healthzMu.Unlock()
+		if cached != nil && now.Before(cached.expiresAt) {
+			writeJSON(w, cached.status, cached.payload)
+			return
+		}
+	}
+
+	b.crawlMu.Lock()
+	dctx, dcancel := context.WithTimeout(r.Context(), 20*time.Second)
+	docRaw, docErr := b.runner.Run(dctx, "doctor")
+	dcancel()
+	b.crawlMu.Unlock()
+
+	var docEnv openCLIDoctorEnvelope
+	docParseErr := decodeJSONEnvelope(docRaw, &docEnv)
+	ok := docErr == nil && docParseErr == nil && docEnv.OK && docEnv.Data.DaemonRunning && docEnv.Data.ExtensionConnected
 	code := http.StatusOK
 	if !ok {
 		code = http.StatusServiceUnavailable
 	}
-	writeJSON(w, code, map[string]any{
+	payload := map[string]any{
 		"ok":                  ok,
-		"daemon_running":      env.Data.Running,
-		"extension_connected": env.Data.ExtensionConnected,
-	})
+		"daemon_running":      docEnv.Data.DaemonRunning,
+		"extension_connected": docEnv.Data.ExtensionConnected,
+		"daemon_idle":         true,
+	}
+	if b.cacheTTL > 0 {
+		b.healthzMu.Lock()
+		b.healthzCache = &healthzCacheEntry{
+			expiresAt: b.nowFn().Add(b.cacheTTL),
+			status:    code,
+			payload:   payload,
+		}
+		b.healthzMu.Unlock()
+	}
+	writeJSON(w, code, payload)
 }
 
 type openCLITweet struct {
@@ -305,6 +376,9 @@ func (b *Bridge) handleUserFeed(w http.ResponseWriter, r *http.Request, rawHandl
 			body:      body,
 		}
 		b.cacheMu.Unlock()
+		b.healthzMu.Lock()
+		b.healthzCache = nil
+		b.healthzMu.Unlock()
 	}
 	writeRSS(w, r, body)
 }

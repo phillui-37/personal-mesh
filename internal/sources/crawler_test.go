@@ -298,3 +298,217 @@ func TestXBridgeForwardsConfiguredMaxItemsLimit(t *testing.T) {
 		t.Fatalf("expected limit=35 forwarded to bridge, got limit=%q rep=%+v", gotLimit, rep)
 	}
 }
+
+func TestPerSourceFrequencyDueFilteringAndErrorRetryCooldown(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+
+	blogHits := 0
+	xHits := 0
+	xFail := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/blog"):
+			blogHits++
+			w.Header().Set("Content-Type", "application/rss+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Blog</title><item><title>Blog Post</title><link>https://example.com/p1</link><guid>blog-1</guid></item></channel></rss>`))
+		case strings.HasPrefix(r.URL.Path, "/x/"):
+			xHits++
+			if xFail {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/rss+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>X</title><item><title>Tweet</title><link>https://x.com/u/status/1</link><guid>x-1</guid></item></channel></rss>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Validation: invalid interval_seconds must be rejected.
+	if _, err := sources.ValidateSources([]sources.Source{
+		{ID: "too-fast", Kind: sources.KindX, Handle: "fast", IntervalSeconds: 60},
+	}); err == nil {
+		t.Fatal("expected interval_seconds < 300 to fail validation")
+	}
+
+	srcs := []sources.Source{
+		{ID: "my-blog", Kind: sources.KindRSS, FeedURL: srv.URL + "/blog"}, // defaults to daily (86400s)
+		{ID: "my-x", Kind: sources.KindX, Handle: "dev"},                   // defaults to hourly (3600s)
+	}
+	if srcs[0].EffectiveIntervalSeconds() != sources.DefaultFeedIntervalSeconds {
+		t.Fatalf("expected blog default 86400s, got %d", srcs[0].EffectiveIntervalSeconds())
+	}
+	if srcs[1].EffectiveIntervalSeconds() != sources.DefaultXIntervalSeconds {
+		t.Fatalf("expected x default 3600s, got %d", srcs[1].EffectiveIntervalSeconds())
+	}
+
+	ledger := assistant.NewMemoryLedger()
+	statePath := filepath.Join(t.TempDir(), "info-sources.state.json")
+	state := map[string]sources.SourceCrawlState{}
+
+	// T+0: Both never crawled -> both due.
+	rep0, err := sources.CrawlToMemory(ctx, ledger, "owner-1", srcs, sources.CrawlOptions{
+		HTTPClient:        srv.Client(),
+		XFeedBaseURL:      srv.URL + "/x/{handle}",
+		AllowPrivateHosts: true,
+		OnlyDue:           true,
+		State:             state,
+		Now:               func() time.Time { return baseTime },
+	})
+	if err != nil {
+		t.Fatalf("T+0 crawl failed: %v", err)
+	}
+	if rep0.SourcesChecked != 2 || rep0.SourcesSkipped != 0 || rep0.Added != 2 {
+		t.Fatalf("T+0 unexpected report: %+v", rep0)
+	}
+	state = sources.MergeCrawlOutcomes(srcs, state, rep0.SourceOutcomes)
+	if err := sources.SaveCrawlStateFile(statePath, state); err != nil {
+		t.Fatalf("SaveCrawlStateFile: %v", err)
+	}
+	reloaded, err := sources.LoadCrawlStateFile(statePath)
+	if err != nil || reloaded["my-x"].LastCrawledAt.IsZero() {
+		t.Fatalf("LoadCrawlStateFile roundtrip failed: err=%v state=%+v", err, reloaded)
+	}
+
+	// T+30m: Neither is due yet.
+	if sources.AnySourceDue(srcs, reloaded, baseTime.Add(30*time.Minute)) {
+		t.Fatal("expected no sources due at T+30m")
+	}
+
+	// T+1h: X is due, blog is skipped; simulate X bridge offline (503).
+	xFail = true
+	t1h := baseTime.Add(1 * time.Hour)
+	rep1, err := sources.CrawlToMemory(ctx, ledger, "owner-1", srcs, sources.CrawlOptions{
+		HTTPClient:        srv.Client(),
+		XFeedBaseURL:      srv.URL + "/x/{handle}",
+		AllowPrivateHosts: true,
+		OnlyDue:           true,
+		State:             reloaded,
+		Now:               func() time.Time { return t1h },
+	})
+	if err != nil {
+		t.Fatalf("T+1h crawl failed: %v", err)
+	}
+	if rep1.SourcesChecked != 1 || rep1.SourcesSkipped != 1 || len(rep1.Errors) != 1 || blogHits != 1 {
+		t.Fatalf("T+1h expected only X checked (and errored), got rep=%+v blogHits=%d", rep1, blogHits)
+	}
+	reloaded = sources.MergeCrawlOutcomes(srcs, reloaded, rep1.SourceOutcomes)
+	if !reloaded["my-x"].LastCrawledAt.Equal(baseTime) || reloaded["my-x"].LastError == "" {
+		t.Fatalf("failed crawl must keep previous LastCrawledAt and record LastError, got %+v", reloaded["my-x"])
+	}
+
+	// T+1h05m: Within ErrorRetryCooldown (15m) -> must NOT hammer offline bridge.
+	if sources.IsSourceDue(srcs[1], reloaded["my-x"], t1h.Add(5*time.Minute)) {
+		t.Fatal("expected X source to respect error retry cooldown at T+1h05m")
+	}
+
+	// T+1h15m: Cooldown elapsed -> X retries automatically and succeeds once bridge is back.
+	xFail = false
+	tRetry := t1h.Add(sources.ErrorRetryCooldown)
+	if !sources.IsSourceDue(srcs[1], reloaded["my-x"], tRetry) {
+		t.Fatal("expected X source to become due again after error retry cooldown")
+	}
+	repRetry, err := sources.CrawlToMemory(ctx, ledger, "owner-1", srcs, sources.CrawlOptions{
+		HTTPClient:        srv.Client(),
+		XFeedBaseURL:      srv.URL + "/x/{handle}",
+		AllowPrivateHosts: true,
+		OnlyDue:           true,
+		State:             reloaded,
+		Now:               func() time.Time { return tRetry },
+	})
+	if err != nil || repRetry.SourcesChecked != 1 || len(repRetry.Errors) != 0 {
+		t.Fatalf("expected X retry to succeed cleanly, err=%v rep=%+v", err, repRetry)
+	}
+	reloaded = sources.MergeCrawlOutcomes(srcs, reloaded, repRetry.SourceOutcomes)
+	if reloaded["my-x"].LastError != "" || !reloaded["my-x"].LastCrawledAt.Equal(tRetry) {
+		t.Fatalf("expected LastError cleared and LastCrawledAt updated on retry success, got %+v", reloaded["my-x"])
+	}
+
+	// T+24h: Blog becomes due again.
+	if !sources.IsSourceDue(srcs[0], reloaded["my-blog"], baseTime.Add(24*time.Hour)) {
+		t.Fatal("expected daily blog to be due at T+24h")
+	}
+}
+
+func TestXBridgeFallbackChainUsesSecondaryWhenPrimaryUnavailable(t *testing.T) {
+	ctx := context.Background()
+	var primaryCalls, fallbackCalls int
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryCalls++
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer primarySrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls++
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>@macuser</title><item><title>Served from Mac fallback</title><link>https://x.com/macuser/status/777</link><guid>777</guid><description>Mac bridge succeeded when Windows was offline.</description></item></channel></rss>`))
+	}))
+	defer fallbackSrv.Close()
+
+	ledger := assistant.NewMemoryLedger()
+	rep, err := sources.CrawlToMemory(ctx, ledger, "owner-1", []sources.Source{
+		{ID: "x-mac-fallback", Kind: sources.KindX, Handle: "macuser"},
+	}, sources.CrawlOptions{
+		XFeedBaseURL:      primarySrv.URL + "/twitter/user/{handle}",
+		XFeedFallbackURLs: []string{fallbackSrv.URL + "/twitter/user/{handle}"},
+	})
+	if err != nil {
+		t.Fatalf("CrawlToMemory failed: %v", err)
+	}
+	if rep.Added != 1 || len(rep.Errors) != 0 || primaryCalls != 1 || fallbackCalls != 1 {
+		t.Fatalf("expected primary tried once and fallback succeeded, primaryCalls=%d fallbackCalls=%d rep=%+v", primaryCalls, fallbackCalls, rep)
+	}
+
+	// When primary is healthy, fallback must not be called.
+	var healthyCalls, unusedFallbackCalls int
+	healthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		healthyCalls++
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>@winuser</title><item><title>Served from Windows primary</title><link>https://x.com/winuser/status/888</link><guid>888</guid></item></channel></rss>`))
+	}))
+	defer healthySrv.Close()
+	unusedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		unusedFallbackCalls++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer unusedSrv.Close()
+
+	rep2, err := sources.CrawlToMemory(ctx, ledger, "owner-1", []sources.Source{
+		{ID: "x-win-primary", Kind: sources.KindX, Handle: "winuser"},
+	}, sources.CrawlOptions{
+		XFeedBaseURL:      healthySrv.URL + "/twitter/user/{handle}",
+		XFeedFallbackURLs: []string{unusedSrv.URL + "/twitter/user/{handle}"},
+	})
+	if err != nil || rep2.Added != 1 || healthyCalls != 1 || unusedFallbackCalls != 0 {
+		t.Fatalf("expected healthy primary to skip fallback, healthy=%d unused=%d rep=%+v", healthyCalls, unusedFallbackCalls, rep2)
+	}
+}
+
+func TestParseAndFormatIntervalToken(t *testing.T) {
+	cases := map[string]int{
+		"":        0,
+		"default": 0,
+		"hourly":  3600,
+		"6h":      21600,
+		"daily":   86400,
+		"weekly":  604800,
+		"30m":     1800,
+		"900":     900,
+	}
+	for tok, want := range cases {
+		got, err := sources.ParseIntervalToken(tok)
+		if err != nil || got != want {
+			t.Fatalf("ParseIntervalToken(%q) = (%d, %v), want (%d, nil)", tok, got, err, want)
+		}
+	}
+	if _, err := sources.ParseIntervalToken("60s"); err == nil {
+		t.Fatal("expected 60s to fail min interval check")
+	}
+	if sources.FormatIntervalHuman(3600) != "hourly" || sources.FormatIntervalHuman(86400) != "daily" || sources.FormatIntervalHuman(21600) != "every 6h" {
+		t.Fatalf("unexpected FormatIntervalHuman output")
+	}
+}

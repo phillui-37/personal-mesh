@@ -27,13 +27,21 @@ Use your regular logged-in Chrome/Chromium browser on a desktop node:
    ```sh
    curl -fsS http://127.0.0.1:19830/healthz
    ```
-6. If `assistant-core` runs on a remote VPS, forward `127.0.0.1:19830` back to the VPS over SSH (`-R 127.0.0.1:19830:127.0.0.1:19830`, allowlisted via `PermitListen 127.0.0.1:19830` on the tunnel user), then set in `assistant-core` config:
+6. If `assistant-core` runs on a remote VPS, forward `127.0.0.1:19830` back to the VPS over SSH (`-R 127.0.0.1:19830:127.0.0.1:19830`, allowlisted via `PermitListen 127.0.0.1:19830` on the tunnel user), then set in Cockpit **System → Schedules & Housekeeping → Info Sources** (hot-reloaded) or `assistant-core` config:
    ```json
    "info_sources": {
      "enabled": true,
-     "x_feed_base_url": "http://127.0.0.1:19830/twitter/user/{handle}"
+     "x_feed_base_url": "http://127.0.0.1:19830/twitter/user/{handle}",
+     "x_feed_fallback_urls": [
+       "http://127.0.0.1:19831/twitter/user/{handle}"
+     ]
    }
    ```
+7. **Multi-desktop fallback (e.g. Windows primary + macOS fallback)**:
+   Run `x-bridge` locally on each desktop (`127.0.0.1:19830`), and reverse-forward each node to a distinct loopback port on the VPS:
+   - Primary desktop (e.g. Windows): `-R 127.0.0.1:19830:127.0.0.1:19830`
+   - Secondary always-on desktop (e.g. macOS): `-R 127.0.0.1:19831:127.0.0.1:19830` (add `PermitListen 127.0.0.1:19831` on the tunnel user)
+   When the primary bridge is unreachable or errors out (e.g. desktop shut down), `assistant-core` automatically falls back to `x_feed_fallback_urls` in order.
 
 ## Mode 2: Headless Linux Worker (Optional Container)
 

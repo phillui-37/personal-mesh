@@ -52,6 +52,44 @@ func TestBridgeHealthz(t *testing.T) {
 	if rr2.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when extension disconnected, got %d", rr2.Code)
 	}
+
+	// Idle OpenCLI v2 daemon (running: false) verifies extension connectivity via doctor and caches the probe.
+	var doctorCalls atomic.Int32
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	bIdleOK := New(Options{
+		CacheTTL: 60 * time.Second,
+		Now:      func() time.Time { return now },
+		Runner: fakeRunner{fn: func(_ context.Context, args ...string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "doctor" {
+				doctorCalls.Add(1)
+				return []byte(`{"ok":true,"data":{"daemonRunning":true,"extensionConnected":true}}`), nil
+			}
+			return []byte(`{"ok":true,"data":{"running":false}}`), nil
+		}},
+	})
+	rr3 := httptest.NewRecorder()
+	bIdleOK.ServeHTTP(rr3, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rr3.Code != http.StatusOK || !strings.Contains(rr3.Body.String(), `"ok":true`) || !strings.Contains(rr3.Body.String(), `"daemon_idle":true`) {
+		t.Fatalf("expected 200 ok for idle daemon with connected extension, got %d %s", rr3.Code, rr3.Body.String())
+	}
+	rr3Cached := httptest.NewRecorder()
+	bIdleOK.ServeHTTP(rr3Cached, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rr3Cached.Code != http.StatusOK || doctorCalls.Load() != 1 {
+		t.Fatalf("expected cached idle healthz with 1 doctor call, got status=%d calls=%d", rr3Cached.Code, doctorCalls.Load())
+	}
+
+	// Idle daemon whose Chrome extension is genuinely disconnected must still return 503.
+	bIdleDown := New(Options{Runner: fakeRunner{fn: func(_ context.Context, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "doctor" {
+			return []byte(`{"ok":true,"data":{"daemonRunning":true,"extensionConnected":false}}`), nil
+		}
+		return []byte(`{"ok":true,"data":{"running":false}}`), nil
+	}}})
+	rr4 := httptest.NewRecorder()
+	bIdleDown.ServeHTTP(rr4, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rr4.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when idle daemon doctor reports disconnected extension, got %d %s", rr4.Code, rr4.Body.String())
+	}
 }
 
 func TestBridgeUserFeedRSSCacheAndAuthError(t *testing.T) {

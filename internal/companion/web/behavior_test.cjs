@@ -1639,21 +1639,68 @@ const run = async () => {
     assert.equal(customModel.hidden, false);
   }
 
-  // Info Sources configurable per-source max_items (1-100)
+  // Info Sources configurable per-source max_items (1-100) and interval_seconds
   get("info-source-kind").value = "x";
   get("info-source-target").value = "@sample_dev";
   get("info-source-feed").value = "";
   get("info-source-tags").value = "ai";
   get("info-source-max-items").value = "35";
+  get("info-source-interval").value = "3600";
   enqueue("PUT", "/local/info-sources", response(200, {
     enabled: true,
     sha256: "sha-max-1",
-    sources: [{ id: "x-sample-dev", kind: "x", handle: "sample_dev", tags: ["ai"], max_items: 35 }]
+    sources: [{ id: "x-sample-dev", kind: "x", handle: "sample_dev", tags: ["ai"], max_items: 35, interval_seconds: 3600 }],
+    statuses: { "x-sample-dev": { effective_interval_seconds: 3600, last_crawled_at: "2026-12-14T01:00:00Z" } }
   }));
   await get("info-sources-form").dispatch("submit");
   const infoPut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/info-sources");
   assert.equal(JSON.parse(infoPut.body).sources[0].max_items, 35);
+  assert.equal(JSON.parse(infoPut.body).sources[0].interval_seconds, 3600);
   assert.ok(get("info-sources-list").textContent.includes("max 35"));
+  assert.ok(get("info-sources-list").textContent.includes("hourly"));
+
+  // Inline frequency + limit update on existing source row
+  const row0 = get("info-sources-list").children[0];
+  row0.children[2].value = "21600"; // freqSelect
+  row0.children[3].value = "20"; // maxInput
+  enqueue("PUT", "/local/info-sources", response(200, {
+    enabled: true,
+    sha256: "sha-max-2",
+    sources: [{ id: "x-sample-dev", kind: "x", handle: "sample_dev", tags: ["ai"], max_items: 20, interval_seconds: 21600 }]
+  }));
+  await row0.children[4].dispatch("click"); // saveBtn
+  const infoRowPut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/info-sources");
+  assert.equal(JSON.parse(infoRowPut.body).sources[0].interval_seconds, 21600);
+  assert.equal(JSON.parse(infoRowPut.body).sources[0].max_items, 20);
+  assert.ok(get("info-sources-list").textContent.includes("every 6h"));
+
+  // System Settings Info Sources X Feed Fallback URLs
+  get("cfg-info-enabled").checked = true;
+  get("cfg-info-xfeed").value = "http://127.0.0.1:19830/twitter/user/{handle}";
+  get("cfg-info-xfeed-fallbacks").value = "http://127.0.0.1:19831/twitter/user/{handle}\nhttp://127.0.0.1:19832/twitter/user/{handle}";
+  enqueue("PUT", "/local/settings", response(200, {
+    effective: {
+      ...defaults.get("/local/settings").effective,
+      info_sources: {
+        enabled: true,
+        x_feed_base_url: "http://127.0.0.1:19830/twitter/user/{handle}",
+        x_feed_fallback_urls: [
+          "http://127.0.0.1:19831/twitter/user/{handle}",
+          "http://127.0.0.1:19832/twitter/user/{handle}"
+        ],
+        default_scope: "info-sources",
+        max_items_per_source: 5
+      }
+    },
+    hot_reloaded: ["info_sources"],
+    restart_required: []
+  }));
+  await get("settings-schedules-form").dispatch("submit");
+  const schedPut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/settings");
+  assert.deepEqual(JSON.parse(schedPut.body).info_sources.x_feed_fallback_urls, [
+    "http://127.0.0.1:19831/twitter/user/{handle}",
+    "http://127.0.0.1:19832/twitter/user/{handle}"
+  ]);
 
   // Sticker Library UI & inline chat sticker checks
   get("stickers-enabled").checked = true;

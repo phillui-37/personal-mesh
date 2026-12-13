@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/phillui-37/personal-mesh/internal/sources"
 )
@@ -31,6 +32,19 @@ type InfoSourcesRunner interface {
 	SaveSources(list []sources.Source) ([]sources.Source, error)
 	MutateSources(fn func(current []sources.Source) ([]sources.Source, error)) ([]sources.Source, error)
 	CrawlNow(ctx context.Context) (sources.CrawlReport, error)
+}
+
+// InfoSourcesDueRunner is an optional extension for runners that track per-source
+// crawl schedules and support due-only scheduled crawls.
+type InfoSourcesDueRunner interface {
+	HasDueSources(now time.Time) (bool, error)
+	CrawlDue(ctx context.Context) (sources.CrawlReport, error)
+}
+
+// InfoSourcesStatusProvider is an optional extension exposing per-source schedule
+// and last-crawl status metadata to Cockpit and IM.
+type InfoSourcesStatusProvider interface {
+	SourceStatuses(now time.Time) (map[string]sources.SourceStatus, error)
 }
 
 // SetInfoSourcesRunner binds the personal info-sources runner and owning OwnerID.
@@ -62,7 +76,13 @@ func (s *Server) handleGetInfoSources(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load info sources"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "sources": list, "sha256": hashInfoSources(list)})
+	payload := map[string]any{"enabled": true, "sources": list, "sha256": hashInfoSources(list)}
+	if sp, ok := runner.(InfoSourcesStatusProvider); ok {
+		if statuses, serr := sp.SourceStatuses(time.Now().UTC()); serr == nil {
+			payload["statuses"] = statuses
+		}
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handlePutInfoSources(w http.ResponseWriter, r *http.Request) {
@@ -108,7 +128,13 @@ func (s *Server) handlePutInfoSources(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "sources": saved, "sha256": hashInfoSources(saved)})
+	payload := map[string]any{"enabled": true, "sources": saved, "sha256": hashInfoSources(saved)}
+	if sp, ok := runner.(InfoSourcesStatusProvider); ok {
+		if statuses, serr := sp.SourceStatuses(time.Now().UTC()); serr == nil {
+			payload["statuses"] = statuses
+		}
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleCrawlInfoSources(w http.ResponseWriter, r *http.Request) {
@@ -120,7 +146,21 @@ func (s *Server) handleCrawlInfoSources(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusNotImplemented, map[string]string{"code": "info_sources_disabled", "error": "info_sources is not configured"})
 		return
 	}
-	rep, err := runner.CrawlNow(r.Context())
+	dueOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("due_only")), "true") ||
+		strings.TrimSpace(r.URL.Query().Get("due_only")) == "1"
+	var (
+		rep sources.CrawlReport
+		err error
+	)
+	if dueOnly {
+		if dr, ok := runner.(InfoSourcesDueRunner); ok {
+			rep, err = dr.CrawlDue(r.Context())
+		} else {
+			rep, err = runner.CrawlNow(r.Context())
+		}
+	} else {
+		rep, err = runner.CrawlNow(r.Context())
+	}
 	if err != nil {
 		s.logger.Error("info sources crawl failed", "error", err.Error())
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

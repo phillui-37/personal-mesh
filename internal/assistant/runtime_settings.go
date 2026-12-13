@@ -145,10 +145,11 @@ type RuntimePersonaDigestOverride struct {
 
 // RuntimeInfoSourcesOverride holds Cockpit-editable info crawl settings (excluding local file paths).
 type RuntimeInfoSourcesOverride struct {
-	Enabled           *bool   `json:"enabled,omitempty"`
-	XFeedBaseURL      *string `json:"x_feed_base_url,omitempty"`
-	DefaultScope      *string `json:"default_scope,omitempty"`
-	MaxItemsPerSource *int    `json:"max_items_per_source,omitempty"`
+	Enabled           *bool     `json:"enabled,omitempty"`
+	XFeedBaseURL      *string   `json:"x_feed_base_url,omitempty"`
+	XFeedFallbackURLs *[]string `json:"x_feed_fallback_urls,omitempty"`
+	DefaultScope      *string   `json:"default_scope,omitempty"`
+	MaxItemsPerSource *int      `json:"max_items_per_source,omitempty"`
 }
 
 // RuntimeHousekeepOverride holds Cockpit-editable DB retention and vacuum maintenance settings.
@@ -281,10 +282,11 @@ type RuntimeSettingsEffective struct {
 	DreamMinIntervalSeconds int             `json:"dream_min_interval_seconds"`
 	DreamMinSignals         int             `json:"dream_min_signals"`
 	InfoSources             struct {
-		Enabled           bool   `json:"enabled"`
-		XFeedBaseURL      string `json:"x_feed_base_url"`
-		DefaultScope      string `json:"default_scope"`
-		MaxItemsPerSource int    `json:"max_items_per_source"`
+		Enabled           bool     `json:"enabled"`
+		XFeedBaseURL      string   `json:"x_feed_base_url"`
+		XFeedFallbackURLs []string `json:"x_feed_fallback_urls"`
+		DefaultScope      string   `json:"default_scope"`
+		MaxItemsPerSource int      `json:"max_items_per_source"`
 	} `json:"info_sources"`
 	Housekeep struct {
 		Enabled               bool `json:"enabled"`
@@ -644,6 +646,10 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 			v := *patch.InfoSources.XFeedBaseURL
 			out.InfoSources.XFeedBaseURL = &v
 		}
+		if patch.InfoSources.XFeedFallbackURLs != nil {
+			cp := append([]string(nil), (*patch.InfoSources.XFeedFallbackURLs)...)
+			out.InfoSources.XFeedFallbackURLs = &cp
+		}
 		if patch.InfoSources.DefaultScope != nil {
 			v := *patch.InfoSources.DefaultScope
 			out.InfoSources.DefaultScope = &v
@@ -929,6 +935,15 @@ func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
 		if ov.InfoSources.XFeedBaseURL != nil {
 			cfg.InfoSources.XFeedBaseURL = strings.TrimSpace(*ov.InfoSources.XFeedBaseURL)
 		}
+		if ov.InfoSources.XFeedFallbackURLs != nil {
+			var cleaned []string
+			for _, u := range *ov.InfoSources.XFeedFallbackURLs {
+				if s := strings.TrimSpace(u); s != "" {
+					cleaned = append(cleaned, s)
+				}
+			}
+			cfg.InfoSources.XFeedFallbackURLs = cleaned
+		}
 		if ov.InfoSources.DefaultScope != nil {
 			cfg.InfoSources.DefaultScope = strings.TrimSpace(*ov.InfoSources.DefaultScope)
 		}
@@ -1127,6 +1142,14 @@ func ValidateRuntimeSettingsOverride(base Config, ov RuntimeSettingsOverride, ha
 	}
 	if err := validateCockpitURL("info_sources.x_feed_base_url", eff.InfoSources.XFeedBaseURL, true); err != nil {
 		return Config{}, err
+	}
+	if len(eff.InfoSources.XFeedFallbackURLs) > 10 {
+		return Config{}, fmt.Errorf("%w: info_sources.x_feed_fallback_urls supports at most 10 entries", ErrRuntimeSettingsInvalid)
+	}
+	for i, fbURL := range eff.InfoSources.XFeedFallbackURLs {
+		if err := validateCockpitURL(fmt.Sprintf("info_sources.x_feed_fallback_urls[%d]", i), fbURL, true); err != nil {
+			return Config{}, err
+		}
 	}
 	if eff.InfoSources.MaxItemsPerSource < 0 || eff.InfoSources.MaxItemsPerSource > 200 {
 		return Config{}, fmt.Errorf("%w: info_sources.max_items_per_source must be between 0 and 200", ErrRuntimeSettingsInvalid)
@@ -1386,6 +1409,7 @@ func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 
 	out.InfoSources.Enabled = cfg.InfoSources.Enabled
 	out.InfoSources.XFeedBaseURL = cfg.InfoSources.XFeedBaseURL
+	out.InfoSources.XFeedFallbackURLs = nonNilStrings(cfg.InfoSources.XFeedFallbackURLs)
 	out.InfoSources.DefaultScope = cfg.InfoSources.DefaultScope
 	out.InfoSources.MaxItemsPerSource = cfg.InfoSources.MaxItemsPerSource
 
