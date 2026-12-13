@@ -1504,8 +1504,12 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 				if !ok || json.Unmarshal(data, &draft) != nil {
 					return TriageOutcome{Reply: &ReplyPayload{Text: "Issue draft binding is invalid."}}, nil
 				}
+				tpl := "unknown"
+				if existing.IssueDraft != nil && strings.TrimSpace(existing.IssueDraft.Template) != "" {
+					tpl = existing.IssueDraft.Template
+				}
 				return TriageOutcome{Reply: &ReplyPayload{
-					Text:    FormatIssueDraftPreview(existing.ApprovalBinding.Repo, "unknown", draft.Title, draft.Labels, draft.Body, existing.ID, existing.Revision),
+					Text:    FormatIssueDraftPreview(existing.ApprovalBinding.Repo, tpl, draft.Title, draft.Labels, draft.Body, existing.ID, existing.Revision),
 					Buttons: ApprovalButtonsForTask(existing.ID, existing.Revision),
 				}}, nil
 			}
@@ -1540,10 +1544,15 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 				return TriageOutcome{Reply: &ReplyPayload{Text: "Issue draft binding is invalid."}}, nil
 			}
 			task := *existing
-			task.IssueDraft = &contracts.IssueDraftContext{PreviousDraft: string(data), Repo: b.Repo}
+			var tpl string
+			if existing.IssueDraft != nil {
+				tpl = existing.IssueDraft.Template
+			}
+			task.IssueDraft = &contracts.IssueDraftContext{PreviousDraft: string(data), Repo: b.Repo, Template: tpl}
 			return reviseIssue(task, sig, cmd.Note, now, opts), nil
 		}
 		cp := *existing
+		cp.IssueDraft = nil
 		cp.UpdatedAt = now
 		toStatus := contracts.TaskActive
 		replyMsg := fmt.Sprintf("已批准任務 %s，轉交後台執行。", existing.ID)

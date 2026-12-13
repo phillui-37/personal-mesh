@@ -2330,7 +2330,7 @@ func handleLane2DraftGitHubIssue(
 	}
 
 	var targetStatus contracts.TaskStatus
-	var replyText, summary string
+	var replyText, summary, draftTemplateSlug string
 	var binding *contracts.ApprovalBinding
 	nextRevision := task.Revision + 1
 
@@ -2373,6 +2373,7 @@ func handleLane2DraftGitHubIssue(
 			targetStatus = contracts.TaskWaitingApproval
 			summary = draftOut.Summary
 			replyText = draftOut.ReplyText
+			draftTemplateSlug = draftOut.TemplateSlug
 			binding = &contracts.ApprovalBinding{
 				Repo:          draftOut.Repo,
 				Action:        "create_issue",
@@ -2421,6 +2422,11 @@ func handleLane2DraftGitHubIssue(
 		draftContext.Question = replyText
 		task.IssueDraft = &draftContext
 		replyText = assistant.IssueClarificationPrompt(taskID, nextRevision, replyText)
+	} else if cur == contracts.TaskWaitingApproval && binding != nil {
+		task.IssueDraft = &contracts.IssueDraftContext{
+			Repo:     binding.Repo,
+			Template: draftTemplateSlug,
+		}
 	}
 	task.Status = cur
 	task.Summary = summary

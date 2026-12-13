@@ -2,7 +2,10 @@ package assistant
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -400,4 +403,131 @@ func TestIssueTelegramReplyTargetsCurrentQuestion(t *testing.T) {
 	if err != nil || out.Task != nil || out.Offload != nil || out.Reply == nil || !strings.Contains(out.Reply.Text, "/status") {
 		t.Fatalf("quoted slash command: %+v, %v", out, err)
 	}
+}
+
+func TestIssueDraftMigration019BackfillsClarificationQuestion(t *testing.T) {
+	ctx := context.Background()
+	const question = "Which repository, example/lib or example/app?"
+
+	pgRaw, err := os.ReadFile(filepath.Join("..", "..", "migrations", "019_issue_draft_context.sql"))
+	if err != nil {
+		t.Fatalf("read 019 migration: %v", err)
+	}
+	pgSQL := string(pgRaw)
+	normPG := strings.Join(strings.Fields(strings.ToLower(pgSQL)), " ")
+	for _, want := range []string{
+		"alter table tasks add column if not exists issue_draft text",
+		"json_build_object(",
+		"'question'",
+		"from outbox_actions oa",
+		"oa.action_id like 'act-issue-draft-reply-%'",
+		"oa.payload->'input'->>'text'",
+		"::text",
+	} {
+		if !strings.Contains(normPG, want) {
+			t.Fatalf("migrations/019_issue_draft_context.sql missing %q:\n%s", want, pgSQL)
+		}
+	}
+
+	pre019Schema := strings.Replace(sqliteSchema, "    issue_draft TEXT,\n", "", 1)
+	if pre019Schema == sqliteSchema {
+		t.Fatal("failed to remove issue_draft column from sqliteSchema for pre-019 fixture")
+	}
+
+	seedPre019DB := func(t *testing.T) *sql.DB {
+		t.Helper()
+		db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "pre019.db"))
+		if err != nil {
+			t.Fatalf("sql.Open sqlite: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		if _, err := db.ExecContext(ctx, pre019Schema); err != nil {
+			t.Fatalf("init pre-019 schema: %v", err)
+		}
+		originJSON, _ := json.Marshal(contracts.ReplyTarget{Channel: "web", Address: "dev-1"})
+		offloadPayload, _ := json.Marshal(map[string]any{
+			"action":   "draft_github_issue",
+			"task_id":  "task-upgrade-1",
+			"text":     "fix dark mode contrast",
+			"repo":     "",
+			"template": "bug-report",
+		})
+		ackInput, _ := json.Marshal(ReplyPayload{Channel: "web", Address: "dev-1", Text: "Drafting started."})
+		ackIntent, _ := json.Marshal(contracts.WorkIntent{SchemaVersion: "1", ActionID: "act-reply-ack-1", TaskID: "task-upgrade-1", Consumer: "reply.web", Operation: "send", Input: ackInput})
+		clarifyInput, _ := json.Marshal(ReplyPayload{Channel: "web", Address: "dev-1", Text: question})
+		clarifyIntent, _ := json.Marshal(contracts.WorkIntent{SchemaVersion: "1", ActionID: "act-issue-draft-reply-0123456789abcdef", TaskID: "task-upgrade-1", Consumer: "reply.web", Operation: "send", Input: clarifyInput})
+
+		if _, err := db.ExecContext(ctx, `INSERT INTO tasks (id, title, status, origin_channel, summary, conversation_id, revision) VALUES ('task-upgrade-1', 'Draft GitHub issue', 'waiting_user', ?, 'Awaiting clarification', 'web:dev-1', 2)`, string(originJSON)); err != nil {
+			t.Fatalf("seed task: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO signals (source, event_id, emitted_at, actor, kind, payload, decision_task_id, conversation_id) VALUES ('assistant:offload', 'ev-offload-1', '2026-12-12T00:00:00Z', 'owner-1', 'backend.job', ?, 'task-upgrade-1', 'web:dev-1')`, string(offloadPayload)); err != nil {
+			t.Fatalf("seed signal: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO outbox_actions (action_id, task_id, consumer, operation, payload, status, created_at) VALUES ('act-reply-ack-1', 'task-upgrade-1', 'reply.web', 'send', ?, 'delivered', '2026-12-12T00:00:02Z')`, string(ackIntent)); err != nil {
+			t.Fatalf("seed unrelated ack outbox: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO outbox_actions (action_id, task_id, consumer, operation, payload, status, created_at) VALUES ('act-issue-draft-reply-0123456789abcdef', 'task-upgrade-1', 'reply.web', 'send', ?, 'delivered', '2026-12-12T00:00:01Z')`, string(clarifyIntent)); err != nil {
+			t.Fatalf("seed clarification outbox: %v", err)
+		}
+		return db
+	}
+
+	verifyContinuation := func(t *testing.T, db *sql.DB) {
+		t.Helper()
+		store, err := NewSQLStore(db)
+		if err != nil {
+			t.Fatalf("NewSQLStore: %v", err)
+		}
+		task, err := store.GetTask(ctx, "task-upgrade-1")
+		if err != nil {
+			t.Fatalf("GetTask: %v", err)
+		}
+		if task.IssueDraft == nil {
+			t.Fatal("expected backfilled IssueDraft, got nil")
+		}
+		if task.IssueDraft.Text != "fix dark mode contrast" || task.IssueDraft.Template != "bug-report" || task.IssueDraft.Question != question {
+			t.Fatalf("unexpected backfilled IssueDraft: %+v", task.IssueDraft)
+		}
+		rec := DefaultReceptionistWithOptions(store, nil, nil, time.Now, ReceptionistOptions{
+			AuthorizedOwnerID:          "owner-1",
+			RequireSingleOwner:         true,
+			GitHubIssueCreationEnabled: true,
+		})
+		out, err := rec(ctx, makeOwnerWebSignal("owner-1", "issue: the second one"))
+		if err != nil || out.Offload == nil || out.Task == nil || out.Task.ID != "task-upgrade-1" {
+			t.Fatalf("expected resumed draft offload, got out=%+v err=%v", out, err)
+		}
+		var payload struct {
+			Text     string `json:"text"`
+			Template string `json:"template"`
+		}
+		if err := json.Unmarshal(out.Offload.Payload, &payload); err != nil {
+			t.Fatalf("unmarshal offload payload: %v", err)
+		}
+		if !strings.Contains(payload.Text, "fix dark mode contrast") ||
+			!strings.Contains(payload.Text, "Draft clarification: "+question+"\nOwner answer: the second one") ||
+			payload.Template != "bug-report" {
+			t.Fatalf("resumed offload lost upgraded context: %+v", payload)
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		db := seedPre019DB(t)
+		if err := EnsureSQLiteSchema(ctx, db); err != nil {
+			t.Fatalf("EnsureSQLiteSchema upgrade: %v", err)
+		}
+		verifyContinuation(t, db)
+	})
+
+	t.Run("postgres_migration_sql", func(t *testing.T) {
+		db := seedPre019DB(t)
+		// Execute the exact SQL from migrations/019_issue_draft_context.sql, adapting only PG-only tokens.
+		adapted := strings.Replace(pgSQL, "ADD COLUMN IF NOT EXISTS issue_draft TEXT", "ADD COLUMN issue_draft TEXT", 1)
+		adapted = strings.Replace(adapted, "json_build_object(", "json_object(", 1)
+		adapted = strings.Replace(adapted, ")::text", ")", 1)
+		if _, err := db.ExecContext(ctx, adapted); err != nil {
+			t.Fatalf("execute adapted 019_issue_draft_context.sql: %v", err)
+		}
+		verifyContinuation(t, db)
+	})
 }

@@ -82,12 +82,25 @@ func EnsureSQLiteSchema(ctx context.Context, db *sql.DB) error {
 	if !hasIssueDraft {
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE tasks ADD COLUMN issue_draft TEXT;
 UPDATE tasks SET issue_draft = (
-    SELECT json_object('text', payload->>'text', 'repo', payload->>'repo', 'template', payload->>'template')
-    FROM signals
-    WHERE source = 'assistant:offload' AND decision_task_id = tasks.id
-      AND conversation_id = tasks.conversation_id AND payload->>'task_id' = tasks.id
-      AND payload->>'action' = 'draft_github_issue'
-    ORDER BY id DESC LIMIT 1
+    SELECT json_object(
+        'text', COALESCE(s.payload->>'text', ''),
+        'repo', COALESCE(s.payload->>'repo', ''),
+        'template', COALESCE(s.payload->>'template', ''),
+        'question', COALESCE((
+            SELECT oa.payload->'input'->>'text'
+            FROM outbox_actions oa
+            WHERE oa.task_id = tasks.id
+              AND oa.action_id LIKE 'act-issue-draft-reply-%'
+              AND oa.consumer LIKE 'reply.%'
+              AND oa.operation = 'send'
+            ORDER BY oa.created_at DESC, oa.action_id DESC LIMIT 1
+        ), '')
+    )
+    FROM signals s
+    WHERE s.source = 'assistant:offload' AND s.decision_task_id = tasks.id
+      AND s.conversation_id = tasks.conversation_id AND s.payload->>'task_id' = tasks.id
+      AND s.payload->>'action' = 'draft_github_issue'
+    ORDER BY s.id DESC LIMIT 1
 ) WHERE status = 'waiting_user' AND issue_draft IS NULL;`); err != nil {
 			return err
 		}

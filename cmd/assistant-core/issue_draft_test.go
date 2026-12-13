@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -364,7 +365,169 @@ func TestAssistantCore_DraftAndApproveCreateIssueEndToEnd(t *testing.T) {
 	if ready.Task.ApprovalBinding == nil || !strings.Contains(model.prompt, "adjust the labels") {
 		t.Fatalf("missing revised approval: %+v", ready.Task)
 	}
+}
 
+func TestAssistantCore_EditIssueDraftPreservesTemplate(t *testing.T) {
+	ctx := context.Background()
+	db, _, err := assistant.OpenDatabase(ctx, filepath.Join(t.TempDir(), "assistant.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := assistant.NewSQLStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tplStore := assistant.NewIssueTemplateStore(nil)
+	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase:      "https://api.example.org",
+		Token:        "ghp-test",
+		AllowedRepos: []string{"example/app"},
+		HTTPClient:   &http.Client{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := &stubCoreDraftModel{
+		replyJSON: `{"repo":"example/app","template_slug":"bug-report","title":"fix(ui): crash on save","body":"## Bug Description\nSaving crashes.","labels":[]}`,
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	codingHandler := buildBackendPoolHandlerWithOptions(store, &assistant.OpenAIModelClient{}, pub, nil, logger, backendPoolOptions{
+		IssueDraftModel:      model,
+		IssueTemplates:       tplStore,
+		IssueTemplateOwnerID: "owner-1",
+		AllowedDraftReposFn:  func() []string { return []string{"example/app"} },
+		Redactor:             logging.NewRedactor(),
+	})
+	rec := assistant.DefaultReceptionistWithOptions(store, nil, nil, time.Now, assistant.ReceptionistOptions{
+		AuthorizedOwnerID:          "owner-1",
+		RequireSingleOwner:         true,
+		IssueTemplates:             tplStore,
+		IssueTemplateOwnerID:       "owner-1",
+		GitHubIssueCreationEnabled: true,
+	})
+
+	send := func(event, text string) assistant.TriageOutcome {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]string{"text": text})
+		sig := contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         "web:dev-1",
+			EventID:        event,
+			EmittedAt:      time.Now().UTC(),
+			Actor:          "owner-1",
+			ReplyTarget:    &contracts.ReplyTarget{Channel: "web", Address: "dev-1"},
+			Kind:           "message",
+			Payload:        payload,
+			Lane:           contracts.LaneInteractive,
+			Provider:       "web",
+			AccountID:      "owner-1",
+			ConversationID: "web:dev-1",
+			EventKind:      contracts.EventMessage,
+		}
+		if _, err := store.IngestSignal(ctx, sig); err != nil {
+			t.Fatal(err)
+		}
+		out, err := rec(ctx, assistant.StoredSignal{Signal: sig})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{
+			SignalSource:  sig.Source,
+			SignalEventID: sig.EventID,
+			Task:          out.Task,
+			IsNewTask:     out.IsNewTask,
+			Events:        out.Events,
+			CommittedAt:   time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	runDraft := func(signal *contracts.Signal) assistant.BackendOutcome {
+		t.Helper()
+		if _, err := store.IngestSignal(ctx, *signal); err != nil {
+			t.Fatal(err)
+		}
+		out, err := codingHandler(ctx, assistant.StoredSignal{Signal: *signal}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{
+			SignalSource:  signal.Source,
+			SignalEventID: signal.EventID,
+			Task:          out.Task,
+			Events:        out.Events,
+			OutboxActions: out.Outbox,
+			CommittedAt:   time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	first := send("ev-start", "/issue example/app bug-report crash on save")
+	drafted := runDraft(first.Offload)
+	persisted, err := store.GetTask(ctx, drafted.Task.ID)
+	if err != nil || persisted.Status != contracts.TaskWaitingApproval || persisted.IssueDraft == nil || persisted.IssueDraft.Template != "bug-report" {
+		t.Fatalf("expected persisted bug-report template on pending review, got %+v, err=%v", persisted, err)
+	}
+
+	// Simulate a title-only edit where the LLM attempts to switch templates to feature-request.
+	model.replyJSON = `{"repo":"example/app","template_slug":"feature-request","title":"crash on ctrl+s","body":"## Bug Description\nSaving crashes.","labels":[]}`
+	edited := send("ev-edit", fmt.Sprintf("/edit %s r%d change title to crash on ctrl+s", drafted.Task.ID, drafted.Task.Revision))
+	if edited.Offload == nil {
+		t.Fatalf("expected inline edit offload, got %+v", edited)
+	}
+	revised := runDraft(edited.Offload)
+	if !strings.Contains(model.prompt, `"template_hint":"bug-report"`) {
+		t.Fatalf("expected template_hint=bug-report in revision prompt, got %s", model.prompt)
+	}
+	if !strings.Contains(revised.Task.Summary, "(bug-report)") {
+		t.Fatalf("expected revised summary to keep bug-report template, got %q", revised.Task.Summary)
+	}
+	if revised.Task.IssueDraft == nil || revised.Task.IssueDraft.Template != "bug-report" {
+		t.Fatalf("expected revised pending review to persist bug-report template, got %+v", revised.Task.IssueDraft)
+	}
+	if revised.Task.ApprovalBinding == nil {
+		t.Fatal("expected revised approval binding")
+	}
+	// Verify default label from bug-report ("bug") is retained and feature-request's ("enhancement") was not applied.
+	rawPayload, err := base64.StdEncoding.DecodeString(revised.Task.ApprovalBinding.PayloadBase64)
+	if err != nil {
+		t.Fatalf("decode revised payload: %v", err)
+	}
+	var payload assistant.CreateIssueApprovalPayload
+	if err := json.Unmarshal(rawPayload, &payload); err != nil {
+		t.Fatalf("unmarshal revised payload: %v", err)
+	}
+	if len(payload.Labels) != 1 || payload.Labels[0] != "bug" {
+		t.Fatalf("expected revised payload labels [bug], got %+v", payload.Labels)
+	}
+	if len(revised.Outbox) != 1 {
+		t.Fatalf("expected 1 outbox reply, got %d", len(revised.Outbox))
+	}
+	var intent contracts.WorkIntent
+	if err := json.Unmarshal(revised.Outbox[0].Payload, &intent); err != nil {
+		t.Fatal(err)
+	}
+	var rp assistant.ReplyPayload
+	if err := json.Unmarshal(intent.Input, &rp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rp.Text, "Template: bug-report") || !strings.Contains(rp.Text, "Labels: bug") || strings.Contains(rp.Text, "enhancement") {
+		t.Fatalf("unexpected revised preview text: %s", rp.Text)
+	}
+
+	// Approving clears IssueDraft metadata while keeping the consumed ApprovalBinding.
+	approved := send("ev-approve", fmt.Sprintf("/approve %s r%d", revised.Task.ID, revised.Task.Revision))
+	if approved.Offload == nil || approved.Task == nil || approved.Task.IssueDraft != nil {
+		t.Fatalf("expected approval to clear IssueDraft, got %+v", approved)
+	}
+	afterApprove, err := store.GetTask(ctx, revised.Task.ID)
+	if err != nil || afterApprove.IssueDraft != nil || afterApprove.ApprovalBinding == nil {
+		t.Fatalf("expected cleared IssueDraft and retained ApprovalBinding after approve, got %+v, err=%v", afterApprove, err)
+	}
 }
 
 func assertDraftApprovalButtons(t *testing.T, outbox []contracts.OutboxAction, taskID string, revision int) {
