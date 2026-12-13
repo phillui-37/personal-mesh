@@ -100,8 +100,21 @@ func TestSourcesOwnerCommandIMLifecycleAndAuth(t *testing.T) {
 	}
 
 	rList := callIM("web:dev-1", "owner-1", "/sources")
-	if !strings.Contains(rList, "x-sampledev (x): @sampledev") || strings.Contains(rList, "secret123") {
+	if !strings.Contains(rList, "x-sampledev (x): @sampledev") || !strings.Contains(rList, "hourly") || strings.Contains(rList, "secret123") {
 		t.Fatalf("unexpected list output (or leaked query token): %s", rList)
+	}
+
+	rFreq := callIM("telegram:6460", "6460", "/sources freq x-sampledev 6h")
+	if !strings.Contains(rFreq, "Updated `x-sampledev` crawl frequency to every 6h.") {
+		t.Fatalf("freq update failed: %s", rFreq)
+	}
+	rFreqBad := callIM("telegram:6460", "6460", "/sources freq x-sampledev 10s")
+	if !strings.Contains(rFreqBad, "Invalid frequency") {
+		t.Fatalf("expected invalid frequency rejection, got: %s", rFreqBad)
+	}
+	rFreqReset := callIM("telegram:6460", "6460", "/sources freq x-sampledev default")
+	if !strings.Contains(rFreqReset, "hourly (default)") {
+		t.Fatalf("expected reset to hourly (default), got: %s", rFreqReset)
 	}
 
 	rCrawl := callIM("telegram:6460", "6460", "/sources crawl")

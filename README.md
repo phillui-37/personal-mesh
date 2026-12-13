@@ -455,20 +455,20 @@ Because Tier 2–4 builds and official images accumulate disk space over time, c
 - **Last-used tracking**: the coding DAG touches a lightweight timestamp stamp (`~/.cache/pm-sandbox-used/<sha256>.ref`) each time an official or ephemeral image is used so active base images are never evicted simply because their upstream build date is older than 7 days.
 - **Idle cleanup scope**: prune exited/stopped containers, unmounted volumes, build cache, dangling `<none>` layers, and unused sandbox/official images whose last-used timestamp exceeds the idle window (`PM_SANDBOX_IDLE_HOURS=168`), while skipping images attached to running containers or host-pinned service prefixes.
 
-### 5. Daily Personal Info Sources -> Shared Memory (`blog` / `rss` / `x`)
+### 5. Personal Info Sources -> Shared Memory (`blog` / `rss` / `x`)
 
-`assistant-core` can crawl personal information sources daily and store new items idempotently into the Shared Memory Ledger (`record_type: "import"`, `data_class: "public"`, tagged `info-source`, `source:<kind>`, and `<source-id>`):
+`assistant-core` crawls personal information sources on per-source schedules (defaults: **hourly** for `x`, **daily** for `blog`/`rss`, overridable per source from 5 minutes to 30 days) and stores new items idempotently into the Shared Memory Ledger (`record_type: "import"`, `data_class: "public"`, tagged `info-source`, `source:<kind>`, and `<source-id>`):
 
 - **Blog & RSS/Atom (`blog`, `rss`)**: supports direct RSS 2.0 / Atom 1.0 feeds, automatic `<link rel="alternate">` RSS/Atom discovery from blog homepages, and clean HTML fallback extraction for blogs without feeds.
-- **X (`x`)**: supports per-source `feed_url` (or `info_sources.x_feed_base_url` RSSHub/Nitter template) as well as official X API v2 via `info_sources.x_bearer_token_env` (`*_FILE` supported).
-- **SSRF & Deduplication**: blocks private/loopback/link-local targets by default and deduplicates every crawled item via deterministic `(device_id, client_mutation_id)` hashes so re-running never creates duplicate memory claims.
-- **Scheduling, IM & API**: enable `info_sources` in `assistant.json`, schedule `{"name": "info_crawl", "interval_seconds": 86400}` under `cron_jobs`, and manage/trigger directly from Telegram or Cockpit chat (`/sources`, `/sources add blog <url> [tags]`, `/sources add rss <feed_url> [tags]`, `/sources add x <@handle> [feed_url] [tags]`, `/sources remove <id>`, `/sources crawl`) or via owner-authenticated `GET /v1/info-sources`, `PUT /v1/info-sources`, and `POST /v1/info-sources/crawl`:
+- **X (`x`) with ordered bridge fallback**: supports per-source `feed_url`, primary `info_sources.x_feed_base_url` plus ordered `info_sources.x_feed_fallback_urls` (e.g. Windows desktop primary -> always-on macOS fallback, hot-reloaded in Cockpit), and official X API v2 via `info_sources.x_bearer_token_env` (`*_FILE` supported).
+- **SSRF, Deduplication & Retry Backoff**: blocks private/loopback/link-local targets by default, deduplicates every crawled item via deterministic `(device_id, client_mutation_id)` hashes, and stores per-source `last_crawled_at` in a sibling `0600` state file (failed crawls never advance `last_crawled_at` and retry automatically after a bounded cooldown).
+- **Scheduling, IM & API**: enable `info_sources` in Cockpit or `assistant.json`; `assistant-core` automatically checks for due sources every minute and dispatches only due sources to Lane 2. Manage/trigger directly from Cockpit (**Memory → Sources**), Telegram/Cockpit chat (`/sources`, `/sources add blog <url> [tags]`, `/sources add rss <feed_url> [tags]`, `/sources add x <@handle> [feed_url] [tags]`, `/sources freq <id> <default|hourly|6h|daily|weekly|seconds>`, `/sources remove <id>`, `/sources crawl`), or via owner-authenticated `GET /v1/info-sources`, `PUT /v1/info-sources`, and `POST /v1/info-sources/crawl`:
   ```json
   {
     "sources": [
-      { "id": "tech-blog", "kind": "blog", "name": "Example Blog", "url": "https://example.com/blog", "tags": ["ai"] },
+      { "id": "tech-blog", "kind": "blog", "name": "Example Blog", "url": "https://example.com/blog", "tags": ["ai"], "interval_seconds": 86400 },
       { "id": "release-rss", "kind": "rss", "name": "Release Feed", "feed_url": "https://example.com/feed.xml" },
-      { "id": "builder-x", "kind": "x", "name": "@example_dev", "handle": "example_dev", "tags": ["ai"] }
+      { "id": "builder-x", "kind": "x", "name": "@example_dev", "handle": "example_dev", "tags": ["ai"], "interval_seconds": 3600 }
     ]
   }
   ```

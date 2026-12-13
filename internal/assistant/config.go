@@ -99,17 +99,18 @@ type GitHubPublisherConfig struct {
 	AllowedRepos []string `json:"allowed_repos,omitempty"`
 }
 
-// InfoSourcesConfig configures daily personal information source crawling (Blog/RSS + X)
+// InfoSourcesConfig configures personal information source crawling (Blog/RSS + X)
 // into the shared memory ledger.
 type InfoSourcesConfig struct {
-	Enabled           bool   `json:"enabled,omitempty"`
-	SourcesFile       string `json:"sources_file,omitempty"`
-	XBearerTokenEnv   string `json:"x_bearer_token_env,omitempty"`
-	XFeedBaseURL      string `json:"x_feed_base_url,omitempty"`
-	XAPIBaseURL       string `json:"x_api_base_url,omitempty"`
-	OwnerID           string `json:"owner_id,omitempty"`
-	DefaultScope      string `json:"default_scope,omitempty"`
-	MaxItemsPerSource int    `json:"max_items_per_source,omitempty"`
+	Enabled           bool     `json:"enabled,omitempty"`
+	SourcesFile       string   `json:"sources_file,omitempty"`
+	XBearerTokenEnv   string   `json:"x_bearer_token_env,omitempty"`
+	XFeedBaseURL      string   `json:"x_feed_base_url,omitempty"`
+	XFeedFallbackURLs []string `json:"x_feed_fallback_urls,omitempty"`
+	XAPIBaseURL       string   `json:"x_api_base_url,omitempty"`
+	OwnerID           string   `json:"owner_id,omitempty"`
+	DefaultScope      string   `json:"default_scope,omitempty"`
+	MaxItemsPerSource int      `json:"max_items_per_source,omitempty"`
 }
 
 // WebSearchConfig configures the optional read-only Lane 1 web_search skill

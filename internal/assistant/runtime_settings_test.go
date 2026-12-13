@@ -143,6 +143,7 @@ func TestRuntimeSettingsServerOnlyBoundaryAndSSRF(t *testing.T) {
 		`{"image_gen":{"comfyui_url":"http://` + linkLocalMetadataIP + `/latest/meta-data"}}`,
 		`{"image_gen":{"comfyui_url":"https://user:pass@example.com/hook"}}`,
 		`{"info_sources":{"x_feed_base_url":"http://metadata.goog/computeMetadata/v1/"}}`,
+		`{"info_sources":{"x_feed_fallback_urls":["http://metadata.goog/computeMetadata/v1/"]}}`,
 		`{"cockpit":{"service_probes":{"remote":"https://example.com/healthz"}}}`,
 		`{"cockpit":{"log_files":{"evil":"../secret.log"}}}`,
 		`{"consumers":{"quiet_hours_start":"25:99","quiet_hours_end":"08:00"}}`,

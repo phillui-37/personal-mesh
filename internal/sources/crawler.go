@@ -27,14 +27,19 @@ const (
 	KindRSS  = "rss"
 	KindX    = "x"
 
-	DefaultScope      = "info-sources"
-	DefaultMaxItems   = 5
-	MaxItemsHardCap   = 100
-	maxBodyBytes         = 2 << 20 // 2 MiB bounded fetch
-	maxSummaryRunes      = 1200
-	defaultFetchDelay    = 15 * time.Second
-	defaultBridgeTimeout = 45 * time.Second
-	crawlerDeviceID      = "info-crawler"
+	DefaultScope               = "info-sources"
+	DefaultMaxItems            = 5
+	MaxItemsHardCap            = 100
+	DefaultXIntervalSeconds    = 3600    // 1 hour default for X accounts
+	DefaultFeedIntervalSeconds = 86400   // 24 hours default for Blog / RSS sources
+	MinIntervalSeconds         = 300     // 5 minutes minimum per-source crawl interval
+	MaxIntervalSeconds         = 2592000 // 30 days maximum per-source crawl interval
+	ErrorRetryCooldown         = 15 * time.Minute
+	maxBodyBytes               = 2 << 20 // 2 MiB bounded fetch
+	maxSummaryRunes            = 1200
+	defaultFetchDelay          = 15 * time.Second
+	defaultBridgeTimeout       = 45 * time.Second
+	crawlerDeviceID            = "info-crawler"
 )
 
 // MemoryApplier is the minimal ledger interface required to store crawled items idempotently.
@@ -42,23 +47,41 @@ type MemoryApplier interface {
 	ApplyMutation(ctx context.Context, req contracts.MemoryMutationRequest) (contracts.MemoryMutationReceipt, error)
 }
 
-// Source defines one personal information source crawled daily into shared memory.
+// Source defines one personal information source crawled into shared memory on its own schedule.
 type Source struct {
-	ID       string   `json:"id"`
-	Kind     string   `json:"kind"` // "blog", "rss", or "x"
-	Name     string   `json:"name,omitempty"`
-	URL      string   `json:"url,omitempty"`
-	FeedURL  string   `json:"feed_url,omitempty"`
-	Handle   string   `json:"handle,omitempty"`
-	Scope    string   `json:"scope,omitempty"`
-	Tags     []string `json:"tags,omitempty"`
-	MaxItems int      `json:"max_items,omitempty"`
-	Enabled  *bool    `json:"enabled,omitempty"`
+	ID              string   `json:"id"`
+	Kind            string   `json:"kind"` // "blog", "rss", or "x"
+	Name            string   `json:"name,omitempty"`
+	URL             string   `json:"url,omitempty"`
+	FeedURL         string   `json:"feed_url,omitempty"`
+	Handle          string   `json:"handle,omitempty"`
+	Scope           string   `json:"scope,omitempty"`
+	Tags            []string `json:"tags,omitempty"`
+	MaxItems        int      `json:"max_items,omitempty"`
+	IntervalSeconds int      `json:"interval_seconds,omitempty"`
+	Enabled         *bool    `json:"enabled,omitempty"`
 }
 
 // IsEnabled reports whether the source is active (defaults to true when omitted).
 func (s Source) IsEnabled() bool {
 	return s.Enabled == nil || *s.Enabled
+}
+
+// EffectiveIntervalSeconds returns the source's crawl interval in seconds,
+// falling back to kind-specific defaults (hourly for X, daily for Blog/RSS).
+func (s Source) EffectiveIntervalSeconds() int {
+	if s.IntervalSeconds > 0 {
+		return s.IntervalSeconds
+	}
+	if strings.EqualFold(strings.TrimSpace(s.Kind), KindX) {
+		return DefaultXIntervalSeconds
+	}
+	return DefaultFeedIntervalSeconds
+}
+
+// EffectiveInterval returns the source's crawl interval as a time.Duration.
+func (s Source) EffectiveInterval() time.Duration {
+	return time.Duration(s.EffectiveIntervalSeconds()) * time.Second
 }
 
 // RegistryFile is the JSON file schema stored outside the repository for private sources.
@@ -82,25 +105,39 @@ type SourceCrawlError struct {
 	Error    string `json:"error"`
 }
 
-// CrawlReport summarizes one daily crawl run across all enabled sources.
-type CrawlReport struct {
-	CheckedAt      time.Time          `json:"checked_at"`
-	SourcesChecked int                `json:"sources_checked"`
-	ItemsFetched   int                `json:"items_fetched"`
-	Added          int                `json:"added"`
-	Deduplicated   int                `json:"deduplicated"`
-	Errors         []SourceCrawlError `json:"errors,omitempty"`
+// SourceCrawlOutcome captures the per-source result for crawl state updates.
+type SourceCrawlOutcome struct {
+	Succeeded bool      `json:"succeeded"`
+	Added     int       `json:"added"`
+	Fetched   int       `json:"fetched"`
+	Error     string    `json:"error,omitempty"`
+	CheckedAt time.Time `json:"checked_at"`
 }
 
-// CrawlOptions configures fetch credentials, bridges, and safety boundaries.
+// CrawlReport summarizes one crawl run across enabled (or due) sources.
+type CrawlReport struct {
+	CheckedAt      time.Time                     `json:"checked_at"`
+	SourcesChecked int                           `json:"sources_checked"`
+	SourcesSkipped int                           `json:"sources_skipped,omitempty"`
+	ItemsFetched   int                           `json:"items_fetched"`
+	Added          int                           `json:"added"`
+	Deduplicated   int                           `json:"deduplicated"`
+	Errors         []SourceCrawlError            `json:"errors,omitempty"`
+	SourceOutcomes map[string]SourceCrawlOutcome `json:"-"`
+}
+
+// CrawlOptions configures fetch credentials, bridges, due filtering, and safety boundaries.
 type CrawlOptions struct {
 	HTTPClient        *http.Client
 	XBearerToken      string
-	XFeedBaseURL      string // Optional RSS bridge template, e.g. "https://rsshub.example/twitter/user/{handle}"
-	XAPIBaseURL       string // Defaults to "https://api.x.com"
+	XFeedBaseURL      string   // Primary RSS bridge template, e.g. "http://127.0.0.1:19830/twitter/user/{handle}"
+	XFeedFallbackURLs []string // Ordered fallback RSS bridge templates tried when XFeedBaseURL fails
+	XAPIBaseURL       string   // Defaults to "https://api.x.com"
 	DefaultScope      string
 	MaxItemsPerSource int
-	AllowPrivateHosts bool // Test-only opt-in to allow loopback httptest servers
+	OnlyDue           bool                        // When true, skip sources not yet due per State + EffectiveInterval
+	State             map[string]SourceCrawlState // Previous crawl timestamps keyed by source ID
+	AllowPrivateHosts bool                        // Test-only opt-in to allow loopback httptest servers
 	Now               func() time.Time
 }
 
@@ -183,6 +220,9 @@ func ValidateSources(in []Source) ([]Source, error) {
 		if src.MaxItems < 0 || src.MaxItems > MaxItemsHardCap {
 			return nil, fmt.Errorf("sources[%d] (%s).max_items must be between 0 and %d", i, src.ID, MaxItemsHardCap)
 		}
+		if src.IntervalSeconds < 0 || (src.IntervalSeconds > 0 && (src.IntervalSeconds < MinIntervalSeconds || src.IntervalSeconds > MaxIntervalSeconds)) {
+			return nil, fmt.Errorf("sources[%d] (%s).interval_seconds must be 0 (default) or between %d and %d", i, src.ID, MinIntervalSeconds, MaxIntervalSeconds)
+		}
 		out = append(out, src)
 	}
 	return out, nil
@@ -256,7 +296,10 @@ func CrawlToMemory(ctx context.Context, ledger MemoryApplier, ownerID string, so
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	report := CrawlReport{CheckedAt: nowFn().UTC()}
+	report := CrawlReport{
+		CheckedAt:      nowFn().UTC(),
+		SourceOutcomes: make(map[string]SourceCrawlOutcome),
+	}
 	valid, err := ValidateSources(sources)
 	if err != nil {
 		return report, err
@@ -281,6 +324,10 @@ func CrawlToMemory(ctx context.Context, ledger MemoryApplier, ownerID string, so
 		if !src.IsEnabled() {
 			continue
 		}
+		if opts.OnlyDue && !IsSourceDue(src, opts.State[src.ID], report.CheckedAt) {
+			report.SourcesSkipped++
+			continue
+		}
 		report.SourcesChecked++
 		limit := src.MaxItems
 		if limit <= 0 {
@@ -293,6 +340,11 @@ func CrawlToMemory(ctx context.Context, ledger MemoryApplier, ownerID string, so
 				Kind:     src.Kind,
 				Error:    fetchErr.Error(),
 			})
+			report.SourceOutcomes[src.ID] = SourceCrawlOutcome{
+				Succeeded: false,
+				Error:     fetchErr.Error(),
+				CheckedAt: report.CheckedAt,
+			}
 			continue
 		}
 		if len(items) > limit {
@@ -304,6 +356,8 @@ func CrawlToMemory(ctx context.Context, ledger MemoryApplier, ownerID string, so
 			scope = defaultScope
 		}
 		tags := mergeSourceTags(src)
+		srcAdded := 0
+		srcStoreErr := ""
 		for _, item := range items {
 			mutID := deterministicMutationID(src.ID, item)
 			subject := formatSubject(src.Name, item.Title)
@@ -337,10 +391,11 @@ func CrawlToMemory(ctx context.Context, ledger MemoryApplier, ownerID string, so
 				SourceTimezone:    sourceTZ,
 			})
 			if mErr != nil {
+				srcStoreErr = fmt.Sprintf("store item %q: %v", item.Title, mErr)
 				report.Errors = append(report.Errors, SourceCrawlError{
 					SourceID: src.ID,
 					Kind:     src.Kind,
-					Error:    fmt.Sprintf("store item %q: %v", item.Title, mErr),
+					Error:    srcStoreErr,
 				})
 				continue
 			}
@@ -348,7 +403,15 @@ func CrawlToMemory(ctx context.Context, ledger MemoryApplier, ownerID string, so
 				report.Deduplicated++
 			} else {
 				report.Added++
+				srcAdded++
 			}
+		}
+		report.SourceOutcomes[src.ID] = SourceCrawlOutcome{
+			Succeeded: srcStoreErr == "",
+			Added:     srcAdded,
+			Fetched:   len(items),
+			Error:     srcStoreErr,
+			CheckedAt: report.CheckedAt,
 		}
 	}
 	return report, nil
@@ -379,16 +442,35 @@ func fetchSourceItems(ctx context.Context, client *http.Client, src Source, limi
 		if src.FeedURL != "" {
 			return fetchFeedItems(ctx, client, src.FeedURL, opts.AllowPrivateHosts)
 		}
-		if tmpl := strings.TrimSpace(opts.XFeedBaseURL); tmpl != "" && src.Handle != "" {
-			bridgeURL := strings.ReplaceAll(tmpl, "{handle}", url.PathEscape(src.Handle))
-			if !strings.Contains(tmpl, "{handle}") {
-				bridgeURL = strings.TrimRight(tmpl, "/") + "/" + url.PathEscape(src.Handle)
+		templates := collectXBridgeTemplates(opts.XFeedBaseURL, opts.XFeedFallbackURLs)
+		if len(templates) > 0 && src.Handle != "" {
+			var bridgeErrs []string
+			for _, tmpl := range templates {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					bridgeErrs = append(bridgeErrs, ctxErr.Error())
+					break
+				}
+				bridgeURL := expandXBridgeURL(tmpl, src.Handle, limit)
+				var items []CrawledItem
+				var err error
+				if isLoopbackURL(bridgeURL) {
+					items, err = fetchLoopbackBridgeFeed(ctx, opts.HTTPClient, bridgeURL)
+				} else {
+					items, err = fetchFeedItems(ctx, client, bridgeURL, opts.AllowPrivateHosts)
+				}
+				if err == nil {
+					return items, nil
+				}
+				bridgeErrs = append(bridgeErrs, fmt.Sprintf("%s: %v", sanitizePublicURL(bridgeURL), err))
 			}
-			bridgeURL = appendLimitQueryParam(bridgeURL, limit)
-			if isLoopbackURL(bridgeURL) {
-				return fetchLoopbackBridgeFeed(ctx, opts.HTTPClient, bridgeURL)
+			if tok := strings.TrimSpace(opts.XBearerToken); tok != "" && ctx.Err() == nil {
+				items, apiErr := fetchXAPIv2(ctx, client, src.Handle, limit, tok, opts.XAPIBaseURL, opts.AllowPrivateHosts)
+				if apiErr == nil {
+					return items, nil
+				}
+				bridgeErrs = append(bridgeErrs, fmt.Sprintf("x api v2: %v", apiErr))
 			}
-			return fetchFeedItems(ctx, client, bridgeURL, opts.AllowPrivateHosts)
+			return nil, fmt.Errorf("x source %q failed across %d endpoint(s): %s", src.ID, len(bridgeErrs), strings.Join(bridgeErrs, "; "))
 		}
 		if tok := strings.TrimSpace(opts.XBearerToken); tok != "" && src.Handle != "" {
 			return fetchXAPIv2(ctx, client, src.Handle, limit, tok, opts.XAPIBaseURL, opts.AllowPrivateHosts)

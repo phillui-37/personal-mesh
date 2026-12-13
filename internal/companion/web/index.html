@@ -2741,6 +2741,19 @@
                       <label for="info-source-max-items">Max items per crawl (1–100, optional)</label>
                       <input id="info-source-max-items" name="max_items" type="number" min="1" max="100" placeholder="Default (5 or Settings override)">
                     </div>
+                    <div>
+                      <label for="info-source-interval">Update frequency</label>
+                      <select id="info-source-interval" name="interval_seconds">
+                        <option value="">Default (X: hourly, Blog/RSS: daily)</option>
+                        <option value="900">Every 15 min</option>
+                        <option value="1800">Every 30 min</option>
+                        <option value="3600">Hourly (1h)</option>
+                        <option value="21600">Every 6 hours</option>
+                        <option value="43200">Every 12 hours</option>
+                        <option value="86400">Daily (24h)</option>
+                        <option value="604800">Weekly (7d)</option>
+                      </select>
+                    </div>
                   </div>
                   <div class="toolbar">
                     <button id="info-source-add-btn" type="submit">Add Source</button>
@@ -2972,6 +2985,7 @@
                       <label style="flex: 1 1 140px;">Default Scope<input id="cfg-info-scope" name="info_scope"></label>
                       <label style="flex: 1 1 120px;">Max Items/Source<input id="cfg-info-max" name="info_max" type="number" min="0" max="200"></label>
                     </div>
+                    <label>X Feed Fallback URLs (one per line or comma-separated)<textarea id="cfg-info-xfeed-fallbacks" name="info_xfeed_fallbacks" rows="2" placeholder="http://127.0.0.1:19831/twitter/user/{handle}"></textarea></label>
 
                     <h4>Database Housekeeping</h4>
                     <div class="toolbar" style="gap: 14px; flex-wrap: wrap;">
@@ -3533,6 +3547,15 @@
         "Source Type": ["情報源の種類", "来源类型", "來源類型"],
         "Public URL or @handle": ["公開 URL または @ハンドル", "公开网址或 @账号", "公開網址或 @帳號"],
         "Max items per crawl (1–100, optional)": ["クロールあたりの上限（1～100、任意）", "每次抓取条数（1–100，可选）", "每次擷取筆數（1–100，選填）"],
+        "Update frequency": ["更新頻度", "更新频率", "更新頻率"],
+        "Default (X: hourly, Blog/RSS: daily)": ["既定（X: 1時間ごと、Blog/RSS: 毎日）", "默认（X：每小时，Blog/RSS：每天）", "預設（X：每小時，Blog/RSS：每天）"],
+        "Every 15 min": ["15分ごと", "每 15 分钟", "每 15 分鐘"],
+        "Every 30 min": ["30分ごと", "每 30 分钟", "每 30 分鐘"],
+        "Hourly (1h)": ["1時間ごと", "每小时（1h）", "每小時（1h）"],
+        "Every 6 hours": ["6時間ごと", "每 6 小时", "每 6 小時"],
+        "Every 12 hours": ["12時間ごと", "每 12 小时", "每 12 小時"],
+        "Daily (24h)": ["毎日（24時間）", "每天（24h）", "每天（24h）"],
+        "Weekly (7d)": ["毎週（7日）", "每周（7d）", "每週（7d）"],
         "Crawl Now into Memory": ["今すぐ収集して記憶に保存", "立即抓取到记忆", "立即擷取至記憶"],
         "Aspect": ["側面", "维度", "面向"],
         "Purpose": ["目的", "用途", "用途"],
@@ -3600,6 +3623,7 @@
         "Dream Min Signals": ["夢に必要な最少シグナル数", "梦境所需最少信号数", "夢境所需最少訊號數"],
         "Enable Info Sources Crawl": ["情報源のクロールを有効化", "启用信息源抓取", "啟用資訊來源擷取"],
         "X Feed Base URL": ["X フィードのベース URL", "X 订阅源基础网址", "X 摘要來源基底網址"],
+        "X Feed Fallback URLs (one per line or comma-separated)": ["X フィードの予備 URL（1行につき1件またはカンマ区切り）", "X 订阅源备用网址（每行一个或逗号分隔）", "X 摘要來源備援網址（每行一個或以逗號分隔）"],
         "Default Scope": ["既定の範囲", "默认范围", "預設範圍"],
         "Max Items/Source": ["情報源あたりの最大件数", "每个来源的最大条数", "每個來源的最大筆數"],
         "Enable Scheduled Housekeep": ["定期保守を有効化", "启用定期维护", "啟用排程維護"],
@@ -6299,6 +6323,7 @@
       }
 
       let cachedInfoSources = [];
+      let cachedInfoSourceStatuses = {};
       let infoSourcesEnabled = false;
       let infoSourcesSHA = "";
 
@@ -6342,6 +6367,31 @@
         return base;
       };
 
+      const INFO_SOURCE_INTERVAL_PRESETS = [
+        { value: "", label: "Default" },
+        { value: "900", label: "15m" },
+        { value: "1800", label: "30m" },
+        { value: "3600", label: "1h" },
+        { value: "21600", label: "6h" },
+        { value: "43200", label: "12h" },
+        { value: "86400", label: "24h" },
+        { value: "604800", label: "7d" }
+      ];
+
+      const formatSourceIntervalLabel = (secs, kind) => {
+        const raw = Number(secs || 0);
+        const eff = raw > 0 ? raw : (String(kind || "").toLowerCase() === "x" ? 3600 : 86400);
+        let text = "";
+        if (eff === 3600) text = "hourly";
+        else if (eff === 86400) text = "daily";
+        else if (eff === 604800) text = "weekly";
+        else if (eff % 86400 === 0) text = `every ${eff / 86400}d`;
+        else if (eff % 3600 === 0) text = `every ${eff / 3600}h`;
+        else if (eff % 60 === 0) text = `every ${eff / 60}m`;
+        else text = `every ${eff}s`;
+        return raw > 0 ? text : `${text} (default)`;
+      };
+
       const renderInfoSources = () => {
         const listEl = document.getElementById("info-sources-list");
         const metaEl = document.getElementById("info-sources-meta");
@@ -6352,12 +6402,12 @@
           if (metaEl) metaEl.textContent = "Disabled on assistant-core";
           if (addBtn) addBtn.disabled = true;
           if (crawlBtn) crawlBtn.disabled = true;
-          listEl.replaceChildren(emptyBox("Enable info_sources in assistant-core config to crawl daily Blog/RSS/X into Shared Memory."));
+          listEl.replaceChildren(emptyBox("Enable info_sources in assistant-core config to crawl Blog/RSS/X into Shared Memory."));
           return;
         }
         if (addBtn) addBtn.disabled = false;
         if (crawlBtn) crawlBtn.disabled = false;
-        if (metaEl) metaEl.textContent = `${cachedInfoSources.length} source${cachedInfoSources.length === 1 ? "" : "s"} · daily`;
+        if (metaEl) metaEl.textContent = `${cachedInfoSources.length} source${cachedInfoSources.length === 1 ? "" : "s"} · per-source`;
         if (!cachedInfoSources.length) {
           listEl.replaceChildren(emptyBox("No sources configured yet. Add a public Blog, RSS/Atom feed, or X handle above."));
           return;
@@ -6370,13 +6420,32 @@
           const title = element("div", `${String(src.name || src.id || "")} (${String(src.id || "")})`);
           const targetText = src.handle ? `@${String(src.handle)}` : sanitizeDisplayURL(src.feed_url || src.url || "");
           const tagsText = Array.isArray(src.tags) && src.tags.length ? ` · [${src.tags.join(", ")}]` : "";
+          const freqText = ` · ${formatSourceIntervalLabel(src.interval_seconds, src.kind)}`;
           const maxText = src.max_items ? ` · max ${Number(src.max_items)}` : " · default limit";
-          const sub = element("div", `${targetText}${tagsText}${maxText}`, "cmd-desc");
+          const st = cachedInfoSourceStatuses && cachedInfoSourceStatuses[src.id] ? cachedInfoSourceStatuses[src.id] : null;
+          const lastAgo = st?.last_crawled_at ? (formatWorkerAgo(st.last_crawled_at) || String(st.last_crawled_at)) : "";
+          const lastText = lastAgo ? ` · last ${lastAgo}` : "";
+          const errText = st?.last_error ? ` · err: ${String(st.last_error).slice(0, 64)}` : "";
+          const sub = element("div", `${targetText}${tagsText}${freqText}${maxText}${lastText}${errText}`, "cmd-desc");
           textWrap.replaceChildren(title, sub);
           left.replaceChildren(kindBadge, textWrap);
 
-          const actions = element("div", "", "toolbar");
-          actions.style.margin = "0";
+          const freqSelect = document.createElement("select");
+          freqSelect.style.width = "108px";
+          freqSelect.style.margin = "0";
+          const curIntervalStr = src.interval_seconds ? String(src.interval_seconds) : "";
+          const presets = [...INFO_SOURCE_INTERVAL_PRESETS];
+          if (curIntervalStr && !presets.some((p) => p.value === curIntervalStr)) {
+            presets.push({ value: curIntervalStr, label: formatSourceIntervalLabel(src.interval_seconds, src.kind) });
+          }
+          presets.forEach((p) => {
+            const opt = document.createElement("option");
+            opt.value = p.value;
+            opt.textContent = p.label;
+            freqSelect.appendChild(opt);
+          });
+          freqSelect.value = curIntervalStr;
+
           const maxInput = document.createElement("input");
           maxInput.type = "number";
           maxInput.min = "1";
@@ -6385,10 +6454,10 @@
           maxInput.value = src.max_items ? String(src.max_items) : "";
           maxInput.style.width = "84px";
           maxInput.style.margin = "0";
-          const saveMaxBtn = element("button", "Save limit", "secondary");
-          saveMaxBtn.type = "button";
-          saveMaxBtn.style.margin = "0";
-          saveMaxBtn.addEventListener("click", async () => {
+          const saveBtn = element("button", "Save", "secondary");
+          saveBtn.type = "button";
+          saveBtn.style.margin = "0";
+          saveBtn.addEventListener("click", async () => {
             const rawVal = String(maxInput.value || "").trim();
             let parsedMax = 0;
             if (rawVal !== "") {
@@ -6399,13 +6468,21 @@
               }
               parsedMax = n;
             }
-            saveMaxBtn.disabled = true;
+            const rawInterval = String(freqSelect.value || "").trim();
+            const parsedInterval = rawInterval === "" ? 0 : Number(rawInterval);
+            if (!Number.isInteger(parsedInterval) || (parsedInterval !== 0 && (parsedInterval < 300 || parsedInterval > 2592000))) {
+              showMessage("Update frequency must be default or between 5m and 30d.", true);
+              return;
+            }
+            saveBtn.disabled = true;
             try {
               const next = cachedInfoSources.map((item) => {
                 if (item.id !== src.id) return item;
                 const updated = { ...item };
                 if (parsedMax > 0) updated.max_items = parsedMax;
                 else delete updated.max_items;
+                if (parsedInterval > 0) updated.interval_seconds = parsedInterval;
+                else delete updated.interval_seconds;
                 return updated;
               });
               const doc = await request("/local/info-sources", {
@@ -6414,13 +6491,14 @@
               });
               infoSourcesEnabled = Boolean(doc?.enabled);
               cachedInfoSources = Array.isArray(doc?.sources) ? doc.sources : [];
+              cachedInfoSourceStatuses = doc?.statuses && typeof doc.statuses === "object" ? doc.statuses : {};
               infoSourcesSHA = String(doc?.sha256 || "");
               renderInfoSources();
-              showMessage(`Updated max items for ${src.id} to ${parsedMax > 0 ? parsedMax : "default"}.`);
+              showMessage(`Updated ${src.id} (${formatSourceIntervalLabel(parsedInterval, src.kind)}, max ${parsedMax > 0 ? parsedMax : "default"}).`);
             } catch (error) {
               showMessage(error.message, true);
               if (error?.status === 409) await loadInfoSources();
-              saveMaxBtn.disabled = false;
+              saveBtn.disabled = false;
             }
           });
 
@@ -6437,6 +6515,7 @@
               });
               infoSourcesEnabled = Boolean(doc?.enabled);
               cachedInfoSources = Array.isArray(doc?.sources) ? doc.sources : [];
+              cachedInfoSourceStatuses = doc?.statuses && typeof doc.statuses === "object" ? doc.statuses : {};
               infoSourcesSHA = String(doc?.sha256 || "");
               renderInfoSources();
               showMessage(`Removed source ${src.id}.`);
@@ -6446,10 +6525,11 @@
               rmBtn.disabled = false;
             }
           });
-          maxInput.style.order = "1";
-          saveMaxBtn.style.order = "2";
-          rmBtn.style.order = "3";
-          row.replaceChildren(left, rmBtn, maxInput, saveMaxBtn);
+          freqSelect.style.order = "1";
+          maxInput.style.order = "2";
+          saveBtn.style.order = "3";
+          rmBtn.style.order = "4";
+          row.replaceChildren(left, rmBtn, freqSelect, maxInput, saveBtn);
           return row;
         });
         listEl.replaceChildren(...rows);
@@ -6460,6 +6540,7 @@
           const doc = await request("/local/info-sources");
           infoSourcesEnabled = Boolean(doc?.enabled);
           cachedInfoSources = Array.isArray(doc?.sources) ? doc.sources : [];
+          cachedInfoSourceStatuses = doc?.statuses && typeof doc.statuses === "object" ? doc.statuses : {};
           infoSourcesSHA = String(doc?.sha256 || "");
           renderInfoSources();
         } catch (error) {
@@ -6514,6 +6595,16 @@
             }
             maxItems = n;
           }
+          const intervalRaw = String(document.getElementById("info-source-interval")?.value || "").trim();
+          let intervalSeconds = 0;
+          if (intervalRaw !== "") {
+            const n = Number(intervalRaw);
+            if (!Number.isInteger(n) || n < 300 || n > 2592000) {
+              showMessage("Update frequency must be default or between 5m and 30d.", true);
+              return;
+            }
+            intervalSeconds = n;
+          }
           if (!target) {
             showMessage("Enter a public URL or @handle.", true);
             return;
@@ -6521,6 +6612,7 @@
           const id = makeInfoSourceSlug(kind, target, cachedInfoSources);
           const entry = { id, kind, tags };
           if (maxItems > 0) entry.max_items = maxItems;
+          if (intervalSeconds > 0) entry.interval_seconds = intervalSeconds;
           if (kind === "blog") {
             entry.url = target;
             if (feedURL) entry.feed_url = feedURL;
@@ -6540,6 +6632,7 @@
             });
             infoSourcesEnabled = Boolean(doc?.enabled);
             cachedInfoSources = Array.isArray(doc?.sources) ? doc.sources : [];
+            cachedInfoSourceStatuses = doc?.statuses && typeof doc.statuses === "object" ? doc.statuses : {};
             infoSourcesSHA = String(doc?.sha256 || "");
             renderInfoSources();
             infoSourcesForm.reset();
@@ -7597,6 +7690,7 @@
         settingsSetVal("cfg-dream-signals", eff.dream_min_signals ?? 0);
         settingsSetCheck("cfg-info-enabled", eff.info_sources?.enabled);
         settingsSetVal("cfg-info-xfeed", eff.info_sources?.x_feed_base_url || "");
+        settingsSetVal("cfg-info-xfeed-fallbacks", (eff.info_sources?.x_feed_fallback_urls || []).join("\n"));
         settingsSetVal("cfg-info-scope", eff.info_sources?.default_scope || "");
         settingsSetVal("cfg-info-max", eff.info_sources?.max_items_per_source ?? 0);
         settingsSetCheck("cfg-hk-enabled", eff.housekeep?.enabled !== false);
@@ -7830,6 +7924,10 @@
             info_sources: {
               enabled: Boolean(document.getElementById("cfg-info-enabled")?.checked),
               x_feed_base_url: String(document.getElementById("cfg-info-xfeed")?.value || "").trim(),
+              x_feed_fallback_urls: String(document.getElementById("cfg-info-xfeed-fallbacks")?.value || "")
+                .split(/[\r\n,]+/)
+                .map((u) => u.trim())
+                .filter(Boolean),
               default_scope: String(document.getElementById("cfg-info-scope")?.value || "").trim(),
               max_items_per_source: settingsNum("cfg-info-max", 0)
             },

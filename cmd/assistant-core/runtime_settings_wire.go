@@ -132,11 +132,13 @@ type runtimeHotReloadRefs struct {
 	notificationsCfg      *assistant.NotificationsConfig
 	holdAllNonOwnerMu     *sync.RWMutex
 	holdAllNonOwnerIssues *bool
-	contextFreezeMu       *sync.RWMutex
-	memoryDisabled        *bool
-	personaDisabled       *bool
-	diaryDisabled         *bool
-	settingsStore         *assistant.RuntimeSettingsStore
+	contextFreezeMu           *sync.RWMutex
+	memoryDisabled            *bool
+	personaDisabled           *bool
+	diaryDisabled             *bool
+	settingsStore             *assistant.RuntimeSettingsStore
+	infoSourcesRunner         interface{ UpdateCrawlOptions(string, []string, string, int) }
+	startupInfoSourcesEnabled bool
 }
 
 func cloneNotificationsConfig(cfg assistant.NotificationsConfig) assistant.NotificationsConfig {
@@ -322,6 +324,21 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 		}
 	}
 
+	if hasKey("info_sources") {
+		if r.infoSourcesRunner != nil {
+			r.infoSourcesRunner.UpdateCrawlOptions(
+				eff.InfoSources.XFeedBaseURL,
+				eff.InfoSources.XFeedFallbackURLs,
+				eff.InfoSources.DefaultScope,
+				eff.InfoSources.MaxItemsPerSource,
+			)
+			hotReloaded = append(hotReloaded, "info_sources")
+		}
+		if eff.InfoSources.Enabled != r.startupInfoSourcesEnabled {
+			restartRequired = append(restartRequired, "info_sources")
+		}
+	}
+
 	restartKeys := []string{
 		"github_webhook",
 		"dream_model",
@@ -333,7 +350,6 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 		"telegram_poller",
 		"consumers",
 		"persona_digest",
-		"info_sources",
 		"route_probe_urls",
 		"poll_interval_ms",
 		"dispatch_interval_ms",

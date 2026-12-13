@@ -11,11 +11,12 @@ import (
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
-const sourcesUsageText = "Daily info sources commands:\n" +
-	"- /sources — list configured sources\n" +
+const sourcesUsageText = "Personal info sources commands:\n" +
+	"- /sources — list configured sources & update frequencies\n" +
 	"- /sources add blog <url> [tag1,tag2]\n" +
 	"- /sources add rss <feed_url> [tag1,tag2]\n" +
 	"- /sources add x <@handle|url> [feed_url] [tag1,tag2]\n" +
+	"- /sources freq <id> <default|hourly|6h|daily|weekly|seconds>\n" +
 	"- /sources remove <id>\n" +
 	"- /sources crawl — crawl now into shared memory"
 
@@ -148,9 +149,50 @@ func handleSourcesOwnerCommand(ctx context.Context, sig contracts.Signal, cmd Ow
 		}
 		return TriageOutcome{
 			Reply: &ReplyPayload{
-				Text: fmt.Sprintf("Added %s source `%s` (%s). Total sources: %d.\nRun `/sources crawl` to crawl immediately or wait for the daily schedule.",
-					addedSrc.Kind, addedSrc.ID, addedSrc.Name, len(saved)),
+				Text: fmt.Sprintf("Added %s source `%s` (%s, %s). Total sources: %d.\nRun `/sources crawl` to crawl immediately or `/sources freq %s <hourly|6h|daily|weekly>` to customize.",
+					addedSrc.Kind, addedSrc.ID, addedSrc.Name, sources.FormatIntervalHuman(addedSrc.EffectiveIntervalSeconds()), len(saved), addedSrc.ID),
 			},
+		}, nil
+
+	case "freq", "frequency", "interval":
+		if len(args) < 3 {
+			return TriageOutcome{Reply: &ReplyPayload{Text: "Usage: /sources freq <id> <default|hourly|6h|daily|weekly|seconds>"}}, nil
+		}
+		targetID := strings.ToLower(strings.TrimSpace(args[1]))
+		intervalSecs, pErr := sources.ParseIntervalToken(args[2])
+		if pErr != nil {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Invalid frequency: %s", pErr.Error())}}, nil
+		}
+		found := false
+		var updatedSrc sources.Source
+		_, err := opts.InfoSources.MutateSources(func(existing []sources.Source) ([]sources.Source, error) {
+			next := make([]sources.Source, len(existing))
+			copy(next, existing)
+			for i := range next {
+				if strings.EqualFold(next[i].ID, targetID) {
+					next[i].IntervalSeconds = intervalSecs
+					updatedSrc = next[i]
+					found = true
+					break
+				}
+			}
+			if !found {
+				return existing, nil
+			}
+			return next, nil
+		})
+		if err != nil {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Failed to update source frequency: %s", redactErrorURLs(err.Error()))}}, nil
+		}
+		if !found {
+			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("Source `%s` not found.", targetID)}}, nil
+		}
+		label := sources.FormatIntervalHuman(updatedSrc.EffectiveIntervalSeconds())
+		if updatedSrc.IntervalSeconds == 0 {
+			label += " (default)"
+		}
+		return TriageOutcome{
+			Reply: &ReplyPayload{Text: fmt.Sprintf("Updated `%s` crawl frequency to %s.", updatedSrc.ID, label)},
 		}, nil
 
 	case "remove", "rm", "del", "delete":
@@ -284,9 +326,10 @@ func formatInfoSourcesList(list []sources.Source) string {
 		if len(s.Tags) > 0 {
 			tagStr = " [" + strings.Join(s.Tags, ", ") + "]"
 		}
-		fmt.Fprintf(&b, "\n- %s (%s): %s%s", s.ID, s.Kind, target, tagStr)
+		freqStr := sources.FormatIntervalHuman(s.EffectiveIntervalSeconds())
+		fmt.Fprintf(&b, "\n- %s (%s): %s%s · %s", s.ID, s.Kind, target, tagStr, freqStr)
 	}
-	b.WriteString("\n\nTip: /sources add <blog|rss|x> ... | /sources remove <id> | /sources crawl")
+	b.WriteString("\n\nTip: /sources add <blog|rss|x> ... | /sources freq <id> <hourly|daily|...> | /sources remove <id> | /sources crawl")
 	return b.String()
 }
 

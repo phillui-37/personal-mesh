@@ -1769,6 +1769,98 @@ func TestCronInfoCrawlRejectsUntrustedSignalSource(t *testing.T) {
 	}
 }
 
+func TestFileInfoSourcesDueSchedulerAndHotReloadFallback(t *testing.T) {
+	ctx := context.Background()
+	primaryDown := true
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if primaryDown {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Primary</title><item><title>From Primary</title><link>https://x.com/u/status/10</link><guid>10</guid></item></channel></rss>`))
+	}))
+	defer primarySrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Fallback</title><item><title>From Mac Fallback</title><link>https://x.com/u/status/11</link><guid>11</guid></item></channel></rss>`))
+	}))
+	defer fallbackSrv.Close()
+
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "info-sources.json")
+	ledger := assistant.NewMemoryLedger()
+	runner := &fileInfoSourcesRunner{
+		path:      srcPath,
+		statePath: sources.StateFilePathForSources(srcPath),
+		ledger:    ledger,
+		ownerID:   "owner-1",
+		opts: sources.CrawlOptions{
+			XFeedBaseURL: primarySrv.URL + "/twitter/user/{handle}",
+		},
+	}
+	if _, err := runner.SaveSources([]sources.Source{
+		{ID: "x-dev", Kind: sources.KindX, Handle: "dev"},
+	}); err != nil {
+		t.Fatalf("SaveSources: %v", err)
+	}
+
+	// Hot-reload adds Mac fallback URL via UpdateCrawlOptions (and runtimeHotReloadRefs).
+	refs := &runtimeHotReloadRefs{
+		infoSourcesRunner:         runner,
+		startupInfoSourcesEnabled: true,
+	}
+	eff := assistant.Config{
+		InfoSources: assistant.InfoSourcesConfig{
+			Enabled:           true,
+			XFeedBaseURL:      primarySrv.URL + "/twitter/user/{handle}",
+			XFeedFallbackURLs: []string{fallbackSrv.URL + "/twitter/user/{handle}"},
+			DefaultScope:      "info-sources",
+			MaxItemsPerSource: 5,
+		},
+	}
+	reloaded, restartReq := refs.apply(ctx, eff, []string{"info_sources"})
+	if len(reloaded) != 1 || reloaded[0] != "info_sources" || len(restartReq) != 0 {
+		t.Fatalf("expected info_sources hot-reloaded without restart, reloaded=%v restart=%v", reloaded, restartReq)
+	}
+
+	// Due scheduler emits a trusted cron signal when due.
+	var emitted []contracts.Signal
+	sink := func(_ context.Context, sig contracts.Signal) (bool, error) {
+		emitted = append(emitted, sig)
+		return true, nil
+	}
+	now := time.Now().UTC()
+	inserted, err := emitDueInfoCrawlTick(ctx, runner, sink, now, logging.NewJSONLogger(io.Discard, 0))
+	if err != nil || !inserted || len(emitted) != 1 || emitted[0].Source != "cron" {
+		t.Fatalf("expected 1 due cron signal emitted, inserted=%v err=%v emitted=%+v", inserted, err, emitted)
+	}
+
+	// Execute the emitted due signal through the backend handler -> falls back to secondary bridge and succeeds.
+	store := assistant.NewMemoryStore()
+	handler := buildBackendPoolHandlerWithOptions(
+		store, nil, nil, nil, logging.NewJSONLogger(io.Discard, 0),
+		backendPoolOptions{InfoSources: runner},
+	)
+	out, err := handler(ctx, assistant.StoredSignal{Seq: 950, Signal: emitted[0]}, assistant.ClassificationResult{Pool: contracts.PoolMechanical})
+	if err != nil || out.Task == nil || !strings.Contains(out.Task.Summary, "1 new memory claim") {
+		t.Fatalf("expected due crawl to succeed via fallback bridge, err=%v out=%+v", err, out)
+	}
+
+	// Immediately afterward, no sources are due -> emitDueInfoCrawlTick is a noop.
+	inserted2, err := emitDueInfoCrawlTick(ctx, runner, sink, time.Now().UTC(), logging.NewJSONLogger(io.Discard, 0))
+	if err != nil || inserted2 || len(emitted) != 1 {
+		t.Fatalf("expected no second signal immediately after successful crawl, inserted=%v err=%v count=%d", inserted2, err, len(emitted))
+	}
+
+	// SourceStatuses exposes effective interval and recorded last_crawled_at.
+	statuses, err := runner.SourceStatuses(time.Now().UTC())
+	if err != nil || statuses["x-dev"].EffectiveIntervalSeconds != sources.DefaultXIntervalSeconds || statuses["x-dev"].LastCrawledAt.IsZero() {
+		t.Fatalf("unexpected source statuses: err=%v statuses=%+v", err, statuses)
+	}
+}
+
 func TestReconcileWaitingWorkerDaguTasks(t *testing.T) {
 	ctx := context.Background()
 	store := assistant.NewMemoryStore()

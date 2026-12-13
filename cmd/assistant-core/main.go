@@ -561,6 +561,7 @@ func runContext(ctx context.Context, args []string) error {
 		dispatchAllowed = integration.dispatchAllowed
 	}
 	var extraLoops []func(context.Context)
+	var fileInfoRunner *fileInfoSourcesRunner
 	var ghPublisher *ghpub.Publisher
 	if cfg.GitHubPublisher.Enabled || integration != nil {
 		pubRepos := cfg.GitHubPublisher.AllowedRepos
@@ -842,19 +843,26 @@ func runContext(ctx context.Context, args []string) error {
 			}
 			if srcFile != "" && infoOwner != "" {
 				infoSourcesOwner = infoOwner
-				infoSourcesRunner = &fileInfoSourcesRunner{
-					path:    srcFile,
-					ledger:  ledger,
-					ownerID: infoOwner,
+				fileInfoRunner = &fileInfoSourcesRunner{
+					path:      srcFile,
+					statePath: sources.StateFilePathForSources(srcFile),
+					ledger:    ledger,
+					ownerID:   infoOwner,
 					opts: sources.CrawlOptions{
 						XBearerToken:      xBearerToken,
 						XFeedBaseURL:      strings.TrimSpace(cfg.InfoSources.XFeedBaseURL),
+						XFeedFallbackURLs: append([]string(nil), cfg.InfoSources.XFeedFallbackURLs...),
 						XAPIBaseURL:       strings.TrimSpace(cfg.InfoSources.XAPIBaseURL),
 						DefaultScope:      strings.TrimSpace(cfg.InfoSources.DefaultScope),
 						MaxItemsPerSource: cfg.InfoSources.MaxItemsPerSource,
 					},
 				}
+				infoSourcesRunner = fileInfoRunner
 				apiServer.SetInfoSourcesRunner(infoSourcesRunner, infoOwner)
+				dueRunner := fileInfoRunner
+				extraLoops = append(extraLoops, func(lctx context.Context) {
+					runInfoSourcesDueScheduler(lctx, dueRunner, store.IngestSignal, time.Minute, logger)
+				})
 			}
 		}
 		var draftModel assistant.IssueDraftModel
@@ -1229,11 +1237,13 @@ func runContext(ctx context.Context, args []string) error {
 		notificationsCfg:      &notificationsCfg,
 		holdAllNonOwnerMu:     &holdAllNonOwnerMu,
 		holdAllNonOwnerIssues: &holdAllNonOwnerIssues,
-		contextFreezeMu:       &contextFreezeMu,
-		memoryDisabled:        &memoryDisabled,
-		personaDisabled:       &personaDisabled,
-		diaryDisabled:         &diaryDisabled,
-		settingsStore:         runtimeSettingsStore,
+		contextFreezeMu:           &contextFreezeMu,
+		memoryDisabled:            &memoryDisabled,
+		personaDisabled:           &personaDisabled,
+		diaryDisabled:             &diaryDisabled,
+		settingsStore:             runtimeSettingsStore,
+		infoSourcesRunner:         fileInfoRunner,
+		startupInfoSourcesEnabled: cfg.InfoSources.Enabled,
 	}
 	apiServer.SetRuntimeSettings(assistant.RuntimeSettingsOptions{
 		BaseConfig: baseCfg,
@@ -1757,11 +1767,20 @@ func buildReconcilerHoldSignal(iss assistant.GitHubIssueSnapshot, now time.Time)
 }
 
 type fileInfoSourcesRunner struct {
-	mu      sync.Mutex
-	path    string
-	ledger  sources.MemoryApplier
-	ownerID string
-	opts    sources.CrawlOptions
+	mu        sync.Mutex
+	crawlMu   sync.Mutex
+	path      string
+	statePath string
+	ledger    sources.MemoryApplier
+	ownerID   string
+	opts      sources.CrawlOptions
+}
+
+func (r *fileInfoSourcesRunner) effectiveStatePath() string {
+	if strings.TrimSpace(r.statePath) != "" {
+		return r.statePath
+	}
+	return sources.StateFilePathForSources(r.path)
 }
 
 func (r *fileInfoSourcesRunner) ListSources() ([]sources.Source, error) {
@@ -1790,12 +1809,159 @@ func (r *fileInfoSourcesRunner) MutateSources(fn func(current []sources.Source) 
 	return sources.SaveSourcesFile(r.path, next)
 }
 
-func (r *fileInfoSourcesRunner) CrawlNow(ctx context.Context) (sources.CrawlReport, error) {
-	list, err := r.ListSources()
+func (r *fileInfoSourcesRunner) UpdateCrawlOptions(xFeedBaseURL string, xFeedFallbackURLs []string, defaultScope string, maxItemsPerSource int) {
+	r.mu.Lock()
+	r.opts.XFeedBaseURL = strings.TrimSpace(xFeedBaseURL)
+	r.opts.XFeedFallbackURLs = append([]string(nil), xFeedFallbackURLs...)
+	r.opts.DefaultScope = strings.TrimSpace(defaultScope)
+	r.opts.MaxItemsPerSource = maxItemsPerSource
+	r.mu.Unlock()
+}
+
+func (r *fileInfoSourcesRunner) HasDueSources(now time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	list, err := sources.LoadSourcesFile(r.path)
 	if err != nil {
+		return false, err
+	}
+	state, err := sources.LoadCrawlStateFile(r.effectiveStatePath())
+	if err != nil {
+		return false, err
+	}
+	return sources.AnySourceDue(list, state, now), nil
+}
+
+func (r *fileInfoSourcesRunner) SourceStatuses(now time.Time) (map[string]sources.SourceStatus, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	list, err := sources.LoadSourcesFile(r.path)
+	if err != nil {
+		return nil, err
+	}
+	state, err := sources.LoadCrawlStateFile(r.effectiveStatePath())
+	if err != nil {
+		return nil, err
+	}
+	return sources.BuildSourceStatuses(list, state, now), nil
+}
+
+func (r *fileInfoSourcesRunner) crawl(ctx context.Context, onlyDue bool) (sources.CrawlReport, error) {
+	r.crawlMu.Lock()
+	defer r.crawlMu.Unlock()
+
+	r.mu.Lock()
+	list, err := sources.LoadSourcesFile(r.path)
+	if err != nil {
+		r.mu.Unlock()
 		return sources.CrawlReport{}, err
 	}
-	return sources.CrawlToMemory(ctx, r.ledger, r.ownerID, list, r.opts)
+	statePath := r.effectiveStatePath()
+	state, err := sources.LoadCrawlStateFile(statePath)
+	if err != nil {
+		r.mu.Unlock()
+		return sources.CrawlReport{}, err
+	}
+	opts := r.opts
+	opts.XFeedFallbackURLs = append([]string(nil), r.opts.XFeedFallbackURLs...)
+	opts.OnlyDue = onlyDue
+	opts.State = state
+	r.mu.Unlock()
+
+	rep, err := sources.CrawlToMemory(ctx, r.ledger, r.ownerID, list, opts)
+	if err != nil {
+		return rep, err
+	}
+	if len(rep.SourceOutcomes) > 0 && strings.TrimSpace(statePath) != "" {
+		r.mu.Lock()
+		curList, lerr := sources.LoadSourcesFile(r.path)
+		if lerr != nil {
+			curList = list
+		}
+		curState, serr := sources.LoadCrawlStateFile(statePath)
+		if serr != nil {
+			curState = state
+		}
+		nextState := sources.MergeCrawlOutcomes(curList, curState, rep.SourceOutcomes)
+		_ = sources.SaveCrawlStateFile(statePath, nextState)
+		r.mu.Unlock()
+	}
+	return rep, nil
+}
+
+func (r *fileInfoSourcesRunner) CrawlNow(ctx context.Context) (sources.CrawlReport, error) {
+	return r.crawl(ctx, false)
+}
+
+func (r *fileInfoSourcesRunner) CrawlDue(ctx context.Context) (sources.CrawlReport, error) {
+	return r.crawl(ctx, true)
+}
+
+func emitDueInfoCrawlTick(
+	ctx context.Context,
+	runner assistant.InfoSourcesDueRunner,
+	sink func(context.Context, contracts.Signal) (bool, error),
+	now time.Time,
+	logger *slog.Logger,
+) (bool, error) {
+	if runner == nil || sink == nil {
+		return false, nil
+	}
+	due, err := runner.HasDueSources(now.UTC())
+	if err != nil {
+		if logger != nil {
+			logger.Warn("info sources due check failed", "error", err.Error())
+		}
+		return false, err
+	}
+	if !due {
+		return false, nil
+	}
+	bucket := now.UTC().Truncate(time.Minute)
+	payload, _ := json.Marshal(map[string]any{
+		"job":       "info_crawl",
+		"mode":      "due",
+		"bucket_at": bucket.Format(time.RFC3339),
+	})
+	sig := contracts.Signal{
+		SchemaVersion: "1",
+		Source:        "cron",
+		EventID:       fmt.Sprintf("info_crawl:due:%d", bucket.Unix()),
+		EventKind:     contracts.EventCron,
+		EmittedAt:     now.UTC(),
+		Actor:         "system:info-sources-scheduler",
+		Kind:          "cron.info_crawl",
+		Payload:       payload,
+	}
+	return sink(ctx, sig)
+}
+
+func runInfoSourcesDueScheduler(
+	ctx context.Context,
+	runner assistant.InfoSourcesDueRunner,
+	sink func(context.Context, contracts.Signal) (bool, error),
+	interval time.Duration,
+	logger *slog.Logger,
+) {
+	if runner == nil || sink == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		if _, err := emitDueInfoCrawlTick(ctx, runner, sink, time.Now().UTC(), logger); err != nil && ctx.Err() == nil && logger != nil {
+			logger.Warn("info sources due scheduler tick failed", "error", err.Error())
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func buildRuntimeCapabilityRegistry(cfg assistant.Config, daguCreds daguCredentials, skills *assistant.SkillRegistry) *assistant.CapabilityRegistry {
@@ -2525,7 +2691,7 @@ func buildBackendPoolHandlerWithOptions(
 			return outcome, nil
 		}
 
-		// Daily cron.info_crawl -> crawl personal blog/RSS/X sources into Shared Memory Ledger.
+		// Scheduled cron.info_crawl -> crawl personal blog/RSS/X sources into Shared Memory Ledger.
 		// Strictly require trusted cron scheduler ingress so arbitrary POST /v1/signals callers cannot trigger it.
 		if assistant.MatchCronJobKind(sig, "info_crawl") {
 			isTrustedCron := assistant.IsTrustedCronSignal(sig)
@@ -2535,12 +2701,38 @@ func buildBackendPoolHandlerWithOptions(
 				}
 				return assistant.BackendOutcome{}, nil
 			}
-			rep, err := opts.InfoSources.CrawlNow(ctx)
+			var crawlPayload struct {
+				Mode      string `json:"mode"`
+				ManualRun bool   `json:"manual_run"`
+				Force     bool   `json:"force"`
+			}
+			if len(sig.Payload) > 0 {
+				_ = json.Unmarshal(sig.Payload, &crawlPayload)
+			}
+			var (
+				rep sources.CrawlReport
+				err error
+			)
+			usedDue := false
+			if !crawlPayload.ManualRun && !crawlPayload.Force {
+				if dr, ok := opts.InfoSources.(assistant.InfoSourcesDueRunner); ok {
+					usedDue = true
+					rep, err = dr.CrawlDue(ctx)
+				}
+			}
+			if !usedDue {
+				rep, err = opts.InfoSources.CrawlNow(ctx)
+			}
 			if err != nil {
 				return assistant.BackendOutcome{}, err
 			}
-			logger.Info("daily info sources crawl completed",
+			if usedDue && rep.SourcesChecked == 0 && len(rep.Errors) == 0 {
+				return assistant.BackendOutcome{}, nil
+			}
+			logger.Info("info sources crawl completed",
+				"due_only", usedDue,
 				"sources_checked", rep.SourcesChecked,
+				"sources_skipped", rep.SourcesSkipped,
 				"items_fetched", rep.ItemsFetched,
 				"added", rep.Added,
 				"deduplicated", rep.Deduplicated,
@@ -2548,9 +2740,13 @@ func buildBackendPoolHandlerWithOptions(
 			)
 			summary := fmt.Sprintf("Crawled %d info source(s): %d new memory claim(s) stored, %d deduplicated, %d error(s).",
 				rep.SourcesChecked, rep.Added, rep.Deduplicated, len(rep.Errors))
+			if rep.SourcesSkipped > 0 {
+				summary = fmt.Sprintf("Crawled %d due info source(s) (%d skipped): %d new memory claim(s) stored, %d deduplicated, %d error(s).",
+					rep.SourcesChecked, rep.SourcesSkipped, rep.Added, rep.Deduplicated, len(rep.Errors))
+			}
 			task := &contracts.Task{
 				ID:        fmt.Sprintf("task-info-crawl-%d", stored.Seq),
-				Title:     "Daily personal info sources crawl",
+				Title:     "Personal info sources crawl",
 				Status:    contracts.TaskCompleted,
 				Pool:      cls.Pool,
 				Summary:   summary,
