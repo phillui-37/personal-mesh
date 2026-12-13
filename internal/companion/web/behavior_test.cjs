@@ -228,7 +228,15 @@ const fetch = async (url, options) => {
   return response(200, defaults.get(url));
 };
 
-const storageMap = new Map();
+const languageKey = "assistant-cockpit-language";
+const storageMap = new Map([[languageKey, "jpn"]]);
+const navText = { nodeType: 3, textContent: html.match(/id="nav-operate"[^>]*>\s*<span>([^<]+)<\/span>/)[1] };
+const staticNav = { childNodes: [navText], getAttribute: () => null };
+const chatField = get("chat-input");
+chatField.childNodes = [];
+chatField.placeholder = html.match(/id="chat-input"[^>]+placeholder="([^"]+)"/)[1];
+chatField.getAttribute = (key) => chatField[key] ?? null;
+chatField.setAttribute = (key, value) => { chatField[key] = value; };
 let createdElements = 0;
 let nextID = 0;
 const context = vm.createContext({
@@ -237,13 +245,29 @@ const context = vm.createContext({
     setItem: (k, v) => { storageMap.set(k, String(v)); }
   },
   document: {
+    documentElement: {},
     getElementById: get,
     createDocumentFragment: () => new DocumentFragment(),
     createElement: () => {
       createdElements++;
       return new Element();
     },
-    querySelectorAll: () => []
+    querySelectorAll: (selector) => {
+      if (selector === "#cockpit-shell *") return [staticNav, chatField];
+      if (selector === "[data-i18n-key]") {
+        const seen = new Set();
+        const found = [];
+        const walk = (node) => {
+          if (!node || seen.has(node)) return;
+          seen.add(node);
+          if (node.dataset && "i18nKey" in node.dataset) found.push(node);
+          for (const child of node.children || []) walk(child);
+        };
+        for (const node of ids.values()) walk(node);
+        return found;
+      }
+      return [];
+    }
   },
   fetch,
   FormData: class {
@@ -318,6 +342,91 @@ const run = async () => {
   // Let the initial page refresh complete before arranging deferred responses.
   await new Promise(setImmediate);
   assert.equal(message.textContent, "");
+  const language = get("cockpit-language");
+  assert.equal(language.value, "ja");
+  assert.equal(vm.runInContext('normalizeLocale("zh_cn")', context), "zh-CN");
+  assert.equal(vm.runInContext('normalizeLocale("zh_tw")', context), "zh-TW");
+  assert.equal(navText.textContent, "操作");
+  chatField.value = hostile;
+  vm.runInContext('showMessage("Sync complete.")', context);
+  for (const [code, nav, placeholder, feedback] of [
+    ["zh-CN", "操作", "给助手发消息…", "同步完成。"],
+    ["zh-TW", "操作", "傳訊息給助理…", "同步完成。"],
+    ["en", "Operate", "Message your assistant…", "Sync complete."]
+  ]) {
+    language.value = code;
+    language.dispatch("change");
+    assert.equal(context.document.documentElement.lang, code);
+    assert.equal(storageMap.get(languageKey), code);
+    assert.equal(vm.runInContext("readLocale()", context), code);
+    assert.equal(navText.textContent, nav);
+    assert.equal(chatField.placeholder, placeholder);
+    assert.equal(chatField.value, hostile);
+    assert.equal(message.textContent, feedback);
+  }
+  language.value = "ja";
+  language.dispatch("change");
+  // Quick Jump filters and renders localized destination labels (e.g. Japanese "デスク").
+  get("quick-jump-btn").dispatch("click");
+  get("quick-jump-input").value = "デスク";
+  get("quick-jump-input").dispatch("input");
+  const qjRows = get("quick-jump-results").children;
+  assert.equal(qjRows.length, 1);
+  assert.ok(qjRows[0].textContent.includes("操作 → デスク (チャットと承認)"));
+  assert.ok(qjRows[0].textContent.includes("移動"));
+  get("quick-jump-modal").hidden = true;
+  // Refreshing context freeze summary stays localized for both All Active and Frozen states, and re-localizes on locale switch.
+  vm.runInContext("renderContextFreezeState({})", context);
+  assert.equal(get("context-freeze-summary").textContent, "すべて有効");
+  vm.runInContext("renderContextFreezeState({ memory_disabled: true, diary_disabled: true })", context);
+  assert.equal(get("context-freeze-summary").textContent, "凍結中: 記憶, 日記");
+  // Refreshing tasks, node filter, sticker packs, and mobile approvals button stays localized and re-localizes on locale switch.
+  defaults.set("/local/tasks", {
+    tasks: [
+      { id: "t-i18n-1", title: "Clarify draft", status: "waiting_user" },
+      { id: "t-i18n-2", title: "Review draft", status: "waiting_approval" },
+      { id: "t-i18n-3", title: "Queued", status: "new" },
+      { id: "t-i18n-4", title: "Consumer", status: "waiting_consumer" },
+      { id: "t-i18n-5", title: "Worker", status: "waiting_worker" }
+    ]
+  });
+  defaults.set("/local/stickers", { settings: { enabled: true }, packs: ["demo"], total: 0, stickers: [] });
+  await refresh("refresh");
+  await get("stickers-refresh-btn").dispatch("click");
+  vm.runInContext("renderContextFreezeState({ memory_disabled: true, diary_disabled: true })", context);
+  assert.equal(get("context-freeze-summary").textContent, "凍結中: 記憶, 日記");
+  assert.equal(get("tasks-node-filter").children[0].textContent, "すべてのノード");
+  assert.equal(get("stickers-filter-pack").children[0].textContent, "すべてのパック");
+  assert.equal(get("mobile-jump-approvals").textContent, "承認待ちを確認 (1)");
+  for (const statusJa of ["ユーザー入力待ち", "承認待ち", "新規", "実行先待ち", "ワーカー待ち"]) {
+    assert.ok(get("tasks-list").textContent.includes(statusJa), "missing localized status: " + statusJa);
+  }
+  language.value = "zh-CN";
+  language.dispatch("change");
+  assert.equal(get("context-freeze-summary").textContent, "已冻结: 记忆, 日记");
+  assert.equal(get("tasks-node-filter").children[0].textContent, "所有节点");
+  assert.equal(get("stickers-filter-pack").children[0].textContent, "所有贴纸包");
+  assert.equal(get("mobile-jump-approvals").textContent, "查看待审批项 (1)");
+  assert.ok(get("tasks-list").textContent.includes("等待用户输入"));
+  defaults.set("/local/tasks", { tasks: [] });
+  defaults.set("/local/stickers", { settings: { enabled: false }, packs: [], total: 0, stickers: [] });
+  await refresh("refresh");
+  assert.equal(get("mobile-jump-approvals").textContent, "跳转到任务与审批");
+  language.value = "ja";
+  language.dispatch("change");
+  assert.equal(get("mobile-jump-approvals").textContent, "タスクと承認へ移動");
+  vm.runInContext("renderContextFreezeState({})", context);
+  assert.equal(get("context-freeze-summary").textContent, "すべて有効");
+  vm.runInContext('showMessage(' + JSON.stringify(hostile) + ', true)', context);
+  assert.equal(message.textContent, hostile);
+  assert.equal(message.children.length, 0);
+  assert.equal(vm.runInContext('translate("Missing translation")', context), "Missing translation");
+  language.value = "unsupported";
+  language.dispatch("change");
+  assert.equal(language.value, "en");
+  assert.equal(message.textContent, hostile);
+  chatField.value = "";
+  vm.runInContext('showMessage("")', context);
   await refresh("refresh");
   const stagedCards = get("candidates");
   assert.match(stagedCards.textContent, /Prefers clear concise replies/);
