@@ -473,8 +473,9 @@ func TestAssistantCore_EditIssueDraftPreservesTemplate(t *testing.T) {
 		t.Fatalf("expected persisted bug-report template on pending review, got %+v, err=%v", persisted, err)
 	}
 
-	// Simulate a title-only edit where the LLM attempts to switch templates to feature-request.
-	model.replyJSON = `{"repo":"example/app","template_slug":"feature-request","title":"crash on ctrl+s","body":"## Bug Description\nSaving crashes.","labels":[]}`
+	// 1. Title-only edit: when the model omits template_slug (or returns an unknown slug),
+	// the persisted previous template ("bug-report") acts as the default and keeps its default labels.
+	model.replyJSON = `{"repo":"example/app","template_slug":"","title":"crash on ctrl+s","body":"## Bug Description\nSaving crashes.","labels":[]}`
 	edited := send("ev-edit", fmt.Sprintf("/edit %s r%d change title to crash on ctrl+s", drafted.Task.ID, drafted.Task.Revision))
 	if edited.Offload == nil {
 		t.Fatalf("expected inline edit offload, got %+v", edited)
@@ -517,6 +518,32 @@ func TestAssistantCore_EditIssueDraftPreservesTemplate(t *testing.T) {
 	}
 	if !strings.Contains(rp.Text, "Template: bug-report") || !strings.Contains(rp.Text, "Labels: bug") || strings.Contains(rp.Text, "enhancement") {
 		t.Fatalf("unexpected revised preview text: %s", rp.Text)
+	}
+
+	// 2. Explicit template switch: when the owner asks to switch to an enabled replacement
+	// template ("feature-request") and the model returns it, honor the replacement and its default labels.
+	model.replyJSON = `{"repo":"example/app","template_slug":"feature-request","title":"add autosave on ctrl+s","body":"## Feature\nSupport autosave.","labels":[]}`
+	switched := send("ev-switch-tpl", fmt.Sprintf("/edit %s r%d switch this to feature-request", revised.Task.ID, revised.Task.Revision))
+	if switched.Offload == nil {
+		t.Fatalf("expected template switch offload, got %+v", switched)
+	}
+	revised = runDraft(switched.Offload)
+	if revised.Task.IssueDraft == nil || revised.Task.IssueDraft.Template != "feature-request" {
+		t.Fatalf("expected switched pending review to persist feature-request template, got %+v", revised.Task.IssueDraft)
+	}
+	rawPayload, err = base64.StdEncoding.DecodeString(revised.Task.ApprovalBinding.PayloadBase64)
+	if err != nil {
+		t.Fatalf("decode switched payload: %v", err)
+	}
+	payload = assistant.CreateIssueApprovalPayload{}
+	if err := json.Unmarshal(rawPayload, &payload); err != nil {
+		t.Fatalf("unmarshal switched payload: %v", err)
+	}
+	if len(payload.Labels) != 1 || payload.Labels[0] != "enhancement" {
+		t.Fatalf("expected switched payload labels [enhancement], got %+v", payload.Labels)
+	}
+	if !strings.Contains(revised.Task.Summary, "(feature-request)") {
+		t.Fatalf("expected switched summary to use feature-request, got %q", revised.Task.Summary)
 	}
 
 	// Approving clears IssueDraft metadata while keeping the consumed ApprovalBinding.

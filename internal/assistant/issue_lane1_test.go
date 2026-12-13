@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -530,4 +531,84 @@ func TestIssueDraftMigration019BackfillsClarificationQuestion(t *testing.T) {
 		}
 		verifyContinuation(t, db)
 	})
+}
+
+func TestIssueReviewRejectsStaleSameStatusWriteWithoutEvents(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	newSQLiteStore := func(t *testing.T) Store {
+		t.Helper()
+		db, _, err := OpenDatabase(ctx, filepath.Join(t.TempDir(), "race.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		st, err := NewSQLStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+
+	for name, makeStore := range map[string]func(*testing.T) Store{
+		"memory": func(t *testing.T) Store { return NewMemoryStore() },
+		"sqlite": newSQLiteStore,
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := makeStore(t)
+			seedSig := contracts.Signal{Source: "web:dev-1", EventID: "seed", Kind: "message", Payload: []byte(`{}`), EmittedAt: now}
+			if _, err := store.IngestSignal(ctx, seedSig); err != nil {
+				t.Fatal(err)
+			}
+			bindingR2 := ComputeApprovalBinding("example/app", "", "", "create_issue", []byte(`{"title":"old r2","body":"old"}`), 2)
+			bindingR4 := ComputeApprovalBinding("example/app", "", "", "create_issue", []byte(`{"title":"new r4","body":"new"}`), 4)
+			current := &contracts.Task{
+				ID:              "task-race-1",
+				Title:           "Draft GitHub issue",
+				Status:          contracts.TaskWaitingApproval,
+				ConversationID:  "web:dev-1",
+				Revision:        4,
+				ApprovalBinding: &bindingR4,
+				IssueDraft:      &contracts.IssueDraftContext{Repo: "example/app", Template: "bug-report"},
+				CreatedAt:       now,
+				UpdatedAt:       now,
+			}
+			if _, err := store.CommitDecision(ctx, DecisionCommit{
+				SignalSource:  seedSig.Source,
+				SignalEventID: seedSig.EventID,
+				Task:          current,
+				IsNewTask:     true,
+				CommittedAt:   now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Simulate a delayed same-status write that read the pending draft at r2 and commits
+			// with no transition events after an edit has already moved the draft to r4.
+			staleSig := contracts.Signal{Source: "assistant:offload", EventID: "stale-r2", Kind: "backend.job", Payload: []byte(`{}`), EmittedAt: now}
+			if _, err := store.IngestSignal(ctx, staleSig); err != nil {
+				t.Fatal(err)
+			}
+			staleTask := *current
+			staleTask.Revision = 3
+			staleTask.ApprovalBinding = &bindingR2
+			if ok, err := store.CommitDecision(ctx, DecisionCommit{
+				SignalSource:  staleSig.Source,
+				SignalEventID: staleSig.EventID,
+				Task:          &staleTask,
+				Events:        nil,
+				CommittedAt:   now,
+			}); ok || !errors.Is(err, errIssueRevisionChanged) {
+				t.Fatalf("expected stale same-status write rejection, got ok=%v err=%v", ok, err)
+			}
+			got, err := store.GetTask(ctx, "task-race-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Revision != 4 || got.ApprovalBinding == nil || got.ApprovalBinding.PayloadSHA256 != bindingR4.PayloadSHA256 {
+				t.Fatalf("stale same-status write overwrote r4 draft: %+v", got)
+			}
+		})
+	}
 }

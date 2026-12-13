@@ -139,7 +139,11 @@ func (m *MemoryStore) CommitDecision(_ context.Context, commit DecisionCommit) (
 				return false, fmt.Errorf("%w: task %q", ErrNotFound, u.Task.ID)
 			}
 			events := commit.eventsFor(u.Task.ID)
-			if err := checkIssueReviewRevision(u.Task, events, existing.Revision); err != nil {
+			var currentAction string
+			if existing.ApprovalBinding != nil {
+				currentAction = existing.ApprovalBinding.Action
+			}
+			if err := checkIssueReviewRevision(u.Task, existing.Status, existing.IssueDraft != nil, currentAction, events, existing.Revision); err != nil {
 				if commit.consumeStaleIssueReview && len(updates) == 1 {
 					sig.ProcessedAt = &now
 					sig.DecisionTaskID = u.Task.ID

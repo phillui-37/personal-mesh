@@ -689,14 +689,22 @@ func upsertTaskWithMetadataTx(ctx context.Context, tx *sql.Tx, task *contracts.T
 	} else {
 		var currentStatus string
 		var currentRevision int
-		err := tx.QueryRowContext(ctx, `SELECT status, revision FROM tasks WHERE id = $1 FOR UPDATE`, task.ID).Scan(&currentStatus, &currentRevision)
+		var currentIssueDraft, currentApprovalBinding sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT status, revision, issue_draft, approval_binding FROM tasks WHERE id = $1 FOR UPDATE`, task.ID).Scan(&currentStatus, &currentRevision, &currentIssueDraft, &currentApprovalBinding)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: task %q", ErrNotFound, task.ID)
 		}
 		if err != nil {
 			return fmt.Errorf("lock task %q: %w", task.ID, err)
 		}
-		if err := checkIssueReviewRevision(task, events, currentRevision); err != nil {
+		var currentAction string
+		if currentApprovalBinding.Valid && strings.TrimSpace(currentApprovalBinding.String) != "" {
+			var ab contracts.ApprovalBinding
+			if json.Unmarshal([]byte(currentApprovalBinding.String), &ab) == nil {
+				currentAction = ab.Action
+			}
+		}
+		if err := checkIssueReviewRevision(task, contracts.TaskStatus(currentStatus), currentIssueDraft.Valid, currentAction, events, currentRevision); err != nil {
 			return err
 		}
 		if err := validateTransitionChain(contracts.TaskStatus(currentStatus), false, events, task.Status); err != nil {
