@@ -612,3 +612,225 @@ func TestIssueReviewRejectsStaleSameStatusWriteWithoutEvents(t *testing.T) {
 		})
 	}
 }
+
+func TestLane1Delegate_PluralDelegatesCreateIssueAndValidation(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	tplStore := NewIssueTemplateStore(nil)
+	caps := NewCapabilityRegistry([]CapabilitySpec{
+		{
+			Name:       "github-actions",
+			Kind:       "consumer",
+			Consumer:   "consumer.github",
+			Operations: []string{"create_issue", "post_comment"},
+		},
+		{
+			Name:       "dagu-workflows",
+			Kind:       "consumer",
+			Consumer:   "consumer.dagu",
+			Operations: []string{"enqueue_dag"},
+			Workflows:  []string{"github-issue-fix"},
+		},
+	})
+	if !strings.Contains(caps.SupportedSummary(), "/issue") {
+		t.Fatalf("expected /issue in SupportedSummary, got %q", caps.SupportedSummary())
+	}
+
+	// 1. Plural Delegates array (Delegate == nil) for multi-issue request must NOT be rejected
+	// as "no registered consumer or workflow was specified", and must preserve persona isolation.
+	pluralModel := &stubIssueLane1Model{
+		decision: TriageDecision{
+			Decision:  DecisionDelegate,
+			TaskTitle: "PERSONA_BATCH_TITLE",
+			ReplyText: "收到，幫你草擬兩個 issues。",
+			Delegates: []DelegateSpec{
+				{
+					Consumer:  "github",
+					Operation: "create_issue",
+					Input:     json.RawMessage(`{"repo":"example/app","template":"feature-request","title":"LEAK_1"}`),
+				},
+				{
+					Consumer:  "consumer.github",
+					Operation: "create_issue",
+					Input:     json.RawMessage(`{"repo":"example/app","template":"bug-report","title":"LEAK_2"}`),
+				},
+			},
+		},
+	}
+	rec := DefaultReceptionistWithOptions(store, pluralModel, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:          "owner-1",
+		RequireSingleOwner:         true,
+		Capabilities:               caps,
+		IssueTemplates:             tplStore,
+		IssueTemplateOwnerID:       "owner-1",
+		GitHubIssueCreationEnabled: true,
+	})
+	rawMsg := "+issues to example/app\n- shelf tags\n- debug feedback list"
+	out, err := rec(ctx, makeOwnerWebSignal("owner-1", rawMsg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Offload == nil || out.Task == nil || out.Task.Status != contracts.TaskWaitingWorker {
+		t.Fatalf("expected plural create_issue delegates to offload cleanly, got %+v", out)
+	}
+	rawOffload := string(out.Offload.Payload)
+	for _, leak := range []string{"LEAK_1", "LEAK_2", "PERSONA_BATCH_TITLE"} {
+		if strings.Contains(rawOffload, leak) {
+			t.Fatalf("persona prose leaked from plural delegates into offload: %q in %s", leak, rawOffload)
+		}
+	}
+	var p map[string]any
+	if err := json.Unmarshal(out.Offload.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p["action"] != "draft_github_issue" || p["repo"] != "example/app" || p["template"] != "" || p["text"] != rawMsg {
+		t.Fatalf("unexpected merged offload payload: %+v", p)
+	}
+
+	// 2. Plural Delegates with an unregistered consumer fails closed.
+	badPluralModel := &stubIssueLane1Model{
+		decision: TriageDecision{
+			Decision: DecisionDelegate,
+			Delegates: []DelegateSpec{
+				{Consumer: "github", Operation: "create_issue"},
+				{Consumer: "unknown", Operation: "magic"},
+			},
+		},
+	}
+	recBad := DefaultReceptionistWithOptions(store, badPluralModel, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:          "owner-1",
+		RequireSingleOwner:         true,
+		Capabilities:               caps,
+		GitHubIssueCreationEnabled: true,
+	})
+	outBad, err := recBad(ctx, makeOwnerWebSignal("owner-1", "create issue and run magic"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outBad.Offload != nil || outBad.Reply == nil || !strings.Contains(outBad.Reply.Text, "目前未支援") {
+		t.Fatalf("expected invalid plural delegate rejected, got %+v", outBad)
+	}
+
+	// 3. Mixed create_issue + dagu delegates are declined cleanly rather than silently dropping half.
+	mixedModel := &stubIssueLane1Model{
+		decision: TriageDecision{
+			Decision: DecisionDelegate,
+			Delegates: []DelegateSpec{
+				{Consumer: "github", Operation: "create_issue"},
+				{Consumer: "dagu", Operation: "enqueue_dag", Input: json.RawMessage(`{"dag":"github-issue-fix"}`)},
+			},
+		},
+	}
+	recMixed := DefaultReceptionistWithOptions(store, mixedModel, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:          "owner-1",
+		RequireSingleOwner:         true,
+		Capabilities:               caps,
+		GitHubIssueCreationEnabled: true,
+	})
+	outMixed, err := recMixed(ctx, makeOwnerWebSignal("owner-1", "create issue and run workflow"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outMixed.Offload != nil || outMixed.Reply == nil || !strings.Contains(outMixed.Reply.Text, "分開提交") {
+		t.Fatalf("expected mixed create_issue delegate declined cleanly, got %+v", outMixed)
+	}
+
+	// 4. Non-issue plural Delegates (Delegate == nil) are validated and offloaded instead of rejected.
+	daguPluralModel := &stubIssueLane1Model{
+		decision: TriageDecision{
+			Decision: DecisionDelegate,
+			Delegates: []DelegateSpec{
+				{Consumer: "dagu", Operation: "enqueue_dag", Input: json.RawMessage(`{"dag":"github-issue-fix"}`)},
+			},
+		},
+	}
+	recDagu := DefaultReceptionistWithOptions(store, daguPluralModel, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:  "owner-1",
+		RequireSingleOwner: true,
+		Capabilities:       caps,
+	})
+	outDagu, err := recDagu(ctx, makeOwnerWebSignal("owner-1", "run github-issue-fix"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outDagu.Offload == nil || outDagu.Task == nil || outDagu.Task.Status != contracts.TaskWaitingWorker {
+		t.Fatalf("expected plural dagu delegate accepted and offloaded, got %+v", outDagu)
+	}
+
+	// 5. Partial repo hint (only one delegate specifies repo) must NOT override the whole batch.
+	partialRepoModel := &stubIssueLane1Model{
+		decision: TriageDecision{
+			Decision: DecisionDelegate,
+			Delegates: []DelegateSpec{
+				{Consumer: "github", Operation: "create_issue", Input: json.RawMessage(`{"repo":"example/app","template":"bug-report"}`)},
+				{Consumer: "github", Operation: "create_issue", Input: json.RawMessage(`{}`)},
+			},
+		},
+	}
+	recPartial := DefaultReceptionistWithOptions(store, partialRepoModel, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:          "owner-1",
+		RequireSingleOwner:         true,
+		Capabilities:               caps,
+		IssueTemplates:             tplStore,
+		IssueTemplateOwnerID:       "owner-1",
+		GitHubIssueCreationEnabled: true,
+	})
+	outPartial, err := recPartial(ctx, makeOwnerWebSignal("owner-1", "+issues two repos"))
+	if err != nil || outPartial.Offload == nil {
+		t.Fatalf("expected partial-hint plural create_issue offload, got %+v err=%v", outPartial, err)
+	}
+	var pPartial map[string]any
+	_ = json.Unmarshal(outPartial.Offload.Payload, &pPartial)
+	if pPartial["repo"] != "" || pPartial["template"] != "" {
+		t.Fatalf("partial hint should not override batch, got repo=%q template=%q", pPartial["repo"], pPartial["template"])
+	}
+
+	// 6. Multiple image_gen delegates are declined cleanly instead of silently dropping item #2.
+	capsWithImg := NewCapabilityRegistry([]CapabilitySpec{
+		{Name: "image-gen", Kind: "consumer", Consumer: ImageGenConsumerName, Operations: []string{"generate_image"}},
+	})
+	multiImgModel := &stubIssueLane1Model{
+		decision: TriageDecision{
+			Decision: DecisionDelegate,
+			Delegates: []DelegateSpec{
+				{Consumer: ImageGenConsumerName, Operation: "generate_image", Input: json.RawMessage(`{"prompt":"cat"}`)},
+				{Consumer: ImageGenConsumerName, Operation: "generate_image", Input: json.RawMessage(`{"prompt":"dog"}`)},
+			},
+		},
+	}
+	recImg := DefaultReceptionistWithOptions(store, multiImgModel, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:  "owner-1",
+		RequireSingleOwner: true,
+		Capabilities:       capsWithImg,
+	})
+	outImg, err := recImg(ctx, makeOwnerWebSignal("owner-1", "draw a cat and a dog separately"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outImg.Offload != nil || outImg.Reply == nil || !strings.Contains(outImg.Reply.Text, "分開提交") {
+		t.Fatalf("expected multi-image batch declined cleanly, got %+v", outImg)
+	}
+
+	// 7. Multiple non-issue Dagu delegates are also declined cleanly because Lane 2 consumes a single delegate.
+	multiDaguModel := &stubIssueLane1Model{
+		decision: TriageDecision{
+			Decision: DecisionDelegate,
+			Delegates: []DelegateSpec{
+				{Consumer: "dagu", Operation: "enqueue_dag", Input: json.RawMessage(`{"dag":"github-issue-fix"}`)},
+				{Consumer: "dagu", Operation: "enqueue_dag", Input: json.RawMessage(`{"dag":"github-issue-fix"}`)},
+			},
+		},
+	}
+	recMultiDagu := DefaultReceptionistWithOptions(store, multiDaguModel, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:  "owner-1",
+		RequireSingleOwner: true,
+		Capabilities:       caps,
+	})
+	outMultiDagu, err := recMultiDagu(ctx, makeOwnerWebSignal("owner-1", "run two workflows"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outMultiDagu.Offload != nil || outMultiDagu.Reply == nil || !strings.Contains(outMultiDagu.Reply.Text, "分開提交") {
+		t.Fatalf("expected multi-dagu batch declined cleanly, got %+v", outMultiDagu)
+	}
+}
