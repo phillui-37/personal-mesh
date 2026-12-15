@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/phillui-37/personal-mesh/adapters/consumers/reply"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
@@ -392,5 +393,162 @@ func TestTelegramSendMessageInlineKeyboard(t *testing.T) {
 	}
 	if _, exists := sentPayloads[3]["reply_markup"]; exists {
 		t.Fatalf("expected reply_markup omitted when all buttons invalid, got %+v", sentPayloads[3])
+	}
+}
+
+func TestTelegramSendMessageSplitsLongTextByUTF16Limit(t *testing.T) {
+	utf16Len := func(s string) int {
+		n := 0
+		for _, r := range s {
+			l := utf16.RuneLen(r)
+			if l < 1 {
+				l = 1
+			}
+			n += l
+		}
+		return n
+	}
+
+	var sent []map[string]any
+	failOnSecond := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/bottok-split/sendMessage" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		text, _ := payload["text"].(string)
+		if utf16Len(text) > 4096 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}`))
+			return
+		}
+		if strings.TrimSpace(text) == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":400,"description":"Bad Request: message text is empty"}`))
+			return
+		}
+		sent = append(sent, payload)
+		if failOnSecond && len(sent) == 2 {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":500,"description":"boom"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	consumer := reply.NewConsumer(reply.Config{
+		ConsumerName:    reply.TelegramConsumerName,
+		TelegramAPIBase: srv.URL,
+		TelegramToken:   "tok-split",
+	})
+	makeAction := func(id, text string, buttons [][]map[string]string) contracts.OutboxAction {
+		in := map[string]any{
+			"channel": "telegram",
+			"address": "100001",
+			"text":    text,
+		}
+		if len(buttons) > 0 {
+			in["buttons"] = buttons
+		}
+		inBytes, _ := json.Marshal(in)
+		intentBytes, _ := json.Marshal(contracts.WorkIntent{
+			SchemaVersion: "1",
+			ActionID:      id,
+			TaskID:        "task-split",
+			Consumer:      reply.TelegramConsumerName,
+			Operation:     "send",
+			Input:         inBytes,
+		})
+		return contracts.OutboxAction{
+			ActionID:  id,
+			TaskID:    "task-split",
+			Consumer:  reply.TelegramConsumerName,
+			Operation: "send",
+			Payload:   intentBytes,
+		}
+	}
+
+	// 1. Long multiline /tools-like message (>4096 chars) splits cleanly on paragraph/newline
+	// boundaries and attaches inline keyboard ONLY to the final chunk.
+	var lines []string
+	for i := 0; i < 60; i++ {
+		lines = append(lines, "- capability-"+strings.Repeat("x", 65))
+	}
+	longTools := "Assistant Capabilities & Tools (live):\n\n" + strings.Join(lines, "\n")
+	if utf16Len(longTools) <= 4096 {
+		t.Fatalf("test fixture too short: %d", utf16Len(longTools))
+	}
+	res, err := consumer.Dispatch(context.Background(), makeAction("act-long-1", longTools, [][]map[string]string{
+		{{"label": "Done", "data": "done:1"}},
+	}))
+	if err != nil || res.Status != "succeeded" {
+		t.Fatalf("Dispatch long tools = (%+v, %v)", res, err)
+	}
+	if len(sent) != 2 {
+		t.Fatalf("expected 2 chunks, got %d", len(sent))
+	}
+	if _, hasMarkup := sent[0]["reply_markup"]; hasMarkup {
+		t.Fatalf("expected reply_markup omitted from non-final chunk: %+v", sent[0])
+	}
+	if _, hasMarkup := sent[1]["reply_markup"]; !hasMarkup {
+		t.Fatalf("expected reply_markup present on final chunk: %+v", sent[1])
+	}
+	joined := sent[0]["text"].(string) + "\n" + sent[1]["text"].(string)
+	if joined != longTools {
+		t.Fatalf("chunked content mismatch: got len=%d want len=%d", len(joined), len(longTools))
+	}
+
+	// 2. Supplementary-plane emojis count as 2 UTF-16 code units each (2500 emojis = 5000 UTF-16 units).
+	sent = nil
+	emojiMsg := strings.Repeat("🚀", 2500)
+	res2, err := consumer.Dispatch(context.Background(), makeAction("act-emoji-1", emojiMsg, nil))
+	if err != nil || res2.Status != "succeeded" || len(sent) != 2 {
+		t.Fatalf("Dispatch emojiMsg = (%+v, %v), chunks=%d", res2, err, len(sent))
+	}
+	if sent[0]["text"].(string)+sent[1]["text"].(string) != emojiMsg {
+		t.Fatal("emoji chunks lost runes")
+	}
+
+	// 3. Continuous non-whitespace token (5000 chars) hard-splits at 4096 without looping.
+	sent = nil
+	tokenMsg := strings.Repeat("a", 5000)
+	res3, err := consumer.Dispatch(context.Background(), makeAction("act-token-1", tokenMsg, nil))
+	if err != nil || res3.Status != "succeeded" || len(sent) != 2 {
+		t.Fatalf("Dispatch tokenMsg = (%+v, %v), chunks=%d", res3, err, len(sent))
+	}
+	if len(sent[0]["text"].(string)) != 4096 || len(sent[1]["text"].(string)) != 904 {
+		t.Fatalf("unexpected hard-split sizes: %d, %d", len(sent[0]["text"].(string)), len(sent[1]["text"].(string)))
+	}
+
+	// 4. Chunk 2 failure reports the failing chunk index, and retrying the same ActionID
+	// resumes from chunk 2 without re-sending chunk 1.
+	sent = nil
+	failOnSecond = true
+	retryAction := makeAction("act-fail-2", tokenMsg, [][]map[string]string{{{"label": "OK", "data": "ok:1"}}})
+	if _, err := consumer.Dispatch(context.Background(), retryAction); err == nil || !strings.Contains(err.Error(), "chunk 2/2") {
+		t.Fatalf("expected chunk 2/2 error, got %v", err)
+	}
+	if len(sent) != 2 {
+		t.Fatalf("expected 2 attempts on first dispatch (chunk 1 ok + chunk 2 failed), got %d", len(sent))
+	}
+	failOnSecond = false
+	resRetry, err := consumer.Dispatch(context.Background(), retryAction)
+	if err != nil || resRetry.Status != "succeeded" {
+		t.Fatalf("retry dispatch failed: (%+v, %v)", resRetry, err)
+	}
+	if len(sent) != 3 {
+		t.Fatalf("expected retry to send ONLY chunk 2 (total 3 HTTP posts, not resending chunk 1), got %d", len(sent))
+	}
+	if len(sent[2]["text"].(string)) != 904 {
+		t.Fatalf("expected resumed chunk 2 len=904, got %d", len(sent[2]["text"].(string)))
+	}
+	if _, hasMarkup := sent[2]["reply_markup"]; !hasMarkup {
+		t.Fatalf("expected reply_markup preserved on resumed final chunk: %+v", sent[2])
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/phillui-37/personal-mesh/adapters/consumers"
@@ -93,7 +94,10 @@ type Config struct {
 	Now               func() time.Time
 }
 
-const maxCachedStickerFileIDs = 512
+const (
+	maxCachedStickerFileIDs = 512
+	maxTrackedChunkCursors  = 512
+)
 
 var telegramPreWriteRetryDelay = 250 * time.Millisecond
 
@@ -184,6 +188,8 @@ type Consumer struct {
 	nowFn             func() time.Time
 	stickerCacheMu    sync.RWMutex
 	stickerFileIDs    map[string]string
+	chunkCursorMu     sync.Mutex
+	sentChunkCursors  map[string]int
 }
 
 // NewConsumer creates a reply consumer adapter.
@@ -220,6 +226,7 @@ func NewConsumer(cfg Config) *Consumer {
 		httpClient:        client,
 		nowFn:             nowFn,
 		stickerFileIDs:    make(map[string]string),
+		sentChunkCursors:  make(map[string]int),
 	}
 }
 
@@ -317,6 +324,125 @@ func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) 
 	return c.sendWebhook(ctx, action, in)
 }
 
+const maxTelegramTextUTF16 = 4096
+
+func telegramUTF16Len(s string) int {
+	total := 0
+	for _, r := range s {
+		n := utf16.RuneLen(r)
+		if n < 1 {
+			n = 1
+		}
+		total += n
+	}
+	return total
+}
+
+// splitTelegramText splits text into chunks that each fit within Telegram's
+// UTF-16 code unit limit (4096 for sendMessage), preferring paragraph, newline,
+// then space boundaries without splitting UTF-8 runes or emitting empty chunks.
+// Runs in O(n) by scanning at most limitUTF16 code units per chunk.
+func splitTelegramText(text string, limitUTF16 int) []string {
+	if limitUTF16 < 2 || len(text) == 0 {
+		return []string{text}
+	}
+	minCleanUTF16 := limitUTF16 / 4
+	var chunks []string
+	rem := text
+	for len(rem) > 0 {
+		if strings.TrimSpace(rem) == "" {
+			break
+		}
+		hardCut := 0
+		usedUTF16 := 0
+		for idx, r := range rem {
+			n := utf16.RuneLen(r)
+			if n < 1 {
+				n = 1
+			}
+			if usedUTF16+n > limitUTF16 {
+				break
+			}
+			usedUTF16 += n
+			hardCut = idx + utf8.RuneLen(r)
+		}
+		if hardCut == len(rem) {
+			chunks = append(chunks, rem)
+			break
+		}
+		if hardCut == 0 {
+			_, size := utf8.DecodeRuneInString(rem)
+			hardCut = size
+		}
+
+		window := rem[:hardCut]
+		cut := hardCut
+		nextStart := hardCut
+
+		tryBreak := func(sep string) bool {
+			pos := strings.LastIndex(window, sep)
+			if pos <= 0 {
+				return false
+			}
+			prefix := window[:pos]
+			if telegramUTF16Len(prefix) < minCleanUTF16 || strings.TrimSpace(prefix) == "" {
+				return false
+			}
+			cut = pos
+			nextStart = pos + len(sep)
+			return true
+		}
+		if !tryBreak("\n\n") && !tryBreak("\n") {
+			tryBreak(" ")
+		}
+
+		chunk := rem[:cut]
+		if strings.TrimSpace(chunk) != "" {
+			chunks = append(chunks, chunk)
+		}
+		rem = rem[nextStart:]
+		rem = strings.TrimLeft(rem, "\n")
+	}
+	if len(chunks) == 0 {
+		return []string{text}
+	}
+	return chunks
+}
+
+func (c *Consumer) getSentChunkCursor(actionID string) int {
+	if actionID == "" {
+		return 0
+	}
+	c.chunkCursorMu.Lock()
+	idx := c.sentChunkCursors[actionID]
+	c.chunkCursorMu.Unlock()
+	return idx
+}
+
+func (c *Consumer) setSentChunkCursor(actionID string, sentCount int) {
+	if actionID == "" || sentCount <= 0 {
+		return
+	}
+	c.chunkCursorMu.Lock()
+	if c.sentChunkCursors == nil {
+		c.sentChunkCursors = make(map[string]int)
+	}
+	if len(c.sentChunkCursors) >= maxTrackedChunkCursors {
+		c.sentChunkCursors = make(map[string]int)
+	}
+	c.sentChunkCursors[actionID] = sentCount
+	c.chunkCursorMu.Unlock()
+}
+
+func (c *Consumer) clearSentChunkCursor(actionID string) {
+	if actionID == "" {
+		return
+	}
+	c.chunkCursorMu.Lock()
+	delete(c.sentChunkCursors, actionID)
+	c.chunkCursorMu.Unlock()
+}
+
 func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxAction, in replyInput) (*contracts.ConsumerResult, error) {
 	if c.telegramToken == "" {
 		return nil, errors.New("telegram bot token is not configured")
@@ -330,31 +456,51 @@ func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxActi
 	if in.hasSticker() && strings.TrimSpace(in.Text) == "" {
 		return c.sendTelegramSticker(ctx, action, in)
 	}
-	payload := map[string]any{
-		"chat_id": in.Address,
-		"text":    in.Text,
-	}
-	if keyboard := buildInlineKeyboard(in.Buttons); len(keyboard) > 0 {
-		payload["reply_markup"] = map[string]any{
-			"inline_keyboard": keyboard,
+	endpoint := fmt.Sprintf("%s/bot%s/sendMessage", c.telegramAPIBase, c.telegramToken)
+	keyboard := buildInlineKeyboard(in.Buttons)
+	chunks := splitTelegramText(in.Text, maxTelegramTextUTF16)
+	startIdx := 0
+	if len(chunks) > 1 {
+		startIdx = c.getSentChunkCursor(action.ActionID)
+		if startIdx < 0 || startIdx >= len(chunks) {
+			startIdx = 0
 		}
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
+	for i := startIdx; i < len(chunks); i++ {
+		chunk := chunks[i]
+		payload := map[string]any{
+			"chat_id": in.Address,
+			"text":    chunk,
+		}
+		if i == len(chunks)-1 && len(keyboard) > 0 {
+			payload["reply_markup"] = map[string]any{
+				"inline_keyboard": keyboard,
+			}
+		}
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.doTelegramPost(ctx, endpoint, "application/json", body)
+		if err != nil {
+			return nil, fmt.Errorf("send telegram reply (chunk %d/%d): %w", i+1, len(chunks), sanitizeTransportErr(err, c.telegramToken))
+		}
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+		resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("telegram sendMessage (chunk %d/%d) returned HTTP %d: %s", i+1, len(chunks), resp.StatusCode, strings.TrimSpace(string(respBody)))
+		}
+		if len(chunks) > 1 && i+1 < len(chunks) {
+			c.setSentChunkCursor(action.ActionID, i+1)
+		}
 	}
-	endpoint := fmt.Sprintf("%s/bot%s/sendMessage", c.telegramAPIBase, c.telegramToken)
-	resp, err := c.doTelegramPost(ctx, endpoint, "application/json", body)
-	if err != nil {
-		return nil, fmt.Errorf("send telegram reply: %w", sanitizeTransportErr(err, c.telegramToken))
-	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("telegram sendMessage returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	if len(chunks) > 1 {
+		c.clearSentChunkCursor(action.ActionID)
 	}
 	summary := "delivered telegram reply"
+	if len(chunks) > 1 {
+		summary = fmt.Sprintf("delivered telegram reply (%d chunks)", len(chunks))
+	}
 	if in.hasSticker() {
 		// Paired sticker delivery is best-effort after text succeeds so outbox retries
 		// never resend a duplicate text message.
