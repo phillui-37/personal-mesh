@@ -526,10 +526,29 @@ func TestTelegramSendMessageSplitsLongTextByUTF16Limit(t *testing.T) {
 		t.Fatalf("unexpected hard-split sizes: %d, %d", len(sent[0]["text"].(string)), len(sent[1]["text"].(string)))
 	}
 
-	// 4. Chunk 2 failure reports the failing chunk index.
+	// 4. Chunk 2 failure reports the failing chunk index, and retrying the same ActionID
+	// resumes from chunk 2 without re-sending chunk 1.
 	sent = nil
 	failOnSecond = true
-	if _, err := consumer.Dispatch(context.Background(), makeAction("act-fail-2", tokenMsg, nil)); err == nil || !strings.Contains(err.Error(), "chunk 2/2") {
+	retryAction := makeAction("act-fail-2", tokenMsg, [][]map[string]string{{{"label": "OK", "data": "ok:1"}}})
+	if _, err := consumer.Dispatch(context.Background(), retryAction); err == nil || !strings.Contains(err.Error(), "chunk 2/2") {
 		t.Fatalf("expected chunk 2/2 error, got %v", err)
+	}
+	if len(sent) != 2 {
+		t.Fatalf("expected 2 attempts on first dispatch (chunk 1 ok + chunk 2 failed), got %d", len(sent))
+	}
+	failOnSecond = false
+	resRetry, err := consumer.Dispatch(context.Background(), retryAction)
+	if err != nil || resRetry.Status != "succeeded" {
+		t.Fatalf("retry dispatch failed: (%+v, %v)", resRetry, err)
+	}
+	if len(sent) != 3 {
+		t.Fatalf("expected retry to send ONLY chunk 2 (total 3 HTTP posts, not resending chunk 1), got %d", len(sent))
+	}
+	if len(sent[2]["text"].(string)) != 904 {
+		t.Fatalf("expected resumed chunk 2 len=904, got %d", len(sent[2]["text"].(string)))
+	}
+	if _, hasMarkup := sent[2]["reply_markup"]; !hasMarkup {
+		t.Fatalf("expected reply_markup preserved on resumed final chunk: %+v", sent[2])
 	}
 }
