@@ -953,21 +953,16 @@ func DefaultReceptionistWithOptions(
 			}
 			hasStickerGen := false
 			allStickerGen := len(specs) > 0
-			hasImageGen := false
 			hasCreateIssue := false
 			allCreateIssue := len(specs) > 0
 			for _, sp := range specs {
 				isSticker := strings.EqualFold(strings.TrimSpace(sp.Consumer), StickerGenConsumerName)
-				isImage := strings.EqualFold(strings.TrimSpace(sp.Consumer), ImageGenConsumerName)
 				isIssue := strings.EqualFold(strings.TrimSpace(sp.Consumer), "consumer.github") &&
 					strings.EqualFold(strings.TrimSpace(sp.Operation), "create_issue")
 				if isSticker {
 					hasStickerGen = true
 				} else {
 					allStickerGen = false
-				}
-				if isImage {
-					hasImageGen = true
 				}
 				if isIssue {
 					hasCreateIssue = true
@@ -1022,8 +1017,8 @@ func DefaultReceptionistWithOptions(
 			if hasCreateIssue && !allCreateIssue {
 				return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Mixed issue request"), "請分開提交建立 GitHub issue 同其他背景任務。", "declined mixed create_issue delegate in lane1"), nil
 			}
-			if (hasStickerGen || hasImageGen) && len(specs) > 1 {
-				return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Multi-media batch unsupported"), "目前每次只支援單一圖片或貼圖生成請求，請分開提交。", "declined multi-item media delegate in lane1"), nil
+			if !allCreateIssue && len(specs) > 1 {
+				return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Multi-action batch unsupported"), "目前每次只支援單一背景任務請求，請分開提交。", "declined multi-item non-issue delegate in lane1"), nil
 			}
 			if allCreateIssue {
 				repoHint, tplHint, reqTurns := mergeCreateIssueDelegateInputs(specs)

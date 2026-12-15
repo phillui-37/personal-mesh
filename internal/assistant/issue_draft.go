@@ -331,8 +331,12 @@ func DraftGitHubIssues(ctx context.Context, req IssueDraftRequest) ([]IssueDraft
 		if singleOnly {
 			sp = issueDraftSystemPrompt
 		}
+		var raw json.RawMessage
+		if err := req.Model.CompleteJSON(ctx, sp, string(promptBytes), &raw); err != nil {
+			return llmDraftResponse{}, err
+		}
 		var out llmDraftResponse
-		if err := req.Model.CompleteJSON(ctx, sp, string(promptBytes), &out); err != nil {
+		if err := json.Unmarshal(raw, &out); err != nil {
 			return llmDraftResponse{}, err
 		}
 		return out, nil
@@ -379,16 +383,17 @@ func DraftGitHubIssues(ctx context.Context, req IssueDraftRequest) ([]IssueDraft
 		}}, nil
 	}
 
-	// Validate explicit per-item destinations before applying any single-repo default.
-	// An explicit repo hint overrides on fresh requests when the item omitted or matches it,
-	// while a single-allowlisted-repo default ONLY fills empty item repos (never redirecting
-	// an explicit unallowlisted destination).
+	// Validate explicit per-item destinations before applying any default.
+	// On single-issue fresh requests, an explicit RepoHint overrides valid model guesses
+	// (while still failing closed if the model emitted an explicit unallowlisted repo).
+	// On multi-issue batches, preserve each item's explicit destination repo so a single
+	// delegate repo hint cannot overwrite a batch item targeting another allowlisted repo.
 	resolveItemRepo := func(item llmDraftItem) string {
 		r := strings.TrimSpace(item.Repo)
 		if r == "" {
 			return repoHint
 		}
-		if explicitRepoHint != "" && req.PreviousDraft == "" {
+		if len(rawItems) == 1 && explicitRepoHint != "" && req.PreviousDraft == "" {
 			if req.IsRepoAllowed != nil && !req.IsRepoAllowed(r) {
 				return r
 			}
@@ -478,12 +483,21 @@ func DraftGitHubIssues(ctx context.Context, req IssueDraftRequest) ([]IssueDraft
 					templatesByRepo[repoKey] = tpls
 				}
 				if !strings.EqualFold(repoHint, targetRepo) && hasOverrideFor(targetRepo, tpls) {
-					itemPrompt := fmt.Sprintf("Repo: %s\nTitle: %s\nBody:\n%s", targetRepo, strings.TrimSpace(item.Title), strings.TrimSpace(item.Body))
+					itemPrompt := fmt.Sprintf("Repo: %s\nTemplate: %s\nLabels: %s\nTitle: %s\nBody:\n%s",
+						targetRepo,
+						strings.TrimSpace(item.TemplateSlug),
+						strings.Join(item.Labels, ", "),
+						strings.TrimSpace(item.Title),
+						strings.TrimSpace(item.Body))
 					if redrafted, rerr := runDraftWith(itemPrompt, targetRepo, tpls, true); rerr == nil && !redrafted.NeedsClarification {
 						c := redrafted.llmDraftItem
 						if strings.TrimSpace(c.Title) != "" && strings.TrimSpace(c.Body) != "" &&
 							(strings.TrimSpace(c.Repo) == "" || strings.EqualFold(strings.TrimSpace(c.Repo), targetRepo)) {
 							c.Repo = targetRepo
+							if strings.TrimSpace(c.TemplateSlug) == "" {
+								c.TemplateSlug = item.TemplateSlug
+							}
+							c.Labels = append(append([]string(nil), item.Labels...), c.Labels...)
 							rawItems[i] = c
 						}
 					}

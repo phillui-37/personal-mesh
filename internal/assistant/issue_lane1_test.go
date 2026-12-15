@@ -810,4 +810,27 @@ func TestLane1Delegate_PluralDelegatesCreateIssueAndValidation(t *testing.T) {
 	if outImg.Offload != nil || outImg.Reply == nil || !strings.Contains(outImg.Reply.Text, "分開提交") {
 		t.Fatalf("expected multi-image batch declined cleanly, got %+v", outImg)
 	}
+
+	// 7. Multiple non-issue Dagu delegates are also declined cleanly because Lane 2 consumes a single delegate.
+	multiDaguModel := &stubIssueLane1Model{
+		decision: TriageDecision{
+			Decision: DecisionDelegate,
+			Delegates: []DelegateSpec{
+				{Consumer: "dagu", Operation: "enqueue_dag", Input: json.RawMessage(`{"dag":"github-issue-fix"}`)},
+				{Consumer: "dagu", Operation: "enqueue_dag", Input: json.RawMessage(`{"dag":"github-issue-fix"}`)},
+			},
+		},
+	}
+	recMultiDagu := DefaultReceptionistWithOptions(store, multiDaguModel, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:  "owner-1",
+		RequireSingleOwner: true,
+		Capabilities:       caps,
+	})
+	outMultiDagu, err := recMultiDagu(ctx, makeOwnerWebSignal("owner-1", "run two workflows"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outMultiDagu.Offload != nil || outMultiDagu.Reply == nil || !strings.Contains(outMultiDagu.Reply.Text, "分開提交") {
+		t.Fatalf("expected multi-dagu batch declined cleanly, got %+v", outMultiDagu)
+	}
 }

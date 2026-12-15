@@ -2688,13 +2688,9 @@ func handleLane2DraftGitHubIssue(
 				PayloadSHA256: extra.PayloadSHA256,
 				TaskRevision:  childRev,
 			}
-			childTitle := strings.TrimSpace(extra.Payload.Title)
-			if childTitle == "" {
-				childTitle = "Draft GitHub issue"
-			}
 			childTask := contracts.Task{
 				ID:              childID,
-				Title:           childTitle,
+				Title:           "Draft GitHub issue",
 				Status:          contracts.TaskWaitingApproval,
 				OriginChannel:   replyTarget,
 				Summary:         extra.Summary,

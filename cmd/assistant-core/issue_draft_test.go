@@ -743,6 +743,9 @@ func TestAssistantCore_MultiIssuePluralDelegatesEndToEnd(t *testing.T) {
 	if childTask.ParentTaskID != "" {
 		t.Fatalf("expected independent batch draft with empty ParentTaskID, got %q", childTask.ParentTaskID)
 	}
+	if childTask.Title != "Draft GitHub issue" {
+		t.Fatalf("expected generic task title for extra draft, got %q", childTask.Title)
+	}
 	assertDraftApprovalButtons(t, draftOut.Outbox[:1], draftOut.Task.ID, draftOut.Task.Revision)
 	assertDraftApprovalButtons(t, draftOut.Outbox[1:], childTask.ID, childTask.Revision)
 

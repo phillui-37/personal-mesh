@@ -435,18 +435,19 @@ func TestDraftGitHubIssues_MultiIssueBatchAndGuards(t *testing.T) {
 		seqCalls++
 		if seqCalls == 1 {
 			return json.Unmarshal([]byte(`{"issues":[
-				{"repo":"example/app","template_slug":"bug-report","title":"app bug","body":"initial"},
+				{"repo":"example/app","template_slug":"bug-report","title":"app bug","body":"initial","labels":["ui"]},
 				{"repo":"example/other","template_slug":"feature-request","title":"other feat","body":"other body"}
 			]}`), out)
 		}
-		if !strings.Contains(prompt, "APP_OVERRIDE_BATCH_MARKER") {
-			t.Fatalf("expected repo override template in mixed-repo redraft prompt: %s", prompt)
+		if !strings.Contains(prompt, "APP_OVERRIDE_BATCH_MARKER") || !strings.Contains(prompt, "ui") {
+			t.Fatalf("expected repo override template and original labels in mixed-repo redraft prompt: %s", prompt)
 		}
-		return json.Unmarshal([]byte(`{"repo":"example/app","template_slug":"bug-report","title":"app bug","body":"## APP_OVERRIDE_BATCH_MARKER\nredrafted"}`), out)
+		return json.Unmarshal([]byte(`{"repo":"example/app","title":"app bug","body":"## APP_OVERRIDE_BATCH_MARKER\nredrafted"}`), out)
 	}}
 	outsMixed, err := DraftGitHubIssues(ctx, IssueDraftRequest{
 		OwnerID:       "owner-1",
 		UserText:      "one for app, one for other",
+		RepoHint:      "example/other",
 		TaskID:        "task-mixed",
 		TaskRevision:  2,
 		Model:         mixedModel,
@@ -458,7 +459,7 @@ func TestDraftGitHubIssues_MultiIssueBatchAndGuards(t *testing.T) {
 	if err != nil || len(outsMixed) != 2 {
 		t.Fatalf("expected 2 mixed-repo outcomes, got %+v err=%v", outsMixed, err)
 	}
-	if outsMixed[0].Repo != "example/app" || !strings.Contains(outsMixed[0].Payload.Body, "APP_OVERRIDE_BATCH_MARKER") || outsMixed[1].Repo != "example/other" {
+	if outsMixed[0].Repo != "example/app" || !strings.Contains(outsMixed[0].Payload.Body, "APP_OVERRIDE_BATCH_MARKER") || outsMixed[0].TemplateSlug != "bug-report" || !strings.Contains(strings.Join(outsMixed[0].Payload.Labels, ","), "ui") || outsMixed[1].Repo != "example/other" {
 		t.Fatalf("unexpected mixed-repo redraft results: %+v", outsMixed)
 	}
 
@@ -487,6 +488,26 @@ func TestDraftGitHubIssues_MultiIssueBatchAndGuards(t *testing.T) {
 	})
 	if err != nil || len(outsPreserved) != 2 || outsPreserved[0].Repo != "example/app" || outsPreserved[1].Repo != "example/app" {
 		t.Fatalf("expected count and repos preserved when redraft misbehaves, got %+v err=%v", outsPreserved, err)
+	}
+
+	// 8. Simulated model fallback reusing the same out pointer after a partial decode cannot leak stale Issues.
+	fallbackModel := &funcIssueDraftModel{fn: func(_, _ string, out any) error {
+		_ = json.Unmarshal([]byte(`{"issues":[{"repo":"example/app","title":"stale","body":"stale"}],"title":123}`), out)
+		return json.Unmarshal([]byte(`{"repo":"example/app","title":"clean fallback","body":"fallback body"}`), out)
+	}}
+	outsFallback, err := DraftGitHubIssues(ctx, IssueDraftRequest{
+		OwnerID:       "owner-1",
+		UserText:      "single issue",
+		RepoHint:      "example/app",
+		TaskID:        "task-fb",
+		TaskRevision:  2,
+		Model:         fallbackModel,
+		AllowedRepos:  []string{"example/app"},
+		IsRepoAllowed: allowed,
+		Redactor:      redactor,
+	})
+	if err != nil || len(outsFallback) != 1 || outsFallback[0].Payload.Title != "clean fallback" {
+		t.Fatalf("expected clean single fallback without stale issues, got %+v err=%v", outsFallback, err)
 	}
 }
 
