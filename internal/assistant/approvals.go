@@ -945,16 +945,32 @@ func DefaultReceptionistWithOptions(
 			return resOutcome, nil
 
 		case DecisionDelegate:
-			if decision.Delegate != nil {
-				normalized := *decision.Delegate
-				normalized.Consumer = NormalizeConsumer(normalized.Consumer)
-				decision.Delegate = &normalized
+			specs := collectDecisionDelegates(decision)
+			var primarySpec *DelegateSpec
+			if len(specs) > 0 {
+				primarySpec = &specs[0]
+				decision.Delegate = primarySpec
 			}
-			isStickerGenDelegate := decision.Delegate != nil && strings.EqualFold(strings.TrimSpace(decision.Delegate.Consumer), StickerGenConsumerName)
-			isCreateIssueDelegate := decision.Delegate != nil &&
-				strings.EqualFold(strings.TrimSpace(decision.Delegate.Consumer), "consumer.github") &&
-				strings.EqualFold(strings.TrimSpace(decision.Delegate.Operation), "create_issue")
-			if isStickerGenDelegate {
+			hasStickerGen := false
+			allStickerGen := len(specs) > 0
+			hasCreateIssue := false
+			allCreateIssue := len(specs) > 0
+			for _, sp := range specs {
+				isSticker := strings.EqualFold(strings.TrimSpace(sp.Consumer), StickerGenConsumerName)
+				isIssue := strings.EqualFold(strings.TrimSpace(sp.Consumer), "consumer.github") &&
+					strings.EqualFold(strings.TrimSpace(sp.Operation), "create_issue")
+				if isSticker {
+					hasStickerGen = true
+				} else {
+					allStickerGen = false
+				}
+				if isIssue {
+					hasCreateIssue = true
+				} else {
+					allCreateIssue = false
+				}
+			}
+			if hasStickerGen {
 				if !isInteractiveOwnerSignal(sig) || !canReadOwnerMemory(sig, opts) || !stickersSelfGenEnabled || opts.StickerStore == nil {
 					return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Sticker generation disabled"), "表情包自生成目前未啟用，可以喺 Cockpit → Stickers 開啟。", "declined disabled sticker_gen delegate"), nil
 				}
@@ -964,7 +980,8 @@ func DefaultReceptionistWithOptions(
 					}
 					return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Sticker generation limit"), "暫時未能生成表情包（"+reason+"）。", "declined sticker_gen over quota"), nil
 				}
-			} else if isCreateIssueDelegate {
+			}
+			if hasCreateIssue {
 				if (opts.RequireSingleOwner && strings.TrimSpace(opts.AuthorizedOwnerID) == "") || !isInteractiveOwnerSignal(sig) || !canReadOwnerMemory(sig, opts) {
 					return directCompletedOutcome(sig, now, "Unauthorized issue creation", "Unauthorized: GitHub issue creation is restricted to a private owner conversation.", "declined unauthorized create_issue delegate"), nil
 				}
@@ -972,40 +989,43 @@ func DefaultReceptionistWithOptions(
 					return directCompletedOutcome(sig, now, "GitHub issue creation disabled", "GitHub issue creation is not enabled; configure a GitHub PAT and allowlisted repo in Cockpit first.", "declined disabled create_issue delegate"), nil
 				}
 			}
-			if !isStickerGenDelegate && opts.Capabilities != nil {
-				if ok, reason := opts.Capabilities.ValidateDelegateContext(ctx, decision.Delegate); !ok {
-					if liveFleetSummary != "" {
-						return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Fleet status"), liveFleetSummary, "answered directly from live fleet status without worker offload"), nil
+			if opts.Capabilities != nil {
+				validateTargets := make([]*DelegateSpec, 0, len(specs))
+				if len(specs) == 0 {
+					validateTargets = append(validateTargets, nil)
+				} else {
+					for i := range specs {
+						if strings.EqualFold(strings.TrimSpace(specs[i].Consumer), StickerGenConsumerName) {
+							continue
+						}
+						validateTargets = append(validateTargets, &specs[i])
 					}
-					if IsCapabilityQuery(body.Text) && canReadFleetStatus(sig, opts) {
-						return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Assistant capabilities"), opts.Capabilities.FormatUserFacing(ctx), "answered directly from live capability catalog without worker offload"), nil
+				}
+				for _, target := range validateTargets {
+					if ok, reason := opts.Capabilities.ValidateDelegateContext(ctx, target); !ok {
+						if liveFleetSummary != "" {
+							return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Fleet status"), liveFleetSummary, "answered directly from live fleet status without worker offload"), nil
+						}
+						if IsCapabilityQuery(body.Text) && canReadFleetStatus(sig, opts) {
+							return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Assistant capabilities"), opts.Capabilities.FormatUserFacing(ctx), "answered directly from live capability catalog without worker offload"), nil
+						}
+						unsupportedText := fmt.Sprintf("目前未支援呢個背景操作（%s）。現時可用功能：%s（輸入 /tools 睇完整清單）。", reason, opts.Capabilities.SupportedSummary())
+						return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Unsupported action"), unsupportedText, "declined unsupported delegate in lane1: "+reason), nil
 					}
-					unsupportedText := fmt.Sprintf("目前未支援呢個背景操作（%s）。現時可用功能：%s（輸入 /tools 睇完整清單）。", reason, opts.Capabilities.SupportedSummary())
-					return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Unsupported action"), unsupportedText, "declined unsupported delegate in lane1: "+reason), nil
 				}
 			}
-			if isCreateIssueDelegate {
-				var issueIn struct {
-					RequestTurns []int  `json:"request_turns"`
-					Repo         string `json:"repo"`
-					Template     string `json:"template"`
-				}
-				_ = json.Unmarshal(decision.Delegate.Input, &issueIn)
-				repoHint := strings.TrimSpace(issueIn.Repo)
-				if repoHint != "" && (strings.Contains(repoHint, "..") || !issueTemplateRepoRe.MatchString(repoHint)) {
-					repoHint = ""
-				}
-				tplHint, terr := ValidateIssueTemplateSlug(issueIn.Template)
-				if terr != nil {
-					tplHint = ""
-				}
+			if hasCreateIssue && !allCreateIssue {
+				return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Mixed issue request"), "請分開提交建立 GitHub issue 同其他背景任務。", "declined mixed create_issue delegate in lane1"), nil
+			}
+			if allCreateIssue {
+				repoHint, tplHint, reqTurns := mergeCreateIssueDelegateInputs(specs)
 				issueOwner := strings.TrimSpace(opts.IssueTemplateOwnerID)
 				if issueOwner == "" {
 					issueOwner = strings.TrimSpace(opts.AuthorizedOwnerID)
 				}
 				var ownerMessages []string
 				for i, turn := range turns {
-					if slices.Contains(issueIn.RequestTurns, i+1) {
+					if slices.Contains(reqTurns, i+1) {
 						ownerMessages = append(ownerMessages, turn.User)
 					}
 				}
@@ -1018,6 +1038,7 @@ func DefaultReceptionistWithOptions(
 				out.Reply.Urgency = decision.Urgency
 				return out, nil
 			}
+			isStickerGenDelegate := allStickerGen
 			// Immediately ACK the owner in outbox_actions and offload heavy work to Lane 2.
 			// Persona isolation: NEVER forward prose generated by the persona-bearing Lane 1 model
 			// (title, rationale, reply_text, or delegate arguments) into the Lane 2 offload signal.
@@ -1962,6 +1983,68 @@ func startIssueDraft(sig contracts.Signal, owner string, draft contracts.IssueDr
 		Reply:     &ReplyPayload{Text: ackText},
 		Offload:   offload,
 	}
+}
+
+func collectDecisionDelegates(decision TriageDecision) []DelegateSpec {
+	total := len(decision.Delegates)
+	if decision.Delegate != nil {
+		total++
+	}
+	if total == 0 {
+		return nil
+	}
+	out := make([]DelegateSpec, 0, total)
+	if decision.Delegate != nil {
+		cp := *decision.Delegate
+		cp.Consumer = NormalizeConsumer(cp.Consumer)
+		out = append(out, cp)
+	}
+	for _, sp := range decision.Delegates {
+		cp := sp
+		cp.Consumer = NormalizeConsumer(cp.Consumer)
+		out = append(out, cp)
+	}
+	return out
+}
+
+func mergeCreateIssueDelegateInputs(specs []DelegateSpec) (repoHint, tplHint string, requestTurns []int) {
+	repoAmbiguous := false
+	tplAmbiguous := false
+	for _, sp := range specs {
+		var issueIn struct {
+			RequestTurns []int  `json:"request_turns"`
+			Repo         string `json:"repo"`
+			Template     string `json:"template"`
+		}
+		_ = json.Unmarshal(sp.Input, &issueIn)
+		r := strings.TrimSpace(issueIn.Repo)
+		if r != "" && !strings.Contains(r, "..") && issueTemplateRepoRe.MatchString(r) {
+			if repoHint == "" {
+				repoHint = r
+			} else if !strings.EqualFold(repoHint, r) {
+				repoAmbiguous = true
+			}
+		}
+		if slug, err := ValidateIssueTemplateSlug(issueIn.Template); err == nil && slug != "" {
+			if tplHint == "" {
+				tplHint = slug
+			} else if !strings.EqualFold(tplHint, slug) {
+				tplAmbiguous = true
+			}
+		}
+		for _, idx := range issueIn.RequestTurns {
+			if idx > 0 && !slices.Contains(requestTurns, idx) {
+				requestTurns = append(requestTurns, idx)
+			}
+		}
+	}
+	if repoAmbiguous {
+		repoHint = ""
+	}
+	if tplAmbiguous {
+		tplHint = ""
+	}
+	return repoHint, tplHint, requestTurns
 }
 
 func nonEmptyOr(a, b string) string {

@@ -279,3 +279,122 @@ func TestIssueRevisionRepoDefaultAndReplacement(t *testing.T) {
 		}
 	}
 }
+
+func TestDraftGitHubIssues_MultiIssueBatchAndGuards(t *testing.T) {
+	ctx := context.Background()
+	tplStore := NewIssueTemplateStore(nil)
+	redactor := logging.NewRedactor("SUPER_SECRET_TOKEN_XYZ")
+	allowed := func(r string) bool { return r == "example/app" || r == "example/other" }
+
+	// 1. Multi-issue batch splits into 2 independent approval payloads with numbered previews.
+	batchModel := &stubIssueDraftModel{
+		replyJSON: `{"issues":[
+			{"repo":"example/app","template_slug":"feature-request","title":"add shelf series and volume tags","body":"## Summary\nAdd tags for series and volumes.","labels":["ui"]},
+			{"repo":"example/app","template_slug":"bug-report","title":"feedback tab free-text batch issue list","body":"## Summary\nAllow adding entries one by one for batch handling.","labels":["debug"]}
+		]}`,
+	}
+	outs, err := DraftGitHubIssues(ctx, IssueDraftRequest{
+		OwnerID:      "owner-1",
+		UserText:     "+issues to example/app\n- shelf tags\n- feedback batch list",
+		RepoHint:     "example/app",
+		TaskID:       "task-parent",
+		TaskRevision: 2,
+		ItemTaskMeta: func(index int) (string, int) {
+			if index == 0 {
+				return "task-parent", 2
+			}
+			return "task-child-2", 1
+		},
+		Model:         batchModel,
+		Templates:     tplStore,
+		AllowedRepos:  []string{"example/app"},
+		IsRepoAllowed: allowed,
+		Redactor:      redactor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outs) != 2 {
+		t.Fatalf("expected 2 drafted issues, got %d (%+v)", len(outs), outs)
+	}
+	if outs[0].PayloadSHA256 == outs[1].PayloadSHA256 {
+		t.Fatal("expected distinct payload hashes for each batch issue")
+	}
+	if !strings.Contains(outs[0].PreviewText, "GitHub Issue Draft (1/2)") || !strings.Contains(outs[0].PreviewText, "/approve task-parent r2") {
+		t.Fatalf("unexpected first preview: %s", outs[0].PreviewText)
+	}
+	if !strings.Contains(outs[1].PreviewText, "GitHub Issue Draft (2/2)") || !strings.Contains(outs[1].PreviewText, "/approve task-child-2 r1") {
+		t.Fatalf("unexpected second preview: %s", outs[1].PreviewText)
+	}
+	if outs[0].TemplateSlug != "feature-request" || outs[1].TemplateSlug != "bug-report" {
+		t.Fatalf("expected per-item templates preserved, got %q and %q", outs[0].TemplateSlug, outs[1].TemplateSlug)
+	}
+
+	// 2. Hygiene violation in any batch item fails closed for the entire batch.
+	leakyBatch := &stubIssueDraftModel{
+		replyJSON: `{"issues":[
+			{"repo":"example/app","title":"safe one","body":"clean body"},
+			{"repo":"example/app","title":"leaky two","body":"leaks SUPER_SECRET_TOKEN_XYZ"}
+		]}`,
+	}
+	outsLeaky, err := DraftGitHubIssues(ctx, IssueDraftRequest{
+		OwnerID:       "owner-1",
+		UserText:      "two issues",
+		RepoHint:      "example/app",
+		TaskID:        "task-leaky",
+		TaskRevision:  2,
+		Model:         leakyBatch,
+		AllowedRepos:  []string{"example/app"},
+		IsRepoAllowed: allowed,
+		Redactor:      redactor,
+	})
+	if err != nil || len(outsLeaky) != 1 || !outsLeaky[0].Blocked {
+		t.Fatalf("expected entire batch blocked on secret leak, got %+v err=%v", outsLeaky, err)
+	}
+
+	// 3. Batch exceeding MaxBatchDraftIssues prompts owner to split rather than spamming approvals.
+	tooMany := &stubIssueDraftModel{
+		replyJSON: `{"issues":[
+			{"repo":"example/app","title":"1","body":"b1"},
+			{"repo":"example/app","title":"2","body":"b2"},
+			{"repo":"example/app","title":"3","body":"b3"},
+			{"repo":"example/app","title":"4","body":"b4"},
+			{"repo":"example/app","title":"5","body":"b5"},
+			{"repo":"example/app","title":"6","body":"b6"}
+		]}`,
+	}
+	outsMany, err := DraftGitHubIssues(ctx, IssueDraftRequest{
+		OwnerID:       "owner-1",
+		UserText:      "six issues",
+		RepoHint:      "example/app",
+		TaskID:        "task-many",
+		TaskRevision:  2,
+		Model:         tooMany,
+		AllowedRepos:  []string{"example/app"},
+		IsRepoAllowed: allowed,
+		Redactor:      redactor,
+	})
+	if err != nil || len(outsMany) != 1 || !outsMany[0].NeedsUserInput {
+		t.Fatalf("expected batch > %d to ask user to split, got %+v err=%v", MaxBatchDraftIssues, outsMany, err)
+	}
+
+	// 4. Single-issue revision (PreviousDraft != "") never splits into multiple drafts.
+	revModel := &stubIssueDraftModel{
+		replyJSON: `{"repo":"example/app","title":"revised single","body":"revised body","issues":[{"repo":"example/app","title":"a","body":"b"},{"repo":"example/app","title":"c","body":"d"}]}`,
+	}
+	outsRev, err := DraftGitHubIssues(ctx, IssueDraftRequest{
+		OwnerID:       "owner-1",
+		UserText:      "update wording",
+		PreviousDraft: `{"title":"old","body":"old body"}`,
+		RepoHint:      "example/app",
+		TaskID:        "task-rev",
+		TaskRevision:  3,
+		Model:         revModel,
+		AllowedRepos:  []string{"example/app"},
+		IsRepoAllowed: allowed,
+		Redactor:      redactor,
+	})
+	if err != nil || len(outsRev) != 1 || outsRev[0].Payload.Title != "revised single" {
+		t.Fatalf("expected revision to stay single-issue, got %+v err=%v", outsRev, err)
+	}
+}

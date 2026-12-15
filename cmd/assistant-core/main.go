@@ -2502,7 +2502,15 @@ func handleLane2DraftGitHubIssue(
 	var targetStatus contracts.TaskStatus
 	var replyText, summary, draftTemplateSlug string
 	var binding *contracts.ApprovalBinding
+	var extraDrafts []assistant.IssueDraftOutcome
 	nextRevision := task.Revision + 1
+
+	itemTaskMeta := func(index int) (string, int) {
+		if index == 0 {
+			return taskID, nextRevision
+		}
+		return assistant.DeterministicEventID("task", sig.Source, sig.EventID, fmt.Sprintf("issue-%d", index+1)), 1
+	}
 
 	draftContext := contracts.IssueDraftContext{Text: rawText, Repo: repoHint, Template: templateHint}
 	if task.IssueDraft != nil {
@@ -2513,7 +2521,7 @@ func handleLane2DraftGitHubIssue(
 		summary = "GitHub publisher is not configured"
 		replyText = "GitHub issue creation is not enabled; configure a GitHub PAT and allowlisted repo in Cockpit first."
 	} else {
-		draftOut, err := assistant.DraftGitHubIssue(ctx, assistant.IssueDraftRequest{
+		draftOuts, err := assistant.DraftGitHubIssues(ctx, assistant.IssueDraftRequest{
 			TaskRevision:  nextRevision,
 			PreviousDraft: draftContext.PreviousDraft,
 			OwnerID:       ownerID,
@@ -2521,6 +2529,7 @@ func handleLane2DraftGitHubIssue(
 			RepoHint:      repoHint,
 			TemplateHint:  templateHint,
 			TaskID:        taskID,
+			ItemTaskMeta:  itemTaskMeta,
 			Model:         draftModel,
 			Templates:     opts.IssueTemplates,
 			AllowedRepos:  allowedRepos,
@@ -2531,25 +2540,35 @@ func handleLane2DraftGitHubIssue(
 			targetStatus = contracts.TaskFailed
 			summary = "GitHub issue drafting failed: " + err.Error()
 			replyText = "草擬 GitHub issue 失敗：" + err.Error()
-		} else if draftOut.NeedsUserInput {
-			targetStatus = contracts.TaskWaitingUser
-			summary = draftOut.Summary
-			replyText = draftOut.ReplyText
-		} else if draftOut.Blocked {
-			targetStatus = contracts.TaskCompleted
-			summary = draftOut.Summary
-			replyText = draftOut.ReplyText
+		} else if len(draftOuts) == 0 {
+			targetStatus = contracts.TaskFailed
+			summary = "GitHub issue drafting returned no drafts"
+			replyText = "草擬 GitHub issue 失敗：未產生草稿。"
 		} else {
-			targetStatus = contracts.TaskWaitingApproval
-			summary = draftOut.Summary
-			replyText = draftOut.ReplyText
-			draftTemplateSlug = draftOut.TemplateSlug
-			binding = &contracts.ApprovalBinding{
-				Repo:          draftOut.Repo,
-				Action:        "create_issue",
-				PayloadBase64: draftOut.PayloadBase64,
-				PayloadSHA256: draftOut.PayloadSHA256,
-				TaskRevision:  nextRevision,
+			draftOut := draftOuts[0]
+			if draftOut.NeedsUserInput {
+				targetStatus = contracts.TaskWaitingUser
+				summary = draftOut.Summary
+				replyText = draftOut.ReplyText
+			} else if draftOut.Blocked {
+				targetStatus = contracts.TaskCompleted
+				summary = draftOut.Summary
+				replyText = draftOut.ReplyText
+			} else {
+				targetStatus = contracts.TaskWaitingApproval
+				summary = draftOut.Summary
+				replyText = draftOut.ReplyText
+				draftTemplateSlug = draftOut.TemplateSlug
+				binding = &contracts.ApprovalBinding{
+					Repo:          draftOut.Repo,
+					Action:        "create_issue",
+					PayloadBase64: draftOut.PayloadBase64,
+					PayloadSHA256: draftOut.PayloadSHA256,
+					TaskRevision:  nextRevision,
+				}
+				if len(draftOuts) > 1 {
+					extraDrafts = draftOuts[1:]
+				}
 			}
 		}
 	}
@@ -2608,50 +2627,128 @@ func handleLane2DraftGitHubIssue(
 		replyText = fmt.Sprintf("Task %s could not transition to waiting_approval from %s.", taskID, cur)
 	}
 
-	var outbox []contracts.OutboxAction
-	if replyText != "" && replyTarget != nil && strings.TrimSpace(replyTarget.Channel) != "" && strings.TrimSpace(replyTarget.Address) != "" {
+	buildReplyAction := func(targetTaskID, text string, buttons [][]assistant.ReplyButton) (contracts.OutboxAction, bool, error) {
+		if text == "" || replyTarget == nil || strings.TrimSpace(replyTarget.Channel) == "" || strings.TrimSpace(replyTarget.Address) == "" {
+			return contracts.OutboxAction{}, false, nil
+		}
 		rp := assistant.ReplyPayload{
 			Channel: strings.TrimSpace(replyTarget.Channel),
 			Address: strings.TrimSpace(replyTarget.Address),
-			Text:    replyText,
+			Text:    text,
 			Urgency: "normal",
-		}
-		if cur == contracts.TaskWaitingApproval && binding != nil {
-			rp.Buttons = assistant.ApprovalButtonsForTask(taskID, nextRevision)
+			Buttons: buttons,
 		}
 		inputBytes, err := json.Marshal(rp)
 		if err != nil {
-			return assistant.BackendOutcome{}, fmt.Errorf("marshal issue draft reply payload: %w", err)
+			return contracts.OutboxAction{}, false, fmt.Errorf("marshal issue draft reply payload: %w", err)
 		}
-		actionID := assistant.DeterministicEventID("act-issue-draft-reply", taskID, sig.Source, sig.EventID)
+		actionID := assistant.DeterministicEventID("act-issue-draft-reply", targetTaskID, sig.Source, sig.EventID)
 		consumer := "reply." + rp.Channel
 		intentBytes, err := json.Marshal(contracts.WorkIntent{
 			SchemaVersion: "1",
 			ActionID:      actionID,
-			TaskID:        taskID,
+			TaskID:        targetTaskID,
 			Consumer:      consumer,
 			Operation:     "send",
 			Input:         inputBytes,
 		})
 		if err != nil {
-			return assistant.BackendOutcome{}, fmt.Errorf("marshal issue draft reply work intent: %w", err)
+			return contracts.OutboxAction{}, false, fmt.Errorf("marshal issue draft reply work intent: %w", err)
 		}
-		outbox = append(outbox, contracts.OutboxAction{
+		return contracts.OutboxAction{
 			ActionID:  actionID,
-			TaskID:    taskID,
+			TaskID:    targetTaskID,
 			Consumer:  consumer,
 			Operation: "send",
 			Payload:   intentBytes,
 			Status:    contracts.OutboxPending,
 			CreatedAt: now,
-		})
+		}, true, nil
+	}
+
+	var outbox []contracts.OutboxAction
+	var primaryButtons [][]assistant.ReplyButton
+	if cur == contracts.TaskWaitingApproval && binding != nil {
+		primaryButtons = assistant.ApprovalButtonsForTask(taskID, nextRevision)
+	}
+	if act, ok, err := buildReplyAction(taskID, replyText, primaryButtons); err != nil {
+		return assistant.BackendOutcome{}, err
+	} else if ok {
+		outbox = append(outbox, act)
+	}
+
+	var additionalTasks []assistant.TaskCommitUpdate
+	if cur == contracts.TaskWaitingApproval && binding != nil && len(extraDrafts) > 0 {
+		for idx, extra := range extraDrafts {
+			childID, childRev := itemTaskMeta(idx + 1)
+			childBinding := &contracts.ApprovalBinding{
+				Repo:          extra.Repo,
+				Action:        "create_issue",
+				PayloadBase64: extra.PayloadBase64,
+				PayloadSHA256: extra.PayloadSHA256,
+				TaskRevision:  childRev,
+			}
+			childTitle := strings.TrimSpace(extra.Payload.Title)
+			if childTitle == "" {
+				childTitle = "Draft GitHub issue"
+			}
+			childTask := contracts.Task{
+				ID:              childID,
+				ParentTaskID:    taskID,
+				Title:           childTitle,
+				Status:          contracts.TaskWaitingApproval,
+				OriginChannel:   replyTarget,
+				Summary:         extra.Summary,
+				ConversationID:  sig.ConversationID,
+				Revision:        childRev,
+				ApprovalBinding: childBinding,
+				IssueDraft: &contracts.IssueDraftContext{
+					Repo:     extra.Repo,
+					Template: extra.TemplateSlug,
+				},
+				CreatedAt: now,
+				UpdatedAt: now,
+			}
+			additionalTasks = append(additionalTasks, assistant.TaskCommitUpdate{
+				Task:      &childTask,
+				IsNewTask: true,
+			})
+			events = append(events,
+				contracts.TaskEvent{
+					ID:            assistant.DeterministicEventID("ev", childID, sig.Source, sig.EventID, "active"),
+					TaskID:        childID,
+					SignalSource:  sig.Source,
+					SignalEventID: sig.EventID,
+					FromStatus:    contracts.TaskNew,
+					ToStatus:      contracts.TaskActive,
+					Rationale:     "lane2 batch issue drafter started",
+					CreatedAt:     now,
+				},
+				contracts.TaskEvent{
+					ID:            assistant.DeterministicEventID("ev", childID, sig.Source, sig.EventID, string(contracts.TaskWaitingApproval)),
+					TaskID:        childID,
+					SignalSource:  sig.Source,
+					SignalEventID: sig.EventID,
+					FromStatus:    contracts.TaskActive,
+					ToStatus:      contracts.TaskWaitingApproval,
+					Rationale:     extra.Summary,
+					CreatedAt:     now,
+				},
+			)
+			if act, ok, err := buildReplyAction(childID, extra.ReplyText, assistant.ApprovalButtonsForTask(childID, childRev)); err != nil {
+				return assistant.BackendOutcome{}, err
+			} else if ok {
+				outbox = append(outbox, act)
+			}
+		}
 	}
 
 	return assistant.BackendOutcome{
-		Task:      &task,
-		IsNewTask: isNew,
-		Events:    events,
-		Outbox:    outbox,
+		Task:            &task,
+		IsNewTask:       isNew,
+		AdditionalTasks: additionalTasks,
+		Events:          events,
+		Outbox:          outbox,
 	}, nil
 }
 

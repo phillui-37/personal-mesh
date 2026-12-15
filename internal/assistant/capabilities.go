@@ -496,7 +496,7 @@ func (r *CapabilityRegistry) SupportedSummary() string {
 			parts = append(parts, s.Consumer)
 		}
 	}
-	summary := "commands: /tools, /status, /devices, /dispatch, /help"
+	summary := "commands: /tools, /status, /devices, /issue, /dispatch, /help"
 	if len(skillNames) > 0 {
 		summary += "; skills: " + strings.Join(skillNames, ", ")
 	}

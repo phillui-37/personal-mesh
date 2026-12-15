@@ -583,3 +583,231 @@ func assertDraftApprovalButtons(t *testing.T, outbox []contracts.OutboxAction, t
 		t.Fatalf("unexpected reject button: %+v", rp.Buttons[0][2])
 	}
 }
+
+type stubCoreLane1Model struct {
+	decision assistant.TriageDecision
+}
+
+func (m *stubCoreLane1Model) Triage(_ context.Context, _ assistant.TriageRequest) (assistant.TriageDecision, error) {
+	return m.decision, nil
+}
+
+func TestAssistantCore_MultiIssuePluralDelegatesEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	db, _, err := assistant.OpenDatabase(ctx, filepath.Join(t.TempDir(), "batch-issues.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := assistant.NewSQLStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tplStore := assistant.NewIssueTemplateStore(nil)
+	caps := buildRuntimeCapabilityRegistryWithOptions(assistant.Config{}, daguCredentials{}, nil, true)
+
+	var createdTitles []string
+	transport := githubRoundTrip(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/example/app/issues":
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/example/app/issues":
+			var body struct {
+				Title string `json:"title"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			createdTitles = append(createdTitles, body.Title)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"number":%d,"html_url":"https://github.com/example/app/issues/%d"}`, 100+len(createdTitles), 100+len(createdTitles))))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+		return w.Result(), nil
+	})
+	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase:      "https://api.example.org",
+		Token:        "ghp-test",
+		AllowedRepos: []string{"example/app"},
+		HTTPClient:   &http.Client{Transport: transport},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	poolOpts := backendPoolOptions{
+		IssueDraftModel: &stubCoreDraftModel{
+			replyJSON: `{"issues":[
+				{"repo":"example/app","template_slug":"feature-request","title":"add shelf tags","body":"## Feature\nSeries and per-volume tags.","labels":["ui"]},
+				{"repo":"example/app","template_slug":"feature-request","title":"debug feedback free-text list","body":"## Feature\nBatch issue list in debug feedback tab.","labels":["debug"]}
+			]}`,
+		},
+		IssueTemplates:       tplStore,
+		IssueTemplateOwnerID: "owner-1",
+		AllowedDraftReposFn:  func() []string { return []string{"example/app"} },
+		Redactor:             logging.NewRedactor(),
+	}
+	codingHandler := buildBackendPoolHandlerWithOptions(store, &assistant.OpenAIModelClient{}, pub, nil, logger, poolOpts)
+	detHandler := buildBackendPoolHandlerWithOptions(store, nil, pub, nil, logger, poolOpts)
+
+	// 1. Lane 1 LLM emits plural Delegates (Delegate == nil) for a 2-issue request.
+	lane1Model := &stubCoreLane1Model{
+		decision: assistant.TriageDecision{
+			Decision:  assistant.DecisionDelegate,
+			TaskTitle: "app add 2 issues",
+			Delegates: []assistant.DelegateSpec{
+				{Consumer: "consumer.github", Operation: "create_issue", Input: json.RawMessage(`{"repo":"example/app"}`)},
+				{Consumer: "consumer.github", Operation: "create_issue", Input: json.RawMessage(`{"repo":"example/app"}`)},
+			},
+		},
+	}
+	rec := assistant.DefaultReceptionistWithOptions(store, lane1Model, nil, time.Now, assistant.ReceptionistOptions{
+		AuthorizedOwnerID:          "owner-1",
+		RequireSingleOwner:         true,
+		Capabilities:               caps,
+		IssueTemplates:             tplStore,
+		IssueTemplateOwnerID:       "owner-1",
+		GitHubIssueCreationEnabled: true,
+	})
+	reqPayload, _ := json.Marshal(map[string]any{"text": "+issues to example/app\n- shelf tags\n- debug feedback list"})
+	inSig := contracts.Signal{
+		SchemaVersion:  "1",
+		Source:         "web:dev-1",
+		EventID:        "ev-batch-1",
+		EmittedAt:      time.Now().UTC(),
+		Actor:          "owner-1",
+		ReplyTarget:    &contracts.ReplyTarget{Channel: "web", Address: "dev-1"},
+		Kind:           "message",
+		Payload:        reqPayload,
+		Lane:           contracts.LaneInteractive,
+		Provider:       "web",
+		AccountID:      "owner-1",
+		ConversationID: "web:dev-1",
+		EventKind:      contracts.EventMessage,
+	}
+	seq1, _, err := store.IngestPrioritySignal(ctx, inSig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leased1, err := store.ClaimNextSignal(ctx, contracts.LaneInteractive, "lane1-w", time.Minute, time.Now().UTC())
+	if err != nil || leased1 == nil || leased1.Seq != seq1 {
+		t.Fatalf("claim lane1 signal: %+v, err=%v", leased1, err)
+	}
+	lane1Out, err := rec(ctx, *leased1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lane1Out.Offload == nil || lane1Out.Task == nil || lane1Out.Task.Status != contracts.TaskWaitingWorker {
+		t.Fatalf("expected Lane 1 offload, got %+v", lane1Out)
+	}
+	if _, err := store.CompleteLeasedSignal(ctx, leased1.Seq, "lane1-w", assistant.DecisionCommit{
+		SignalSource:  inSig.Source,
+		SignalEventID: inSig.EventID,
+		Task:          lane1Out.Task,
+		IsNewTask:     lane1Out.IsNewTask,
+		Events:        lane1Out.Events,
+		OutboxActions: lane1Out.ExtraOutbox,
+		CommittedAt:   time.Now().UTC(),
+	}, lane1Out.Offload); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Lane 2 drafts 2 separate waiting_approval tasks atomically in SQLite.
+	leased2, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "lane2-w", time.Minute, time.Now().UTC())
+	if err != nil || leased2 == nil {
+		t.Fatalf("claim lane2 signal: %+v, err=%v", leased2, err)
+	}
+	draftOut, err := codingHandler(ctx, *leased2, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if draftOut.Task == nil || len(draftOut.AdditionalTasks) != 1 || len(draftOut.Outbox) != 2 {
+		t.Fatalf("expected 1 parent + 1 additional task + 2 outbox replies, got task=%v additional=%d outbox=%d", draftOut.Task != nil, len(draftOut.AdditionalTasks), len(draftOut.Outbox))
+	}
+	if _, err := store.CompleteLeasedSignal(ctx, leased2.Seq, "lane2-w", assistant.DecisionCommit{
+		SignalSource:    leased2.Signal.Source,
+		SignalEventID:   leased2.Signal.EventID,
+		Task:            draftOut.Task,
+		IsNewTask:       draftOut.IsNewTask,
+		AdditionalTasks: draftOut.AdditionalTasks,
+		Events:          draftOut.Events,
+		OutboxActions:   draftOut.Outbox,
+		CommittedAt:     time.Now().UTC(),
+	}, draftOut.FollowUp); err != nil {
+		t.Fatal(err)
+	}
+
+	childTask := draftOut.AdditionalTasks[0].Task
+	assertDraftApprovalButtons(t, draftOut.Outbox[:1], draftOut.Task.ID, draftOut.Task.Revision)
+	assertDraftApprovalButtons(t, draftOut.Outbox[1:], childTask.ID, childTask.Revision)
+
+	// 3. Independently approve both tasks (parent r2 and child r1) -> both GitHub issues created.
+	for i, target := range []*contracts.Task{draftOut.Task, childTask} {
+		cmdPayload, _ := json.Marshal(map[string]any{"text": fmt.Sprintf("/approve %s r%d", target.ID, target.Revision)})
+		cmdSig := contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         "web:dev-1",
+			EventID:        fmt.Sprintf("ev-approve-%d", i+1),
+			EmittedAt:      time.Now().UTC(),
+			Actor:          "owner-1",
+			ReplyTarget:    &contracts.ReplyTarget{Channel: "web", Address: "dev-1"},
+			Kind:           "message",
+			Payload:        cmdPayload,
+			Lane:           contracts.LaneInteractive,
+			Provider:       "web",
+			AccountID:      "owner-1",
+			ConversationID: "web:dev-1",
+			EventKind:      contracts.EventMessage,
+		}
+		_, _, err := store.IngestPrioritySignal(ctx, cmdSig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leasedCmd, err := store.ClaimNextSignal(ctx, contracts.LaneInteractive, "lane1-w", time.Minute, time.Now().UTC())
+		if err != nil || leasedCmd == nil {
+			t.Fatalf("claim approve cmd %d: %v", i+1, err)
+		}
+		appOut, err := rec(ctx, *leasedCmd)
+		if err != nil || appOut.Offload == nil {
+			t.Fatalf("approve task %s failed: out=%+v err=%v", target.ID, appOut, err)
+		}
+		if _, err := store.CompleteLeasedSignal(ctx, leasedCmd.Seq, "lane1-w", assistant.DecisionCommit{
+			SignalSource:  cmdSig.Source,
+			SignalEventID: cmdSig.EventID,
+			Task:          appOut.Task,
+			IsNewTask:     appOut.IsNewTask,
+			Events:        appOut.Events,
+			OutboxActions: appOut.ExtraOutbox,
+			CommittedAt:   time.Now().UTC(),
+		}, appOut.Offload); err != nil {
+			t.Fatal(err)
+		}
+		leasedExec, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "lane2-det", time.Minute, time.Now().UTC())
+		if err != nil || leasedExec == nil {
+			t.Fatalf("claim create_issue exec %d: %v", i+1, err)
+		}
+		execOut, err := detHandler(ctx, *leasedExec, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
+		if err != nil || execOut.Task == nil || len(execOut.Outbox) != 1 || execOut.Outbox[0].Consumer != ghpub.ConsumerName || execOut.Outbox[0].Operation != "create_issue" {
+			t.Fatalf("execute approved issue %d failed: out=%+v err=%v", i+1, execOut, err)
+		}
+		if _, err := store.CompleteLeasedSignal(ctx, leasedExec.Seq, "lane2-det", assistant.DecisionCommit{
+			SignalSource:  leasedExec.Signal.Source,
+			SignalEventID: leasedExec.Signal.EventID,
+			Task:          execOut.Task,
+			IsNewTask:     execOut.IsNewTask,
+			Events:        execOut.Events,
+			OutboxActions: execOut.Outbox,
+			CommittedAt:   time.Now().UTC(),
+		}, execOut.FollowUp); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pub.Dispatch(ctx, execOut.Outbox[0]); err != nil {
+			t.Fatalf("pub.Dispatch issue %d failed: %v", i+1, err)
+		}
+	}
+	if len(createdTitles) != 2 {
+		t.Fatalf("expected 2 GitHub issues created, got %d (%+v)", len(createdTitles), createdTitles)
+	}
+}
