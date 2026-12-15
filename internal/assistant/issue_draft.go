@@ -266,9 +266,14 @@ func DraftGitHubIssues(ctx context.Context, req IssueDraftRequest) ([]IssueDraft
 			Summary:        "Issue description required",
 		}}, nil
 	}
-	repoHint := strings.TrimSpace(req.RepoHint)
-	if repoHint == "" && len(req.AllowedRepos) == 1 {
-		repoHint = strings.TrimSpace(req.AllowedRepos[0])
+	explicitRepoHint := strings.TrimSpace(req.RepoHint)
+	defaultSingleRepo := ""
+	if explicitRepoHint == "" && len(req.AllowedRepos) == 1 {
+		defaultSingleRepo = strings.TrimSpace(req.AllowedRepos[0])
+	}
+	repoHint := explicitRepoHint
+	if repoHint == "" {
+		repoHint = defaultSingleRepo
 	}
 	if repoHint != "" {
 		if strings.Contains(repoHint, "..") || !issueTemplateRepoRe.MatchString(repoHint) {
@@ -307,9 +312,9 @@ func DraftGitHubIssues(ctx context.Context, req IssueDraftRequest) ([]IssueDraft
 	if req.PreviousDraft != "" {
 		sysPrompt = issueDraftSystemPrompt
 	}
-	runDraft := func(scopeRepo string, tpls []IssueTemplate) (llmDraftResponse, error) {
+	runDraftWith := func(promptUserText, scopeRepo string, tpls []IssueTemplate, singleOnly bool) (llmDraftResponse, error) {
 		promptObj := map[string]any{
-			"user_request":      userText,
+			"user_request":      promptUserText,
 			"repo_hint":         scopeRepo,
 			"template_hint":     strings.TrimSpace(req.TemplateHint),
 			"allowlisted_repos": req.AllowedRepos,
@@ -322,11 +327,18 @@ func DraftGitHubIssues(ctx context.Context, req IssueDraftRequest) ([]IssueDraft
 		if err != nil {
 			return llmDraftResponse{}, err
 		}
+		sp := sysPrompt
+		if singleOnly {
+			sp = issueDraftSystemPrompt
+		}
 		var out llmDraftResponse
-		if err := req.Model.CompleteJSON(ctx, sysPrompt, string(promptBytes), &out); err != nil {
+		if err := req.Model.CompleteJSON(ctx, sp, string(promptBytes), &out); err != nil {
 			return llmDraftResponse{}, err
 		}
 		return out, nil
+	}
+	runDraft := func(scopeRepo string, tpls []IssueTemplate) (llmDraftResponse, error) {
+		return runDraftWith(userText, scopeRepo, tpls, false)
 	}
 	extractItems := func(resp llmDraftResponse) []llmDraftItem {
 		if req.PreviousDraft == "" && len(resp.Issues) > 0 {
@@ -367,76 +379,27 @@ func DraftGitHubIssues(ctx context.Context, req IssueDraftRequest) ([]IssueDraft
 		}}, nil
 	}
 
+	// Validate explicit per-item destinations before applying any single-repo default.
+	// An explicit repo hint overrides on fresh requests when the item omitted or matches it,
+	// while a single-allowlisted-repo default ONLY fills empty item repos (never redirecting
+	// an explicit unallowlisted destination).
 	resolveItemRepo := func(item llmDraftItem) string {
 		r := strings.TrimSpace(item.Repo)
-		if repoHint != "" && (req.PreviousDraft == "" || r == "") {
-			r = repoHint
+		if r == "" {
+			return repoHint
+		}
+		if explicitRepoHint != "" && req.PreviousDraft == "" {
+			if req.IsRepoAllowed != nil && !req.IsRepoAllowed(r) {
+				return r
+			}
+			return explicitRepoHint
 		}
 		return r
 	}
 
-	// Pre-validate repos and check if a uniform destination repo has repo-scoped template overrides.
+	validatedRepos := make([]string, len(rawItems))
 	uniformRepo := ""
 	allSameRepo := len(rawItems) > 0
-	for _, item := range rawItems {
-		targetRepo := resolveItemRepo(item)
-		if targetRepo == "" || strings.Contains(targetRepo, "..") || !issueTemplateRepoRe.MatchString(targetRepo) {
-			return []IssueDraftOutcome{{
-				NeedsUserInput: true,
-				ReplyText:      fmt.Sprintf("請指明目標 repository（可用：%s）。", nonEmptyOr(strings.Join(req.AllowedRepos, ", "), "無")),
-				Summary:        "Target repository clarification required",
-			}}, nil
-		}
-		if req.IsRepoAllowed != nil && !req.IsRepoAllowed(targetRepo) {
-			return []IssueDraftOutcome{{
-				Blocked:   true,
-				ReplyText: fmt.Sprintf("Repository %s is not allowlisted for GitHub issue creation. Allowed: %s", targetRepo, nonEmptyOr(strings.Join(req.AllowedRepos, ", "), "none")),
-				Summary:   "Target repository not allowlisted",
-			}}, nil
-		}
-		if uniformRepo == "" {
-			uniformRepo = targetRepo
-		} else if !strings.EqualFold(uniformRepo, targetRepo) {
-			allSameRepo = false
-		}
-	}
-
-	// Resolve repository-scoped templates after choosing a uniform destination.
-	templatesByRepo := map[string][]IssueTemplate{}
-	if allSameRepo && req.Templates != nil && strings.TrimSpace(req.OwnerID) != "" {
-		if tpls, terr := req.Templates.ListEffectiveForRepo(ctx, req.OwnerID, uniformRepo); terr == nil {
-			templatesByRepo[strings.ToLower(uniformRepo)] = tpls
-			if !strings.EqualFold(repoHint, uniformRepo) {
-				hasRepoOverride := false
-				for _, t := range tpls {
-					if strings.EqualFold(t.RepoScope, uniformRepo) {
-						hasRepoOverride = true
-						break
-					}
-				}
-				if hasRepoOverride {
-					if redrafted, rerr := runDraft(uniformRepo, tpls); rerr == nil && !redrafted.NeedsClarification {
-						cand := extractItems(redrafted)
-						if len(cand) > 0 && len(cand) <= MaxBatchDraftIssues {
-							allNonEmpty := true
-							for _, c := range cand {
-								if strings.TrimSpace(c.Title) == "" || strings.TrimSpace(c.Body) == "" {
-									allNonEmpty = false
-									break
-								}
-							}
-							if allNonEmpty {
-								rawItems = cand
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	outcomes := make([]IssueDraftOutcome, 0, len(rawItems))
-	total := len(rawItems)
 	for i, item := range rawItems {
 		targetRepo := resolveItemRepo(item)
 		if targetRepo == "" || strings.Contains(targetRepo, "..") || !issueTemplateRepoRe.MatchString(targetRepo) {
@@ -453,6 +416,86 @@ func DraftGitHubIssues(ctx context.Context, req IssueDraftRequest) ([]IssueDraft
 				Summary:   "Target repository not allowlisted",
 			}}, nil
 		}
+		validatedRepos[i] = targetRepo
+		if uniformRepo == "" {
+			uniformRepo = targetRepo
+		} else if !strings.EqualFold(uniformRepo, targetRepo) {
+			allSameRepo = false
+		}
+	}
+
+	// Resolve repository-scoped templates per destination and redraft when a destination
+	// has repo-scoped template overrides that were not active in the initial prompt.
+	templatesByRepo := map[string][]IssueTemplate{}
+	hasOverrideFor := func(targetRepo string, tpls []IssueTemplate) bool {
+		for _, t := range tpls {
+			if strings.EqualFold(t.RepoScope, targetRepo) {
+				return true
+			}
+		}
+		return false
+	}
+	if req.Templates != nil && strings.TrimSpace(req.OwnerID) != "" {
+		if allSameRepo {
+			if tpls, terr := req.Templates.ListEffectiveForRepo(ctx, req.OwnerID, uniformRepo); terr == nil {
+				templatesByRepo[strings.ToLower(uniformRepo)] = tpls
+				if !strings.EqualFold(repoHint, uniformRepo) && hasOverrideFor(uniformRepo, tpls) {
+					if redrafted, rerr := runDraft(uniformRepo, tpls); rerr == nil && !redrafted.NeedsClarification {
+						cand := extractItems(redrafted)
+						if len(cand) == len(rawItems) {
+							validRedraft := true
+							for idx, c := range cand {
+								if strings.TrimSpace(c.Title) == "" || strings.TrimSpace(c.Body) == "" {
+									validRedraft = false
+									break
+								}
+								if cr := strings.TrimSpace(c.Repo); cr != "" && !strings.EqualFold(cr, validatedRepos[idx]) {
+									validRedraft = false
+									break
+								}
+							}
+							if validRedraft {
+								for idx := range cand {
+									cand[idx].Repo = validatedRepos[idx]
+								}
+								rawItems = cand
+							}
+						}
+					}
+				}
+			}
+		} else {
+			for i, item := range rawItems {
+				targetRepo := validatedRepos[i]
+				repoKey := strings.ToLower(targetRepo)
+				tpls, loaded := templatesByRepo[repoKey]
+				if !loaded {
+					if list, terr := req.Templates.ListEffectiveForRepo(ctx, req.OwnerID, targetRepo); terr == nil {
+						tpls = list
+					} else {
+						tpls = effectiveTemplates
+					}
+					templatesByRepo[repoKey] = tpls
+				}
+				if !strings.EqualFold(repoHint, targetRepo) && hasOverrideFor(targetRepo, tpls) {
+					itemPrompt := fmt.Sprintf("Repo: %s\nTitle: %s\nBody:\n%s", targetRepo, strings.TrimSpace(item.Title), strings.TrimSpace(item.Body))
+					if redrafted, rerr := runDraftWith(itemPrompt, targetRepo, tpls, true); rerr == nil && !redrafted.NeedsClarification {
+						c := redrafted.llmDraftItem
+						if strings.TrimSpace(c.Title) != "" && strings.TrimSpace(c.Body) != "" &&
+							(strings.TrimSpace(c.Repo) == "" || strings.EqualFold(strings.TrimSpace(c.Repo), targetRepo)) {
+							c.Repo = targetRepo
+							rawItems[i] = c
+						}
+					}
+				}
+			}
+		}
+	}
+
+	outcomes := make([]IssueDraftOutcome, 0, len(rawItems))
+	total := len(rawItems)
+	for i, item := range rawItems {
+		targetRepo := validatedRepos[i]
 
 		repoKey := strings.ToLower(targetRepo)
 		repoTemplates, ok := templatesByRepo[repoKey]

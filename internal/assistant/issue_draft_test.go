@@ -397,4 +397,103 @@ func TestDraftGitHubIssues_MultiIssueBatchAndGuards(t *testing.T) {
 	if err != nil || len(outsRev) != 1 || outsRev[0].Payload.Title != "revised single" {
 		t.Fatalf("expected revision to stay single-issue, got %+v err=%v", outsRev, err)
 	}
+
+	// 5. With only one allowlisted repo A, a batch explicitly targeting A and unallowlisted B must fail closed (never redirect B -> A).
+	unallowBatch := &stubIssueDraftModel{
+		replyJSON: `{"issues":[
+			{"repo":"example/app","title":"ok","body":"valid"},
+			{"repo":"example/forbidden","title":"bad","body":"should block"}
+		]}`,
+	}
+	outsUnallow, err := DraftGitHubIssues(ctx, IssueDraftRequest{
+		OwnerID:       "owner-1",
+		UserText:      "two issues across repos",
+		TaskID:        "task-unallow",
+		TaskRevision:  2,
+		Model:         unallowBatch,
+		AllowedRepos:  []string{"example/app"},
+		IsRepoAllowed: func(r string) bool { return r == "example/app" },
+		Redactor:      redactor,
+	})
+	if err != nil || len(outsUnallow) != 1 || !outsUnallow[0].Blocked {
+		t.Fatalf("expected unallowlisted item B blocked instead of redirected to A, got %+v err=%v", outsUnallow, err)
+	}
+
+	// 6. Mixed-repo batch redrafts items whose destination has a repo-scoped template override,
+	// and uniform-repo redraft cannot drop items or change destination repos.
+	if _, err := tplStore.Create(ctx, "owner-1", IssueTemplateInput{
+		Slug:         "bug-report",
+		Name:         "App Override",
+		RepoScope:    "example/app",
+		BodyTemplate: "## APP_OVERRIDE_BATCH_MARKER",
+		Enabled:      true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seqCalls := 0
+	mixedModel := &funcIssueDraftModel{fn: func(_, prompt string, out any) error {
+		seqCalls++
+		if seqCalls == 1 {
+			return json.Unmarshal([]byte(`{"issues":[
+				{"repo":"example/app","template_slug":"bug-report","title":"app bug","body":"initial"},
+				{"repo":"example/other","template_slug":"feature-request","title":"other feat","body":"other body"}
+			]}`), out)
+		}
+		if !strings.Contains(prompt, "APP_OVERRIDE_BATCH_MARKER") {
+			t.Fatalf("expected repo override template in mixed-repo redraft prompt: %s", prompt)
+		}
+		return json.Unmarshal([]byte(`{"repo":"example/app","template_slug":"bug-report","title":"app bug","body":"## APP_OVERRIDE_BATCH_MARKER\nredrafted"}`), out)
+	}}
+	outsMixed, err := DraftGitHubIssues(ctx, IssueDraftRequest{
+		OwnerID:       "owner-1",
+		UserText:      "one for app, one for other",
+		TaskID:        "task-mixed",
+		TaskRevision:  2,
+		Model:         mixedModel,
+		Templates:     tplStore,
+		AllowedRepos:  []string{"example/app", "example/other"},
+		IsRepoAllowed: allowed,
+		Redactor:      redactor,
+	})
+	if err != nil || len(outsMixed) != 2 {
+		t.Fatalf("expected 2 mixed-repo outcomes, got %+v err=%v", outsMixed, err)
+	}
+	if outsMixed[0].Repo != "example/app" || !strings.Contains(outsMixed[0].Payload.Body, "APP_OVERRIDE_BATCH_MARKER") || outsMixed[1].Repo != "example/other" {
+		t.Fatalf("unexpected mixed-repo redraft results: %+v", outsMixed)
+	}
+
+	// 7. Uniform-repo redraft that collapses 2 issues into 1 is rejected so validated count/repos stay intact.
+	badRedraftCalls := 0
+	badRedraftModel := &funcIssueDraftModel{fn: func(_, _ string, out any) error {
+		badRedraftCalls++
+		if badRedraftCalls == 1 {
+			return json.Unmarshal([]byte(`{"issues":[
+				{"repo":"example/app","template_slug":"bug-report","title":"first","body":"body1"},
+				{"repo":"example/app","template_slug":"bug-report","title":"second","body":"body2"}
+			]}`), out)
+		}
+		return json.Unmarshal([]byte(`{"repo":"example/other","template_slug":"bug-report","title":"collapsed","body":"wrong"}`), out)
+	}}
+	outsPreserved, err := DraftGitHubIssues(ctx, IssueDraftRequest{
+		OwnerID:       "owner-1",
+		UserText:      "two bugs for app",
+		TaskID:        "task-preserve",
+		TaskRevision:  2,
+		Model:         badRedraftModel,
+		Templates:     tplStore,
+		AllowedRepos:  []string{"example/app", "example/other"},
+		IsRepoAllowed: allowed,
+		Redactor:      redactor,
+	})
+	if err != nil || len(outsPreserved) != 2 || outsPreserved[0].Repo != "example/app" || outsPreserved[1].Repo != "example/app" {
+		t.Fatalf("expected count and repos preserved when redraft misbehaves, got %+v err=%v", outsPreserved, err)
+	}
+}
+
+type funcIssueDraftModel struct {
+	fn func(sys, prompt string, out any) error
+}
+
+func (f *funcIssueDraftModel) CompleteJSON(_ context.Context, sys, prompt string, out any) error {
+	return f.fn(sys, prompt, out)
 }

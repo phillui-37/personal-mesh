@@ -953,16 +953,21 @@ func DefaultReceptionistWithOptions(
 			}
 			hasStickerGen := false
 			allStickerGen := len(specs) > 0
+			hasImageGen := false
 			hasCreateIssue := false
 			allCreateIssue := len(specs) > 0
 			for _, sp := range specs {
 				isSticker := strings.EqualFold(strings.TrimSpace(sp.Consumer), StickerGenConsumerName)
+				isImage := strings.EqualFold(strings.TrimSpace(sp.Consumer), ImageGenConsumerName)
 				isIssue := strings.EqualFold(strings.TrimSpace(sp.Consumer), "consumer.github") &&
 					strings.EqualFold(strings.TrimSpace(sp.Operation), "create_issue")
 				if isSticker {
 					hasStickerGen = true
 				} else {
 					allStickerGen = false
+				}
+				if isImage {
+					hasImageGen = true
 				}
 				if isIssue {
 					hasCreateIssue = true
@@ -1016,6 +1021,9 @@ func DefaultReceptionistWithOptions(
 			}
 			if hasCreateIssue && !allCreateIssue {
 				return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Mixed issue request"), "請分開提交建立 GitHub issue 同其他背景任務。", "declined mixed create_issue delegate in lane1"), nil
+			}
+			if (hasStickerGen || hasImageGen) && len(specs) > 1 {
+				return directCompletedOutcome(sig, now, nonEmptyOr(decision.TaskTitle, "Multi-media batch unsupported"), "目前每次只支援單一圖片或貼圖生成請求，請分開提交。", "declined multi-item media delegate in lane1"), nil
 			}
 			if allCreateIssue {
 				repoHint, tplHint, reqTurns := mergeCreateIssueDelegateInputs(specs)
@@ -2008,9 +2016,12 @@ func collectDecisionDelegates(decision TriageDecision) []DelegateSpec {
 }
 
 func mergeCreateIssueDelegateInputs(specs []DelegateSpec) (repoHint, tplHint string, requestTurns []int) {
-	repoAmbiguous := false
-	tplAmbiguous := false
-	for _, sp := range specs {
+	if len(specs) == 0 {
+		return "", "", nil
+	}
+	allHaveSameRepo := true
+	allHaveSameTpl := true
+	for i, sp := range specs {
 		var issueIn struct {
 			RequestTurns []int  `json:"request_turns"`
 			Repo         string `json:"repo"`
@@ -2018,30 +2029,39 @@ func mergeCreateIssueDelegateInputs(specs []DelegateSpec) (repoHint, tplHint str
 		}
 		_ = json.Unmarshal(sp.Input, &issueIn)
 		r := strings.TrimSpace(issueIn.Repo)
-		if r != "" && !strings.Contains(r, "..") && issueTemplateRepoRe.MatchString(r) {
-			if repoHint == "" {
-				repoHint = r
-			} else if !strings.EqualFold(repoHint, r) {
-				repoAmbiguous = true
-			}
+		if r != "" && (strings.Contains(r, "..") || !issueTemplateRepoRe.MatchString(r)) {
+			r = ""
 		}
-		if slug, err := ValidateIssueTemplateSlug(issueIn.Template); err == nil && slug != "" {
-			if tplHint == "" {
-				tplHint = slug
-			} else if !strings.EqualFold(tplHint, slug) {
-				tplAmbiguous = true
-			}
+		if r == "" {
+			allHaveSameRepo = false
+		} else if i == 0 {
+			repoHint = r
+		} else if !strings.EqualFold(repoHint, r) {
+			allHaveSameRepo = false
 		}
+
+		slug, err := ValidateIssueTemplateSlug(issueIn.Template)
+		if err != nil {
+			slug = ""
+		}
+		if slug == "" {
+			allHaveSameTpl = false
+		} else if i == 0 {
+			tplHint = slug
+		} else if !strings.EqualFold(tplHint, slug) {
+			allHaveSameTpl = false
+		}
+
 		for _, idx := range issueIn.RequestTurns {
 			if idx > 0 && !slices.Contains(requestTurns, idx) {
 				requestTurns = append(requestTurns, idx)
 			}
 		}
 	}
-	if repoAmbiguous {
+	if !allHaveSameRepo {
 		repoHint = ""
 	}
-	if tplAmbiguous {
+	if !allHaveSameTpl {
 		tplHint = ""
 	}
 	return repoHint, tplHint, requestTurns

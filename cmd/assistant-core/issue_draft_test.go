@@ -740,11 +740,14 @@ func TestAssistantCore_MultiIssuePluralDelegatesEndToEnd(t *testing.T) {
 	}
 
 	childTask := draftOut.AdditionalTasks[0].Task
+	if childTask.ParentTaskID != "" {
+		t.Fatalf("expected independent batch draft with empty ParentTaskID, got %q", childTask.ParentTaskID)
+	}
 	assertDraftApprovalButtons(t, draftOut.Outbox[:1], draftOut.Task.ID, draftOut.Task.Revision)
 	assertDraftApprovalButtons(t, draftOut.Outbox[1:], childTask.ID, childTask.Revision)
 
-	// 3. Independently approve both tasks (parent r2 and child r1) -> both GitHub issues created.
-	for i, target := range []*contracts.Task{draftOut.Task, childTask} {
+	// 3. Approve draft #2 FIRST and verify unpublished draft #1 remains waiting_approval (no parent-join auto-completion).
+	for i, target := range []*contracts.Task{childTask, draftOut.Task} {
 		cmdPayload, _ := json.Marshal(map[string]any{"text": fmt.Sprintf("/approve %s r%d", target.ID, target.Revision)})
 		cmdSig := contracts.Signal{
 			SchemaVersion:  "1",
@@ -803,8 +806,50 @@ func TestAssistantCore_MultiIssuePluralDelegatesEndToEnd(t *testing.T) {
 		}, execOut.FollowUp); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := pub.Dispatch(ctx, execOut.Outbox[0]); err != nil {
+		cRes, err := pub.Dispatch(ctx, execOut.Outbox[0])
+		if err != nil {
 			t.Fatalf("pub.Dispatch issue %d failed: %v", i+1, err)
+		}
+		// Feed consumer_result back into Lane 2 deterministic handler to verify no unintended parent completion.
+		resPayload, _ := json.Marshal(cRes)
+		resSig := contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         ghpub.ConsumerName,
+			EventID:        fmt.Sprintf("res-batch-%d", i+1),
+			EmittedAt:      time.Now().UTC(),
+			ReplyTarget:    &contracts.ReplyTarget{Channel: "web", Address: "dev-1"},
+			Kind:           "consumer_result",
+			Payload:        resPayload,
+			Lane:           contracts.LaneBackend,
+			ConversationID: "web:dev-1",
+		}
+		if _, _, err := store.IngestPrioritySignal(ctx, resSig); err != nil {
+			t.Fatal(err)
+		}
+		leasedRes, err := store.ClaimNextSignal(ctx, contracts.LaneBackend, "lane2-det", time.Minute, time.Now().UTC())
+		if err != nil || leasedRes == nil {
+			t.Fatalf("claim consumer_result %d: %v", i+1, err)
+		}
+		resOut, err := detHandler(ctx, *leasedRes, assistant.ClassificationResult{Pool: contracts.PoolDeterministic})
+		if err != nil || resOut.Task == nil || resOut.Task.Status != contracts.TaskCompleted {
+			t.Fatalf("consumer_result %d failed: out=%+v err=%v", i+1, resOut, err)
+		}
+		if _, err := store.CompleteLeasedSignal(ctx, leasedRes.Seq, "lane2-det", assistant.DecisionCommit{
+			SignalSource:    leasedRes.Signal.Source,
+			SignalEventID:   leasedRes.Signal.EventID,
+			Task:            resOut.Task,
+			AdditionalTasks: resOut.AdditionalTasks,
+			Events:          resOut.Events,
+			OutboxActions:   resOut.Outbox,
+			CommittedAt:     time.Now().UTC(),
+		}, resOut.FollowUp); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			stillWaiting, err := store.GetTask(ctx, draftOut.Task.ID)
+			if err != nil || stillWaiting.Status != contracts.TaskWaitingApproval {
+				t.Fatalf("approving draft #2 prematurely changed draft #1 status: %+v err=%v", stillWaiting, err)
+			}
 		}
 	}
 	if len(createdTitles) != 2 {

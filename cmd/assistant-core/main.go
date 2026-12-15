@@ -2694,7 +2694,6 @@ func handleLane2DraftGitHubIssue(
 			}
 			childTask := contracts.Task{
 				ID:              childID,
-				ParentTaskID:    taskID,
 				Title:           childTitle,
 				Status:          contracts.TaskWaitingApproval,
 				OriginChannel:   replyTarget,

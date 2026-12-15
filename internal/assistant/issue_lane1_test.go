@@ -756,4 +756,58 @@ func TestLane1Delegate_PluralDelegatesCreateIssueAndValidation(t *testing.T) {
 	if outDagu.Offload == nil || outDagu.Task == nil || outDagu.Task.Status != contracts.TaskWaitingWorker {
 		t.Fatalf("expected plural dagu delegate accepted and offloaded, got %+v", outDagu)
 	}
+
+	// 5. Partial repo hint (only one delegate specifies repo) must NOT override the whole batch.
+	partialRepoModel := &stubIssueLane1Model{
+		decision: TriageDecision{
+			Decision: DecisionDelegate,
+			Delegates: []DelegateSpec{
+				{Consumer: "github", Operation: "create_issue", Input: json.RawMessage(`{"repo":"example/app","template":"bug-report"}`)},
+				{Consumer: "github", Operation: "create_issue", Input: json.RawMessage(`{}`)},
+			},
+		},
+	}
+	recPartial := DefaultReceptionistWithOptions(store, partialRepoModel, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:          "owner-1",
+		RequireSingleOwner:         true,
+		Capabilities:               caps,
+		IssueTemplates:             tplStore,
+		IssueTemplateOwnerID:       "owner-1",
+		GitHubIssueCreationEnabled: true,
+	})
+	outPartial, err := recPartial(ctx, makeOwnerWebSignal("owner-1", "+issues two repos"))
+	if err != nil || outPartial.Offload == nil {
+		t.Fatalf("expected partial-hint plural create_issue offload, got %+v err=%v", outPartial, err)
+	}
+	var pPartial map[string]any
+	_ = json.Unmarshal(outPartial.Offload.Payload, &pPartial)
+	if pPartial["repo"] != "" || pPartial["template"] != "" {
+		t.Fatalf("partial hint should not override batch, got repo=%q template=%q", pPartial["repo"], pPartial["template"])
+	}
+
+	// 6. Multiple image_gen delegates are declined cleanly instead of silently dropping item #2.
+	capsWithImg := NewCapabilityRegistry([]CapabilitySpec{
+		{Name: "image-gen", Kind: "consumer", Consumer: ImageGenConsumerName, Operations: []string{"generate_image"}},
+	})
+	multiImgModel := &stubIssueLane1Model{
+		decision: TriageDecision{
+			Decision: DecisionDelegate,
+			Delegates: []DelegateSpec{
+				{Consumer: ImageGenConsumerName, Operation: "generate_image", Input: json.RawMessage(`{"prompt":"cat"}`)},
+				{Consumer: ImageGenConsumerName, Operation: "generate_image", Input: json.RawMessage(`{"prompt":"dog"}`)},
+			},
+		},
+	}
+	recImg := DefaultReceptionistWithOptions(store, multiImgModel, nil, time.Now, ReceptionistOptions{
+		AuthorizedOwnerID:  "owner-1",
+		RequireSingleOwner: true,
+		Capabilities:       capsWithImg,
+	})
+	outImg, err := recImg(ctx, makeOwnerWebSignal("owner-1", "draw a cat and a dog separately"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outImg.Offload != nil || outImg.Reply == nil || !strings.Contains(outImg.Reply.Text, "分開提交") {
+		t.Fatalf("expected multi-image batch declined cleanly, got %+v", outImg)
+	}
 }
