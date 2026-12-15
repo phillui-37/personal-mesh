@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -490,24 +492,43 @@ func TestDraftGitHubIssues_MultiIssueBatchAndGuards(t *testing.T) {
 		t.Fatalf("expected count and repos preserved when redraft misbehaves, got %+v err=%v", outsPreserved, err)
 	}
 
-	// 8. Simulated model fallback reusing the same out pointer after a partial decode cannot leak stale Issues.
-	fallbackModel := &funcIssueDraftModel{fn: func(_, _ string, out any) error {
-		_ = json.Unmarshal([]byte(`{"issues":[{"repo":"example/app","title":"stale","body":"stale"}],"title":123}`), out)
-		return json.Unmarshal([]byte(`{"repo":"example/app","title":"clean fallback","body":"fallback body"}`), out)
-	}}
+	// 8. Real OpenAIModelClient.CompleteJSON retries schema errors on fallback without leaking
+	// partially decoded primary fields (e.g. stale Issues) into the fallback result.
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		var content string
+		if calls == 1 {
+			content = `{"issues":[{"repo":"example/app","title":"stale","body":"stale"}],"title":123}`
+		} else {
+			content = `{"repo":"example/app","title":"clean fallback","body":"fallback body"}`
+		}
+		resp, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": content}}},
+		})
+		_, _ = w.Write(resp)
+	}))
+	defer srv.Close()
+	fbClient := &OpenAIModelClient{
+		BaseURL:       srv.URL,
+		Model:         "primary-model",
+		FallbackModel: "fallback-model",
+		HTTPClient:    srv.Client(),
+	}
 	outsFallback, err := DraftGitHubIssues(ctx, IssueDraftRequest{
 		OwnerID:       "owner-1",
 		UserText:      "single issue",
 		RepoHint:      "example/app",
 		TaskID:        "task-fb",
 		TaskRevision:  2,
-		Model:         fallbackModel,
+		Model:         fbClient,
 		AllowedRepos:  []string{"example/app"},
 		IsRepoAllowed: allowed,
 		Redactor:      redactor,
 	})
-	if err != nil || len(outsFallback) != 1 || outsFallback[0].Payload.Title != "clean fallback" {
-		t.Fatalf("expected clean single fallback without stale issues, got %+v err=%v", outsFallback, err)
+	if err != nil || calls != 2 || len(outsFallback) != 1 || outsFallback[0].Payload.Title != "clean fallback" {
+		t.Fatalf("expected fallback retry with clean single issue (calls=%d), got %+v err=%v", calls, outsFallback, err)
 	}
 }
 

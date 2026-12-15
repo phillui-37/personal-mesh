@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -409,6 +410,8 @@ You may optionally return "memory_proposals": [{"scope":"core","record_type":"pr
 }
 
 // CompleteJSON runs a persona-free structured JSON chat completion against the configured model hub.
+// Each attempt decodes into a fresh target so a partially decoded primary failure cannot pollute
+// the fallback attempt while still retrying schema/type decode errors on the fallback model.
 func (c *OpenAIModelClient) CompleteJSON(ctx context.Context, systemPrompt, userPrompt string, out any) error {
 	if c == nil || c.BaseURL == "" {
 		return errors.New("model hub base URL is empty")
@@ -416,14 +419,26 @@ func (c *OpenAIModelClient) CompleteJSON(ctx context.Context, systemPrompt, user
 	if out == nil {
 		return errors.New("output target is nil")
 	}
+	rv := reflect.ValueOf(out)
+	if rv.Kind() != reflect.Ptr || rv.IsNil() {
+		return errors.New("output target must be a non-nil pointer")
+	}
+	decodeFresh := func(modelName string) error {
+		fresh := reflect.New(rv.Type().Elem())
+		if err := c.completeJSONOnce(ctx, systemPrompt, userPrompt, modelName, fresh.Interface()); err != nil {
+			return err
+		}
+		rv.Elem().Set(fresh.Elem())
+		return nil
+	}
 	primary := c.currentModel()
-	err := c.completeJSONOnce(ctx, systemPrompt, userPrompt, primary, out)
+	err := decodeFresh(primary)
 	if err == nil {
 		return nil
 	}
 	if ctx.Err() == nil {
 		if fb := c.currentFallbackModel(); fb != "" && fb != primary {
-			if fbErr := c.completeJSONOnce(ctx, systemPrompt, userPrompt, fb, out); fbErr == nil {
+			if fbErr := decodeFresh(fb); fbErr == nil {
 				return nil
 			} else {
 				return fmt.Errorf("primary model %q failed (%v); fallback model %q failed: %w", primary, err, fb, fbErr)

@@ -228,7 +228,9 @@ For a single issue, output:
   "needs_clarification": false,
   "clarification_question": ""
 }
-If the user clearly asks to create multiple distinct issues (for example, bulleted or numbered items), split them into an "issues" array (up to 5 items) instead of merging them into one issue:
+If the user clearly asks to create multiple distinct issues (for example, bulleted or numbered items):
+- If there are 2 to 5 distinct issues, split them into an "issues" array instead of merging them into one issue.
+- If the user asks for more than 5 distinct issues, set "needs_clarification": true and ask them to split the request into batches of at most 5; NEVER silently drop items or return a partial batch.
 {
   "issues": [
     {
@@ -331,12 +333,8 @@ func DraftGitHubIssues(ctx context.Context, req IssueDraftRequest) ([]IssueDraft
 		if singleOnly {
 			sp = issueDraftSystemPrompt
 		}
-		var raw json.RawMessage
-		if err := req.Model.CompleteJSON(ctx, sp, string(promptBytes), &raw); err != nil {
-			return llmDraftResponse{}, err
-		}
 		var out llmDraftResponse
-		if err := json.Unmarshal(raw, &out); err != nil {
+		if err := req.Model.CompleteJSON(ctx, sp, string(promptBytes), &out); err != nil {
 			return llmDraftResponse{}, err
 		}
 		return out, nil
