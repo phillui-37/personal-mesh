@@ -99,6 +99,7 @@ type ConsolidationInput struct {
 	ActiveEntries  []contracts.MemoryEntry `json:"active_entries"`
 	Signals        []EpisodicEvent         `json:"signals"`
 	ExpiredEntries []contracts.MemoryEntry `json:"expired_entries"`
+	BrokenLinks    []BrokenWikiLink        `json:"broken_links,omitempty"`
 	Now            time.Time               `json:"now"`
 }
 

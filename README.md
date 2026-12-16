@@ -75,6 +75,16 @@ export PM_AGENT_ID="codex-pc"
 go run ./cmd/pm-mcp --role worker
 ```
 
+---
+
+## Dreaming v2: Raw Ground-Truth Verification & Dual-Track Memory Search
+
+Offline consolidation (`internal/dreaming`) and Lane 1 memory queries (`MemoryQuerySkill` / `/memory`) combine compiled semantic memory with secret-scrubbed Layer 1 raw history (`StoreGroundTruthSource`):
+
+- **Bounded tool-assisted verification (`HTTPConsolidator`)**: when wired with `GroundTruthSource`, Dreaming can call read-only `search_raw_transcripts` and `search_task_events` (capped at `MaxToolSteps`, default `4`) before superseding disputed claims, preventing stale summary errors from compounding across sessions.
+- **Event & volatility triggers + wiki guards**: beyond the 24h interval and 5-signal volume thresholds, Dreaming triggers immediately on user corrections/human overrides, failure streaks (`>= 2` failed outcomes), configured `VolatileScopes`, or expired entries; audits cross-entry broken wiki links (`[[target]]` / `scopes/*.md`); and enforces an optional `MaxActiveWikiBytes` bloat ceiling.
+- **Dual-track search (`memory_query` / `/memory raw`)**: searches curated ledger claims alongside sanitized raw conversation turns and `task_events` (with automatic raw fallback when curated search returns zero matches).
+
 ## Architecture Overview
 
 ### Layer 1: Distributed Model Hub (Same-LAN Direct + VPS Discovery/Relay)
