@@ -457,10 +457,31 @@ func runContext(ctx context.Context, args []string) error {
 	apiServer.SetMemoryEmbeddings(embeddingStore, embeddingClient, memoryOwner)
 	ownerProfileStore := assistant.NewOwnerProfileStore(sqlDB)
 	issueTemplateStore := assistant.NewIssueTemplateStore(sqlDB)
+	a2aRoomStore := assistant.NewA2ARoomStore(sqlDB)
 	if memoryOwner != "" {
 		apiServer.SetOwnerProfileStore(ownerProfileStore, memoryOwner)
 		apiServer.SetIssueTemplateStore(issueTemplateStore, memoryOwner)
+		apiServer.SetA2ARoomStore(a2aRoomStore, memoryOwner)
 	}
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				res, serr := a2aRoomStore.SweepStaleAsks(ctx, memoryOwner, "")
+				if serr != nil {
+					logger.Warn("a2a room watchdog sweep failed", "error", serr.Error())
+					continue
+				}
+				if res.TimedOutCount > 0 {
+					logger.Info("a2a room watchdog timed out stale asks", "timed_out_count", res.TimedOutCount)
+				}
+			}
+		}
+	}()
 	var hkMu sync.RWMutex
 	hkCfg := cfg.Housekeep
 	var notificationsMu sync.RWMutex

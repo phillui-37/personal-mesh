@@ -108,6 +108,20 @@ func NewServer(daemon *Daemon) http.Handler {
 		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyGitHubIssueTemplates))
 	}
 	for _, pattern := range []string{
+		"GET /local/a2a/rooms",
+		"POST /local/a2a/rooms",
+		"GET /local/a2a/rooms/{id}",
+		"POST /local/a2a/rooms/{id}/join",
+		"GET /local/a2a/rooms/{id}/messages",
+		"POST /local/a2a/rooms/{id}/messages",
+		"POST /local/a2a/rooms/{id}/ask",
+		"POST /local/a2a/rooms/{id}/memory/search",
+		"POST /local/a2a/rooms/{id}/sweep",
+		"POST /local/a2a/rooms/{id}/close",
+	} {
+		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyA2ARooms))
+	}
+	for _, pattern := range []string{
 		"GET /local/settings",
 		"PUT /local/settings",
 		"POST /local/settings/reset",
@@ -1313,6 +1327,43 @@ func (s *Server) proxyGitHubIssueTemplates(w http.ResponseWriter, r *http.Reques
 	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
 	if err != nil {
 		write(w, http.StatusBadGateway, map[string]string{"error": "issue templates service unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	w.Write(raw)
+}
+
+func (s *Server) proxyA2ARooms(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if id := r.PathValue("id"); id != "" {
+		if id == "." || id == ".." || strings.ContainsAny(id, "/\\") {
+			write(w, http.StatusBadRequest, map[string]string{"error": "invalid room ID"})
+			return
+		}
+	}
+	path := "/v1" + strings.TrimPrefix(r.URL.Path, "/local")
+	if r.URL.RawQuery != "" {
+		path += "?" + r.URL.RawQuery
+	}
+	var body any
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<10))
+		if err != nil {
+			write(w, http.StatusBadRequest, map[string]string{"error": "invalid a2a room payload"})
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if !json.Valid(raw) {
+				write(w, http.StatusBadRequest, map[string]string{"error": "invalid a2a room JSON"})
+				return
+			}
+			body = json.RawMessage(raw)
+		}
+	}
+	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
+	if err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"error": "a2a room service unavailable"})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

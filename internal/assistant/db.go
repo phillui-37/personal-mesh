@@ -203,6 +203,10 @@ var requiredPostgresSchema = []postgresSchemaRequirement{
 	{Table: "self_evolve_settings", Column: "last_diary_review_note", Migration: "018_self_evolve_diary_review.sql"},
 	// 019_issue_draft_context.sql
 	{Table: "tasks", Column: "issue_draft", Migration: "019_issue_draft_context.sql"},
+	// 020_a2a_rooms.sql
+	{Table: "a2a_rooms", Migration: "020_a2a_rooms.sql"},
+	{Table: "a2a_room_members", Migration: "020_a2a_rooms.sql"},
+	{Table: "a2a_room_messages", Migration: "020_a2a_rooms.sql"},
 }
 
 func verifyPostgresSchema(ctx context.Context, db *sql.DB) error {
