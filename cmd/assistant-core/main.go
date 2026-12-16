@@ -423,9 +423,15 @@ func runContext(ctx context.Context, args []string) error {
 				return fmt.Errorf("import hybrid memory: %w", err)
 			}
 		}
+		groundTruth := assistant.NewStoreGroundTruthSource(store)
 		var consolidator dreaming.Consolidator = dreaming.NewRuleConsolidator()
 		if cfg.DreamModel != "rules" {
-			consolidator, err = dreaming.NewHTTPConsolidator(dreaming.HTTPConsolidatorConfig{BaseURL: cfg.ModelHubURL, Model: cfg.DreamModel, APIKey: hubToken})
+			consolidator, err = dreaming.NewHTTPConsolidator(dreaming.HTTPConsolidatorConfig{
+				BaseURL:     cfg.ModelHubURL,
+				Model:       cfg.DreamModel,
+				APIKey:      hubToken,
+				GroundTruth: groundTruth,
+			})
 			if err != nil {
 				return err
 			}
@@ -692,6 +698,7 @@ func runContext(ctx context.Context, args []string) error {
 				ModelRouteFn:    triageClient.CurrentModel,
 				Embeddings:      embeddingStore,
 				EmbeddingClient: embeddingClient,
+				GroundTruth:     assistant.NewStoreGroundTruthSource(store),
 			})
 		}
 		var selfEvolveEngine *assistant.SelfEvolveEngine

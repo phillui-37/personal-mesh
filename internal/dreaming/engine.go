@@ -23,12 +23,15 @@ const (
 
 // EngineConfig configures the 4-phase Dreaming consolidation engine.
 type EngineConfig struct {
-	MinInterval     time.Duration
-	MinSignals      int
-	MaxIndexLines   int
-	NowFunc         func() time.Time
-	Logger          *slog.Logger
-	WatermarkSource string // Empty uses the default episodic cursor.
+	MinInterval            time.Duration
+	MinSignals             int
+	MaxIndexLines          int
+	NowFunc                func() time.Time
+	Logger                 *slog.Logger
+	WatermarkSource        string   // Empty uses the default episodic cursor.
+	VolatileScopes         []string // Scopes that trigger immediate consolidation on any signal.
+	FailureStreakThreshold int      // Failed task_outcome signals required to trigger early dreaming (default 2).
+	MaxActiveWikiBytes     int      // Optional active statement byte ceiling to prevent wiki bloat (0 disables).
 }
 
 // RunOptions controls a single Dreaming execution.
@@ -38,11 +41,12 @@ type RunOptions struct {
 	SourceSignalID string // Reuse a completed or skipped run for this signal.
 }
 
-// RunResult reports the dream run outcome, emitted proposals, and executed phase sequence.
+// RunResult reports the dream run outcome, emitted proposals, executed phase sequence, and wiki audit.
 type RunResult struct {
 	Run       contracts.DreamRun              `json:"run"`
 	Proposals []contracts.ImprovementProposal `json:"proposals,omitempty"`
 	Phases    []string                        `json:"phases"`
+	Audit     WikiAudit                       `json:"audit,omitempty"`
 }
 
 // Engine orchestrates Anthropic Dreaming / AutoDream-inspired 4-phase memory consolidation:
@@ -212,15 +216,22 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) (RunResult, error) {
 	}
 	res.Run.SignalsScanned = len(signals)
 
-	intervalDue := !watermark.IsZero() && now.Sub(watermark) >= e.cfg.MinInterval
-	volumeDue := len(signals) >= e.cfg.MinSignals
-	if !opts.Force && !intervalDue && !volumeDue {
+	shouldRun, triggerReason := EvaluateDreamTrigger(opts.Force, watermark, now, signals, expiredEntries, e.cfg)
+	brokenLinks := AuditWikiLinks(activeEntries)
+	preBytes := ComputeActiveWikiBytes(activeEntries)
+	res.Audit = WikiAudit{
+		TriggerReason:    triggerReason,
+		ActiveEntries:    len(activeEntries),
+		TotalActiveBytes: preBytes,
+		BrokenLinks:      brokenLinks,
+	}
+	if !shouldRun {
 		res.Run.Status = "skipped"
 		res.Run.FinishedAt = e.cfg.NowFunc().UTC()
 		if err := e.store.SaveDreamRun(ctx, res.Run); err != nil {
 			return e.failRun(ctx, res, fmt.Errorf("record skipped dream run: %w", err))
 		}
-		e.logInfo("dream cycle skipped", "dream_run_id", runID, "signals_scanned", len(signals))
+		e.logInfo("dream cycle skipped", "dream_run_id", runID, "signals_scanned", len(signals), "trigger_reason", triggerReason)
 		return res, nil
 	}
 
@@ -234,6 +245,7 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) (RunResult, error) {
 		ActiveEntries:  activeEntries,
 		Signals:        signals,
 		ExpiredEntries: expiredEntries,
+		BrokenLinks:    brokenLinks,
 		Now:            now,
 	})
 	if err != nil {
@@ -243,6 +255,12 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) (RunResult, error) {
 	validatedPlan, err := e.enforcePlanInvariants(ctx, runID, now, plan)
 	if err != nil {
 		return e.failRun(ctx, res, err)
+	}
+	if e.cfg.MaxActiveWikiBytes > 0 {
+		projectedBytes := ProjectActiveWikiBytes(activeEntries, validatedPlan.Mutations)
+		if projectedBytes > e.cfg.MaxActiveWikiBytes && projectedBytes > preBytes {
+			return e.failRun(ctx, res, fmt.Errorf("%w: projected %d bytes > limit %d bytes (pre=%d)", ErrWikiBloatLimitExceeded, projectedBytes, e.cfg.MaxActiveWikiBytes, preBytes))
+		}
 	}
 
 	// =========================================================================
@@ -335,6 +353,12 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) (RunResult, error) {
 		}
 	}
 
+	if postActive, perr := e.store.ListActive(ctx, now); perr == nil {
+		res.Audit.ActiveEntries = len(postActive)
+		res.Audit.TotalActiveBytes = ComputeActiveWikiBytes(postActive)
+		res.Audit.BrokenLinks = AuditWikiLinks(postActive)
+	}
+
 	res.Run.WatermarkTo = newWatermark
 	res.Run.EntriesUpdated = entriesUpdated
 	res.Run.EntriesPruned = entriesPruned
@@ -349,10 +373,12 @@ func (e *Engine) Run(ctx context.Context, opts RunOptions) (RunResult, error) {
 
 	e.logInfo("dream cycle completed",
 		"dream_run_id", runID,
+		"trigger_reason", triggerReason,
 		"signals_scanned", res.Run.SignalsScanned,
 		"entries_updated", res.Run.EntriesUpdated,
 		"entries_pruned", res.Run.EntriesPruned,
 		"proposals", res.Run.ProposalsCount,
+		"broken_links", len(res.Audit.BrokenLinks),
 	)
 	return res, nil
 }

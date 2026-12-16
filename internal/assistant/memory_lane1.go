@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/phillui-37/personal-mesh/internal/dreaming"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
@@ -98,6 +99,7 @@ type SharedMemoryContextConfig struct {
 	MaxChars        int
 	Embeddings      *MemoryEmbeddingStore
 	EmbeddingClient EmbeddingClient
+	GroundTruth     dreaming.GroundTruthSource
 }
 
 func (c SharedMemoryContextConfig) effectiveRoute(ctx context.Context) string {
@@ -405,7 +407,7 @@ func (s *MemoryQuerySkill) Spec() CapabilitySpec {
 	return CapabilitySpec{
 		Name:        "memory_query",
 		Kind:        "skill",
-		Description: fmt.Sprintf(`Inspect shared memory ledger counts, scopes, and user snapshot slots, or search stored memories by keyword, scope, or tag. Input JSON: {"action":"stats"|"search","query":"optional keyword","scope":"optional scope","tag":"optional tag","limit":1..%d}`, maxMemoryQueryLimit),
+		Description: fmt.Sprintf(`Inspect shared memory ledger counts, scopes, and user snapshot slots, search stored curated memories by keyword/scope/tag, or search sanitized raw conversation transcripts & task events (dual-track ground truth). Input JSON: {"action":"stats"|"search"|"raw","query":"optional keyword","scope":"optional scope","tag":"optional tag","include_raw":false,"limit":1..%d}`, maxMemoryQueryLimit),
 	}
 }
 
@@ -418,11 +420,12 @@ func (s *MemoryQuerySkill) Execute(ctx context.Context, input json.RawMessage) (
 		return "", errors.New("memory access is restricted to a private owner conversation")
 	}
 	var req struct {
-		Action string `json:"action,omitempty"`
-		Query  string `json:"query,omitempty"`
-		Scope  string `json:"scope,omitempty"`
-		Tag    string `json:"tag,omitempty"`
-		Limit  int    `json:"limit,omitempty"`
+		Action     string `json:"action,omitempty"`
+		Query      string `json:"query,omitempty"`
+		Scope      string `json:"scope,omitempty"`
+		Tag        string `json:"tag,omitempty"`
+		IncludeRaw bool   `json:"include_raw,omitempty"`
+		Limit      int    `json:"limit,omitempty"`
 	}
 	if len(bytes.TrimSpace(input)) > 0 {
 		if err := json.Unmarshal(input, &req); err != nil {
@@ -454,9 +457,11 @@ func (s *MemoryQuerySkill) Execute(ctx context.Context, input json.RawMessage) (
 	case "stats", "summary", "list":
 		return s.runStats(ctx, scope, req.Limit)
 	case "search", "find":
-		return s.runSearch(ctx, query, scope, tag, req.Limit)
+		return s.runSearch(ctx, query, scope, tag, req.Limit, req.IncludeRaw)
+	case "raw", "transcripts", "ground_truth":
+		return s.runRawSearch(ctx, query, req.Limit)
 	default:
-		return "", fmt.Errorf("unsupported memory_query action %q (expected stats or search)", req.Action)
+		return "", fmt.Errorf("unsupported memory_query action %q (expected stats, search, or raw)", req.Action)
 	}
 }
 
@@ -478,7 +483,8 @@ func (s *MemoryQuerySkill) FormatOwnerCommand(ctx context.Context, rawArgs strin
 		return "Memory commands (deterministic, $0):\n" +
 			"- /memory — show shared memory counts, scopes, snapshot slots, and recent entries\n" +
 			"- /memory stats [scope] — show counts and breakdown (optionally filtered by scope)\n" +
-			"- /memory search <keyword> — search stored memories by keyword\n" +
+			"- /memory search <keyword> — search stored memories by keyword (with raw transcript fallback)\n" +
+			"- /memory raw [keyword] — search sanitized raw conversation turns and task events\n" +
 			"- /memory scope <name> [keyword] — list or search memories in a specific scope", nil
 	case "stats", "summary", "list":
 		scope := ""
@@ -490,7 +496,13 @@ func (s *MemoryQuerySkill) FormatOwnerCommand(ctx context.Context, rawArgs strin
 		if len(args) < 2 {
 			return "Usage: /memory search <keyword>", nil
 		}
-		return s.runSearch(ctx, strings.Join(args[1:], " "), "", "", defaultMemoryQueryLimit)
+		return s.runSearch(ctx, strings.Join(args[1:], " "), "", "", defaultMemoryQueryLimit, false)
+	case "raw", "transcripts":
+		kw := ""
+		if len(args) >= 2 {
+			kw = strings.Join(args[1:], " ")
+		}
+		return s.runRawSearch(ctx, kw, defaultMemoryQueryLimit)
 	case "scope":
 		if len(args) < 2 {
 			return "Usage: /memory scope <scope_name> [keyword]", nil
@@ -499,10 +511,10 @@ func (s *MemoryQuerySkill) FormatOwnerCommand(ctx context.Context, rawArgs strin
 		if len(args) >= 3 {
 			kw = strings.Join(args[2:], " ")
 		}
-		return s.runSearch(ctx, kw, args[1], "", defaultMemoryQueryLimit)
+		return s.runSearch(ctx, kw, args[1], "", defaultMemoryQueryLimit, false)
 	default:
 		// Treat bare `/memory <keyword>` as a convenient search shortcut.
-		return s.runSearch(ctx, strings.Join(args, " "), "", "", defaultMemoryQueryLimit)
+		return s.runSearch(ctx, strings.Join(args, " "), "", "", defaultMemoryQueryLimit, false)
 	}
 }
 
@@ -589,7 +601,7 @@ func (s *MemoryQuerySkill) runStats(ctx context.Context, scope string, previewLi
 	return truncateSkillUTF8(strings.TrimRight(b.String(), "\n"), maxMemorySkillOutputBytes), nil
 }
 
-func (s *MemoryQuerySkill) runSearch(ctx context.Context, query, scope, tag string, limit int) (string, error) {
+func (s *MemoryQuerySkill) runSearch(ctx context.Context, query, scope, tag string, limit int, includeRaw bool) (string, error) {
 	if limit <= 0 {
 		limit = defaultMemoryQueryLimit
 	}
@@ -624,12 +636,60 @@ func (s *MemoryQuerySkill) runSearch(ctx context.Context, query, scope, tag stri
 	b.WriteString("):\n")
 	if len(resp.Items) == 0 {
 		b.WriteString("- No matching visible memory entries found.")
-		return b.String(), nil
+	} else {
+		for _, item := range resp.Items {
+			b.WriteString("- " + formatMemoryItemLine(item, 280) + "\n")
+		}
 	}
-	for _, item := range resp.Items {
-		b.WriteString("- " + formatMemoryItemLine(item, 280) + "\n")
+	// Dual-track search: also query sanitized raw transcripts/task events when requested
+	// or automatically as a ground-truth fallback when curated search had 0 hits.
+	if s.cfg.GroundTruth != nil && (includeRaw || (len(resp.Items) == 0 && query != "")) {
+		rawLimit := limit
+		if rawLimit > 4 {
+			rawLimit = 4
+		}
+		if rawSection := s.formatRawGroundTruthSection(ctx, query, rawLimit); rawSection != "" {
+			if !strings.HasSuffix(b.String(), "\n") {
+				b.WriteByte('\n')
+			}
+			b.WriteString("\n" + rawSection)
+		}
 	}
 	return truncateSkillUTF8(strings.TrimRight(b.String(), "\n"), maxMemorySkillOutputBytes), nil
+}
+
+func (s *MemoryQuerySkill) runRawSearch(ctx context.Context, query string, limit int) (string, error) {
+	if s.cfg.GroundTruth == nil {
+		return "Raw transcript and task-event search is not configured on this assistant instance.", nil
+	}
+	if limit <= 0 {
+		limit = defaultMemoryQueryLimit
+	}
+	if limit > dreaming.MaxGroundTruthLimit {
+		limit = dreaming.MaxGroundTruthLimit
+	}
+	section := s.formatRawGroundTruthSection(ctx, query, limit)
+	if section == "" {
+		return fmt.Sprintf("Raw ground-truth search (query=%q): no matching sanitized conversation turns or task events found.", query), nil
+	}
+	return truncateSkillUTF8(section, maxMemorySkillOutputBytes), nil
+}
+
+func (s *MemoryQuerySkill) formatRawGroundTruthSection(ctx context.Context, query string, limit int) string {
+	turns, _ := s.cfg.GroundTruth.SearchTranscripts(ctx, query, time.Time{}, limit)
+	events, _ := s.cfg.GroundTruth.SearchTaskEvents(ctx, query, time.Time{}, limit)
+	if len(turns) == 0 && len(events) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Raw ground-truth matches (query=%q, turns=%d, task_events=%d):\n", query, len(turns), len(events))
+	for _, r := range turns {
+		fmt.Fprintf(&b, "- [%s | %s] (%s) %s\n", r.Ref, r.Timestamp.UTC().Format("2006-01-02 15:04Z"), nonEmptyOr(r.Scope, "chat"), truncateSkillUTF8(r.Summary, 240))
+	}
+	for _, r := range events {
+		fmt.Fprintf(&b, "- [%s | %s] (%s) %s\n", r.Ref, r.Timestamp.UTC().Format("2006-01-02 15:04Z"), nonEmptyOr(r.Scope, "task"), truncateSkillUTF8(r.Summary, 240))
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func formatScopeBreakdown(items []contracts.MemoryRetrieveItem) string {
