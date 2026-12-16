@@ -68,6 +68,8 @@ type Server struct {
 	ownerProfileOwnerID  string
 	issueTemplateStore   *IssueTemplateStore
 	issueTemplateOwnerID string
+	a2aRoomStore         *A2ARoomStore
+	a2aRoomOwnerID       string
 	runtimeSettings      *RuntimeSettingsController
 }
 
@@ -196,6 +198,7 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("POST /v1/turns/{id}/manifest", s.requireAuth(s.handleSnapshotManifest))
 	s.mux.HandleFunc("GET /v1/turns/{id}/trace", s.requireAuth(s.handleSnapshotTrace))
 	s.registerHandoffRoutes()
+	s.registerA2ARoomRoutes()
 	return s
 }
 

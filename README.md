@@ -58,6 +58,23 @@ With `persona_file` configured, the assistant-core API uses the same access cont
 
 To roll back, read the active digest from `GET /v1/persona/base` and apply an earlier version. Applying a version hot-reloads Lane 1. Deleting an applied version leaves the active persona in place.
 
+---
+
+## A2A Collaboration Rooms & 5-Tool MCP Bridge (`pm-mcp`)
+
+`assistant-core` exposes task-scoped **A2A collaboration rooms** (`/v1/a2a/rooms`, managed live from Cockpit under **Operate → Workflows → A2A Collaboration Rooms**) plus a zero-dependency stdio MCP bridge (`cmd/pm-mcp`) so any MCP-capable agent (Claude Code, Codex, Antigravity, OpenCode) can join cross-device collaboration rooms without custom Go wrappers:
+
+- **5 MCP tools**: `room_list_or_join`, `room_read_since` (resumable `since_seq` cursor + deterministic `(lamport_clock, sender_node, seq)` ordering), `room_post` (single-writer `sender_seq` + `@mention` wakeups), `room_ask` (causal question tree), and `memory_search` (room-scoped public memory only).
+- **Hard code-level isolation**: private/personal/sensitive/restricted claims and `core`/`private`/`personal`/`persona`/`diary` scopes are rejected in code; worker tokens cannot create/close rooms or access `/v1/memory/retrieve`.
+- **Anti-deadlock & zero-LLM watchdog**: `room_ask` rejects cycles (`409 a2a_deadlock_cycle`), halves cross-hop ask budget per delegation (`floor(parent_budget / 2)`, `429 a2a_budget_exhausted`), never wakes unmentioned agents (`wake_required=false`), and times out stale asks deterministically in Go.
+
+```bash
+export PM_CORE_URL="http://127.0.0.1:14300"
+export PM_AUTH_TOKEN="<worker-or-user-device-token>"
+export PM_AGENT_ID="codex-pc"
+go run ./cmd/pm-mcp --role worker
+```
+
 ## Architecture Overview
 
 ### Layer 1: Distributed Model Hub (Same-LAN Direct + VPS Discovery/Relay)

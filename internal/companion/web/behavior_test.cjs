@@ -43,7 +43,7 @@ class Element {
 
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "stickers-meta", "stickers-feedback", "stickers-list", "github-issue-templates-list", "github-issue-templates-status", "status-summary-text", "inbox-approvals-summary", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-models-picker", "settings-models-count", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "context-freeze-summary", "freeze-memory-badge", "freeze-persona-badge", "freeze-diary-badge", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
+    assert.ok(!["handoffs", "handoff-detail", "routines", "a2a-rooms-list", "a2a-room-meta", "a2a-room-messages", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "stickers-meta", "stickers-feedback", "stickers-list", "github-issue-templates-list", "github-issue-templates-status", "status-summary-text", "inbox-approvals-summary", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-models-picker", "settings-models-count", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "context-freeze-summary", "freeze-memory-badge", "freeze-persona-badge", "freeze-diary-badge", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
     assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
     this.textContent = "";
   }
@@ -132,6 +132,7 @@ const defaults = new Map([
   ["/local/outbox", {}],
   ["/local/handoffs", { handoffs: [] }],
   ["/local/routines", { routines: [], stale: false }],
+  ["/local/a2a/rooms", { rooms: [] }],
   ["/local/tasks", { tasks: [] }],
   ["/local/devices", {
     devices: [{ id: "worker-alpha", role: "worker", status: "busy", health: "healthy", working: 1, pending: 0 }],
@@ -1850,6 +1851,69 @@ const run = async () => {
   assert.equal(findSEButtons(get("tasks-list"), "Approve").length, 2);
   assert.equal(findSEButtons(get("tasks-list"), "Reject").length, 2);
   assert.match(get("tasks-list").textContent, /Edit in Telegram/);
+
+  // A2A Collaboration Rooms Cockpit flow + pure-DOM XSS check
+  const a2aRoom = {
+    room_id: "hive-ui-1",
+    title: "Hive UI " + hostile,
+    topic: "Cross-device review",
+    task_context: "Verify MCP bridge",
+    allowed_memory_scopes: ["project:mesh"],
+    status: "open",
+    default_ask_budget: 4,
+    stale_timeout_seconds: 120,
+    room_clock: 2,
+    member_count: 2,
+    open_asks_count: 1
+  };
+  const a2aDetail = {
+    room: a2aRoom,
+    members: [
+      { agent_id: "codex-pc", device_id: "win-pc", role: "worker" },
+      { agent_id: "judge-mac", device_id: "mac-pro", role: "reviewer" }
+    ],
+    messages: [
+      { seq: 1, message_id: "ask_1", sender_agent: "codex-pc", sender_node: "win-pc", lamport_clock: 2, kind: "ask", body: "Audit " + hostile, ask_status: "open", ask_budget: 4, ask_chain: ["codex-pc"], mentions: ["judge-mac"] }
+    ],
+    open_asks: []
+  };
+  fill(get("a2a-create-form"), {
+    room_id: "hive-ui-1",
+    title: "Hive UI Review",
+    topic: "Cross-device review",
+    allowed_memory_scopes: "project:mesh, docs",
+    default_ask_budget: "4",
+    stale_timeout_seconds: "120",
+    task_context: "Verify MCP bridge"
+  });
+  enqueue("POST", "/local/a2a/rooms", response(201, a2aRoom));
+  defaults.set("/local/a2a/rooms", { rooms: [a2aRoom] });
+  enqueue("GET", "/local/a2a/rooms/hive-ui-1", response(200, a2aDetail));
+  await get("a2a-create-form").dispatch("submit");
+  const a2aCreateCall = calls.filter(c => c.url === "/local/a2a/rooms" && c.method === "POST").at(-1);
+  assert.deepEqual(JSON.parse(a2aCreateCall.body).allowed_memory_scopes, ["project:mesh", "docs"]);
+  assert.ok(get("a2a-rooms-list").textContent.includes(hostile));
+  assert.equal(get("a2a-room-detail").hidden, false);
+  assert.ok(get("a2a-room-messages").textContent.includes("budget:4"));
+  assert.ok(get("a2a-room-messages").textContent.includes(hostile));
+
+  get("a2a-post-body").value = "@judge-mac please check";
+  enqueue("POST", "/local/a2a/rooms/hive-ui-1/messages", response(201, { wake_targets: ["judge-mac"] }));
+  enqueue("GET", "/local/a2a/rooms/hive-ui-1", response(200, a2aDetail));
+  await get("a2a-post-form").dispatch("submit");
+  const a2aPostCall = calls.filter(c => c.url === "/local/a2a/rooms/hive-ui-1/messages" && c.method === "POST").at(-1);
+  assert.deepEqual(JSON.parse(a2aPostCall.body), { sender_agent: "super-agent", body: "@judge-mac please check" });
+
+  enqueue("POST", "/local/a2a/rooms/hive-ui-1/sweep", response(200, { timed_out_count: 1, watchdog_messages: [] }));
+  enqueue("GET", "/local/a2a/rooms/hive-ui-1", response(200, a2aDetail));
+  await get("a2a-room-sweep").dispatch("click");
+
+  const closedRoom = { ...a2aRoom, status: "closed" };
+  enqueue("POST", "/local/a2a/rooms/hive-ui-1/close", response(200, closedRoom));
+  defaults.set("/local/a2a/rooms", { rooms: [closedRoom] });
+  enqueue("GET", "/local/a2a/rooms/hive-ui-1", response(200, { ...a2aDetail, room: closedRoom }));
+  await get("a2a-room-close").dispatch("click");
+  assert.equal(get("a2a-room-close").disabled, true);
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");

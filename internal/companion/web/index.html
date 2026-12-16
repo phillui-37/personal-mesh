@@ -2080,6 +2080,79 @@
                     </form>
                   </details>
                 </section>
+
+                <section id="a2a-rooms-section">
+                  <div class="card-header">
+                    <div>
+                      <h2 style="margin: 0; border: 0; padding: 0;">A2A Collaboration Rooms</h2>
+                      <p class="muted" style="margin: 4px 0 0;">Task-scoped cross-device agent rooms via 5-tool MCP bridge — private memory hard-isolated, @mention wakeups only, anti-deadlock ask budgets.</p>
+                    </div>
+                    <button id="a2a-rooms-refresh" class="secondary" type="button" style="margin: 0;">Refresh Rooms</button>
+                  </div>
+                  <div id="a2a-rooms-list"></div>
+
+                  <article id="a2a-room-detail" class="card" hidden>
+                    <div class="card-header">
+                      <h3 style="margin: 0;">Selected A2A Room</h3>
+                      <div class="toolbar" style="margin: 0;">
+                        <button id="a2a-room-sweep" class="secondary" type="button" style="margin: 0;">Watchdog Sweep</button>
+                        <button id="a2a-room-close" class="secondary" type="button" style="margin: 0;">Close Room</button>
+                      </div>
+                    </div>
+                    <div id="a2a-room-meta"></div>
+                    <div id="a2a-room-messages" aria-live="polite" style="margin-top: 12px;"></div>
+                    <form id="a2a-post-form" style="margin-top: 12px;">
+                      <div class="form-grid">
+                        <div class="form-field full">
+                          <label for="a2a-post-body">Post as super-agent (use @agent-id to wake specific agent)</label>
+                          <input id="a2a-post-body" name="body" type="text" required placeholder="@codex-pc please verify tests">
+                        </div>
+                      </div>
+                      <div class="toolbar">
+                        <button type="submit">Send to Room</button>
+                      </div>
+                    </form>
+                  </article>
+
+                  <details class="panel-collapse">
+                    <summary>Create new A2A room</summary>
+                    <form id="a2a-create-form">
+                      <div class="form-grid">
+                        <div class="form-field">
+                          <label for="a2a-create-id">Room ID (optional slug)</label>
+                          <input id="a2a-create-id" name="room_id" pattern="[a-z0-9][a-z0-9_\-]{0,63}" placeholder="pr-review-42">
+                        </div>
+                        <div class="form-field">
+                          <label for="a2a-create-title">Title</label>
+                          <input id="a2a-create-title" name="title" required placeholder="PR #42 Cross-Device Review">
+                        </div>
+                        <div class="form-field">
+                          <label for="a2a-create-topic">Topic</label>
+                          <input id="a2a-create-topic" name="topic" placeholder="Implement &amp; review feature branch">
+                        </div>
+                        <div class="form-field">
+                          <label for="a2a-create-scopes">Allowed public memory scopes (comma-separated; private/core blocked)</label>
+                          <input id="a2a-create-scopes" name="allowed_memory_scopes" placeholder="project:mesh, docs">
+                        </div>
+                        <div class="form-field">
+                          <label for="a2a-create-budget">Default ask budget (1–16, halves per hop)</label>
+                          <input id="a2a-create-budget" name="default_ask_budget" type="number" min="1" max="16" value="4">
+                        </div>
+                        <div class="form-field">
+                          <label for="a2a-create-timeout">Watchdog timeout (seconds, 30–86400)</label>
+                          <input id="a2a-create-timeout" name="stale_timeout_seconds" type="number" min="30" max="86400" value="300">
+                        </div>
+                        <div class="form-field full">
+                          <label for="a2a-create-context">Task-scoped context (never include private secrets)</label>
+                          <textarea id="a2a-create-context" name="task_context" placeholder="Goal, repo branch, and acceptance checks..."></textarea>
+                        </div>
+                      </div>
+                      <div class="toolbar">
+                        <button type="submit">Create A2A room</button>
+                      </div>
+                    </form>
+                  </details>
+                </section>
               </div>
             </div>
           </div>
@@ -4831,6 +4904,186 @@
         const { routines, stale } = await request("/local/routines");
         if (sequence === routineListSequence) renderRoutines(routines, stale);
       };
+
+      let a2aRoomListSequence = 0;
+      let selectedA2ARoomID = "";
+
+      const renderA2ARoomDetail = (detail) => {
+        const panel = document.getElementById("a2a-room-detail");
+        const metaEl = document.getElementById("a2a-room-meta");
+        const msgsEl = document.getElementById("a2a-room-messages");
+        const closeBtn = document.getElementById("a2a-room-close");
+        const postForm = document.getElementById("a2a-post-form");
+        if (!detail || !detail.room) {
+          panel.hidden = true;
+          metaEl.replaceChildren();
+          msgsEl.replaceChildren();
+          return;
+        }
+        const room = detail.room;
+        selectedA2ARoomID = room.room_id;
+        panel.hidden = false;
+        closeBtn.disabled = room.status !== "open";
+        postForm.hidden = room.status !== "open";
+
+        const members = Array.isArray(detail.members) ? detail.members : [];
+        const scopesText = (room.allowed_memory_scopes && room.allowed_memory_scopes.length)
+          ? room.allowed_memory_scopes.join(", ")
+          : "(room-only, no external scopes)";
+        const metaLines = [
+          element("p", `${room.title} (${room.room_id}) · status: ${room.status} · clock: ${room.room_clock || 0} · ask budget: ${room.default_ask_budget} · watchdog: ${room.stale_timeout_seconds}s`),
+          room.topic ? element("p", `Topic: ${room.topic}`, "muted") : null,
+          room.task_context ? element("p", `Task context: ${room.task_context}`) : null,
+          element("p", `Allowed public memory scopes: ${scopesText}`, "muted"),
+          element("p", members.length
+            ? "Members: " + members.map((m) => `${m.agent_id} [${m.role}${m.device_id ? "@" + m.device_id : ""}]`).join(", ")
+            : "Members: none joined yet", "muted")
+        ].filter(Boolean);
+        metaEl.replaceChildren(...metaLines);
+
+        const msgs = Array.isArray(detail.messages) ? detail.messages : [];
+        const nodes = msgs.map((m) => {
+          const item = element("article", "", "card");
+          const head = element("div", "", "card-header");
+          const headerText = `[clock:${m.lamport_clock} · ${m.sender_node || m.sender_agent}] ${m.sender_agent} (${m.kind})`;
+          head.appendChild(element("strong", headerText));
+          if (m.kind === "ask") {
+            const chain = Array.isArray(m.ask_chain) ? m.ask_chain.join(" -> ") : "";
+            const badgeText = `ask:${m.ask_status || "open"} · budget:${m.ask_budget}${chain ? " · chain:" + chain : ""}`;
+            head.appendChild(element("span", badgeText, m.ask_status === "open" ? "badge badge-warn" : "badge"));
+          } else if (Array.isArray(m.mentions) && m.mentions.length) {
+            head.appendChild(element("span", "wake: " + m.mentions.map((x) => "@" + x).join(" "), "badge"));
+          }
+          item.appendChild(head);
+          item.appendChild(element("p", m.body || ""));
+          return item;
+        });
+        msgsEl.replaceChildren(...(nodes.length ? nodes : [emptyBox("No messages in this room yet.")]));
+      };
+
+      const inspectA2ARoom = async (roomID) => {
+        if (!roomID) return;
+        const detail = await request(`/local/a2a/rooms/${encodeURIComponent(roomID)}`);
+        renderA2ARoomDetail(detail);
+      };
+
+      const renderA2ARooms = (rooms) => {
+        const list = Array.isArray(rooms) ? rooms : [];
+        const cards = list.map((room) => {
+          const card = element("article", "", "card");
+          const header = element("div", "", "card-header");
+          header.appendChild(element("strong", `${room.title} (${room.room_id})`));
+          header.appendChild(element("span", room.status === "open" ? "open" : "closed", room.status === "open" ? "badge badge-ok" : "badge"));
+          card.appendChild(header);
+          const summary = `Members: ${room.member_count || 0} · Open asks: ${room.open_asks_count || 0} · Clock: ${room.room_clock || 0} · Ask budget: ${room.default_ask_budget}`;
+          card.appendChild(element("p", summary, "muted"));
+          if (room.topic) card.appendChild(element("p", room.topic));
+          const actions = element("div", "", "toolbar");
+          const inspectBtn = element("button", "Inspect", "secondary");
+          inspectBtn.type = "button";
+          inspectBtn.addEventListener("click", () => {
+            inspectA2ARoom(room.room_id).catch((err) => showMessage("Failed to load A2A room: " + err.message, true));
+          });
+          actions.appendChild(inspectBtn);
+          card.appendChild(actions);
+          return card;
+        });
+        document.getElementById("a2a-rooms-list").replaceChildren(
+          ...(cards.length ? cards : [emptyBox("No A2A collaboration rooms yet.")])
+        );
+      };
+
+      const refreshA2ARooms = async () => {
+        const sequence = ++a2aRoomListSequence;
+        try {
+          const data = await request("/local/a2a/rooms");
+          if (sequence !== a2aRoomListSequence) return;
+          const rooms = Array.isArray(data?.rooms) ? data.rooms : [];
+          renderA2ARooms(rooms);
+          if (selectedA2ARoomID && rooms.some((r) => r.room_id === selectedA2ARoomID)) {
+            await inspectA2ARoom(selectedA2ARoomID);
+          }
+        } catch (err) {
+          if (sequence === a2aRoomListSequence) {
+            document.getElementById("a2a-rooms-list").replaceChildren(emptyBox("A2A rooms unavailable."));
+          }
+        }
+      };
+
+      document.getElementById("a2a-rooms-refresh").addEventListener("click", () => {
+        refreshA2ARooms().catch((err) => showMessage(err.message, true));
+      });
+
+      document.getElementById("a2a-create-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const rawID = document.getElementById("a2a-create-id").value.trim();
+        const title = document.getElementById("a2a-create-title").value.trim();
+        const topic = document.getElementById("a2a-create-topic").value.trim();
+        const taskContext = document.getElementById("a2a-create-context").value.trim();
+        const scopesRaw = document.getElementById("a2a-create-scopes").value.trim();
+        const scopes = scopesRaw ? scopesRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+        const budget = Number(document.getElementById("a2a-create-budget").value) || 4;
+        const staleSec = Number(document.getElementById("a2a-create-timeout").value) || 300;
+        const payload = {
+          title,
+          topic,
+          task_context: taskContext,
+          allowed_memory_scopes: scopes,
+          default_ask_budget: budget,
+          stale_timeout_seconds: staleSec
+        };
+        if (rawID) payload.room_id = rawID;
+        try {
+          const created = await request("/local/a2a/rooms", { method: "POST", body: JSON.stringify(payload) });
+          selectedA2ARoomID = created.room_id || rawID;
+          form.reset();
+          showMessage(`A2A room ${selectedA2ARoomID} created.`);
+          await refreshA2ARooms();
+        } catch (err) {
+          showMessage("Create A2A room failed: " + err.message, true);
+        }
+      });
+
+      document.getElementById("a2a-post-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (!selectedA2ARoomID) return;
+        const bodyInput = document.getElementById("a2a-post-body");
+        const body = bodyInput.value.trim();
+        if (!body) return;
+        try {
+          await request(`/local/a2a/rooms/${encodeURIComponent(selectedA2ARoomID)}/messages`, {
+            method: "POST",
+            body: JSON.stringify({ sender_agent: "super-agent", body })
+          });
+          bodyInput.value = "";
+          await inspectA2ARoom(selectedA2ARoomID);
+        } catch (err) {
+          showMessage("Post to A2A room failed: " + err.message, true);
+        }
+      });
+
+      document.getElementById("a2a-room-sweep").addEventListener("click", async () => {
+        if (!selectedA2ARoomID) return;
+        try {
+          const res = await request(`/local/a2a/rooms/${encodeURIComponent(selectedA2ARoomID)}/sweep`, { method: "POST" });
+          showMessage(`Watchdog sweep completed: ${res.timed_out_count || 0} stale ask(s) timed out.`);
+          await inspectA2ARoom(selectedA2ARoomID);
+        } catch (err) {
+          showMessage("Watchdog sweep failed: " + err.message, true);
+        }
+      });
+
+      document.getElementById("a2a-room-close").addEventListener("click", async () => {
+        if (!selectedA2ARoomID) return;
+        try {
+          await request(`/local/a2a/rooms/${encodeURIComponent(selectedA2ARoomID)}/close`, { method: "POST" });
+          showMessage(`A2A room ${selectedA2ARoomID} closed.`);
+          await refreshA2ARooms();
+        } catch (err) {
+          showMessage("Close A2A room failed: " + err.message, true);
+        }
+      });
 
       const safeIdentifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
       const templateFields = (values) => {
@@ -8502,6 +8755,7 @@
           loadMemoryEmbeddings(),
           refreshHandoffs(),
           refreshRoutines(),
+          refreshA2ARooms(),
           refreshTasks(),
           refreshDevices(),
           loadPersonaBase(),
