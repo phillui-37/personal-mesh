@@ -74,6 +74,8 @@ type HousekeepReport struct {
 	TerminalTasksPruned      int64     `json:"terminal_tasks_pruned"`
 	RetrievalAuditsPruned    int64     `json:"retrieval_audits_pruned"`
 	DeviceOutboxEventsPruned int64     `json:"device_outbox_events_pruned"`
+	TelegramRefsPruned       int64     `json:"telegram_refs_pruned"`
+	ProactiveTurnsPruned     int64     `json:"proactive_turns_pruned"`
 	VacuumRan                bool      `json:"vacuum_ran"`
 	VacuumStatements         []string  `json:"vacuum_statements,omitempty"`
 }
@@ -136,8 +138,8 @@ func RunDBHousekeep(
 		},
 		{
 			name:      "terminal_outbox",
-			countSQL:  `SELECT COUNT(*) FROM outbox_actions WHERE status IN ('delivered', 'failed') AND created_at < $1 AND task_id IN (SELECT id FROM tasks WHERE status IN ('completed', 'failed', 'cancelled'))`,
-			deleteSQL: `DELETE FROM outbox_actions WHERE status IN ('delivered', 'failed') AND created_at < $1 AND task_id IN (SELECT id FROM tasks WHERE status IN ('completed', 'failed', 'cancelled'))`,
+			countSQL:  `SELECT COUNT(*) FROM outbox_actions WHERE status IN ('delivered', 'failed', 'dropped') AND created_at < $1 AND task_id IN (SELECT id FROM tasks WHERE status IN ('completed', 'failed', 'cancelled'))`,
+			deleteSQL: `DELETE FROM outbox_actions WHERE status IN ('delivered', 'failed', 'dropped') AND created_at < $1 AND task_id IN (SELECT id FROM tasks WHERE status IN ('completed', 'failed', 'cancelled'))`,
 			cutoff:    cutOutbox,
 			dest:      &rep.TerminalOutboxPruned,
 		},
@@ -161,6 +163,20 @@ func RunDBHousekeep(
 			deleteSQL: `DELETE FROM device_outbox_events WHERE created_at < $1 AND target_device_id <> '' AND EXISTS (SELECT 1 FROM device_outbox_acks a WHERE a.event_seq = device_outbox_events.event_seq AND a.device_id = device_outbox_events.target_device_id)`,
 			cutoff:    cutDevOutbox,
 			dest:      &rep.DeviceOutboxEventsPruned,
+		},
+		{
+			name:      "telegram_message_refs",
+			countSQL:  `SELECT COUNT(*) FROM telegram_message_refs WHERE created_at < $1`,
+			deleteSQL: `DELETE FROM telegram_message_refs WHERE created_at < $1`,
+			cutoff:    cutSignals,
+			dest:      &rep.TelegramRefsPruned,
+		},
+		{
+			name:      "proactive_turns",
+			countSQL:  `SELECT COUNT(*) FROM proactive_turns WHERE created_at < $1 AND NOT (kind = 'proactive_chat' AND acknowledged_at IS NULL AND status IN ('pending', 'delivered', 'uncertain'))`,
+			deleteSQL: `DELETE FROM proactive_turns WHERE created_at < $1 AND NOT (kind = 'proactive_chat' AND acknowledged_at IS NULL AND status IN ('pending', 'delivered', 'uncertain'))`,
+			cutoff:    cutSignals,
+			dest:      &rep.ProactiveTurnsPruned,
 		},
 	}
 

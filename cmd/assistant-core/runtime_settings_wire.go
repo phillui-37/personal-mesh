@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/phillui-37/personal-mesh/adapters/consumers/reply"
 	"github.com/phillui-37/personal-mesh/adapters/emitters/cron"
 	"github.com/phillui-37/personal-mesh/internal/assistant"
 	"github.com/phillui-37/personal-mesh/pkg/logging"
@@ -130,6 +131,11 @@ type runtimeHotReloadRefs struct {
 	opsLogsLocalOnly      *bool
 	notificationsMu       *sync.RWMutex
 	notificationsCfg      *assistant.NotificationsConfig
+	proactiveMu           *sync.RWMutex
+	proactiveCfg          *assistant.ProactiveConfig
+	quietHoursMu          *sync.RWMutex
+	quietHoursCfg         *reply.QuietHours
+	replyConsumers        []*reply.Consumer
 	holdAllNonOwnerMu     *sync.RWMutex
 	holdAllNonOwnerIssues *bool
 	contextFreezeMu           *sync.RWMutex
@@ -148,6 +154,42 @@ func cloneNotificationsConfig(cfg assistant.NotificationsConfig) assistant.Notif
 	}
 	if cfg.Events != nil {
 		out.Events = append([]string(nil), cfg.Events...)
+	}
+	return out
+}
+
+func cloneProactiveConfig(cfg assistant.ProactiveConfig) assistant.ProactiveConfig {
+	out := cfg
+	if cfg.ChannelOrder != nil {
+		out.ChannelOrder = append([]string(nil), cfg.ChannelOrder...)
+	}
+	if cfg.Approvals.GitHubEnabled != nil {
+		v := *cfg.Approvals.GitHubEnabled
+		out.Approvals.GitHubEnabled = &v
+	}
+	if cfg.Approvals.SelfEvolveEnabled != nil {
+		v := *cfg.Approvals.SelfEvolveEnabled
+		out.Approvals.SelfEvolveEnabled = &v
+	}
+	if cfg.Approvals.ReminderHours != nil {
+		v := *cfg.Approvals.ReminderHours
+		out.Approvals.ReminderHours = &v
+	}
+	if cfg.Approvals.UrgentBypassQuiet != nil {
+		v := *cfg.Approvals.UrgentBypassQuiet
+		out.Approvals.UrgentBypassQuiet = &v
+	}
+	if cfg.Chat.MaxJitterMins != nil {
+		v := *cfg.Chat.MaxJitterMins
+		out.Chat.MaxJitterMins = &v
+	}
+	if cfg.TelegramReactions.InboundEnabled != nil {
+		v := *cfg.TelegramReactions.InboundEnabled
+		out.TelegramReactions.InboundEnabled = &v
+	}
+	if cfg.TelegramReactions.OutboundEnabled != nil {
+		v := *cfg.TelegramReactions.OutboundEnabled
+		out.TelegramReactions.OutboundEnabled = &v
 	}
 	return out
 }
@@ -304,6 +346,34 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 		}
 		hotReloaded = append(hotReloaded, "notifications")
 	}
+	if hasKey("consumers") || hasKey("proactive") {
+		qh := reply.QuietHours{
+			Start:    eff.Consumers.QuietHoursStart,
+			End:      eff.Consumers.QuietHoursEnd,
+			Timezone: eff.Proactive.EffectiveTimezone(eff.Consumers),
+		}
+		if r.quietHoursMu != nil && r.quietHoursCfg != nil {
+			r.quietHoursMu.Lock()
+			*r.quietHoursCfg = qh
+			r.quietHoursMu.Unlock()
+		}
+		for _, rc := range r.replyConsumers {
+			if rc != nil {
+				rc.UpdateQuietHours(qh)
+			}
+		}
+		if hasKey("consumers") {
+			hotReloaded = append(hotReloaded, "consumers")
+		}
+		if hasKey("proactive") {
+			if r.proactiveMu != nil && r.proactiveCfg != nil {
+				r.proactiveMu.Lock()
+				*r.proactiveCfg = cloneProactiveConfig(eff.Proactive)
+				r.proactiveMu.Unlock()
+			}
+			hotReloaded = append(hotReloaded, "proactive")
+		}
+	}
 	if hasKey("github_webhook") {
 		if r.holdAllNonOwnerMu != nil && r.holdAllNonOwnerIssues != nil {
 			r.holdAllNonOwnerMu.Lock()
@@ -348,7 +418,6 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 		"vision",
 		"web_search",
 		"telegram_poller",
-		"consumers",
 		"persona_digest",
 		"route_probe_urls",
 		"poll_interval_ms",

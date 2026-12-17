@@ -71,6 +71,7 @@ type Server struct {
 	a2aRoomStore         *A2ARoomStore
 	a2aRoomOwnerID       string
 	runtimeSettings      *RuntimeSettingsController
+	proactiveCtrl        *ProactiveController
 }
 
 // NewServer constructs an HTTP API handler backed by an embedded MemoryLedger for shared memory.
@@ -154,6 +155,8 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("PUT /v1/settings/secrets/{name}", s.requireAuth(s.requireUserRole(s.handlePutRuntimeSecret)))
 	s.mux.HandleFunc("DELETE /v1/settings/secrets/{name}", s.requireAuth(s.requireUserRole(s.handleDeleteRuntimeSecret)))
 	s.mux.HandleFunc("POST /v1/settings/cron/{name}/run", s.requireAuth(s.requireUserRole(s.handleRunCronNow)))
+	s.mux.HandleFunc("GET /v1/proactive/status", s.requireAuth(s.requireUserRole(s.handleGetProactiveStatus)))
+	s.mux.HandleFunc("POST /v1/proactive/approvals/digest-now", s.requireAuth(s.requireUserRole(s.handlePostProactiveDigestNow)))
 	for _, pattern := range []string{"POST /v1/devices/managed", "PUT /v1/devices/managed/{id}", "DELETE /v1/devices/managed/{id}", "POST /v1/devices/managed/{id}/attach", "POST /v1/devices/managed/{id}/detach"} {
 		s.mux.HandleFunc(pattern, s.requireAuth(s.requireUserRole(s.manageDevice)))
 	}

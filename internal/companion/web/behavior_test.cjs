@@ -1915,6 +1915,85 @@ const run = async () => {
   await get("a2a-room-close").dispatch("click");
   assert.equal(get("a2a-room-close").disabled, true);
 
+  // Proactive Outreach settings, Digest Now button, and clickable WebReply approval buttons
+  get("cfg-quiet-start").value = "23:00";
+  get("cfg-quiet-end").value = "08:00";
+  get("cfg-quiet-tz").value = "Asia/Hong_Kong";
+  get("cfg-proactive-order").value = "telegram,web";
+  get("cfg-proactive-gh-enabled").checked = true;
+  get("cfg-proactive-se-enabled").checked = true;
+  get("cfg-proactive-urgent-bypass").checked = true;
+  get("cfg-proactive-se-time").value = "09:30";
+  get("cfg-proactive-ttl").value = "24";
+  get("cfg-proactive-reminder").value = "4";
+  get("cfg-tg-react-in").checked = true;
+  get("cfg-tg-react-out").checked = true;
+  enqueue("PUT", "/local/settings", response(200, {
+    effective: {
+      ...defaults.get("/local/settings").effective,
+      consumers: { quiet_hours_start: "23:00", quiet_hours_end: "08:00", quiet_hours_timezone: "Asia/Hong_Kong" },
+      proactive: {
+        channel_order: ["telegram", "web"],
+        timezone: "Asia/Hong_Kong",
+        approvals: { github_enabled: true, self_evolve_enabled: true, self_evolve_digest_time: "09:30", approval_ttl_hours: 24, reminder_hours: 4, urgent_bypass_quiet: true },
+        telegram_reactions: { inbound_enabled: true, outbound_enabled: true }
+      }
+    },
+    hot_reloaded: ["consumers", "proactive"],
+    restart_required: []
+  }));
+  enqueue("GET", "/local/proactive/status", response(200, {
+    resolved_channel: "telegram",
+    quiet_hours_timezone: "Asia/Hong_Kong",
+    quiet_hours_active: false,
+    unnotified_self_evolve_count: 2
+  }));
+  enqueue("GET", "/local/proactive/status", response(200, {
+    resolved_channel: "telegram",
+    quiet_hours_timezone: "Asia/Hong_Kong",
+    quiet_hours_active: false,
+    unnotified_self_evolve_count: 2
+  }));
+  await get("settings-channels-form").dispatch("submit");
+  const proactivePut = calls.findLast((c) => c.method === "PUT" && c.url === "/local/settings");
+  const proactiveBody = JSON.parse(proactivePut.body);
+  assert.deepEqual(proactiveBody.proactive.channel_order, ["telegram", "web"]);
+  assert.equal(proactiveBody.consumers.quiet_hours_timezone, "Asia/Hong_Kong");
+  assert.ok(get("proactive-status-summary").textContent.includes("Asia/Hong_Kong"));
+
+  enqueue("POST", "/local/proactive/approvals/digest-now", response(200, {
+    dispatched: true,
+    proposal_ids: ["seprop-1"],
+    channel: "telegram",
+    message: "Queued 1 self-evolve proposal(s) via telegram."
+  }));
+  enqueue("GET", "/local/proactive/status", response(200, {
+    resolved_channel: "telegram",
+    quiet_hours_timezone: "Asia/Hong_Kong",
+    quiet_hours_active: false,
+    unnotified_self_evolve_count: 0
+  }));
+  enqueue("GET", "/local/chat/replies", response(200, {
+    replies: [{
+      action_id: "act-se-digest-1",
+      task_id: "task-proactive-1",
+      kind: "self_evolve_digest",
+      text: "[Self-Evolve Proposals] 1 pending " + hostile,
+      buttons: [[
+        { label: "✓ #1 Approve", data: "/approve seprop-1" },
+        { label: "✗ #1 Reject", data: "/reject seprop-1" }
+      ]],
+      delivered_at: "2026-12-17T01:00:00Z"
+    }]
+  }));
+  await get("proactive-digest-now-btn").dispatch("click");
+  const approveBtns = findSEButtons(get("chat-feed"), "✓ #1 Approve");
+  assert.equal(approveBtns.length, 1);
+  enqueue("POST", "/local/chat", response(200, { seq: 999, lane: "interactive" }));
+  await approveBtns[0].dispatch("click");
+  const approveChatCall = calls.findLast((c) => c.method === "POST" && c.url === "/local/chat");
+  assert.deepEqual(JSON.parse(approveChatCall.body), { text: "/approve seprop-1" });
+
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");
 };

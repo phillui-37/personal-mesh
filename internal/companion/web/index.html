@@ -3019,8 +3019,36 @@
                     <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
                       <label style="flex: 1 1 120px;">Quiet Hours Start (HH:MM)<input id="cfg-quiet-start" name="quiet_start" placeholder="23:00"></label>
                       <label style="flex: 1 1 120px;">Quiet Hours End (HH:MM)<input id="cfg-quiet-end" name="quiet_end" placeholder="08:00"></label>
+                      <label style="flex: 1 1 160px;">Timezone (IANA)<input id="cfg-quiet-tz" name="quiet_tz" placeholder="Asia/Hong_Kong"></label>
                     </div>
                     <p class="muted" style="margin: 4px 0 8px;">Capability-bearing reply webhook URLs (<code>reply_webhook_url</code>, <code>reply_email_webhook_url</code>) are managed in Write-Only Integration Secrets so they are never returned in plaintext.</p>
+
+                    <h4>Proactive Outreach &amp; Telegram Reactions</h4>
+                    <p id="proactive-status-summary" class="muted" style="margin: 4px 0 8px;">Delivery channel priority always keeps Web as the final fallback.</p>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 2 1 220px;">Delivery Channel Priority (Web locked last)
+                        <select id="cfg-proactive-order" name="proactive_order">
+                          <option value="telegram,web">Telegram first -&gt; Web fallback</option>
+                          <option value="web">Web only (final fallback)</option>
+                        </select>
+                      </label>
+                      <label style="flex: 1 1 160px;">Proactive TG Chat ID (optional)<input id="cfg-proactive-tg-chat" name="proactive_tg_chat" placeholder="auto from allowed DM"></label>
+                    </div>
+                    <div class="toolbar" style="gap: 14px; flex-wrap: wrap;">
+                      <label><input id="cfg-proactive-gh-enabled" name="proactive_gh_enabled" type="checkbox"> Proactive GitHub Approvals</label>
+                      <label><input id="cfg-proactive-se-enabled" name="proactive_se_enabled" type="checkbox"> Daily Self-Evolve Digest</label>
+                      <label><input id="cfg-proactive-urgent-bypass" name="proactive_urgent_bypass" type="checkbox"> Urgent Approvals Bypass Quiet Hours</label>
+                    </div>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 140px;">Self-Evolve Digest Time<input id="cfg-proactive-se-time" name="proactive_se_time" placeholder="09:00"></label>
+                      <label style="flex: 1 1 110px;">Approval TTL (h)<input id="cfg-proactive-ttl" name="proactive_ttl" type="number" min="1" max="168"></label>
+                      <label style="flex: 1 1 130px;">Reminder After (h, 0=off)<input id="cfg-proactive-reminder" name="proactive_reminder" type="number" min="0" max="72"></label>
+                    </div>
+                    <div class="toolbar" style="gap: 14px; flex-wrap: wrap;">
+                      <label><input id="cfg-tg-react-in" name="tg_react_in" type="checkbox"> Receive Telegram Emoji Reactions</label>
+                      <label><input id="cfg-tg-react-out" name="tg_react_out" type="checkbox"> Send Telegram Emoji Reactions</label>
+                      <button id="proactive-digest-now-btn" type="button" class="secondary" style="margin: 0;">Push Self-Evolve Digest Now</button>
+                    </div>
 
                     <h4>Nightly Persona Digest</h4>
                     <label><input id="cfg-pdigest-enabled" name="pdigest_enabled" type="checkbox"> Enable Persona Digest</label>
@@ -5993,6 +6021,46 @@
             if (String(rep.text || "").trim() !== "") {
               bodyParts.push(element("pre", String(rep.text || "")));
             }
+            if (Array.isArray(rep.buttons) && rep.buttons.length) {
+              rep.buttons.forEach((row) => {
+                if (!Array.isArray(row) || !row.length) return;
+                const btnRow = element("div", "", "toolbar");
+                if (btnRow.style) {
+                  btnRow.style.gap = "8px";
+                  btnRow.style.marginTop = "6px";
+                  btnRow.style.flexWrap = "wrap";
+                }
+                const rowButtons = [];
+                row.forEach((btn) => {
+                  const label = String(btn?.label || "").trim();
+                  const data = String(btn?.data || "").trim();
+                  if (!label || !data) return;
+                  const actionBtn = element("button", label, "secondary");
+                  actionBtn.type = "button";
+                  if (actionBtn.style) actionBtn.style.margin = "0";
+                  actionBtn.addEventListener("click", async () => {
+                    actionBtn.disabled = true;
+                    try {
+                      await request("/local/chat", {
+                        method: "POST",
+                        body: JSON.stringify({ text: data })
+                      });
+                      showMessage(`Sent ${data}.`);
+                      await refreshTasks();
+                    } catch (error) {
+                      showMessage(error.message, true);
+                    } finally {
+                      actionBtn.disabled = false;
+                    }
+                  });
+                  rowButtons.push(actionBtn);
+                });
+                if (rowButtons.length) {
+                  btnRow.replaceChildren(...rowButtons);
+                  bodyParts.push(btnRow);
+                }
+              });
+            }
             const sid = String(rep.sticker_id || "").trim();
             if (/^stk_[0-9a-f]{16}$/.test(sid)) {
               const img = document.createElement("img");
@@ -7932,6 +8000,21 @@
         settingsSetVal("cfg-notif-targets", JSON.stringify(eff.notifications?.targets || [], null, 2));
         settingsSetVal("cfg-quiet-start", eff.consumers?.quiet_hours_start || "");
         settingsSetVal("cfg-quiet-end", eff.consumers?.quiet_hours_end || "");
+        settingsSetVal("cfg-quiet-tz", eff.proactive?.timezone || eff.consumers?.quiet_hours_timezone || "UTC");
+        const orderArr = Array.isArray(eff.proactive?.channel_order) && eff.proactive.channel_order.length
+          ? eff.proactive.channel_order
+          : ["telegram", "web"];
+        settingsSetVal("cfg-proactive-order", orderArr.join(",") === "web" ? "web" : "telegram,web");
+        settingsSetVal("cfg-proactive-tg-chat", eff.proactive?.telegram_chat_id || "");
+        settingsSetCheck("cfg-proactive-gh-enabled", eff.proactive?.approvals?.github_enabled !== false);
+        settingsSetCheck("cfg-proactive-se-enabled", eff.proactive?.approvals?.self_evolve_enabled !== false);
+        settingsSetCheck("cfg-proactive-urgent-bypass", eff.proactive?.approvals?.urgent_bypass_quiet !== false);
+        settingsSetVal("cfg-proactive-se-time", eff.proactive?.approvals?.self_evolve_digest_time || "09:00");
+        settingsSetVal("cfg-proactive-ttl", eff.proactive?.approvals?.approval_ttl_hours ?? 24);
+        settingsSetVal("cfg-proactive-reminder", eff.proactive?.approvals?.reminder_hours ?? 4);
+        settingsSetCheck("cfg-tg-react-in", eff.proactive?.telegram_reactions?.inbound_enabled !== false);
+        settingsSetCheck("cfg-tg-react-out", eff.proactive?.telegram_reactions?.outbound_enabled !== false);
+        refreshProactiveStatus();
         settingsSetCheck("cfg-pdigest-enabled", eff.persona_digest?.enabled);
         settingsSetVal("cfg-pdigest-owner", eff.persona_digest?.owner_id || "");
         settingsSetVal("cfg-pdigest-chat", eff.persona_digest?.telegram_chat_id || "");
@@ -8154,7 +8237,28 @@
             },
             consumers: {
               quiet_hours_start: String(document.getElementById("cfg-quiet-start")?.value || "").trim(),
-              quiet_hours_end: String(document.getElementById("cfg-quiet-end")?.value || "").trim()
+              quiet_hours_end: String(document.getElementById("cfg-quiet-end")?.value || "").trim(),
+              quiet_hours_timezone: String(document.getElementById("cfg-quiet-tz")?.value || "").trim()
+            },
+            proactive: {
+              channel_order: String(document.getElementById("cfg-proactive-order")?.value || "telegram,web")
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean),
+              timezone: String(document.getElementById("cfg-quiet-tz")?.value || "").trim(),
+              telegram_chat_id: String(document.getElementById("cfg-proactive-tg-chat")?.value || "").trim(),
+              approvals: {
+                github_enabled: Boolean(document.getElementById("cfg-proactive-gh-enabled")?.checked),
+                self_evolve_enabled: Boolean(document.getElementById("cfg-proactive-se-enabled")?.checked),
+                urgent_bypass_quiet: Boolean(document.getElementById("cfg-proactive-urgent-bypass")?.checked),
+                self_evolve_digest_time: String(document.getElementById("cfg-proactive-se-time")?.value || "09:00").trim(),
+                approval_ttl_hours: settingsNum("cfg-proactive-ttl", 24),
+                reminder_hours: settingsNum("cfg-proactive-reminder", 4)
+              },
+              telegram_reactions: {
+                inbound_enabled: Boolean(document.getElementById("cfg-tg-react-in")?.checked),
+                outbound_enabled: Boolean(document.getElementById("cfg-tg-react-out")?.checked)
+              }
             },
             persona_digest: {
               enabled: Boolean(document.getElementById("cfg-pdigest-enabled")?.checked),
@@ -8162,8 +8266,39 @@
               telegram_chat_id: String(document.getElementById("cfg-pdigest-chat")?.value || "").trim()
             }
           }, "Channel & notification settings");
+          await refreshProactiveStatus();
         } catch (error) {
           showMessage(error.message, true);
+        }
+      });
+
+      const refreshProactiveStatus = async () => {
+        const el = document.getElementById("proactive-status-summary");
+        if (!el) return;
+        try {
+          const st = await request("/local/proactive/status");
+          const ch = String(st?.resolved_channel || "web");
+          const tz = String(st?.quiet_hours_timezone || "UTC");
+          const quiet = st?.quiet_hours_active ? "active" : "inactive";
+          const pending = Number(st?.unnotified_self_evolve_count || 0);
+          el.textContent = `Active delivery target: ${ch} | Quiet hours (${tz}): ${quiet} | Un-notified self-evolve proposals: ${pending}`;
+        } catch (_) {
+          // Non-fatal if proactive controller is disabled in minimal setups.
+        }
+      };
+
+      document.getElementById("proactive-digest-now-btn")?.addEventListener("click", async () => {
+        const btn = document.getElementById("proactive-digest-now-btn");
+        if (btn) btn.disabled = true;
+        try {
+          const res = await request("/local/proactive/approvals/digest-now", { method: "POST" });
+          showMessage(String(res?.message || "Self-evolve digest triggered."));
+          await refreshProactiveStatus();
+          await refreshTasks();
+        } catch (error) {
+          showMessage(error.message, true);
+        } finally {
+          if (btn) btn.disabled = false;
         }
       });
 

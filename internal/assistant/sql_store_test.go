@@ -345,6 +345,9 @@ func (c *fakePGConn) ExecContext(_ context.Context, query string, args []driver.
 		}
 		return driver.RowsAffected(1), nil
 
+	case strings.HasPrefix(q, "UPDATE proactive_turns"):
+		return driver.RowsAffected(0), nil
+
 	case strings.HasPrefix(q, "UPDATE outbox_actions SET status = 'delivered'"):
 		if c.tx != nil {
 			c.tx.writes = append(c.tx.writes, "ack")

@@ -580,3 +580,61 @@ func BuildSelfEvolveDigestCard(proposals []SelfEvolveProposal, remainingCount in
 	}
 	return b.String(), buttons, includedIDs
 }
+
+// ExpireWaitingApprovalTask atomically transitions a still-waiting approval task to cancelled
+// and appends an audit task_event. Returns expired=true only if this call performed the transition.
+func (s *ProactiveStore) ExpireWaitingApprovalTask(ctx context.Context, taskID, reason string, now time.Time) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, nil
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return false, nil
+	}
+	if now.IsZero() {
+		now = s.nowFn().UTC()
+	} else {
+		now = now.UTC()
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "Approval expired before owner decision"
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin expire approval tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		SET status = 'cancelled',
+		    summary = $2,
+		    revision = revision + 1,
+		    updated_at = $3
+		WHERE id = $1 AND status = 'waiting_approval'`,
+		taskID, reason, now,
+	)
+	if err != nil {
+		return false, fmt.Errorf("expire approval task: %w", err)
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return false, nil
+	}
+	evID := DeterministicEventID("ev-expire", taskID, fmt.Sprint(now.UnixNano()))
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO task_events (id, task_id, signal_source, signal_event_id, from_status, to_status, rationale, created_at)
+		VALUES ($1, $2, 'assistant:proactive', $3, 'waiting_approval', 'cancelled', $4, $5)`,
+		evID, taskID, evID, reason, now,
+	); err != nil {
+		return false, fmt.Errorf("insert expire approval event: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit expire approval tx: %w", err)
+	}
+	return true, nil
+}

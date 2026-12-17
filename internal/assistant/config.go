@@ -50,6 +50,88 @@ type ConsumerEndpoints struct {
 	ReplyWebhookEnv      string `json:"reply_webhook_token_env,omitempty"`
 	QuietHoursStart      string `json:"quiet_hours_start,omitempty"`
 	QuietHoursEnd        string `json:"quiet_hours_end,omitempty"`
+	QuietHoursTimezone   string `json:"quiet_hours_timezone,omitempty"`
+}
+
+// ProactiveApprovalsConfig controls proactive approval outreach (scoped to self-evolve proposals and GitHub approvals).
+type ProactiveApprovalsConfig struct {
+	GitHubEnabled        *bool  `json:"github_enabled,omitempty"`
+	SelfEvolveEnabled    *bool  `json:"self_evolve_enabled,omitempty"`
+	SelfEvolveDigestTime string `json:"self_evolve_digest_time,omitempty"` // HH:MM local time (default "09:00")
+	ApprovalTTLHours     int    `json:"approval_ttl_hours,omitempty"`      // 1..168 (default 24)
+	ReminderHours        *int   `json:"reminder_hours,omitempty"`          // 0..72 (nil defaults to 4; 0 disables reminder)
+	UrgentBypassQuiet    *bool  `json:"urgent_bypass_quiet,omitempty"`
+}
+
+func (c ProactiveApprovalsConfig) IsGitHubEnabled() bool {
+	return c.GitHubEnabled == nil || *c.GitHubEnabled
+}
+
+func (c ProactiveApprovalsConfig) IsSelfEvolveEnabled() bool {
+	return c.SelfEvolveEnabled == nil || *c.SelfEvolveEnabled
+}
+
+func (c ProactiveApprovalsConfig) IsUrgentBypassQuiet() bool {
+	return c.UrgentBypassQuiet == nil || *c.UrgentBypassQuiet
+}
+
+func (c ProactiveApprovalsConfig) EffectiveReminderHours() int {
+	if c.ReminderHours == nil {
+		return 4
+	}
+	return *c.ReminderHours
+}
+
+// ProactiveChatConfig controls proactive hybrid companion chat outreach.
+type ProactiveChatConfig struct {
+	Enabled        bool `json:"enabled,omitempty"`
+	DailyCap       int  `json:"daily_cap,omitempty"`        // 1..10 (default 2)
+	MinIdleMinutes int  `json:"min_idle_minutes,omitempty"` // 15..1440 (default 120)
+	MinGapHours    int  `json:"min_gap_hours,omitempty"`    // 1..48 (default 4)
+	MaxJitterMins  *int `json:"max_jitter_mins,omitempty"`  // 0..120 (nil defaults to 25)
+	MaxUnanswered  int  `json:"max_unanswered,omitempty"`   // 1..5 (default 1)
+}
+
+func (c ProactiveChatConfig) EffectiveMaxJitterMins() int {
+	if c.MaxJitterMins == nil {
+		return 25
+	}
+	return *c.MaxJitterMins
+}
+
+// TelegramReactionsConfig controls bidirectional Telegram emoji reaction handling.
+type TelegramReactionsConfig struct {
+	InboundEnabled  *bool `json:"inbound_enabled,omitempty"`
+	OutboundEnabled *bool `json:"outbound_enabled,omitempty"`
+}
+
+func (c TelegramReactionsConfig) IsInboundEnabled() bool {
+	return c.InboundEnabled == nil || *c.InboundEnabled
+}
+
+func (c TelegramReactionsConfig) IsOutboundEnabled() bool {
+	return c.OutboundEnabled == nil || *c.OutboundEnabled
+}
+
+// ProactiveConfig configures channel delivery priority, proactive approvals, proactive chat, and Telegram reactions.
+type ProactiveConfig struct {
+	ChannelOrder      []string                 `json:"channel_order,omitempty"` // default ["telegram", "web"]; "web" locked last
+	Timezone          string                   `json:"timezone,omitempty"`      // IANA timezone; falls back to consumers.quiet_hours_timezone then UTC
+	TelegramChatID    string                   `json:"telegram_chat_id,omitempty"`
+	Approvals         ProactiveApprovalsConfig `json:"approvals,omitempty"`
+	Chat              ProactiveChatConfig      `json:"chat,omitempty"`
+	TelegramReactions TelegramReactionsConfig  `json:"telegram_reactions,omitempty"`
+}
+
+// EffectiveTimezone returns the effective IANA timezone name for proactive scheduling and quiet hours.
+func (p ProactiveConfig) EffectiveTimezone(consumers ConsumerEndpoints) string {
+	if tz := strings.TrimSpace(p.Timezone); tz != "" {
+		return tz
+	}
+	if tz := strings.TrimSpace(consumers.QuietHoursTimezone); tz != "" {
+		return tz
+	}
+	return "UTC"
 }
 
 type DeviceTokenConfig struct {
@@ -181,6 +263,7 @@ type Config struct {
 	ImageGen                ImageGenConfig           `json:"image_gen,omitempty"`
 	PersonaDigest           PersonaDreamDigestConfig `json:"persona_digest,omitempty"`
 	Notifications           NotificationsConfig      `json:"notifications,omitempty"`
+	Proactive               ProactiveConfig          `json:"proactive,omitempty"`
 	Cockpit                 CockpitConfig            `json:"cockpit,omitempty"`
 	Housekeep               HousekeepConfig          `json:"housekeep,omitempty"`
 	DatabaseURLEnv          string                   `json:"database_url_env,omitempty"`
@@ -287,6 +370,27 @@ func (c *Config) ApplyDefaults() {
 		if c.ImageGen.TimeoutSeconds == 0 {
 			c.ImageGen.TimeoutSeconds = defaultImageGenTimeout
 		}
+	}
+	if len(c.Proactive.ChannelOrder) == 0 {
+		c.Proactive.ChannelOrder = []string{"telegram", "web"}
+	}
+	if strings.TrimSpace(c.Proactive.Approvals.SelfEvolveDigestTime) == "" {
+		c.Proactive.Approvals.SelfEvolveDigestTime = "09:00"
+	}
+	if c.Proactive.Approvals.ApprovalTTLHours <= 0 {
+		c.Proactive.Approvals.ApprovalTTLHours = 24
+	}
+	if c.Proactive.Chat.DailyCap <= 0 {
+		c.Proactive.Chat.DailyCap = 2
+	}
+	if c.Proactive.Chat.MinIdleMinutes <= 0 {
+		c.Proactive.Chat.MinIdleMinutes = 120
+	}
+	if c.Proactive.Chat.MinGapHours <= 0 {
+		c.Proactive.Chat.MinGapHours = 4
+	}
+	if c.Proactive.Chat.MaxUnanswered <= 0 {
+		c.Proactive.Chat.MaxUnanswered = 1
 	}
 }
 
@@ -416,6 +520,45 @@ func (c Config) Validate() error {
 	}
 	if err := c.Notifications.Validate(); err != nil {
 		return err
+	}
+	if tz := strings.TrimSpace(c.Consumers.QuietHoursTimezone); tz != "" {
+		if _, err := time.LoadLocation(tz); err != nil {
+			return fmt.Errorf("consumers.quiet_hours_timezone %q is invalid: %w", tz, err)
+		}
+	}
+	if tz := strings.TrimSpace(c.Proactive.Timezone); tz != "" {
+		if _, err := time.LoadLocation(tz); err != nil {
+			return fmt.Errorf("proactive.timezone %q is invalid: %w", tz, err)
+		}
+	}
+	if len(c.Proactive.ChannelOrder) > 0 {
+		if _, err := ValidateProactiveChannelOrder(c.Proactive.ChannelOrder); err != nil {
+			return fmt.Errorf("proactive.channel_order: %w", err)
+		}
+	}
+	if dt := strings.TrimSpace(c.Proactive.Approvals.SelfEvolveDigestTime); dt != "" && !hhmmRe.MatchString(dt) {
+		return errors.New("proactive.approvals.self_evolve_digest_time must be HH:MM (24-hour)")
+	}
+	if c.Proactive.Approvals.ApprovalTTLHours < 0 || c.Proactive.Approvals.ApprovalTTLHours > 168 {
+		return errors.New("proactive.approvals.approval_ttl_hours must be between 1 and 168")
+	}
+	if c.Proactive.Approvals.ReminderHours != nil && (*c.Proactive.Approvals.ReminderHours < 0 || *c.Proactive.Approvals.ReminderHours > 72) {
+		return errors.New("proactive.approvals.reminder_hours must be between 0 and 72")
+	}
+	if c.Proactive.Chat.DailyCap < 0 || c.Proactive.Chat.DailyCap > 10 {
+		return errors.New("proactive.chat.daily_cap must be between 1 and 10")
+	}
+	if c.Proactive.Chat.MinIdleMinutes < 0 || c.Proactive.Chat.MinIdleMinutes > 1440 {
+		return errors.New("proactive.chat.min_idle_minutes must be between 15 and 1440")
+	}
+	if c.Proactive.Chat.MinGapHours < 0 || c.Proactive.Chat.MinGapHours > 48 {
+		return errors.New("proactive.chat.min_gap_hours must be between 1 and 48")
+	}
+	if c.Proactive.Chat.MaxJitterMins != nil && (*c.Proactive.Chat.MaxJitterMins < 0 || *c.Proactive.Chat.MaxJitterMins > 120) {
+		return errors.New("proactive.chat.max_jitter_mins must be between 0 and 120")
+	}
+	if c.Proactive.Chat.MaxUnanswered < 0 || c.Proactive.Chat.MaxUnanswered > 5 {
+		return errors.New("proactive.chat.max_unanswered must be between 1 and 5")
 	}
 	if c.PersonaDigest.Enabled {
 		if strings.TrimSpace(c.PersonaDigest.OwnerID) == "" || strings.TrimSpace(c.PersonaDigest.TelegramChatID) == "" {

@@ -492,8 +492,24 @@ func runContext(ctx context.Context, args []string) error {
 	hkCfg := cfg.Housekeep
 	var notificationsMu sync.RWMutex
 	notificationsCfg := cloneNotificationsConfig(cfg.Notifications)
+	var proactiveMu sync.RWMutex
+	proactiveCfg := cloneProactiveConfig(cfg.Proactive)
+	var quietHoursMu sync.RWMutex
+	quietHoursCfg := reply.QuietHours{
+		Start:    cfg.Consumers.QuietHoursStart,
+		End:      cfg.Consumers.QuietHoursEnd,
+		Timezone: cfg.Proactive.EffectiveTimezone(cfg.Consumers),
+	}
 	var holdAllNonOwnerMu sync.RWMutex
 	holdAllNonOwnerIssues := cfg.GitHubWebhook.HoldAllNonOwnerIssues
+	telegramRefs := assistant.NewTelegramMessageRefStore(sqlDB)
+	proactiveStore := assistant.NewProactiveStore(sqlDB)
+	if rerr := proactiveStore.ReconcilePendingTurns(ctx); rerr != nil {
+		logger.Warn("proactive turns startup reconcile failed", "error", rerr.Error())
+	}
+	bindingRevalidator := buildProactiveBindingRevalidator(store)
+	dispatcher.BindingRevalidator = bindingRevalidator
+	wireDispatcherReplyTracking(dispatcher, telegramRefs, proactiveStore, logger)
 	if sqlDB != nil {
 		apiServer.SetHousekeepRunner(func(hctx context.Context, dryRun bool) (assistant.HousekeepReport, error) {
 			hkMu.RLock()
@@ -544,8 +560,33 @@ func runContext(ctx context.Context, args []string) error {
 	if cfg.Cockpit.Enabled {
 		apiServer.SetCockpit(cfg.Cockpit, singleOwnerID(deviceTokens), secrets)
 	}
-	scheduler, _ := wireDagu(dispatcher, apiServer, ledger, cfg, probeTokens, comfyToken, tgToken, replyWebhookToken, daguCreds, emailToken)
+	scheduler, _, replyConsumers := wireDaguWithReplyConsumers(dispatcher, apiServer, ledger, cfg, probeTokens, comfyToken, tgToken, replyWebhookToken, daguCreds, emailToken)
 	dispatcher.Register(webReplyConsumer{feed: webReplyFeed})
+	proactiveDeps := &proactiveRuntimeDeps{
+		ownerID:        memoryOwner,
+		sqlDB:          sqlDB,
+		store:          store,
+		proactiveStore: proactiveStore,
+		telegramRefs:   telegramRefs,
+		webReplyFeed:   webReplyFeed,
+		tgConsumer:     replyConsumers.telegram,
+		tgPollerCfg:    cfg.TelegramPoller,
+		personaDigest:  cfg.PersonaDigest,
+		getProactive: func() assistant.ProactiveConfig {
+			proactiveMu.RLock()
+			defer proactiveMu.RUnlock()
+			return cloneProactiveConfig(proactiveCfg)
+		},
+		getQuietHours: func() reply.QuietHours {
+			quietHoursMu.RLock()
+			defer quietHoursMu.RUnlock()
+			return quietHoursCfg
+		},
+		logger: logger,
+	}
+	if memoryOwner != "" {
+		apiServer.SetProactiveController(proactiveDeps.buildController())
+	}
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           apiServer,
@@ -705,6 +746,12 @@ func runContext(ctx context.Context, args []string) error {
 		var diarySkill *assistant.DiaryQuerySkill
 		if sqlDB != nil && memoryOwner != "" {
 			if seStore, serr := assistant.NewSelfEvolveStore(sqlDB, ledger); serr == nil {
+				proactiveDeps.seStore = seStore
+				if recN, rerr := seStore.RecoverInterruptedProposals(ctx); rerr != nil {
+					logger.Warn("self-evolve interrupted proposal recovery failed", "error", rerr.Error())
+				} else if recN > 0 {
+					logger.Info("recovered interrupted self-evolve proposals on startup", "count", recN)
+				}
 				var sleepConsolidator assistant.SleepConsolidator
 				if cfg.ModelHubURL != "" {
 					sleepModel := strings.TrimSpace(cfg.DreamModel)
@@ -950,6 +997,8 @@ func runContext(ctx context.Context, args []string) error {
 			AllowedDraftReposFn:  allowedDraftReposFn,
 			Redactor:             draftRedactor,
 			RedactorSecretsFn:    redactorSecretsFn,
+			ProactiveDeps:        proactiveDeps,
+			BindingRevalidator:   bindingRevalidator,
 		}
 		pools := map[string]assistant.PoolHandler{
 			contracts.PoolDeterministic:  buildBackendPoolHandlerWithOptions(store, nil, ghPublisher, snapshotStore, logger, poolOpts),
@@ -1159,6 +1208,12 @@ func runContext(ctx context.Context, args []string) error {
 				seEng.RunDiaryReviewScheduler(lctx, seOwner, time.Minute, logger)
 			})
 		}
+		if memoryOwner != "" {
+			pDeps := proactiveDeps
+			extraLoops = append(extraLoops, func(lctx context.Context) {
+				pDeps.runApprovalSchedulerLoop(lctx)
+			})
+		}
 		interactiveTimeout := 20 * time.Second
 		if (skillRegistry != nil && skillRegistry.Len() > 0) || visionAnalyzer != nil {
 			interactiveTimeout = 45 * time.Second
@@ -1228,6 +1283,18 @@ func runContext(ctx context.Context, args []string) error {
 				MemoryDisabled:        isMemoryDisabled,
 				PersonaDisabled:       isPersonaDisabled,
 				DiaryDisabled:         isDiaryDisabled,
+				TelegramRefs:          telegramRefs,
+				TelegramReactionsInboundEnabled: func() bool {
+					proactiveMu.RLock()
+					defer proactiveMu.RUnlock()
+					return proactiveCfg.TelegramReactions.IsInboundEnabled()
+				},
+				TelegramReactionsOutboundEnabled: func() bool {
+					proactiveMu.RLock()
+					defer proactiveMu.RUnlock()
+					return proactiveCfg.TelegramReactions.IsOutboundEnabled()
+				},
+				ApprovalMarkupCleaner: proactiveDeps.cleanApprovalMarkup,
 			}),
 			assistant.RuleFirstClassifier{},
 			pools,
@@ -1263,6 +1330,11 @@ func runContext(ctx context.Context, args []string) error {
 		opsLogsLocalOnly:      &opsLogsLocalOnly,
 		notificationsMu:       &notificationsMu,
 		notificationsCfg:      &notificationsCfg,
+		proactiveMu:           &proactiveMu,
+		proactiveCfg:          &proactiveCfg,
+		quietHoursMu:          &quietHoursMu,
+		quietHoursCfg:         &quietHoursCfg,
+		replyConsumers:        replyConsumers.all,
 		holdAllNonOwnerMu:     &holdAllNonOwnerMu,
 		holdAllNonOwnerIssues: &holdAllNonOwnerIssues,
 		contextFreezeMu:           &contextFreezeMu,
@@ -1409,15 +1481,28 @@ func wireDagu(
 	comfyToken, tgToken, replyWebhookToken string,
 	creds daguCredentials, emailToken string,
 ) (*assistant.RoutineScheduler, assistant.DaguReconciler) {
+	sched, rec, _ := wireDaguWithReplyConsumers(dispatcher, apiServer, ledger, cfg, probeTokens, comfyToken, tgToken, replyWebhookToken, creds, emailToken)
+	return sched, rec
+}
+
+func wireDaguWithReplyConsumers(
+	dispatcher *assistant.Dispatcher,
+	apiServer *assistant.Server,
+	ledger assistant.HandoffRoutineStore,
+	cfg assistant.Config,
+	probeTokens map[string]string,
+	comfyToken, tgToken, replyWebhookToken string,
+	creds daguCredentials, emailToken string,
+) (*assistant.RoutineScheduler, assistant.DaguReconciler, registeredReplyConsumers) {
 	mediaDir := ""
 	stickersDir := ""
 	if strings.TrimSpace(cfg.StateDir) != "" {
 		mediaDir = filepath.Join(cfg.StateDir, "media")
 		stickersDir = filepath.Join(cfg.StateDir, "stickers")
 	}
-	registerConfiguredConsumers(dispatcher, apiServer.SelectAttachedWorker, cfg.Consumers, creds.consumerToken, comfyToken, tgToken, replyWebhookToken, emailToken, mediaDir, stickersDir)
+	replyConsumers := registerConfiguredConsumers(dispatcher, apiServer.SelectAttachedWorker, cfg.Consumers, cfg.Proactive.EffectiveTimezone(cfg.Consumers), creds.consumerToken, comfyToken, tgToken, replyWebhookToken, emailToken, mediaDir, stickersDir)
 	if cfg.DaguBaseURL == "" {
-		return nil, nil
+		return nil, nil, replyConsumers
 	}
 	reconciler := dagu.NewHandoffReconciler(dagu.HandoffReconcilerConfig{
 		BaseURL: cfg.DaguBaseURL, Token: creds.reconcilerToken,
@@ -1426,7 +1511,7 @@ func wireDagu(
 	})
 	adapter := assistant.NewDaguReconcilerAdapter(reconciler)
 	apiServer.SetHandoffReconciler(adapter)
-	return assistant.NewRoutineScheduler(ledger, adapter, nil), adapter
+	return assistant.NewRoutineScheduler(ledger, adapter, nil), adapter, replyConsumers
 }
 
 func routineOwners(deviceTokens map[string]assistant.DeviceIdentity) func() []assistant.DeviceIdentity {
@@ -1454,8 +1539,10 @@ func registerConfiguredConsumers(
 	dispatcher *assistant.Dispatcher,
 	selectWorker func(context.Context, map[string]string) (map[string]string, error),
 	ep assistant.ConsumerEndpoints,
+	quietHoursTimezone string,
 	daguToken, comfyToken, tgToken, replyWebhookToken, emailToken, mediaDir, stickersDir string,
-) {
+) registeredReplyConsumers {
+	var out registeredReplyConsumers
 	if strings.TrimSpace(ep.DaguBaseURL) != "" {
 		dispatcher.Register(dagu.NewConsumer(dagu.Config{
 			SelectWorker: selectWorker,
@@ -1474,30 +1561,39 @@ func registerConfiguredConsumers(
 		}))
 	}
 	quiet := reply.QuietHours{
-		Start: ep.QuietHoursStart,
-		End:   ep.QuietHoursEnd,
+		Start:    ep.QuietHoursStart,
+		End:      ep.QuietHoursEnd,
+		Timezone: quietHoursTimezone,
 	}
 	if tgToken != "" || strings.TrimSpace(ep.TelegramAPIBase) != "" {
-		dispatcher.Register(reply.NewConsumer(reply.Config{
+		tgConsumer := reply.NewConsumer(reply.Config{
 			ConsumerName:      reply.TelegramConsumerName,
 			TelegramAPIBase:   ep.TelegramAPIBase,
 			TelegramToken:     tgToken,
 			AllowedMediaDir:   mediaDir,
 			AllowedStickerDir: stickersDir,
 			QuietHours:        quiet,
-		}))
+		})
+		dispatcher.Register(tgConsumer)
+		out.telegram = tgConsumer
+		out.all = append(out.all, tgConsumer)
 	}
 	if ep.ReplyEmailWebhookURL != "" {
-		dispatcher.Register(reply.NewConsumer(reply.Config{ConsumerName: reply.EmailConsumerName, WebhookURL: ep.ReplyEmailWebhookURL, WebhookToken: emailToken, QuietHours: quiet}))
+		emailConsumer := reply.NewConsumer(reply.Config{ConsumerName: reply.EmailConsumerName, WebhookURL: ep.ReplyEmailWebhookURL, WebhookToken: emailToken, QuietHours: quiet})
+		dispatcher.Register(emailConsumer)
+		out.all = append(out.all, emailConsumer)
 	}
 	if strings.TrimSpace(ep.ReplyWebhookURL) != "" {
-		dispatcher.Register(reply.NewConsumer(reply.Config{
+		whConsumer := reply.NewConsumer(reply.Config{
 			ConsumerName: reply.WebhookConsumerName,
 			WebhookURL:   ep.ReplyWebhookURL,
 			WebhookToken: replyWebhookToken,
 			QuietHours:   quiet,
-		}))
+		})
+		dispatcher.Register(whConsumer)
+		out.all = append(out.all, whConsumer)
 	}
+	return out
 }
 
 func singleOwnerID(deviceTokens map[string]assistant.DeviceIdentity) string {
@@ -1724,6 +1820,8 @@ type backendPoolOptions struct {
 	AllowedDraftReposFn  func() []string
 	Redactor             *logging.Redactor
 	RedactorSecretsFn    func() []string
+	ProactiveDeps        *proactiveRuntimeDeps
+	BindingRevalidator   func(ctx context.Context, action contracts.OutboxAction, intent contracts.WorkIntent, now time.Time) error
 }
 
 func effectiveNotifications(opts backendPoolOptions) assistant.NotificationsConfig {
@@ -2957,7 +3055,7 @@ func buildBackendPoolHandlerWithOptions(
 				if parent.Status != contracts.TaskActive {
 					return assistant.BackendOutcome{}, fmt.Errorf("approved task %s is %s, expected active", parent.ID, parent.Status)
 				}
-				if err := assistant.VerifyApprovalBindingMatch(parent.ApprovalBinding, trustedPayload.ApprovalBinding, parent.Revision); err != nil {
+				if err := assistant.VerifyApprovalBindingMatchAt(parent.ApprovalBinding, trustedPayload.ApprovalBinding, parent.Revision, now); err != nil {
 					return assistant.BackendOutcome{}, fmt.Errorf("verify approval binding for task %s: %w", parent.ID, err)
 				}
 				binding := *parent.ApprovalBinding
@@ -2973,16 +3071,29 @@ func buildBackendPoolHandlerWithOptions(
 						return assistant.BackendOutcome{}, fmt.Errorf("approved github issue payload digest mismatch for task %s", parent.ID)
 					}
 					actionID := fmt.Sprintf("act-dagu-%s-r%d", parent.ID, parent.Revision)
-					rawIntent, err := json.Marshal(contracts.WorkIntent{
-						SchemaVersion: "1",
-						ActionID:      actionID,
-						TaskID:        parent.ID,
-						Consumer:      dagu.ConsumerName,
-						Operation:     "enqueue_dag",
-						Input:         decodedInput,
-					})
+					var deadlineAt *time.Time
+					if binding.ExpiresAt != nil && !binding.ExpiresAt.IsZero() {
+						exp := binding.ExpiresAt.UTC()
+						deadlineAt = &exp
+					}
+					workIntent := contracts.WorkIntent{
+						SchemaVersion:   "1",
+						ActionID:        actionID,
+						TaskID:          parent.ID,
+						Consumer:        dagu.ConsumerName,
+						Operation:       "enqueue_dag",
+						Input:           decodedInput,
+						ApprovalBinding: &binding,
+						Constraints:     contracts.ConsumerConstraints{DeadlineAt: deadlineAt},
+					}
+					rawIntent, err := json.Marshal(workIntent)
 					if err != nil {
 						return assistant.BackendOutcome{}, fmt.Errorf("marshal approved dagu work intent: %w", err)
+					}
+					if opts.BindingRevalidator != nil {
+						if rerr := opts.BindingRevalidator(ctx, contracts.OutboxAction{ActionID: actionID, TaskID: parent.ID, Consumer: dagu.ConsumerName, Operation: "enqueue_dag", Payload: rawIntent}, workIntent, now); rerr != nil {
+							return assistant.BackendOutcome{}, fmt.Errorf("revalidate approved dagu binding for task %s: %w", parent.ID, rerr)
+						}
 					}
 					if publisher != nil {
 						if repo, num, ok := parseGitHubConversationRef(parent.ConversationID); ok {
@@ -3029,14 +3140,21 @@ func buildBackendPoolHandlerWithOptions(
 				if err != nil {
 					return assistant.BackendOutcome{}, fmt.Errorf("marshal approved binding: %w", err)
 				}
+				var deadlineAt *time.Time
+				if binding.ExpiresAt != nil && !binding.ExpiresAt.IsZero() {
+					exp := binding.ExpiresAt.UTC()
+					deadlineAt = &exp
+				}
 				actionID := fmt.Sprintf("act-gh-%s-r%d", parent.ID, parent.Revision)
 				rawIntent, err := json.Marshal(contracts.WorkIntent{
-					SchemaVersion: "1",
-					ActionID:      actionID,
-					TaskID:        parent.ID,
-					Consumer:      ghpub.ConsumerName,
-					Operation:     binding.Action,
-					Input:         inputBytes,
+					SchemaVersion:   "1",
+					ActionID:        actionID,
+					TaskID:          parent.ID,
+					Consumer:        ghpub.ConsumerName,
+					Operation:       binding.Action,
+					Input:           inputBytes,
+					ApprovalBinding: &binding,
+					Constraints:     contracts.ConsumerConstraints{DeadlineAt: deadlineAt},
 				})
 				if err != nil {
 					return assistant.BackendOutcome{}, fmt.Errorf("marshal github work intent: %w", err)
@@ -3413,17 +3531,75 @@ func buildBackendPoolHandlerWithOptions(
 					}
 					notifyText += fmt.Sprintf("\nTask: %s — Use /approve %s or /reject %s", taskID, taskID, taskID)
 					buttons := assistant.ApprovalButtonsForTask(taskID, 0)
-					notifyOutbox := assistant.BuildNotificationOutboxActionsWithButtons(
-						effectiveNotifications(opts),
-						assistant.NotifyEventApprovalRequested,
-						stored.Seq,
-						taskID,
-						notifyText,
-						"urgent",
-						sig.ReplyTarget,
-						buttons,
-						now,
-					)
+					ttlHours := 24
+					var notifyOutbox []contracts.OutboxAction
+					if opts.ProactiveDeps != nil && opts.ProactiveDeps.ownerID != "" {
+						pCfg := opts.ProactiveDeps.getProactive()
+						if pCfg.Approvals.ApprovalTTLHours > 0 {
+							ttlHours = pCfg.Approvals.ApprovalTTLHours
+						}
+						if pCfg.Approvals.IsGitHubEnabled() {
+							if target, terr := opts.ProactiveDeps.resolveTarget(ctx); terr == nil {
+								quietPolicy := "defer"
+								if pCfg.Approvals.IsUrgentBypassQuiet() {
+									quietPolicy = "bypass"
+								}
+								actionID := fmt.Sprintf("act-proactive-gh-%d", stored.Seq)
+								consumer := "reply." + target.Channel
+								rpBytes, _ := json.Marshal(assistant.ReplyPayload{
+									Address:     target.Address,
+									OwnerID:     target.OwnerID,
+									Kind:        assistant.ProactiveKindApprovalAlert,
+									Text:        notifyText,
+									Urgency:     "urgent",
+									QuietPolicy: quietPolicy,
+									Buttons:     buttons,
+								})
+								wiBytes, _ := json.Marshal(contracts.WorkIntent{
+									SchemaVersion: "1",
+									ActionID:      actionID,
+									TaskID:        taskID,
+									Consumer:      consumer,
+									Operation:     "send_reply",
+									Input:         rpBytes,
+								})
+								notifyOutbox = append(notifyOutbox, contracts.OutboxAction{
+									ActionID:  actionID,
+									TaskID:    taskID,
+									Consumer:  consumer,
+									Operation: "send_reply",
+									Payload:   wiBytes,
+									Status:    contracts.OutboxPending,
+									CreatedAt: now,
+								})
+								if target.Channel != "web" && opts.ProactiveDeps.webReplyFeed != nil {
+									_ = opts.ProactiveDeps.webReplyFeed.Append(assistant.WebReply{
+										ActionID:    actionID + "-webmirror",
+										TaskID:      taskID,
+										OwnerID:     target.OwnerID,
+										Kind:        assistant.ProactiveKindApprovalAlert,
+										Text:        notifyText,
+										Buttons:     buttons,
+										Urgency:     "urgent",
+										DeliveredAt: now.UTC(),
+									})
+								}
+							}
+						}
+					} else {
+						notifyOutbox = assistant.BuildNotificationOutboxActionsWithButtons(
+							effectiveNotifications(opts),
+							assistant.NotifyEventApprovalRequested,
+							stored.Seq,
+							taskID,
+							notifyText,
+							"urgent",
+							sig.ReplyTarget,
+							buttons,
+							now,
+						)
+					}
+					expiresAt := now.Add(time.Duration(ttlHours) * time.Hour).UTC()
 					task := &contracts.Task{
 						ID:             taskID,
 						Title:          title,
@@ -3434,12 +3610,15 @@ func buildBackendPoolHandlerWithOptions(
 						Pool:           cls.Pool,
 						Revision:       1,
 						ApprovalBinding: &contracts.ApprovalBinding{
-							Repo:          ghMeta.Repo,
-							HeadSHA:       contentDigest,
-							Action:        "dispatch_github_issue",
-							PayloadBase64: base64.StdEncoding.EncodeToString(daguInput),
-							PayloadSHA256: hex.EncodeToString(sum[:]),
-							TaskRevision:  1,
+							Repo:           ghMeta.Repo,
+							Target:         fmt.Sprintf("%s#%d", ghMeta.Repo, ghMeta.Number),
+							HeadSHA:        contentDigest,
+							Action:         "dispatch_github_issue",
+							PayloadBase64:  base64.StdEncoding.EncodeToString(daguInput),
+							PayloadSHA256:  hex.EncodeToString(sum[:]),
+							TaskRevision:   1,
+							ExpiresAt:      &expiresAt,
+							PolicyRevision: "v1",
 						},
 						CreatedAt: now,
 						UpdatedAt: now,
