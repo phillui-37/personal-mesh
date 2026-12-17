@@ -90,12 +90,13 @@ type getUpdatesResponse struct {
 	Result      []PollUpdate `json:"result"`
 }
 
-// PollUpdate extends Update with optional CallbackQuery for inline approval buttons.
+// PollUpdate extends Update with optional CallbackQuery and MessageReaction updates.
 type PollUpdate struct {
-	UpdateID      int64          `json:"update_id"`
-	Message       *Message       `json:"message,omitempty"`
-	EditedMessage *Message       `json:"edited_message,omitempty"`
-	CallbackQuery *CallbackQuery `json:"callback_query,omitempty"`
+	UpdateID        int64                   `json:"update_id"`
+	Message         *Message                `json:"message,omitempty"`
+	EditedMessage   *Message                `json:"edited_message,omitempty"`
+	CallbackQuery   *CallbackQuery          `json:"callback_query,omitempty"`
+	MessageReaction *MessageReactionUpdated `json:"message_reaction,omitempty"`
 }
 
 // CallbackQuery represents an inline keyboard button press (e.g. approve/reject).
@@ -256,10 +257,12 @@ func (p *Poller) Run(ctx context.Context) error {
 	}
 }
 
+const telegramAllowedUpdatesParam = "%5B%22message%22%2C%22edited_message%22%2C%22callback_query%22%2C%22message_reaction%22%5D"
+
 // PollOnce performs one getUpdates round-trip, ingests each allowed update durably,
 // and advances the persisted offset only through updates that committed cleanly.
 func (p *Poller) PollOnce(ctx context.Context) (int, error) {
-	url := fmt.Sprintf("%s/bot%s/getUpdates?timeout=%d", p.apiBase, p.token, p.timeoutSec)
+	url := fmt.Sprintf("%s/bot%s/getUpdates?timeout=%d&allowed_updates=%s", p.apiBase, p.token, p.timeoutSec, telegramAllowedUpdatesParam)
 	if p.offset > 0 {
 		url += fmt.Sprintf("&offset=%d", p.offset)
 	}
@@ -340,6 +343,60 @@ func (p *Poller) toChannelMessage(upd PollUpdate) (contracts.ChannelMessage, boo
 			IsDirect:       isDirect,
 			Metadata:       map[string]any{"callback_query_id": cq.ID, "chat_id": chatID, "user_id": cq.From.ID},
 			EmittedAt:      time.Now().UTC(),
+		}, true
+	}
+
+	if upd.MessageReaction != nil {
+		mr := upd.MessageReaction
+		if mr.User == nil || !p.allowed[mr.User.ID] {
+			p.logger.Warn("ignored unauthorized telegram message_reaction", "update_id", upd.UpdateID)
+			return contracts.ChannelMessage{}, false
+		}
+		addedEmojis, allNewEmojis, addedCustom := diffAddedReactions(mr.OldReaction, mr.NewReaction)
+		if len(addedEmojis) == 0 && len(addedCustom) == 0 {
+			// Reaction removal or non-actionable change: ignore cleanly.
+			return contracts.ChannelMessage{}, false
+		}
+		emittedAt := time.Now().UTC()
+		if mr.Date > 0 {
+			emittedAt = time.Unix(mr.Date, 0).UTC()
+		}
+		text := "[reaction]"
+		if len(addedEmojis) > 0 {
+			text = fmt.Sprintf("[reaction: %s]", strings.Join(addedEmojis, " "))
+		} else if len(addedCustom) > 0 {
+			text = "[reaction: custom_emoji]"
+		}
+		chatAddr := strconv.FormatInt(mr.Chat.ID, 10)
+		isDirect := mr.Chat.Type == "" || mr.Chat.Type == "private"
+		reactionMeta := map[string]any{
+			"message_id":   mr.MessageID,
+			"added_emojis": addedEmojis,
+			"new_emojis":   allNewEmojis,
+		}
+		if len(addedCustom) > 0 {
+			reactionMeta["added_custom_emoji_ids"] = addedCustom
+		}
+		return contracts.ChannelMessage{
+			Provider:       "telegram",
+			AccountID:      p.accountID,
+			SourceEventID:  fmt.Sprintf("tg-%d", upd.UpdateID),
+			PrincipalID:    strconv.FormatInt(mr.User.ID, 10),
+			EventKind:      contracts.EventReaction,
+			ConversationID: fmt.Sprintf("telegram:%s:%s", p.accountID, chatAddr),
+			ReplyToID:      strconv.FormatInt(mr.MessageID, 10),
+			ReplyTarget:    &contracts.ReplyTarget{Channel: "telegram", Address: chatAddr},
+			Text:           text,
+			IsDirect:       isDirect,
+			Metadata: map[string]any{
+				"message_id": mr.MessageID,
+				"chat_id":    mr.Chat.ID,
+				"chat_type":  mr.Chat.Type,
+				"user_id":    mr.User.ID,
+				"username":   mr.User.Username,
+				"reaction":   reactionMeta,
+			},
+			EmittedAt: emittedAt,
 		}, true
 	}
 

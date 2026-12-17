@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/phillui-37/personal-mesh/adapters/consumers/reply"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
@@ -237,9 +238,13 @@ type ReceptionistOptions struct {
 	GitHubIssueCreationEnabled bool
 	DiaryRouteAllowed          func(route string) bool
 	AllowedTelegramActors      []string
-	MemoryDisabled             func() bool
-	PersonaDisabled            func() bool
-	DiaryDisabled              func() bool
+	MemoryDisabled                   func() bool
+	PersonaDisabled                  func() bool
+	DiaryDisabled                    func() bool
+	TelegramRefs                     *TelegramMessageRefStore
+	TelegramReactionsInboundEnabled  func() bool
+	TelegramReactionsOutboundEnabled func() bool
+	ApprovalMarkupCleaner            func(ctx context.Context, refID string)
 }
 
 // DefaultReceptionist returns a Lane 1 ReceptionistFunc that:
@@ -270,19 +275,74 @@ func DefaultReceptionistWithOptions(
 		sig := stored.Signal
 		now := nowFn()
 		var body struct {
-			Text string `json:"text"`
+			Text     string `json:"text"`
 			Metadata struct {
-				ReplyTo struct {
-					Text    string `json:"text"`
-					FromBot bool   `json:"from_bot"`
+				MessageID int64 `json:"message_id"`
+				ChatID    int64 `json:"chat_id"`
+				ReplyTo   struct {
+					MessageID int64  `json:"message_id"`
+					Text      string `json:"text"`
+					FromBot   bool   `json:"from_bot"`
 				} `json:"reply_to"`
+				Reaction struct {
+					MessageID   int64    `json:"message_id"`
+					AddedEmojis []string `json:"added_emojis"`
+				} `json:"reaction"`
 			} `json:"metadata"`
 		}
 		_ = json.Unmarshal(sig.Payload, &body)
 
-		reply := body.Metadata.ReplyTo
-		quoted := reply.FromBot && strings.HasPrefix(reply.Text, "Issue draft ")
-		if isInteractiveOwnerSignal(sig) && (!quoted || strings.HasPrefix(strings.TrimSpace(body.Text), "/")) {
+		// Track inbound Telegram messages for reaction & quote correlation.
+		if opts.TelegramRefs != nil && sig.Provider == "telegram" && body.Metadata.ChatID != 0 && body.Metadata.MessageID > 0 &&
+			(sig.EventKind == "" || sig.EventKind == contracts.EventMessage) && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
+			rctx, rcancel := context.WithTimeout(ctx, 1000*time.Millisecond)
+			_ = opts.TelegramRefs.Record(rctx, TelegramMessageRef{
+				ChatID:    body.Metadata.ChatID,
+				MessageID: body.Metadata.MessageID,
+				OwnerID:   strings.TrimSpace(opts.AuthorizedOwnerID),
+				Direction: "inbound",
+				Kind:      "chat",
+				Snippet:   body.Text,
+				CreatedAt: now,
+			})
+			rcancel()
+		}
+
+		var reactedRef *TelegramMessageRef
+		reactedMsgID := body.Metadata.Reaction.MessageID
+		if reactedMsgID <= 0 {
+			reactedMsgID = body.Metadata.MessageID
+		}
+		if sig.EventKind == contracts.EventReaction {
+			if !isInteractiveOwnerSignal(sig) || !canReadOwnerMemory(sig, opts) {
+				return TriageOutcome{}, nil
+			}
+			if opts.TelegramRefs != nil && body.Metadata.ChatID != 0 && reactedMsgID > 0 {
+				lctx, lcancel := context.WithTimeout(ctx, 1000*time.Millisecond)
+				ref, _ := opts.TelegramRefs.Lookup(lctx, body.Metadata.ChatID, reactedMsgID)
+				if ref != nil {
+					reactedRef = ref
+					if ref.Kind == "proactive_chat" && ref.RefID != "" {
+						_ = opts.TelegramRefs.AckProactiveTurnByID(lctx, ref.RefID, now)
+					}
+				}
+				lcancel()
+			}
+			if opts.TelegramReactionsInboundEnabled != nil && !opts.TelegramReactionsInboundEnabled() {
+				return TriageOutcome{}, nil
+			}
+		}
+
+		var quotedRef *TelegramMessageRef
+		if opts.TelegramRefs != nil && sig.Provider == "telegram" && body.Metadata.ChatID != 0 && body.Metadata.ReplyTo.MessageID > 0 {
+			qctx, qcancel := context.WithTimeout(ctx, 1000*time.Millisecond)
+			quotedRef, _ = opts.TelegramRefs.Lookup(qctx, body.Metadata.ChatID, body.Metadata.ReplyTo.MessageID)
+			qcancel()
+		}
+
+		replyTo := body.Metadata.ReplyTo
+		quoted := replyTo.FromBot && strings.HasPrefix(replyTo.Text, "Issue draft ")
+		if sig.EventKind != contracts.EventReaction && isInteractiveOwnerSignal(sig) && (!quoted || strings.HasPrefix(strings.TrimSpace(body.Text), "/")) {
 			if cmd, ok := ParseOwnerCommand(body.Text); ok {
 				return handleOwnerCommand(ctx, store, sig, cmd, now, opts)
 			}
@@ -299,7 +359,7 @@ func DefaultReceptionistWithOptions(
 			var matches []contracts.Task
 			for _, task := range waiting {
 				if task.IssueDraft != nil && sameIssueConversation(task, sig) &&
-					(!quoted || strings.HasPrefix(reply.Text, issuePromptHeader(task.ID, task.Revision))) {
+					(!quoted || strings.HasPrefix(replyTo.Text, issuePromptHeader(task.ID, task.Revision))) {
 					matches = append(matches, task)
 				}
 			}
@@ -437,9 +497,14 @@ func DefaultReceptionistWithOptions(
 			stCancel()
 		}
 
+		reactionsOutboundEnabled := sig.Provider == "telegram" && body.Metadata.MessageID > 0 &&
+			(opts.TelegramReactionsOutboundEnabled == nil || opts.TelegramReactionsOutboundEnabled()) &&
+			isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts)
+
 		type routeTurnState struct {
 			turnRoute     string
 			turnCtx       context.Context
+			turnSig       contracts.Signal
 			notes         []string
 			diaryAllowed  bool
 			diaryEnabled  bool
@@ -448,7 +513,15 @@ func DefaultReceptionistWithOptions(
 		}
 		buildRouteState := func(route string) routeTurnState {
 			tCtx := WithTurnModelRoute(ctx, route)
+			isLocalRoute := IsLocalModelRoute(route)
+			turnSig := sig
+			if quotedRef != nil && quotedRef.LocalOnly && !isLocalRoute {
+				turnSig = redactTelegramQuotedReply(sig)
+			}
 			notes := slices.Clone(baseNotes)
+			if sig.EventKind == contracts.EventReaction {
+				notes = append(notes, FormatTelegramReactionContext(body.Metadata.Reaction.AddedEmojis, reactedMsgID, reactedRef, isLocalRoute))
+			}
 			if !memoryDisabled && contextNotes != nil && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
 				if n, nerr := contextNotes(tCtx, sig); nerr == nil && len(n) > 0 {
 					notes = append(notes, n...)
@@ -492,6 +565,7 @@ func DefaultReceptionistWithOptions(
 			return routeTurnState{
 				turnRoute:     route,
 				turnCtx:       tCtx,
+				turnSig:       turnSig,
 				notes:         notes,
 				diaryAllowed:  diaryAllowed,
 				diaryEnabled:  diaryOn,
@@ -518,32 +592,34 @@ func DefaultReceptionistWithOptions(
 
 		rt := buildRouteState(mainRoute)
 		decision, err := triageWithWorkingMemory(rt.turnCtx, triageModel, turnWM, TriageRequest{
-			Signal:                 sig,
-			RecentTurns:            turns,
-			ActiveTasks:            activeTasks,
-			ContextNotes:           rt.notes,
-			ModelOverride:          rt.turnRoute,
-			diaryEnabled:           rt.diaryEnabled,
-			affectEnabled:          rt.affectEnabled,
-			affectMode:             rt.affectMode,
-			memoryProposeEnabled:   memoryProposeEnabled,
-			stickersEnabled:        stickersEnabled,
-			stickersSelfGenEnabled: stickersSelfGenEnabled,
+			Signal:                   rt.turnSig,
+			RecentTurns:              turns,
+			ActiveTasks:              activeTasks,
+			ContextNotes:             rt.notes,
+			ModelOverride:            rt.turnRoute,
+			diaryEnabled:             rt.diaryEnabled,
+			affectEnabled:            rt.affectEnabled,
+			affectMode:               rt.affectMode,
+			memoryProposeEnabled:     memoryProposeEnabled,
+			stickersEnabled:          stickersEnabled,
+			stickersSelfGenEnabled:   stickersSelfGenEnabled,
+			reactionsOutboundEnabled: reactionsOutboundEnabled,
 		})
 		if err != nil && ctx.Err() == nil && fallbackRoute != "" {
 			fbRT := buildRouteState(fallbackRoute)
 			fbDecision, fbErr := triageWithWorkingMemory(fbRT.turnCtx, triageModel, turnWM, TriageRequest{
-				Signal:                 sig,
-				RecentTurns:            turns,
-				ActiveTasks:            activeTasks,
-				ContextNotes:           fbRT.notes,
-				ModelOverride:          fbRT.turnRoute,
-				diaryEnabled:           fbRT.diaryEnabled,
-				affectEnabled:          fbRT.affectEnabled,
-				affectMode:             fbRT.affectMode,
-				memoryProposeEnabled:   memoryProposeEnabled,
-				stickersEnabled:        stickersEnabled,
-				stickersSelfGenEnabled: stickersSelfGenEnabled,
+				Signal:                   fbRT.turnSig,
+				RecentTurns:              turns,
+				ActiveTasks:              activeTasks,
+				ContextNotes:             fbRT.notes,
+				ModelOverride:            fbRT.turnRoute,
+				diaryEnabled:             fbRT.diaryEnabled,
+				affectEnabled:            fbRT.affectEnabled,
+				affectMode:               fbRT.affectMode,
+				memoryProposeEnabled:     memoryProposeEnabled,
+				stickersEnabled:          stickersEnabled,
+				stickersSelfGenEnabled:   stickersSelfGenEnabled,
+				reactionsOutboundEnabled: reactionsOutboundEnabled,
 			})
 			if fbErr != nil {
 				return TriageOutcome{}, fmt.Errorf("lane1 triage model (primary %q: %v; fallback %q): %w", mainRoute, err, fallbackRoute, fbErr)
@@ -783,9 +859,15 @@ func DefaultReceptionistWithOptions(
 			return TriageOutcome{}, nil
 
 		case DecisionFastReply, DecisionClarify:
+			validReaction := ""
+			if reactionsOutboundEnabled && reply.IsAllowedTelegramReactionEmoji(decision.ReactionEmoji) {
+				validReaction = strings.TrimSpace(decision.ReactionEmoji)
+			}
 			replyText := strings.TrimSpace(decision.ReplyText)
 			if replyText == "" {
-				replyText = "Noted."
+				if !(decision.Decision == DecisionFastReply && validReaction != "" && body.Metadata.MessageID > 0) {
+					replyText = "Noted."
+				}
 			}
 			targetStatus := contracts.TaskCompleted
 			if decision.Decision == DecisionClarify {
@@ -881,6 +963,10 @@ func DefaultReceptionistWithOptions(
 				Text:    replyText,
 				Urgency: decision.Urgency,
 			}
+			if validReaction != "" && body.Metadata.MessageID > 0 {
+				replyPayload.ReactionEmoji = validReaction
+				replyPayload.ReactionMessageID = body.Metadata.MessageID
+			}
 			var stickerUsageID string
 			ownerPrivateTurn := isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts)
 			if ownerPrivateTurn && stickersEnabled && opts.StickerStore != nil && strings.TrimSpace(decision.StickerID) != "" {
@@ -945,6 +1031,9 @@ func DefaultReceptionistWithOptions(
 			return resOutcome, nil
 
 		case DecisionDelegate:
+			if sig.EventKind == contracts.EventReaction {
+				return TriageOutcome{}, nil
+			}
 			specs := collectDecisionDelegates(decision)
 			var primarySpec *DelegateSpec
 			if len(specs) > 0 {
@@ -1694,10 +1783,36 @@ func isInteractiveOwnerSignal(sig contracts.Signal) bool {
 	if sig.Lane != "" && sig.Lane != contracts.LaneInteractive {
 		return false
 	}
-	if sig.EventKind != "" && sig.EventKind != contracts.EventMessage && sig.EventKind != contracts.EventApproval {
+	if sig.EventKind != "" && sig.EventKind != contracts.EventMessage && sig.EventKind != contracts.EventApproval && sig.EventKind != contracts.EventReaction {
 		return false
 	}
 	return true
+}
+
+func redactTelegramQuotedReply(sig contracts.Signal) contracts.Signal {
+	cp := sig
+	if len(sig.Payload) == 0 {
+		return cp
+	}
+	var root map[string]any
+	if json.Unmarshal(sig.Payload, &root) != nil || root == nil {
+		return cp
+	}
+	meta, ok := root["metadata"].(map[string]any)
+	if !ok || meta == nil {
+		return cp
+	}
+	rto, ok := meta["reply_to"].(map[string]any)
+	if !ok || rto == nil {
+		return cp
+	}
+	if _, hasText := rto["text"]; hasText {
+		rto["text"] = "[private local-only message]"
+	}
+	if encoded, err := json.Marshal(root); err == nil {
+		cp.Payload = encoded
+	}
+	return cp
 }
 
 // ValidateApprovalBinding enforces fail-closed cryptographic binding requirements before
