@@ -1237,6 +1237,56 @@ func runContext(ctx context.Context, args []string) error {
 		}
 		if memoryOwner != "" {
 			pDeps := proactiveDeps
+			if cfg.ModelHubURL != "" {
+				chatEngine := assistant.NewProactiveChatEngine(assistant.ProactiveChatEngineConfig{
+					OwnerID:           memoryOwner,
+					DB:                sqlDB,
+					ProactiveStore:    proactiveStore,
+					Store:             store,
+					Ledger:            ledger,
+					AffectStore:       affectStore,
+					SelfEvolve:        selfEvolveEngine,
+					OwnerProfileStore: ownerProfileStore,
+					StickerStore:      stickerStore,
+					Evaluator: &assistant.OpenAIProactiveChatEvaluator{
+						BaseURL: cfg.ModelHubURL,
+						Token:   hubToken,
+					},
+					GetConfig: pDeps.getProactive,
+					IsQuietHours: func(t time.Time) bool {
+						return quietHoursActive(pDeps.getQuietHours(), t)
+					},
+					GetTimezone: func() string {
+						return pDeps.getQuietHours().Timezone
+					},
+					ResolveTarget: pDeps.resolveTarget,
+					GetPersonaPrompt: func() string {
+						if triageClient != nil {
+							return triageClient.CurrentPersonaPrompt()
+						}
+						return ""
+					},
+					GetDefaultModel: func() string {
+						if triageClient != nil {
+							return triageClient.CurrentModel()
+						}
+						return cfg.TriageModel
+					},
+					IsPersonaDisabled: isPersonaDisabled,
+					IsDiaryDisabled:   isDiaryDisabled,
+					IsMemoryDisabled:  isMemoryDisabled,
+					IsDiaryLocalOnly: func() bool {
+						diaryLocalOnlyMu.RLock()
+						defer diaryLocalOnlyMu.RUnlock()
+						return diaryLocalOnly
+					},
+					Logger: logger,
+				})
+				pDeps.chatEngine = chatEngine
+				extraLoops = append(extraLoops, func(lctx context.Context) {
+					chatEngine.RunSchedulerLoop(lctx, 10*time.Minute)
+				})
+			}
 			extraLoops = append(extraLoops, func(lctx context.Context) {
 				pDeps.runApprovalSchedulerLoop(lctx)
 			})
@@ -1322,6 +1372,7 @@ func runContext(ctx context.Context, args []string) error {
 					return proactiveCfg.TelegramReactions.IsOutboundEnabled()
 				},
 				ApprovalMarkupCleaner: proactiveDeps.cleanApprovalMarkup,
+				ProactiveStore:        proactiveStore,
 			}),
 			assistant.RuleFirstClassifier{},
 			pools,

@@ -183,6 +183,34 @@ func cloneProactiveConfig(cfg assistant.ProactiveConfig) assistant.ProactiveConf
 		v := *cfg.Chat.MaxJitterMins
 		out.Chat.MaxJitterMins = &v
 	}
+	if cfg.Chat.UnansweredCooldownHours != nil {
+		v := *cfg.Chat.UnansweredCooldownHours
+		out.Chat.UnansweredCooldownHours = &v
+	}
+	if cfg.Chat.EvalBackoffMinutes != nil {
+		v := *cfg.Chat.EvalBackoffMinutes
+		out.Chat.EvalBackoffMinutes = &v
+	}
+	if cfg.Chat.TriggerOpenThread != nil {
+		v := *cfg.Chat.TriggerOpenThread
+		out.Chat.TriggerOpenThread = &v
+	}
+	if cfg.Chat.TriggerInfoSources != nil {
+		v := *cfg.Chat.TriggerInfoSources
+		out.Chat.TriggerInfoSources = &v
+	}
+	if cfg.Chat.TriggerDiaryFollowup != nil {
+		v := *cfg.Chat.TriggerDiaryFollowup
+		out.Chat.TriggerDiaryFollowup = &v
+	}
+	if cfg.Chat.TriggerAmbient != nil {
+		v := *cfg.Chat.TriggerAmbient
+		out.Chat.TriggerAmbient = &v
+	}
+	if cfg.Chat.AllowStickers != nil {
+		v := *cfg.Chat.AllowStickers
+		out.Chat.AllowStickers = &v
+	}
 	if cfg.TelegramReactions.InboundEnabled != nil {
 		v := *cfg.TelegramReactions.InboundEnabled
 		out.TelegramReactions.InboundEnabled = &v

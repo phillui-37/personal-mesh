@@ -156,6 +156,16 @@ func (c *OpenAIModelClient) CurrentModel() string {
 	return c.currentModel()
 }
 
+// CurrentPersonaPrompt returns the active persona prompt safely (empty when persona is disabled).
+func (c *OpenAIModelClient) CurrentPersonaPrompt() string {
+	c.personaMu.RLock()
+	defer c.personaMu.RUnlock()
+	if c.personaDisabled {
+		return ""
+	}
+	return c.PersonaPrompt
+}
+
 func (c *OpenAIModelClient) currentModel() string {
 	c.personaMu.RLock()
 	m := c.Model

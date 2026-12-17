@@ -135,6 +135,8 @@ func NewServer(daemon *Daemon) http.Handler {
 	for _, pattern := range []string{
 		"GET /local/proactive/status",
 		"POST /local/proactive/approvals/digest-now",
+		"POST /local/proactive/chat/dry-run",
+		"POST /local/proactive/chat/trigger",
 	} {
 		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyProactive))
 	}
