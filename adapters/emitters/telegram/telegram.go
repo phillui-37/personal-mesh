@@ -25,9 +25,67 @@ var (
 
 // Update models the subset of a Telegram Bot API webhook update needed for signal normalization.
 type Update struct {
-	UpdateID      int64    `json:"update_id"`
-	Message       *Message `json:"message,omitempty"`
-	EditedMessage *Message `json:"edited_message,omitempty"`
+	UpdateID        int64                   `json:"update_id"`
+	Message         *Message                `json:"message,omitempty"`
+	EditedMessage   *Message                `json:"edited_message,omitempty"`
+	MessageReaction *MessageReactionUpdated `json:"message_reaction,omitempty"`
+}
+
+// ReactionType models a single Telegram message reaction entry.
+type ReactionType struct {
+	Type          string `json:"type"` // "emoji" | "custom_emoji" | "paid"
+	Emoji         string `json:"emoji,omitempty"`
+	CustomEmojiID string `json:"custom_emoji_id,omitempty"`
+}
+
+// MessageReactionUpdated models a Telegram message_reaction update.
+type MessageReactionUpdated struct {
+	Chat        Chat           `json:"chat"`
+	MessageID   int64          `json:"message_id"`
+	User        *User          `json:"user,omitempty"`
+	ActorChat   *Chat          `json:"actor_chat,omitempty"`
+	Date        int64          `json:"date"`
+	OldReaction []ReactionType `json:"old_reaction"`
+	NewReaction []ReactionType `json:"new_reaction"`
+}
+
+func diffAddedReactions(oldList, newList []ReactionType) (addedEmojis []string, allNewEmojis []string, addedCustomIDs []string) {
+	oldEmoji := make(map[string]bool, len(oldList))
+	oldCustom := make(map[string]bool, len(oldList))
+	for _, r := range oldList {
+		if r.Type == "emoji" && strings.TrimSpace(r.Emoji) != "" {
+			oldEmoji[strings.TrimSpace(r.Emoji)] = true
+		} else if r.Type == "custom_emoji" && strings.TrimSpace(r.CustomEmojiID) != "" {
+			oldCustom[strings.TrimSpace(r.CustomEmojiID)] = true
+		}
+	}
+	seenAdded := make(map[string]bool)
+	seenNew := make(map[string]bool)
+	seenCustom := make(map[string]bool)
+	for _, r := range newList {
+		switch r.Type {
+		case "emoji":
+			em := strings.TrimSpace(r.Emoji)
+			if em == "" {
+				continue
+			}
+			if !seenNew[em] {
+				seenNew[em] = true
+				allNewEmojis = append(allNewEmojis, em)
+			}
+			if !oldEmoji[em] && !seenAdded[em] {
+				seenAdded[em] = true
+				addedEmojis = append(addedEmojis, em)
+			}
+		case "custom_emoji":
+			cid := strings.TrimSpace(r.CustomEmojiID)
+			if cid != "" && !oldCustom[cid] && !seenCustom[cid] {
+				seenCustom[cid] = true
+				addedCustomIDs = append(addedCustomIDs, cid)
+			}
+		}
+	}
+	return addedEmojis, allNewEmojis, addedCustomIDs
 }
 
 // Message models an inbound Telegram message (free-form natural language, no slash-command lock-in).
@@ -297,6 +355,77 @@ func NewAdapter(allowedUserIDs []int64, webhookSecret string) *Adapter {
 func (a *Adapter) Normalize(update Update) (contracts.Signal, error) {
 	if update.UpdateID == 0 {
 		return contracts.Signal{}, errors.New("telegram update_id is required")
+	}
+	if mr := update.MessageReaction; mr != nil {
+		if mr.User == nil {
+			return contracts.Signal{}, ErrUnauthorizedUser
+		}
+		if len(a.AllowedUserIDs) > 0 && !a.AllowedUserIDs[mr.User.ID] {
+			return contracts.Signal{}, fmt.Errorf("%w: %d", ErrUnauthorizedUser, mr.User.ID)
+		}
+		addedEmojis, allNewEmojis, addedCustom := diffAddedReactions(mr.OldReaction, mr.NewReaction)
+		if len(addedEmojis) == 0 && len(addedCustom) == 0 {
+			return contracts.Signal{}, ErrEmptyUpdate
+		}
+		emittedAt := time.Now().UTC()
+		if mr.Date > 0 {
+			emittedAt = time.Unix(mr.Date, 0).UTC()
+		}
+		text := "[reaction]"
+		if len(addedEmojis) > 0 {
+			text = fmt.Sprintf("[reaction: %s]", strings.Join(addedEmojis, " "))
+		} else if len(addedCustom) > 0 {
+			text = "[reaction: custom_emoji]"
+		}
+		chatAddr := strconv.FormatInt(mr.Chat.ID, 10)
+		isDirect := mr.Chat.Type == "" || mr.Chat.Type == "private"
+		reactionMeta := map[string]any{
+			"message_id":   mr.MessageID,
+			"added_emojis": addedEmojis,
+			"new_emojis":   allNewEmojis,
+		}
+		if len(addedCustom) > 0 {
+			reactionMeta["added_custom_emoji_ids"] = addedCustom
+		}
+		payloadMap := map[string]any{
+			"provider":        "telegram",
+			"account_id":      "default",
+			"event_kind":      contracts.EventReaction,
+			"conversation_id": fmt.Sprintf("telegram:default:%s", chatAddr),
+			"is_direct":       isDirect,
+			"text":            text,
+			"metadata": map[string]any{
+				"message_id": mr.MessageID,
+				"chat_id":    mr.Chat.ID,
+				"chat_type":  mr.Chat.Type,
+				"user_id":    mr.User.ID,
+				"username":   mr.User.Username,
+				"reaction":   reactionMeta,
+			},
+		}
+		rawPayload, err := json.Marshal(payloadMap)
+		if err != nil {
+			return contracts.Signal{}, fmt.Errorf("marshal telegram reaction payload: %w", err)
+		}
+		prio := contracts.PriorityInteractive
+		return contracts.Signal{
+			SchemaVersion:  "1",
+			Source:         "telegram:default",
+			EventID:        fmt.Sprintf("tg-%d", update.UpdateID),
+			EmittedAt:      emittedAt,
+			Actor:          strconv.FormatInt(mr.User.ID, 10),
+			ReplyTarget:    &contracts.ReplyTarget{Channel: "telegram", Address: chatAddr},
+			Kind:           "telegram.reaction",
+			Payload:        rawPayload,
+			Priority:       &prio,
+			Lane:           contracts.LaneInteractive,
+			Provider:       "telegram",
+			AccountID:      "default",
+			ConversationID: fmt.Sprintf("telegram:default:%s", chatAddr),
+			ReplyToID:      strconv.FormatInt(mr.MessageID, 10),
+			EventKind:      contracts.EventReaction,
+			IsDirect:       &isDirect,
+		}, nil
 	}
 	msg := update.Message
 	edited := false

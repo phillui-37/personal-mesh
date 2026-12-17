@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/phillui-37/personal-mesh/adapters/consumers/reply"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
@@ -237,9 +238,13 @@ type ReceptionistOptions struct {
 	GitHubIssueCreationEnabled bool
 	DiaryRouteAllowed          func(route string) bool
 	AllowedTelegramActors      []string
-	MemoryDisabled             func() bool
-	PersonaDisabled            func() bool
-	DiaryDisabled              func() bool
+	MemoryDisabled                   func() bool
+	PersonaDisabled                  func() bool
+	DiaryDisabled                    func() bool
+	TelegramRefs                     *TelegramMessageRefStore
+	TelegramReactionsInboundEnabled  func() bool
+	TelegramReactionsOutboundEnabled func() bool
+	ApprovalMarkupCleaner            func(ctx context.Context, refID string)
 }
 
 // DefaultReceptionist returns a Lane 1 ReceptionistFunc that:
@@ -270,19 +275,74 @@ func DefaultReceptionistWithOptions(
 		sig := stored.Signal
 		now := nowFn()
 		var body struct {
-			Text string `json:"text"`
+			Text     string `json:"text"`
 			Metadata struct {
-				ReplyTo struct {
-					Text    string `json:"text"`
-					FromBot bool   `json:"from_bot"`
+				MessageID int64 `json:"message_id"`
+				ChatID    int64 `json:"chat_id"`
+				ReplyTo   struct {
+					MessageID int64  `json:"message_id"`
+					Text      string `json:"text"`
+					FromBot   bool   `json:"from_bot"`
 				} `json:"reply_to"`
+				Reaction struct {
+					MessageID   int64    `json:"message_id"`
+					AddedEmojis []string `json:"added_emojis"`
+				} `json:"reaction"`
 			} `json:"metadata"`
 		}
 		_ = json.Unmarshal(sig.Payload, &body)
 
-		reply := body.Metadata.ReplyTo
-		quoted := reply.FromBot && strings.HasPrefix(reply.Text, "Issue draft ")
-		if isInteractiveOwnerSignal(sig) && (!quoted || strings.HasPrefix(strings.TrimSpace(body.Text), "/")) {
+		// Track inbound Telegram messages for reaction & quote correlation.
+		if opts.TelegramRefs != nil && sig.Provider == "telegram" && body.Metadata.ChatID != 0 && body.Metadata.MessageID > 0 &&
+			(sig.EventKind == "" || sig.EventKind == contracts.EventMessage) && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
+			rctx, rcancel := context.WithTimeout(ctx, 1000*time.Millisecond)
+			_ = opts.TelegramRefs.Record(rctx, TelegramMessageRef{
+				ChatID:    body.Metadata.ChatID,
+				MessageID: body.Metadata.MessageID,
+				OwnerID:   strings.TrimSpace(opts.AuthorizedOwnerID),
+				Direction: "inbound",
+				Kind:      "chat",
+				Snippet:   body.Text,
+				CreatedAt: now,
+			})
+			rcancel()
+		}
+
+		var reactedRef *TelegramMessageRef
+		reactedMsgID := body.Metadata.Reaction.MessageID
+		if reactedMsgID <= 0 {
+			reactedMsgID = body.Metadata.MessageID
+		}
+		if sig.EventKind == contracts.EventReaction {
+			if !isInteractiveOwnerSignal(sig) || !canReadOwnerMemory(sig, opts) {
+				return TriageOutcome{}, nil
+			}
+			if opts.TelegramRefs != nil && body.Metadata.ChatID != 0 && reactedMsgID > 0 {
+				lctx, lcancel := context.WithTimeout(ctx, 1000*time.Millisecond)
+				ref, _ := opts.TelegramRefs.Lookup(lctx, body.Metadata.ChatID, reactedMsgID)
+				if ref != nil {
+					reactedRef = ref
+					if ref.Kind == "proactive_chat" && ref.RefID != "" {
+						_ = opts.TelegramRefs.AckProactiveTurnByID(lctx, ref.RefID, now)
+					}
+				}
+				lcancel()
+			}
+			if opts.TelegramReactionsInboundEnabled != nil && !opts.TelegramReactionsInboundEnabled() {
+				return TriageOutcome{}, nil
+			}
+		}
+
+		var quotedRef *TelegramMessageRef
+		if opts.TelegramRefs != nil && sig.Provider == "telegram" && body.Metadata.ChatID != 0 && body.Metadata.ReplyTo.MessageID > 0 {
+			qctx, qcancel := context.WithTimeout(ctx, 1000*time.Millisecond)
+			quotedRef, _ = opts.TelegramRefs.Lookup(qctx, body.Metadata.ChatID, body.Metadata.ReplyTo.MessageID)
+			qcancel()
+		}
+
+		replyTo := body.Metadata.ReplyTo
+		quoted := replyTo.FromBot && strings.HasPrefix(replyTo.Text, "Issue draft ")
+		if sig.EventKind != contracts.EventReaction && isInteractiveOwnerSignal(sig) && (!quoted || strings.HasPrefix(strings.TrimSpace(body.Text), "/")) {
 			if cmd, ok := ParseOwnerCommand(body.Text); ok {
 				return handleOwnerCommand(ctx, store, sig, cmd, now, opts)
 			}
@@ -299,7 +359,7 @@ func DefaultReceptionistWithOptions(
 			var matches []contracts.Task
 			for _, task := range waiting {
 				if task.IssueDraft != nil && sameIssueConversation(task, sig) &&
-					(!quoted || strings.HasPrefix(reply.Text, issuePromptHeader(task.ID, task.Revision))) {
+					(!quoted || strings.HasPrefix(replyTo.Text, issuePromptHeader(task.ID, task.Revision))) {
 					matches = append(matches, task)
 				}
 			}
@@ -437,9 +497,14 @@ func DefaultReceptionistWithOptions(
 			stCancel()
 		}
 
+		reactionsOutboundEnabled := sig.Provider == "telegram" && body.Metadata.MessageID > 0 &&
+			(opts.TelegramReactionsOutboundEnabled == nil || opts.TelegramReactionsOutboundEnabled()) &&
+			isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts)
+
 		type routeTurnState struct {
 			turnRoute     string
 			turnCtx       context.Context
+			turnSig       contracts.Signal
 			notes         []string
 			diaryAllowed  bool
 			diaryEnabled  bool
@@ -448,7 +513,15 @@ func DefaultReceptionistWithOptions(
 		}
 		buildRouteState := func(route string) routeTurnState {
 			tCtx := WithTurnModelRoute(ctx, route)
+			isLocalRoute := IsLocalModelRoute(route)
+			turnSig := sig
+			if quotedRef != nil && quotedRef.LocalOnly && !isLocalRoute {
+				turnSig = redactTelegramQuotedReply(sig)
+			}
 			notes := slices.Clone(baseNotes)
+			if sig.EventKind == contracts.EventReaction {
+				notes = append(notes, FormatTelegramReactionContext(body.Metadata.Reaction.AddedEmojis, reactedMsgID, reactedRef, isLocalRoute))
+			}
 			if !memoryDisabled && contextNotes != nil && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
 				if n, nerr := contextNotes(tCtx, sig); nerr == nil && len(n) > 0 {
 					notes = append(notes, n...)
@@ -492,6 +565,7 @@ func DefaultReceptionistWithOptions(
 			return routeTurnState{
 				turnRoute:     route,
 				turnCtx:       tCtx,
+				turnSig:       turnSig,
 				notes:         notes,
 				diaryAllowed:  diaryAllowed,
 				diaryEnabled:  diaryOn,
@@ -518,32 +592,34 @@ func DefaultReceptionistWithOptions(
 
 		rt := buildRouteState(mainRoute)
 		decision, err := triageWithWorkingMemory(rt.turnCtx, triageModel, turnWM, TriageRequest{
-			Signal:                 sig,
-			RecentTurns:            turns,
-			ActiveTasks:            activeTasks,
-			ContextNotes:           rt.notes,
-			ModelOverride:          rt.turnRoute,
-			diaryEnabled:           rt.diaryEnabled,
-			affectEnabled:          rt.affectEnabled,
-			affectMode:             rt.affectMode,
-			memoryProposeEnabled:   memoryProposeEnabled,
-			stickersEnabled:        stickersEnabled,
-			stickersSelfGenEnabled: stickersSelfGenEnabled,
+			Signal:                   rt.turnSig,
+			RecentTurns:              turns,
+			ActiveTasks:              activeTasks,
+			ContextNotes:             rt.notes,
+			ModelOverride:            rt.turnRoute,
+			diaryEnabled:             rt.diaryEnabled,
+			affectEnabled:            rt.affectEnabled,
+			affectMode:               rt.affectMode,
+			memoryProposeEnabled:     memoryProposeEnabled,
+			stickersEnabled:          stickersEnabled,
+			stickersSelfGenEnabled:   stickersSelfGenEnabled,
+			reactionsOutboundEnabled: reactionsOutboundEnabled,
 		})
 		if err != nil && ctx.Err() == nil && fallbackRoute != "" {
 			fbRT := buildRouteState(fallbackRoute)
 			fbDecision, fbErr := triageWithWorkingMemory(fbRT.turnCtx, triageModel, turnWM, TriageRequest{
-				Signal:                 sig,
-				RecentTurns:            turns,
-				ActiveTasks:            activeTasks,
-				ContextNotes:           fbRT.notes,
-				ModelOverride:          fbRT.turnRoute,
-				diaryEnabled:           fbRT.diaryEnabled,
-				affectEnabled:          fbRT.affectEnabled,
-				affectMode:             fbRT.affectMode,
-				memoryProposeEnabled:   memoryProposeEnabled,
-				stickersEnabled:        stickersEnabled,
-				stickersSelfGenEnabled: stickersSelfGenEnabled,
+				Signal:                   fbRT.turnSig,
+				RecentTurns:              turns,
+				ActiveTasks:              activeTasks,
+				ContextNotes:             fbRT.notes,
+				ModelOverride:            fbRT.turnRoute,
+				diaryEnabled:             fbRT.diaryEnabled,
+				affectEnabled:            fbRT.affectEnabled,
+				affectMode:               fbRT.affectMode,
+				memoryProposeEnabled:     memoryProposeEnabled,
+				stickersEnabled:          stickersEnabled,
+				stickersSelfGenEnabled:   stickersSelfGenEnabled,
+				reactionsOutboundEnabled: reactionsOutboundEnabled,
 			})
 			if fbErr != nil {
 				return TriageOutcome{}, fmt.Errorf("lane1 triage model (primary %q: %v; fallback %q): %w", mainRoute, err, fallbackRoute, fbErr)
@@ -783,9 +859,15 @@ func DefaultReceptionistWithOptions(
 			return TriageOutcome{}, nil
 
 		case DecisionFastReply, DecisionClarify:
+			validReaction := ""
+			if reactionsOutboundEnabled && reply.IsAllowedTelegramReactionEmoji(decision.ReactionEmoji) {
+				validReaction = strings.TrimSpace(decision.ReactionEmoji)
+			}
 			replyText := strings.TrimSpace(decision.ReplyText)
 			if replyText == "" {
-				replyText = "Noted."
+				if !(decision.Decision == DecisionFastReply && validReaction != "" && body.Metadata.MessageID > 0) {
+					replyText = "Noted."
+				}
 			}
 			targetStatus := contracts.TaskCompleted
 			if decision.Decision == DecisionClarify {
@@ -881,6 +963,10 @@ func DefaultReceptionistWithOptions(
 				Text:    replyText,
 				Urgency: decision.Urgency,
 			}
+			if validReaction != "" && body.Metadata.MessageID > 0 {
+				replyPayload.ReactionEmoji = validReaction
+				replyPayload.ReactionMessageID = body.Metadata.MessageID
+			}
 			var stickerUsageID string
 			ownerPrivateTurn := isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts)
 			if ownerPrivateTurn && stickersEnabled && opts.StickerStore != nil && strings.TrimSpace(decision.StickerID) != "" {
@@ -945,6 +1031,9 @@ func DefaultReceptionistWithOptions(
 			return resOutcome, nil
 
 		case DecisionDelegate:
+			if sig.EventKind == contracts.EventReaction {
+				return TriageOutcome{}, nil
+			}
 			specs := collectDecisionDelegates(decision)
 			var primarySpec *DelegateSpec
 			if len(specs) > 0 {
@@ -1509,6 +1598,66 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 				Reply: &ReplyPayload{Text: fmt.Sprintf("請指定 task ID：/%s <task_id>", cmd.Kind)},
 			}, nil
 		}
+		if (cmd.Kind == "approve" || cmd.Kind == "reject") && strings.HasPrefix(cmd.TaskID, "seprop-") {
+			if !canReadOwnerMemory(sig, opts) {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "Unauthorized: self-evolve proposals can only be decided from a private owner conversation."}}, nil
+			}
+			if opts.SelfEvolve == nil || opts.SelfEvolve.Store() == nil {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "Self-evolve store 未啟用。"}}, nil
+			}
+			owner := nonEmptyOr(strings.TrimSpace(opts.SelfEvolveOwnerID), strings.TrimSpace(opts.AuthorizedOwnerID))
+			if owner == "" {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "未設定 owner_id，無法處理提案。"}}, nil
+			}
+			propID := strings.TrimSpace(cmd.TaskID)
+			var msg string
+			if cmd.Kind == "reject" {
+				if _, err := opts.SelfEvolve.Store().RejectProposal(ctx, owner, propID); err != nil {
+					if errors.Is(err, ErrSelfEvolveNotFound) {
+						return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("提案 %s 已處理或搵唔到。", propID)}}, nil
+					}
+					return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("拒絕提案 %s 失敗：%s", propID, err.Error())}}, nil
+				}
+				msg = fmt.Sprintf("已拒絕 Self-Evolve 提案 %s。", propID)
+			} else {
+				// Enforce persona/memory freeze boundaries fail-closed on the exact owner-scoped proposal.
+				targetProp, gerr := opts.SelfEvolve.Store().GetProposal(ctx, owner, propID)
+				if gerr != nil {
+					if errors.Is(gerr, ErrSelfEvolveNotFound) {
+						return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("提案 %s 已處理或搵唔到。", propID)}}, nil
+					}
+					return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("讀取提案 %s 失敗：%s", propID, gerr.Error())}}, nil
+				}
+				if targetProp.TargetLayer == "persona_notes" && opts.PersonaDisabled != nil && opts.PersonaDisabled() {
+					return TriageOutcome{Reply: &ReplyPayload{Text: "Persona 目前已凍結（frozen），暫停批准 persona_notes 提案。"}}, nil
+				}
+				if targetProp.TargetLayer == "world_memory" && opts.MemoryDisabled != nil && opts.MemoryDisabled() {
+					return TriageOutcome{Reply: &ReplyPayload{Text: "Memory 目前已凍結（frozen），暫停批准 world_memory 提案。"}}, nil
+				}
+				prop, state, err := opts.SelfEvolve.Store().ApproveProposal(ctx, owner, propID)
+				if err != nil {
+					if errors.Is(err, ErrSelfEvolveNotFound) || errors.Is(err, ErrSelfEvolveConflict) {
+						return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("提案 %s 無法批准（%s），請於 Cockpit 檢視。", propID, err.Error())}}, nil
+					}
+					return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("批准提案 %s 失敗：%s", propID, err.Error())}}, nil
+				}
+				if prop.TargetLayer == "persona_notes" {
+					msg = fmt.Sprintf("已批准 Self-Evolve 提案 %s（persona v%d）。", propID, state.Version)
+				} else {
+					msg = fmt.Sprintf("已批准 Self-Evolve 提案 %s，已寫入 shared memory。", propID)
+				}
+			}
+			out := TriageOutcome{Reply: &ReplyPayload{Text: msg}}
+			if opts.ApprovalMarkupCleaner != nil {
+				cleaner := opts.ApprovalMarkupCleaner
+				out.afterCommit = func() {
+					cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer ccancel()
+					cleaner(cctx, propID)
+				}
+			}
+			return out, nil
+		}
 		existing, err := store.GetTask(ctx, cmd.TaskID)
 		if errors.Is(err, ErrNotFound) {
 			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("搵唔到任務 %s。", cmd.TaskID)}}, nil
@@ -1587,8 +1736,38 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 			replyMsg = fmt.Sprintf("已拒絕並取消任務 %s。", existing.ID)
 		} else {
 			// Fail closed: every approval MUST carry a complete cryptographic binding
-			// matching the current task revision before any approved execution signal is emitted.
-			if err := ValidateApprovalBinding(existing.ApprovalBinding, existing.Revision); err != nil {
+			// matching the current task revision and unexpired ExpiresAt before any execution signal is emitted.
+			if err := ValidateApprovalBindingAt(existing.ApprovalBinding, existing.Revision, now); err != nil {
+				if errors.Is(err, ErrApprovalExpired) {
+					cp.Status = contracts.TaskCancelled
+					cp.Revision = existing.Revision + 1
+					ev := contracts.TaskEvent{
+						ID:            deterministicID("ev", existing.ID, sig.Source, sig.EventID, "expired"),
+						TaskID:        existing.ID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    contracts.TaskWaitingApproval,
+						ToStatus:      contracts.TaskCancelled,
+						Rationale:     "approval expired before owner confirmation",
+						CreatedAt:     now,
+					}
+					out := TriageOutcome{
+						Task:      &cp,
+						IsNewTask: false,
+						Events:    []contracts.TaskEvent{ev},
+						Reply:     &ReplyPayload{Text: fmt.Sprintf("任務 %s 嘅批核已過期，已自動取消（fail-closed）。", existing.ID)},
+					}
+					if opts.ApprovalMarkupCleaner != nil {
+						cleaner := opts.ApprovalMarkupCleaner
+						tid := existing.ID
+						out.afterCommit = func() {
+							cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer ccancel()
+							cleaner(cctx, tid)
+						}
+					}
+					return out, nil
+				}
 				return TriageOutcome{
 					Reply: &ReplyPayload{Text: fmt.Sprintf("無法批准任務 %s：%s", existing.ID, err.Error())},
 				}, nil
@@ -1634,13 +1813,23 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 			Rationale:     fmt.Sprintf("owner %s via %s", cmd.Kind, sig.Source),
 			CreatedAt:     now,
 		}
-		return TriageOutcome{
+		out := TriageOutcome{
 			Task:      &cp,
 			IsNewTask: false,
 			Events:    []contracts.TaskEvent{ev},
 			Reply:     &ReplyPayload{Text: replyMsg},
 			Offload:   offload,
-		}, nil
+		}
+		if opts.ApprovalMarkupCleaner != nil {
+			cleaner := opts.ApprovalMarkupCleaner
+			tid := existing.ID
+			out.afterCommit = func() {
+				cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer ccancel()
+				cleaner(cctx, tid)
+			}
+		}
+		return out, nil
 
 	case "cancel":
 		if cmd.TaskID == "" {
@@ -1694,15 +1883,49 @@ func isInteractiveOwnerSignal(sig contracts.Signal) bool {
 	if sig.Lane != "" && sig.Lane != contracts.LaneInteractive {
 		return false
 	}
-	if sig.EventKind != "" && sig.EventKind != contracts.EventMessage && sig.EventKind != contracts.EventApproval {
+	if sig.EventKind != "" && sig.EventKind != contracts.EventMessage && sig.EventKind != contracts.EventApproval && sig.EventKind != contracts.EventReaction {
 		return false
 	}
 	return true
 }
 
+func redactTelegramQuotedReply(sig contracts.Signal) contracts.Signal {
+	cp := sig
+	if len(sig.Payload) == 0 {
+		return cp
+	}
+	var root map[string]any
+	if json.Unmarshal(sig.Payload, &root) != nil || root == nil {
+		return cp
+	}
+	meta, ok := root["metadata"].(map[string]any)
+	if !ok || meta == nil {
+		return cp
+	}
+	rto, ok := meta["reply_to"].(map[string]any)
+	if !ok || rto == nil {
+		return cp
+	}
+	if _, hasText := rto["text"]; hasText {
+		rto["text"] = "[private local-only message]"
+	}
+	if encoded, err := json.Marshal(root); err == nil {
+		cp.Payload = encoded
+	}
+	return cp
+}
+
+// ErrApprovalExpired is returned when an approval binding's ExpiresAt timestamp has passed.
+var ErrApprovalExpired = errors.New("approval_binding has expired")
+
 // ValidateApprovalBinding enforces fail-closed cryptographic binding requirements before
 // an approval can transition a task or trigger a privileged execution action.
 func ValidateApprovalBinding(b *contracts.ApprovalBinding, currentRevision int) error {
+	return ValidateApprovalBindingAt(b, currentRevision, time.Now().UTC())
+}
+
+// ValidateApprovalBindingAt validates cryptographic binding requirements at timestamp now.
+func ValidateApprovalBindingAt(b *contracts.ApprovalBinding, currentRevision int, now time.Time) error {
 	if b == nil {
 		return errors.New("missing approval_binding")
 	}
@@ -1712,6 +1935,9 @@ func ValidateApprovalBinding(b *contracts.ApprovalBinding, currentRevision int) 
 	}
 	if strings.TrimSpace(b.PayloadSHA256) == "" {
 		return errors.New("approval_binding.payload_sha256 is required")
+	}
+	if b.ExpiresAt != nil && !b.ExpiresAt.IsZero() && now.UTC().After(b.ExpiresAt.UTC()) {
+		return fmt.Errorf("%w at %s", ErrApprovalExpired, b.ExpiresAt.UTC().Format(time.RFC3339))
 	}
 	if b.TaskRevision > 0 && currentRevision > 0 && b.TaskRevision != currentRevision {
 		return fmt.Errorf("approval_binding.task_revision (%d) does not match task revision (%d)", b.TaskRevision, currentRevision)
@@ -1726,19 +1952,28 @@ func ValidateApprovalBinding(b *contracts.ApprovalBinding, currentRevision int) 
 }
 
 // VerifyApprovalBindingMatch confirms that an execution-time binding matches the task's
-// stored binding across repo, base/head revisions, action, payload digest, and task revision.
+// stored binding across repo, base/head revisions, action, G3 metadata, payload digest, and task revision.
 func VerifyApprovalBindingMatch(stored, provided *contracts.ApprovalBinding, currentRevision int) error {
-	if err := ValidateApprovalBinding(stored, currentRevision); err != nil {
+	return VerifyApprovalBindingMatchAt(stored, provided, currentRevision, time.Now().UTC())
+}
+
+// VerifyApprovalBindingMatchAt validates both bindings at timestamp now and verifies equality.
+func VerifyApprovalBindingMatchAt(stored, provided *contracts.ApprovalBinding, currentRevision int, now time.Time) error {
+	if err := ValidateApprovalBindingAt(stored, currentRevision, now); err != nil {
 		return fmt.Errorf("stored binding invalid: %w", err)
 	}
-	if err := ValidateApprovalBinding(provided, currentRevision); err != nil {
+	if err := ValidateApprovalBindingAt(provided, currentRevision, now); err != nil {
 		return fmt.Errorf("provided binding invalid: %w", err)
 	}
 	if stored.Repo != provided.Repo ||
 		stored.BaseSHA != provided.BaseSHA ||
 		stored.HeadSHA != provided.HeadSHA ||
 		stored.Action != provided.Action ||
-		stored.PayloadSHA256 != provided.PayloadSHA256 {
+		stored.PayloadSHA256 != provided.PayloadSHA256 ||
+		stored.Account != provided.Account ||
+		stored.Target != provided.Target ||
+		stored.ResourceVersion != provided.ResourceVersion ||
+		stored.PolicyRevision != provided.PolicyRevision {
 		return errors.New("approval_binding mismatch against stored task binding")
 	}
 	return nil

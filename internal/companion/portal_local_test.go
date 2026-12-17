@@ -34,7 +34,9 @@ func TestCompanionPortalChatTasksAndPersonaEndToEnd(t *testing.T) {
 	bSrv.SetPersonaStore(personaPath, "phil", func(v string) { reloaded = v })
 	feed := assistant.NewWebReplyFeed(t.TempDir())
 	if err := feed.Append(assistant.WebReply{
-		ActionID: "act-1", TaskID: "task-1", DeviceID: "windows-workstation", Text: "Hello from Lane 1",
+		ActionID: "act-1", TaskID: "task-1", OwnerID: "phil", DeviceID: "windows-workstation", Kind: assistant.ProactiveKindApprovalAlert,
+		Text:    "Hello from Lane 1",
+		Buttons: [][]assistant.ReplyButton{{{Label: "Approve", Data: "/approve task-1"}}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +98,9 @@ func TestCompanionPortalChatTasksAndPersonaEndToEnd(t *testing.T) {
 	repResp.Body.Close()
 	if repResp.StatusCode != http.StatusOK || len(repData.Replies) != 1 || repData.Replies[0].Text != "Hello from Lane 1" {
 		t.Fatalf("GET /local/chat/replies = (%d, %+v)", repResp.StatusCode, repData)
+	}
+	if repData.Replies[0].Kind != assistant.ProactiveKindApprovalAlert || len(repData.Replies[0].Buttons) != 1 || len(repData.Replies[0].Buttons[0]) != 1 || repData.Replies[0].Buttons[0][0].Data != "/approve task-1" {
+		t.Fatalf("expected buttons & kind to survive companion proxy, got %+v", repData.Replies[0])
 	}
 
 	// CSRF / DNS rebinding guards: text/plain POST -> 415, foreign Origin -> 403, non-loopback Host -> 403.

@@ -716,3 +716,68 @@ func TestImageModelRuntimeOverrides(t *testing.T) {
 		}
 	}
 }
+
+func TestProactiveAndQuietHoursTimezoneRuntimeOverrides(t *testing.T) {
+	base := newTestRuntimeSettingsBaseConfig(t.TempDir())
+
+	// Reject channel_order when "web" is not the final fallback.
+	for _, bad := range []string{
+		`{"proactive":{"channel_order":["web","telegram"]}}`,
+		`{"proactive":{"channel_order":["telegram"]}}`,
+		`{"proactive":{"channel_order":["sms","web"]}}`,
+		`{"proactive":{"timezone":"Mars/Olympus"}}`,
+		`{"consumers":{"quiet_hours_timezone":"Invalid/Zone"}}`,
+		`{"proactive":{"approvals":{"self_evolve_digest_time":"25:99"}}}`,
+		`{"proactive":{"approvals":{"approval_ttl_hours":0}}}`,
+	} {
+		patch, _, err := ParseRuntimeSettingsOverride([]byte(bad))
+		if err != nil {
+			t.Fatalf("parse %s: %v", bad, err)
+		}
+		if _, err := ValidateRuntimeSettingsOverride(base, patch, nil); err == nil {
+			t.Fatalf("expected validation rejection for %s", bad)
+		}
+	}
+
+	// Valid patch including explicit reminder_hours: 0 (must not be clobbered by ApplyDefaults).
+	validJSON := `{
+		"consumers": {"quiet_hours_start":"23:00","quiet_hours_end":"08:00","quiet_hours_timezone":"Asia/Hong_Kong"},
+		"proactive": {
+			"channel_order": ["telegram","web"],
+			"timezone": "Asia/Hong_Kong",
+			"approvals": {
+				"github_enabled": true,
+				"self_evolve_enabled": true,
+				"self_evolve_digest_time": "09:30",
+				"approval_ttl_hours": 12,
+				"reminder_hours": 0,
+				"urgent_bypass_quiet": false
+			},
+			"telegram_reactions": {
+				"inbound_enabled": true,
+				"outbound_enabled": false
+			}
+		}
+	}`
+	patch, _, err := ParseRuntimeSettingsOverride([]byte(validJSON))
+	if err != nil {
+		t.Fatalf("parse valid proactive settings: %v", err)
+	}
+	eff, err := ValidateRuntimeSettingsOverride(base, patch, nil)
+	if err != nil {
+		t.Fatalf("ValidateRuntimeSettingsOverride valid: %v", err)
+	}
+	san := SanitizeEffectiveConfig(eff)
+	if san.Consumers.QuietHoursTimezone != "Asia/Hong_Kong" || san.Proactive.Timezone != "Asia/Hong_Kong" {
+		t.Fatalf("unexpected timezone in sanitized config: consumers=%q proactive=%q", san.Consumers.QuietHoursTimezone, san.Proactive.Timezone)
+	}
+	if len(san.Proactive.ChannelOrder) != 2 || san.Proactive.ChannelOrder[0] != "telegram" || san.Proactive.ChannelOrder[1] != "web" {
+		t.Fatalf("unexpected channel_order: %v", san.Proactive.ChannelOrder)
+	}
+	if san.Proactive.Approvals.ReminderHours != 0 || san.Proactive.Approvals.ApprovalTTLHours != 12 || san.Proactive.Approvals.UrgentBypassQuiet {
+		t.Fatalf("unexpected approvals config: %+v", san.Proactive.Approvals)
+	}
+	if !san.Proactive.TelegramReactions.InboundEnabled || san.Proactive.TelegramReactions.OutboundEnabled {
+		t.Fatalf("unexpected telegram_reactions config: %+v", san.Proactive.TelegramReactions)
+	}
+}

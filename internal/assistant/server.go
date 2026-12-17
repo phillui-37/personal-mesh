@@ -71,6 +71,7 @@ type Server struct {
 	a2aRoomStore         *A2ARoomStore
 	a2aRoomOwnerID       string
 	runtimeSettings      *RuntimeSettingsController
+	proactiveCtrl        *ProactiveController
 }
 
 // NewServer constructs an HTTP API handler backed by an embedded MemoryLedger for shared memory.
@@ -154,6 +155,8 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("PUT /v1/settings/secrets/{name}", s.requireAuth(s.requireUserRole(s.handlePutRuntimeSecret)))
 	s.mux.HandleFunc("DELETE /v1/settings/secrets/{name}", s.requireAuth(s.requireUserRole(s.handleDeleteRuntimeSecret)))
 	s.mux.HandleFunc("POST /v1/settings/cron/{name}/run", s.requireAuth(s.requireUserRole(s.handleRunCronNow)))
+	s.mux.HandleFunc("GET /v1/proactive/status", s.requireAuth(s.requireUserRole(s.handleGetProactiveStatus)))
+	s.mux.HandleFunc("POST /v1/proactive/approvals/digest-now", s.requireAuth(s.requireUserRole(s.handlePostProactiveDigestNow)))
 	for _, pattern := range []string{"POST /v1/devices/managed", "PUT /v1/devices/managed/{id}", "DELETE /v1/devices/managed/{id}", "POST /v1/devices/managed/{id}/attach", "POST /v1/devices/managed/{id}/detach"} {
 		s.mux.HandleFunc(pattern, s.requireAuth(s.requireUserRole(s.manageDevice)))
 	}
@@ -531,37 +534,43 @@ func (s *Server) handleCockpitLogs(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListWebReplies(w http.ResponseWriter, r *http.Request) {
 	s.personaMu.Lock()
 	feed := s.webReplies
+	defaultOwner := nonEmptyOr(strings.TrimSpace(s.personaOwnerID), strings.TrimSpace(s.cockpitOwnerID))
 	s.personaMu.Unlock()
 	if feed == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"replies": []WebReply{}})
 		return
 	}
+	ownerID := defaultOwner
 	deviceID := ""
 	if id, bound := r.Context().Value(authIdentityKey{}).(DeviceIdentity); bound {
+		ownerID = strings.TrimSpace(id.OwnerID)
 		deviceID = id.DeviceID
 	}
 	limit := int(parseQueryInt64(r.URL.Query().Get("limit"), 50))
-	writeJSON(w, http.StatusOK, map[string]any{"replies": feed.List(deviceID, limit)})
+	writeJSON(w, http.StatusOK, map[string]any{"replies": feed.ListForOwner(ownerID, deviceID, limit)})
 }
 
 func (s *Server) handleAckWebReply(w http.ResponseWriter, r *http.Request) {
 	s.personaMu.Lock()
 	feed := s.webReplies
+	defaultOwner := nonEmptyOr(strings.TrimSpace(s.personaOwnerID), strings.TrimSpace(s.cockpitOwnerID))
 	s.personaMu.Unlock()
 	if feed == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"code": "not_found", "error": "web reply feed unavailable"})
 		return
 	}
 	actionID := strings.TrimSpace(r.PathValue("id"))
+	ownerID := defaultOwner
 	deviceID := ""
 	if id, bound := r.Context().Value(authIdentityKey{}).(DeviceIdentity); bound {
+		ownerID = strings.TrimSpace(id.OwnerID)
 		deviceID = id.DeviceID
 	}
-	if err := feed.Ack(actionID, deviceID); err != nil {
+	if err := feed.AckForOwner(actionID, ownerID, deviceID); err != nil {
 		switch {
 		case errors.Is(err, ErrNotFound):
 			writeJSON(w, http.StatusNotFound, map[string]string{"code": "not_found", "error": "reply not found"})
-		case strings.Contains(err.Error(), "different device"):
+		case strings.Contains(err.Error(), "different device") || strings.Contains(err.Error(), "different owner"):
 			writeJSON(w, http.StatusForbidden, map[string]string{"code": "forbidden", "error": err.Error()})
 		default:
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to acknowledge reply"})

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata"
 )
 
 const runtimeSettingsGlobalScope = "global"
@@ -132,8 +133,45 @@ type RuntimeNotificationsOverride struct {
 // RuntimeConsumersOverride holds Cockpit-editable quiet hours.
 // Capability-bearing reply webhook URLs and tokens are managed via write-only RuntimeSecretStore.
 type RuntimeConsumersOverride struct {
-	QuietHoursStart *string `json:"quiet_hours_start,omitempty"`
-	QuietHoursEnd   *string `json:"quiet_hours_end,omitempty"`
+	QuietHoursStart    *string `json:"quiet_hours_start,omitempty"`
+	QuietHoursEnd      *string `json:"quiet_hours_end,omitempty"`
+	QuietHoursTimezone *string `json:"quiet_hours_timezone,omitempty"`
+}
+
+// RuntimeProactiveApprovalsOverride holds Cockpit-editable proactive approval outreach settings.
+type RuntimeProactiveApprovalsOverride struct {
+	GitHubEnabled        *bool   `json:"github_enabled,omitempty"`
+	SelfEvolveEnabled    *bool   `json:"self_evolve_enabled,omitempty"`
+	SelfEvolveDigestTime *string `json:"self_evolve_digest_time,omitempty"`
+	ApprovalTTLHours     *int    `json:"approval_ttl_hours,omitempty"`
+	ReminderHours        *int    `json:"reminder_hours,omitempty"`
+	UrgentBypassQuiet    *bool   `json:"urgent_bypass_quiet,omitempty"`
+}
+
+// RuntimeProactiveChatOverride holds Cockpit-editable proactive companion chat guardrails.
+type RuntimeProactiveChatOverride struct {
+	Enabled        *bool `json:"enabled,omitempty"`
+	DailyCap       *int  `json:"daily_cap,omitempty"`
+	MinIdleMinutes *int  `json:"min_idle_minutes,omitempty"`
+	MinGapHours    *int  `json:"min_gap_hours,omitempty"`
+	MaxJitterMins  *int  `json:"max_jitter_mins,omitempty"`
+	MaxUnanswered  *int  `json:"max_unanswered,omitempty"`
+}
+
+// RuntimeTelegramReactionsOverride holds Cockpit-editable Telegram reaction toggles.
+type RuntimeTelegramReactionsOverride struct {
+	InboundEnabled  *bool `json:"inbound_enabled,omitempty"`
+	OutboundEnabled *bool `json:"outbound_enabled,omitempty"`
+}
+
+// RuntimeProactiveOverride holds Cockpit-editable proactive outreach and Telegram reaction settings.
+type RuntimeProactiveOverride struct {
+	ChannelOrder      *[]string                         `json:"channel_order,omitempty"`
+	Timezone          *string                           `json:"timezone,omitempty"`
+	TelegramChatID    *string                           `json:"telegram_chat_id,omitempty"`
+	Approvals         *RuntimeProactiveApprovalsOverride `json:"approvals,omitempty"`
+	Chat              *RuntimeProactiveChatOverride      `json:"chat,omitempty"`
+	TelegramReactions *RuntimeTelegramReactionsOverride  `json:"telegram_reactions,omitempty"`
 }
 
 // RuntimePersonaDigestOverride holds Cockpit-editable nightly persona digest delivery settings.
@@ -196,6 +234,7 @@ type RuntimeSettingsOverride struct {
 	TelegramPoller *RuntimeTelegramPollerOverride `json:"telegram_poller,omitempty"`
 	Notifications  *RuntimeNotificationsOverride  `json:"notifications,omitempty"`
 	Consumers      *RuntimeConsumersOverride      `json:"consumers,omitempty"`
+	Proactive      *RuntimeProactiveOverride      `json:"proactive,omitempty"`
 	PersonaDigest  *RuntimePersonaDigestOverride  `json:"persona_digest,omitempty"`
 
 	// Category 4: Schedules, Dreaming, Info Sources & Housekeeping
@@ -270,9 +309,35 @@ type RuntimeSettingsEffective struct {
 	Consumers     struct {
 		QuietHoursStart             string `json:"quiet_hours_start"`
 		QuietHoursEnd               string `json:"quiet_hours_end"`
+		QuietHoursTimezone          string `json:"quiet_hours_timezone"`
 		ReplyWebhookConfigured      bool   `json:"reply_webhook_configured"`
 		ReplyEmailWebhookConfigured bool   `json:"reply_email_webhook_configured"`
 	} `json:"consumers"`
+	Proactive struct {
+		ChannelOrder   []string `json:"channel_order"`
+		Timezone       string   `json:"timezone"`
+		TelegramChatID string   `json:"telegram_chat_id"`
+		Approvals      struct {
+			GitHubEnabled        bool   `json:"github_enabled"`
+			SelfEvolveEnabled    bool   `json:"self_evolve_enabled"`
+			SelfEvolveDigestTime string `json:"self_evolve_digest_time"`
+			ApprovalTTLHours     int    `json:"approval_ttl_hours"`
+			ReminderHours        int    `json:"reminder_hours"`
+			UrgentBypassQuiet    bool   `json:"urgent_bypass_quiet"`
+		} `json:"approvals"`
+		Chat struct {
+			Enabled        bool `json:"enabled"`
+			DailyCap       int  `json:"daily_cap"`
+			MinIdleMinutes int  `json:"min_idle_minutes"`
+			MinGapHours    int  `json:"min_gap_hours"`
+			MaxJitterMins  int  `json:"max_jitter_mins"`
+			MaxUnanswered  int  `json:"max_unanswered"`
+		} `json:"chat"`
+		TelegramReactions struct {
+			InboundEnabled  bool `json:"inbound_enabled"`
+			OutboundEnabled bool `json:"outbound_enabled"`
+		} `json:"telegram_reactions"`
+	} `json:"proactive"`
 	PersonaDigest struct {
 		Enabled        bool   `json:"enabled"`
 		OwnerID        string `json:"owner_id"`
@@ -598,6 +663,110 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 			v := *patch.Consumers.QuietHoursEnd
 			out.Consumers.QuietHoursEnd = &v
 		}
+		if patch.Consumers.QuietHoursTimezone != nil {
+			v := *patch.Consumers.QuietHoursTimezone
+			out.Consumers.QuietHoursTimezone = &v
+		}
+	}
+	if patch.Proactive != nil {
+		if out.Proactive == nil {
+			out.Proactive = &RuntimeProactiveOverride{}
+		} else {
+			cp := *out.Proactive
+			out.Proactive = &cp
+		}
+		if patch.Proactive.ChannelOrder != nil {
+			cp := append([]string(nil), (*patch.Proactive.ChannelOrder)...)
+			out.Proactive.ChannelOrder = &cp
+		}
+		if patch.Proactive.Timezone != nil {
+			v := *patch.Proactive.Timezone
+			out.Proactive.Timezone = &v
+		}
+		if patch.Proactive.TelegramChatID != nil {
+			v := *patch.Proactive.TelegramChatID
+			out.Proactive.TelegramChatID = &v
+		}
+		if patch.Proactive.Approvals != nil {
+			if out.Proactive.Approvals == nil {
+				out.Proactive.Approvals = &RuntimeProactiveApprovalsOverride{}
+			} else {
+				cp := *out.Proactive.Approvals
+				out.Proactive.Approvals = &cp
+			}
+			if patch.Proactive.Approvals.GitHubEnabled != nil {
+				v := *patch.Proactive.Approvals.GitHubEnabled
+				out.Proactive.Approvals.GitHubEnabled = &v
+			}
+			if patch.Proactive.Approvals.SelfEvolveEnabled != nil {
+				v := *patch.Proactive.Approvals.SelfEvolveEnabled
+				out.Proactive.Approvals.SelfEvolveEnabled = &v
+			}
+			if patch.Proactive.Approvals.SelfEvolveDigestTime != nil {
+				v := *patch.Proactive.Approvals.SelfEvolveDigestTime
+				out.Proactive.Approvals.SelfEvolveDigestTime = &v
+			}
+			if patch.Proactive.Approvals.ApprovalTTLHours != nil {
+				v := *patch.Proactive.Approvals.ApprovalTTLHours
+				out.Proactive.Approvals.ApprovalTTLHours = &v
+			}
+			if patch.Proactive.Approvals.ReminderHours != nil {
+				v := *patch.Proactive.Approvals.ReminderHours
+				out.Proactive.Approvals.ReminderHours = &v
+			}
+			if patch.Proactive.Approvals.UrgentBypassQuiet != nil {
+				v := *patch.Proactive.Approvals.UrgentBypassQuiet
+				out.Proactive.Approvals.UrgentBypassQuiet = &v
+			}
+		}
+		if patch.Proactive.Chat != nil {
+			if out.Proactive.Chat == nil {
+				out.Proactive.Chat = &RuntimeProactiveChatOverride{}
+			} else {
+				cp := *out.Proactive.Chat
+				out.Proactive.Chat = &cp
+			}
+			if patch.Proactive.Chat.Enabled != nil {
+				v := *patch.Proactive.Chat.Enabled
+				out.Proactive.Chat.Enabled = &v
+			}
+			if patch.Proactive.Chat.DailyCap != nil {
+				v := *patch.Proactive.Chat.DailyCap
+				out.Proactive.Chat.DailyCap = &v
+			}
+			if patch.Proactive.Chat.MinIdleMinutes != nil {
+				v := *patch.Proactive.Chat.MinIdleMinutes
+				out.Proactive.Chat.MinIdleMinutes = &v
+			}
+			if patch.Proactive.Chat.MinGapHours != nil {
+				v := *patch.Proactive.Chat.MinGapHours
+				out.Proactive.Chat.MinGapHours = &v
+			}
+			if patch.Proactive.Chat.MaxJitterMins != nil {
+				v := *patch.Proactive.Chat.MaxJitterMins
+				out.Proactive.Chat.MaxJitterMins = &v
+			}
+			if patch.Proactive.Chat.MaxUnanswered != nil {
+				v := *patch.Proactive.Chat.MaxUnanswered
+				out.Proactive.Chat.MaxUnanswered = &v
+			}
+		}
+		if patch.Proactive.TelegramReactions != nil {
+			if out.Proactive.TelegramReactions == nil {
+				out.Proactive.TelegramReactions = &RuntimeTelegramReactionsOverride{}
+			} else {
+				cp := *out.Proactive.TelegramReactions
+				out.Proactive.TelegramReactions = &cp
+			}
+			if patch.Proactive.TelegramReactions.InboundEnabled != nil {
+				v := *patch.Proactive.TelegramReactions.InboundEnabled
+				out.Proactive.TelegramReactions.InboundEnabled = &v
+			}
+			if patch.Proactive.TelegramReactions.OutboundEnabled != nil {
+				v := *patch.Proactive.TelegramReactions.OutboundEnabled
+				out.Proactive.TelegramReactions.OutboundEnabled = &v
+			}
+		}
 	}
 	if patch.PersonaDigest != nil {
 		if out.PersonaDigest == nil {
@@ -907,6 +1076,75 @@ func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
 		if ov.Consumers.QuietHoursEnd != nil {
 			cfg.Consumers.QuietHoursEnd = strings.TrimSpace(*ov.Consumers.QuietHoursEnd)
 		}
+		if ov.Consumers.QuietHoursTimezone != nil {
+			cfg.Consumers.QuietHoursTimezone = strings.TrimSpace(*ov.Consumers.QuietHoursTimezone)
+		}
+	}
+	if ov.Proactive != nil {
+		if ov.Proactive.ChannelOrder != nil {
+			cfg.Proactive.ChannelOrder = trimNonEmptyStrings(*ov.Proactive.ChannelOrder)
+		}
+		if ov.Proactive.Timezone != nil {
+			cfg.Proactive.Timezone = strings.TrimSpace(*ov.Proactive.Timezone)
+		}
+		if ov.Proactive.TelegramChatID != nil {
+			cfg.Proactive.TelegramChatID = strings.TrimSpace(*ov.Proactive.TelegramChatID)
+		}
+		if ov.Proactive.Approvals != nil {
+			if ov.Proactive.Approvals.GitHubEnabled != nil {
+				v := *ov.Proactive.Approvals.GitHubEnabled
+				cfg.Proactive.Approvals.GitHubEnabled = &v
+			}
+			if ov.Proactive.Approvals.SelfEvolveEnabled != nil {
+				v := *ov.Proactive.Approvals.SelfEvolveEnabled
+				cfg.Proactive.Approvals.SelfEvolveEnabled = &v
+			}
+			if ov.Proactive.Approvals.SelfEvolveDigestTime != nil {
+				cfg.Proactive.Approvals.SelfEvolveDigestTime = strings.TrimSpace(*ov.Proactive.Approvals.SelfEvolveDigestTime)
+			}
+			if ov.Proactive.Approvals.ApprovalTTLHours != nil {
+				cfg.Proactive.Approvals.ApprovalTTLHours = *ov.Proactive.Approvals.ApprovalTTLHours
+			}
+			if ov.Proactive.Approvals.ReminderHours != nil {
+				v := *ov.Proactive.Approvals.ReminderHours
+				cfg.Proactive.Approvals.ReminderHours = &v
+			}
+			if ov.Proactive.Approvals.UrgentBypassQuiet != nil {
+				v := *ov.Proactive.Approvals.UrgentBypassQuiet
+				cfg.Proactive.Approvals.UrgentBypassQuiet = &v
+			}
+		}
+		if ov.Proactive.Chat != nil {
+			if ov.Proactive.Chat.Enabled != nil {
+				cfg.Proactive.Chat.Enabled = *ov.Proactive.Chat.Enabled
+			}
+			if ov.Proactive.Chat.DailyCap != nil {
+				cfg.Proactive.Chat.DailyCap = *ov.Proactive.Chat.DailyCap
+			}
+			if ov.Proactive.Chat.MinIdleMinutes != nil {
+				cfg.Proactive.Chat.MinIdleMinutes = *ov.Proactive.Chat.MinIdleMinutes
+			}
+			if ov.Proactive.Chat.MinGapHours != nil {
+				cfg.Proactive.Chat.MinGapHours = *ov.Proactive.Chat.MinGapHours
+			}
+			if ov.Proactive.Chat.MaxJitterMins != nil {
+				v := *ov.Proactive.Chat.MaxJitterMins
+				cfg.Proactive.Chat.MaxJitterMins = &v
+			}
+			if ov.Proactive.Chat.MaxUnanswered != nil {
+				cfg.Proactive.Chat.MaxUnanswered = *ov.Proactive.Chat.MaxUnanswered
+			}
+		}
+		if ov.Proactive.TelegramReactions != nil {
+			if ov.Proactive.TelegramReactions.InboundEnabled != nil {
+				v := *ov.Proactive.TelegramReactions.InboundEnabled
+				cfg.Proactive.TelegramReactions.InboundEnabled = &v
+			}
+			if ov.Proactive.TelegramReactions.OutboundEnabled != nil {
+				v := *ov.Proactive.TelegramReactions.OutboundEnabled
+				cfg.Proactive.TelegramReactions.OutboundEnabled = &v
+			}
+		}
 	}
 	if ov.PersonaDigest != nil {
 		if ov.PersonaDigest.Enabled != nil {
@@ -1125,9 +1363,58 @@ func ValidateRuntimeSettingsOverride(base Config, ov RuntimeSettingsOverride, ha
 		}
 	}
 
-	// Category 3: Quiet hours & Telegram.
+	// Category 3: Quiet hours, Proactive Outreach & Telegram.
 	if err := validateQuietHours(eff.Consumers.QuietHoursStart, eff.Consumers.QuietHoursEnd); err != nil {
 		return Config{}, err
+	}
+	if tz := strings.TrimSpace(eff.Consumers.QuietHoursTimezone); tz != "" {
+		if _, err := time.LoadLocation(tz); err != nil {
+			return Config{}, fmt.Errorf("%w: consumers.quiet_hours_timezone %q is invalid: %v", ErrRuntimeSettingsInvalid, tz, err)
+		}
+	}
+	if ov.Proactive != nil {
+		if ov.Proactive.ChannelOrder != nil {
+			normalizedOrder, err := ValidateProactiveChannelOrder(*ov.Proactive.ChannelOrder)
+			if err != nil {
+				return Config{}, fmt.Errorf("%w: proactive.channel_order: %v", ErrRuntimeSettingsInvalid, err)
+			}
+			eff.Proactive.ChannelOrder = normalizedOrder
+		}
+		if ov.Proactive.Approvals != nil {
+			if ov.Proactive.Approvals.ApprovalTTLHours != nil && (*ov.Proactive.Approvals.ApprovalTTLHours < 1 || *ov.Proactive.Approvals.ApprovalTTLHours > 168) {
+				return Config{}, fmt.Errorf("%w: proactive.approvals.approval_ttl_hours must be between 1 and 168", ErrRuntimeSettingsInvalid)
+			}
+			if ov.Proactive.Approvals.ReminderHours != nil && (*ov.Proactive.Approvals.ReminderHours < 0 || *ov.Proactive.Approvals.ReminderHours > 72) {
+				return Config{}, fmt.Errorf("%w: proactive.approvals.reminder_hours must be between 0 and 72", ErrRuntimeSettingsInvalid)
+			}
+		}
+		if ov.Proactive.Chat != nil {
+			if ov.Proactive.Chat.DailyCap != nil && (*ov.Proactive.Chat.DailyCap < 1 || *ov.Proactive.Chat.DailyCap > 10) {
+				return Config{}, fmt.Errorf("%w: proactive.chat.daily_cap must be between 1 and 10", ErrRuntimeSettingsInvalid)
+			}
+			if ov.Proactive.Chat.MinIdleMinutes != nil && (*ov.Proactive.Chat.MinIdleMinutes < 15 || *ov.Proactive.Chat.MinIdleMinutes > 1440) {
+				return Config{}, fmt.Errorf("%w: proactive.chat.min_idle_minutes must be between 15 and 1440", ErrRuntimeSettingsInvalid)
+			}
+			if ov.Proactive.Chat.MinGapHours != nil && (*ov.Proactive.Chat.MinGapHours < 1 || *ov.Proactive.Chat.MinGapHours > 48) {
+				return Config{}, fmt.Errorf("%w: proactive.chat.min_gap_hours must be between 1 and 48", ErrRuntimeSettingsInvalid)
+			}
+			if ov.Proactive.Chat.MaxJitterMins != nil && (*ov.Proactive.Chat.MaxJitterMins < 0 || *ov.Proactive.Chat.MaxJitterMins > 120) {
+				return Config{}, fmt.Errorf("%w: proactive.chat.max_jitter_mins must be between 0 and 120", ErrRuntimeSettingsInvalid)
+			}
+			if ov.Proactive.Chat.MaxUnanswered != nil && (*ov.Proactive.Chat.MaxUnanswered < 1 || *ov.Proactive.Chat.MaxUnanswered > 5) {
+				return Config{}, fmt.Errorf("%w: proactive.chat.max_unanswered must be between 1 and 5", ErrRuntimeSettingsInvalid)
+			}
+		}
+	}
+	if tz := strings.TrimSpace(eff.Proactive.Timezone); tz != "" {
+		if _, err := time.LoadLocation(tz); err != nil {
+			return Config{}, fmt.Errorf("%w: proactive.timezone %q is invalid: %v", ErrRuntimeSettingsInvalid, tz, err)
+		}
+	}
+	if normalizedOrder, err := ValidateProactiveChannelOrder(eff.Proactive.ChannelOrder); err != nil {
+		return Config{}, fmt.Errorf("%w: proactive.channel_order: %v", ErrRuntimeSettingsInvalid, err)
+	} else {
+		eff.Proactive.ChannelOrder = normalizedOrder
 	}
 	if eff.TelegramPoller.PollTimeoutSeconds < 0 || eff.TelegramPoller.PollTimeoutSeconds > 120 {
 		return Config{}, fmt.Errorf("%w: telegram_poller.poll_timeout_seconds must be between 0 and 120", ErrRuntimeSettingsInvalid)
@@ -1392,8 +1679,27 @@ func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 
 	out.Consumers.QuietHoursStart = cfg.Consumers.QuietHoursStart
 	out.Consumers.QuietHoursEnd = cfg.Consumers.QuietHoursEnd
+	out.Consumers.QuietHoursTimezone = cfg.Consumers.QuietHoursTimezone
 	out.Consumers.ReplyWebhookConfigured = strings.TrimSpace(cfg.Consumers.ReplyWebhookURL) != ""
 	out.Consumers.ReplyEmailWebhookConfigured = strings.TrimSpace(cfg.Consumers.ReplyEmailWebhookURL) != ""
+
+	out.Proactive.ChannelOrder = nonNilStrings(cfg.Proactive.ChannelOrder)
+	out.Proactive.Timezone = cfg.Proactive.EffectiveTimezone(cfg.Consumers)
+	out.Proactive.TelegramChatID = cfg.Proactive.TelegramChatID
+	out.Proactive.Approvals.GitHubEnabled = cfg.Proactive.Approvals.IsGitHubEnabled()
+	out.Proactive.Approvals.SelfEvolveEnabled = cfg.Proactive.Approvals.IsSelfEvolveEnabled()
+	out.Proactive.Approvals.SelfEvolveDigestTime = cfg.Proactive.Approvals.SelfEvolveDigestTime
+	out.Proactive.Approvals.ApprovalTTLHours = cfg.Proactive.Approvals.ApprovalTTLHours
+	out.Proactive.Approvals.ReminderHours = cfg.Proactive.Approvals.EffectiveReminderHours()
+	out.Proactive.Approvals.UrgentBypassQuiet = cfg.Proactive.Approvals.IsUrgentBypassQuiet()
+	out.Proactive.Chat.Enabled = cfg.Proactive.Chat.Enabled
+	out.Proactive.Chat.DailyCap = cfg.Proactive.Chat.DailyCap
+	out.Proactive.Chat.MinIdleMinutes = cfg.Proactive.Chat.MinIdleMinutes
+	out.Proactive.Chat.MinGapHours = cfg.Proactive.Chat.MinGapHours
+	out.Proactive.Chat.MaxJitterMins = cfg.Proactive.Chat.EffectiveMaxJitterMins()
+	out.Proactive.Chat.MaxUnanswered = cfg.Proactive.Chat.MaxUnanswered
+	out.Proactive.TelegramReactions.InboundEnabled = cfg.Proactive.TelegramReactions.IsInboundEnabled()
+	out.Proactive.TelegramReactions.OutboundEnabled = cfg.Proactive.TelegramReactions.IsOutboundEnabled()
 
 	out.PersonaDigest.Enabled = cfg.PersonaDigest.Enabled
 	out.PersonaDigest.OwnerID = cfg.PersonaDigest.OwnerID

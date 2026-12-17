@@ -39,6 +39,7 @@ const (
 	EventEdit        = "edit"
 	EventDelete      = "delete"
 	EventApproval    = "approval"
+	EventReaction    = "reaction"
 	EventCancel      = "cancel"
 	EventWebhook     = "webhook"
 	EventAgentResult = "agent_result"
@@ -83,4 +84,11 @@ type ApprovalBinding struct {
 	PayloadSHA256 string `json:"payload_sha256"`
 	PayloadBase64 string `json:"payload_base64,omitempty"`
 	TaskRevision  int    `json:"task_revision,omitempty"`
+
+	// G3 generalized L2 write binding fields (additive, backwards-compatible).
+	Account         string     `json:"account,omitempty"`
+	Target          string     `json:"target,omitempty"`
+	ResourceVersion string     `json:"resource_version,omitempty"`
+	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+	PolicyRevision  string     `json:"policy_revision,omitempty"`
 }

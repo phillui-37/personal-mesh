@@ -16,15 +16,39 @@ func EnsureSQLiteSchema(ctx context.Context, db *sql.DB) error {
 	}
 	// Older databases retain their original CHECK constraint after CREATE IF NOT EXISTS.
 	var legacy bool
-	if err := tx.QueryRowContext(ctx, `SELECT instr(sql, '''uncertain''') = 0 FROM sqlite_schema WHERE type='table' AND name='outbox_actions'`).Scan(&legacy); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT instr(sql, '''uncertain''') = 0 OR instr(sql, '''dropped''') = 0 FROM sqlite_schema WHERE type='table' AND name='outbox_actions'`).Scan(&legacy); err != nil {
 		return err
 	}
 	if legacy {
 		const columns = "action_id,task_id,consumer,operation,payload,status,attempts,last_error,created_at,delivered_at"
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE outbox_actions RENAME TO outbox_actions_legacy;
- DROP INDEX idx_outbox_actions_pending;
- DROP INDEX idx_outbox_actions_task;`+sqliteOutboxSchema+
+ DROP INDEX IF EXISTS idx_outbox_actions_pending;
+ DROP INDEX IF EXISTS idx_outbox_actions_task;`+sqliteOutboxSchema+
 			"INSERT INTO outbox_actions ("+columns+") SELECT "+columns+" FROM outbox_actions_legacy; DROP TABLE outbox_actions_legacy;"); err != nil {
+			return err
+		}
+	}
+	var legacyProposals bool
+	if err := tx.QueryRowContext(ctx, `SELECT instr(sql, '''approving''') = 0 FROM sqlite_schema WHERE type='table' AND name='self_evolve_proposals'`).Scan(&legacyProposals); err != nil {
+		return err
+	}
+	if legacyProposals {
+		var hasNotified, hasClaimInst bool
+		_ = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('self_evolve_proposals') WHERE name = 'notified_at')`).Scan(&hasNotified)
+		_ = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('self_evolve_proposals') WHERE name = 'claim_instance_id')`).Scan(&hasClaimInst)
+		notifiedExpr := "NULL"
+		if hasNotified {
+			notifiedExpr = "notified_at"
+		}
+		claimInstExpr := "''"
+		if hasClaimInst {
+			claimInstExpr = "claim_instance_id"
+		}
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE self_evolve_proposals RENAME TO self_evolve_proposals_legacy;
+ DROP INDEX IF EXISTS idx_self_evolve_proposals_owner;`+sqliteSelfEvolveProposalsSchema+
+			`INSERT INTO self_evolve_proposals (id,owner_id,persona_id,target_layer,status,base_version,proposed_diary_summary,proposed_observations,world_scope,world_subject,world_statement,rationale,source_diary_ids,applied_version,created_at,decided_at,notified_at,claim_instance_id)
+			 SELECT id,owner_id,persona_id,target_layer,status,base_version,proposed_diary_summary,proposed_observations,world_scope,world_subject,world_statement,rationale,source_diary_ids,applied_version,created_at,decided_at,`+notifiedExpr+`,`+claimInstExpr+` FROM self_evolve_proposals_legacy;
+ DROP TABLE self_evolve_proposals_legacy;`); err != nil {
 			return err
 		}
 	}
@@ -171,7 +195,7 @@ const sqliteOutboxSchema = `CREATE TABLE IF NOT EXISTS outbox_actions (
     consumer     TEXT NOT NULL,
     operation    TEXT NOT NULL,
     payload      TEXT NOT NULL,
-    status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'uncertain', 'delivered', 'failed')),
+    status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'uncertain', 'delivered', 'dropped', 'failed')),
     attempts     INT NOT NULL DEFAULT 0,
     last_error   TEXT NOT NULL DEFAULT '',
     created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -183,6 +207,32 @@ CREATE INDEX IF NOT EXISTS idx_outbox_actions_pending
 
 CREATE INDEX IF NOT EXISTS idx_outbox_actions_task
     ON outbox_actions (task_id, created_at ASC);
+
+`
+
+const sqliteSelfEvolveProposalsSchema = `CREATE TABLE IF NOT EXISTS self_evolve_proposals (
+    id                     TEXT PRIMARY KEY,
+    owner_id               TEXT NOT NULL,
+    persona_id             TEXT NOT NULL DEFAULT 'default',
+    target_layer           TEXT NOT NULL CHECK (target_layer IN ('persona_notes', 'world_memory')),
+    status                 TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approving', 'approved', 'rejected')),
+    base_version           INTEGER NOT NULL DEFAULT 0,
+    proposed_diary_summary TEXT NOT NULL DEFAULT '',
+    proposed_observations  TEXT NOT NULL DEFAULT '',
+    world_scope            TEXT NOT NULL DEFAULT '',
+    world_subject          TEXT NOT NULL DEFAULT '',
+    world_statement        TEXT NOT NULL DEFAULT '',
+    rationale              TEXT NOT NULL DEFAULT '',
+    source_diary_ids       TEXT NOT NULL DEFAULT '[]',
+    applied_version        INTEGER NOT NULL DEFAULT 0,
+    created_at             TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    decided_at             TIMESTAMP,
+    notified_at            TIMESTAMP,
+    claim_instance_id      TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_self_evolve_proposals_owner
+    ON self_evolve_proposals (owner_id, persona_id, created_at DESC);
 
 `
 
@@ -835,7 +885,7 @@ CREATE TABLE IF NOT EXISTS self_evolve_proposals (
     owner_id               TEXT NOT NULL,
     persona_id             TEXT NOT NULL DEFAULT 'default',
     target_layer           TEXT NOT NULL CHECK (target_layer IN ('persona_notes', 'world_memory')),
-    status                 TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+    status                 TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approving', 'approved', 'rejected')),
     base_version           INTEGER NOT NULL DEFAULT 0,
     proposed_diary_summary TEXT NOT NULL DEFAULT '',
     proposed_observations  TEXT NOT NULL DEFAULT '',
@@ -846,7 +896,9 @@ CREATE TABLE IF NOT EXISTS self_evolve_proposals (
     source_diary_ids       TEXT NOT NULL DEFAULT '[]',
     applied_version        INTEGER NOT NULL DEFAULT 0,
     created_at             TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    decided_at             TIMESTAMP
+    decided_at             TIMESTAMP,
+    notified_at            TIMESTAMP,
+    claim_instance_id      TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_self_evolve_proposals_owner
@@ -1040,4 +1092,57 @@ CREATE INDEX IF NOT EXISTS idx_a2a_room_messages_room_clock
 CREATE INDEX IF NOT EXISTS idx_a2a_room_messages_open_asks
     ON a2a_room_messages (room_id, ask_status, created_at ASC)
     WHERE ask_status = 'open';
+
+CREATE TABLE IF NOT EXISTS proactive_turns (
+    id               TEXT PRIMARY KEY,
+    task_id          TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    outbox_action_id TEXT NOT NULL DEFAULT '',
+    owner_id         TEXT NOT NULL,
+    conversation_id  TEXT NOT NULL,
+    channel          TEXT NOT NULL,
+    kind             TEXT NOT NULL CHECK (kind IN ('proactive_chat', 'approval_alert', 'approval_reminder', 'self_evolve_digest')),
+    ref_id           TEXT NOT NULL DEFAULT '',
+    trigger_source   TEXT NOT NULL DEFAULT '',
+    local_only       BOOLEAN NOT NULL DEFAULT FALSE,
+    untrusted_source BOOLEAN NOT NULL DEFAULT FALSE,
+    source_refs      TEXT NOT NULL DEFAULT '[]',
+    text             TEXT NOT NULL,
+    sticker_id       TEXT NOT NULL DEFAULT '',
+    rationale        TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'uncertain', 'dropped_quiet', 'failed')),
+    acknowledged_at  TIMESTAMP,
+    created_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    delivered_at     TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_proactive_turns_conv
+    ON proactive_turns (owner_id, conversation_id, status, delivered_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_proactive_turns_owner_kind
+    ON proactive_turns (owner_id, kind, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_proactive_turns_ref
+    ON proactive_turns (kind, ref_id);
+
+CREATE INDEX IF NOT EXISTS idx_proactive_turns_outbox
+    ON proactive_turns (outbox_action_id) WHERE outbox_action_id <> '';
+
+CREATE TABLE IF NOT EXISTS telegram_message_refs (
+    chat_id    INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    owner_id   TEXT NOT NULL DEFAULT '',
+    direction  TEXT NOT NULL CHECK (direction IN ('inbound', 'outbound')),
+    kind       TEXT NOT NULL CHECK (kind IN ('chat', 'proactive_chat', 'approval', 'self_evolve_digest')),
+    ref_id     TEXT NOT NULL DEFAULT '',
+    local_only BOOLEAN NOT NULL DEFAULT FALSE,
+    snippet    TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (chat_id, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tg_msg_refs_ref
+    ON telegram_message_refs (ref_id) WHERE ref_id <> '';
+
+CREATE INDEX IF NOT EXISTS idx_tg_msg_refs_created
+    ON telegram_message_refs (created_at);
 `

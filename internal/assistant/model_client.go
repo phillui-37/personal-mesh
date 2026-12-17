@@ -49,8 +49,9 @@ type TriageRequest struct {
 	affectEnabled          bool
 	affectMode             string
 	memoryProposeEnabled   bool
-	stickersEnabled        bool
-	stickersSelfGenEnabled bool
+	stickersEnabled          bool
+	stickersSelfGenEnabled   bool
+	reactionsOutboundEnabled bool
 }
 
 // DelegateSpec specifies a slow-path downstream consumer action to emit in the outbox.
@@ -82,6 +83,7 @@ type TriageDecision struct {
 	TaskSummary      string             `json:"task_summary,omitempty"`
 	Rationale        string             `json:"rationale,omitempty"`
 	ReplyText        string             `json:"reply_text,omitempty"`
+	ReactionEmoji    string             `json:"reaction_emoji,omitempty"`
 	StickerID        string             `json:"sticker_id,omitempty"`
 	StickerGen       *StickerGenSpec    `json:"sticker_gen,omitempty"`
 	Urgency          string             `json:"urgency,omitempty"`
@@ -327,6 +329,10 @@ You may optionally return "memory_proposals": [{"scope":"core","record_type":"pr
 	}
 	if req.stickersEnabled {
 		systemPrompt += StickerProtocolPrompt(req.stickersSelfGenEnabled)
+	}
+	if req.reactionsOutboundEnabled {
+		systemPrompt += `
+You may optionally return "reaction_emoji": "<single standard Telegram reaction emoji such as 👍, ❤️, 🔥, 😂/🤣, 🤔, 👀, 🎉, 👌, 🙏, 😢, 🤯, 🫡>" to react directly to the owner's Telegram message. For lightweight acknowledgements (especially when replying to an emoji reaction), you may set "decision": "fast_reply", "reply_text": "", and "reaction_emoji": "..." to react without sending unnecessary text, or choose "decision": "ignore".`
 	}
 	stableNotes, volatileNotes := partitionTriageContextNotes(req.ContextNotes)
 	req.ContextNotes = volatileNotes

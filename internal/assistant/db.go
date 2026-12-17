@@ -207,6 +207,11 @@ var requiredPostgresSchema = []postgresSchemaRequirement{
 	{Table: "a2a_rooms", Migration: "020_a2a_rooms.sql"},
 	{Table: "a2a_room_members", Migration: "020_a2a_rooms.sql"},
 	{Table: "a2a_room_messages", Migration: "020_a2a_rooms.sql"},
+	// 021_proactive_outreach.sql
+	{Table: "proactive_turns", Migration: "021_proactive_outreach.sql"},
+	{Table: "telegram_message_refs", Migration: "021_proactive_outreach.sql"},
+	{Table: "self_evolve_proposals", Column: "notified_at", Migration: "021_proactive_outreach.sql"},
+	{Table: "self_evolve_proposals", Column: "claim_instance_id", Migration: "021_proactive_outreach.sql"},
 }
 
 func verifyPostgresSchema(ctx context.Context, db *sql.DB) error {

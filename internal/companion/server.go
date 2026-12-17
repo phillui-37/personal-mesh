@@ -132,6 +132,12 @@ func NewServer(daemon *Daemon) http.Handler {
 	} {
 		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyRuntimeSettings))
 	}
+	for _, pattern := range []string{
+		"GET /local/proactive/status",
+		"POST /local/proactive/approvals/digest-now",
+	} {
+		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyProactive))
+	}
 	mux.HandleFunc("GET /local/cockpit/overview", server.requireLocalGuard(server.getCockpitOverview))
 	mux.HandleFunc("GET /local/cockpit/logs", server.requireLocalGuard(server.getCockpitLogs))
 	mux.HandleFunc("GET /local/memories", server.memories)
@@ -1176,6 +1182,40 @@ func (s *Server) proxyRuntimeSettings(w http.ResponseWriter, r *http.Request) {
 	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
 	if err != nil {
 		write(w, http.StatusBadGateway, map[string]string{"code": "offline", "error": "settings control plane unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) proxyProactive(w http.ResponseWriter, r *http.Request) {
+	path := strings.Replace(r.URL.Path, "/local/", "/v1/", 1)
+	if !strings.HasPrefix(path, "/v1/proactive") || strings.Contains(path, "..") {
+		write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid proactive path"})
+		return
+	}
+	if r.URL.RawQuery != "" {
+		path += "?" + r.URL.RawQuery
+	}
+	var body any
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
+			write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid proactive payload"})
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if !json.Valid(raw) {
+				write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid proactive JSON"})
+				return
+			}
+			body = json.RawMessage(raw)
+		}
+	}
+	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
+	if err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"code": "offline", "error": "proactive control plane unavailable"})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

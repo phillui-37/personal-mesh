@@ -210,6 +210,9 @@ func classifyIngressLaneAndPriority(provider, evKind string, isDirect bool, text
 		return contracts.LaneBackend, contracts.PriorityEvent
 	}
 
+	if evKind == contracts.EventReaction {
+		return contracts.LaneInteractive, contracts.PriorityInteractive
+	}
 	if _, isOwnerCmd := ParseOwnerCommand(text); isOwnerCmd ||
 		evKind == contracts.EventApproval || evKind == contracts.EventCancel {
 		return contracts.LaneInteractive, contracts.PriorityUrgent

@@ -425,6 +425,29 @@ func (m *MemoryStore) RevertOutboxPending(_ context.Context, actionID string) er
 	return nil
 }
 
+func (m *MemoryStore) AckOutboxDropped(_ context.Context, actionID string, droppedAt time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	act, ok := m.outbox[actionID]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if act.Status != contracts.OutboxPending && act.Status != contracts.OutboxUncertain {
+		return false, nil
+	}
+	if droppedAt.IsZero() {
+		droppedAt = time.Now().UTC()
+	}
+	ts := droppedAt.UTC()
+	if act.Status == contracts.OutboxPending {
+		act.Attempts++
+	}
+	act.Status = contracts.OutboxDropped
+	act.LastError = ""
+	act.DeliveredAt = &ts
+	return true, nil
+}
+
 func cloneRawJSON(in json.RawMessage) json.RawMessage {
 	if in == nil {
 		return nil
