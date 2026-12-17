@@ -115,6 +115,7 @@ const (
 	OutboxUncertain OutboxStatus = "uncertain"
 	OutboxPending   OutboxStatus = "pending"
 	OutboxDelivered OutboxStatus = "delivered"
+	OutboxDropped   OutboxStatus = "dropped"
 	OutboxFailed    OutboxStatus = "failed"
 )
 
@@ -146,6 +147,7 @@ type WorkIntent struct {
 	Consumer                string                `json:"consumer"`
 	Operation               string                `json:"operation"`
 	Constraints             ConsumerConstraints   `json:"constraints"`
+	ApprovalBinding         *ApprovalBinding      `json:"approval_binding,omitempty"`
 	Input                   json.RawMessage       `json:"input"`
 	ExpectedOutput          map[string]any        `json:"expected_output,omitempty"`
 	SuppliedMemoryRevisions []SuppliedRevisionRef `json:"supplied_memory_revisions,omitempty"`
@@ -158,15 +160,17 @@ type ArtifactRef struct {
 }
 
 type ConsumerResult struct {
-	ActionID      string        `json:"action_id"`
-	TaskID        string        `json:"task_id"`
-	Status        string        `json:"status"` // succeeded | failed | deferred | cancelled
-	ExternalRunID string        `json:"external_run_id,omitempty"`
-	WorkerID      string        `json:"worker_id,omitempty"`
-	FailedStep    string        `json:"failed_step,omitempty"`
-	Summary       string        `json:"summary,omitempty"`
-	Artifacts     []ArtifactRef `json:"artifacts,omitempty"`
-	Error         string        `json:"error,omitempty"`
+	ActionID           string        `json:"action_id"`
+	TaskID             string        `json:"task_id"`
+	Status             string        `json:"status"` // succeeded | failed | deferred | dropped | cancelled
+	ExternalRunID      string        `json:"external_run_id,omitempty"`
+	ExternalMessageID  string        `json:"external_message_id,omitempty"`
+	ExternalMessageIDs []string      `json:"external_message_ids,omitempty"`
+	WorkerID           string        `json:"worker_id,omitempty"`
+	FailedStep         string        `json:"failed_step,omitempty"`
+	Summary            string        `json:"summary,omitempty"`
+	Artifacts          []ArtifactRef `json:"artifacts,omitempty"`
+	Error              string        `json:"error,omitempty"`
 }
 
 // Memory & Dreaming contracts
