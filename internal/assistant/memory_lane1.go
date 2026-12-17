@@ -229,8 +229,28 @@ func BuildSharedMemoryContextNotesForQuery(ctx context.Context, cfg SharedMemory
 						for rank, item := range matched.Items {
 							fused[item.MemoryID] = ranked{item: item, score: 1.0 / (60.0 + float64(rank+1))}
 						}
+						var visibleExtTags map[string]bool
+						extTagFilterReady := false
+						if !IsLocalModelRoute(cfg.ModelRoute) {
+							if reg, ok := cfg.Ledger.(MemoryTagRegistry); ok {
+								if tagList, terr := reg.ListTags(embCtx, cfg.OwnerID, false, cfg.ModelRoute); terr == nil {
+									visibleExtTags = make(map[string]bool, len(tagList))
+									for _, tg := range tagList {
+										visibleExtTags[strings.ToLower(strings.TrimSpace(tg.Slug))] = true
+									}
+									extTagFilterReady = true
+								}
+							}
+						}
 						now := time.Now().UTC()
 						for rank, match := range semantic {
+							score := 1.0 / (60.0 + float64(rank+1))
+							if old, ok := fused[match.MemoryID]; ok {
+								// Preserve the already route-filtered lexical projection instead of overwriting with raw GetClaim.
+								old.score += score
+								fused[match.MemoryID] = old
+								continue
+							}
 							cl, gerr := cfg.Ledger.GetClaim(embCtx, cfg.OwnerID, match.MemoryID)
 							if gerr != nil || cl == nil {
 								continue
@@ -255,10 +275,13 @@ func BuildSharedMemoryContextNotesForQuery(ctx context.Context, cfg SharedMemory
 								continue
 							}
 							item := retrieveItemFromClaim(*cl)
-							old, ok := fused[item.MemoryID]
-							score := 1.0 / (60.0 + float64(rank+1))
-							if ok {
-								score += old.score
+							if !IsLocalModelRoute(cfg.ModelRoute) {
+								if extTagFilterReady {
+									item.Tags = filterTagsAllowlist(item.Tags, visibleExtTags)
+								} else if _, hasReg := cfg.Ledger.(MemoryTagRegistry); hasReg {
+									// Fail closed on external route if tag registry lookup failed.
+									item.Tags = nil
+								}
 							}
 							fused[item.MemoryID] = ranked{item: item, score: score}
 						}

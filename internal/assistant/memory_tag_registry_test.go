@@ -775,3 +775,204 @@ func TestMemoryTagsHTTPAndSkillEndToEnd(t *testing.T) {
 		t.Fatalf("DELETE tag status=%d body=%s", delRec.Code, delRec.Body.String())
 	}
 }
+
+func TestPhase3AstraReviewRegressions(t *testing.T) {
+	ctx := context.Background()
+	ledger, cleanup := openTestSQLiteLedger(t)
+	defer cleanup()
+
+	ownerID := "owner-reg"
+	now := time.Date(2026, 12, 17, 14, 0, 0, 0, time.UTC)
+
+	// 1. Archived tag link survives claim correction & unarchive restores it.
+	r1, err := ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{
+		OwnerID:           ownerID,
+		DeviceID:          "dev-1",
+		ClientMutationID:  "reg-c1",
+		Operation:         contracts.MutationCreate,
+		RecordType:        contracts.ClaimRecordFact,
+		Scope:             "work",
+		Subject:           "arch-test",
+		ClaimStatus:       contracts.ClaimSupported,
+		VerificationState: contracts.VerifyUserVerified,
+		DataClass:         contracts.DataClassPersonal,
+		Tags:              []string{"keep-me", "arch-me"},
+		ContentBody:       "Initial statement.",
+		Actor:             "owner",
+		SourceType:        "companion_explicit",
+	})
+	if err != nil {
+		t.Fatalf("create claim: %v", err)
+	}
+	tags, _ := ledger.ListTags(ctx, ownerID, true, "pool/local-fast")
+	var archTagID string
+	for _, tg := range tags {
+		if tg.Slug == "arch-me" {
+			archTagID = tg.TagID
+		}
+	}
+	tr, fa := true, false
+	if _, err := ledger.UpdateTag(ctx, ownerID, archTagID, MemoryTagUpdateRequest{Archived: &tr}); err != nil {
+		t.Fatalf("archive arch-me: %v", err)
+	}
+	curClaim, _ := ledger.GetClaim(ctx, ownerID, r1.MemoryID)
+	if _, err := ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{
+		OwnerID:           ownerID,
+		DeviceID:          "dev-1",
+		ClientMutationID:  "reg-correct-1",
+		Operation:         contracts.MutationCorrect,
+		MemoryID:          r1.MemoryID,
+		BaseRevision:      curClaim.CurrentRevision,
+		RecordType:        contracts.ClaimRecordFact,
+		Scope:             "work",
+		Subject:           "arch-test",
+		ClaimStatus:       contracts.ClaimSupported,
+		VerificationState: contracts.VerifyUserVerified,
+		DataClass:         contracts.DataClassPersonal,
+		Tags:              []string{"keep-me"},
+		ContentBody:       "Edited statement while arch-me is archived.",
+		Actor:             "owner",
+		SourceType:        "companion_explicit",
+	}); err != nil {
+		t.Fatalf("correct claim while tag archived: %v", err)
+	}
+	// Cap check on unarchive: set cap to 1 (keep-me already active) -> unarchive must hit cap.
+	ledger.SetMaxActiveTagsFn(func() int { return 1 })
+	if _, err := ledger.UpdateTag(ctx, ownerID, archTagID, MemoryTagUpdateRequest{Archived: &fa}); err == nil || !strings.Contains(err.Error(), "active tag limit") {
+		t.Fatalf("expected cap hit on unarchive, got %v", err)
+	}
+	ledger.SetMaxActiveTagsFn(func() int { return 200 })
+	if _, err := ledger.UpdateTag(ctx, ownerID, archTagID, MemoryTagUpdateRequest{Archived: &fa}); err != nil {
+		t.Fatalf("unarchive arch-me: %v", err)
+	}
+	retRestored, err := ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
+		RequestID:  "ret-arch-restored",
+		OwnerID:    ownerID,
+		Purpose:    "assistant_context",
+		ModelRoute: "pool/local-fast",
+		Tags:       []string{"arch-me"},
+		AtTime:     &now,
+	})
+	if err != nil || len(retRestored.Items) != 1 {
+		t.Fatalf("expected archived tag link preserved across claim edit and restored on unarchive, got %+v err=%v", retRestored.Items, err)
+	}
+
+	// 2. External ApplyAssistantTagOps cannot remove or add a local_only tag on a shared claim.
+	if _, err := ledger.CreateTag(ctx, ownerID, MemoryTagCreateRequest{Slug: "priv-only", Visibility: MemoryTagVisibilityLocalOnly}, 200); err != nil {
+		t.Fatalf("create priv-only tag: %v", err)
+	}
+	curClaim, _ = ledger.GetClaim(ctx, ownerID, r1.MemoryID)
+	if n, err := ledger.ApplyAssistantTagOps(ctx, ownerID, "pool/local-fast", "sig-local", []MemoryTagOp{{
+		MemoryID: r1.MemoryID, ExpectedRevision: curClaim.CurrentRevision, AddTags: []string{"priv-only"},
+	}}, 200); err != nil || n != 1 {
+		t.Fatalf("local turn attach priv-only: n=%d err=%v", n, err)
+	}
+	curClaim, _ = ledger.GetClaim(ctx, ownerID, r1.MemoryID)
+	if n, err := ledger.ApplyAssistantTagOps(ctx, ownerID, "pool/cloud-default", "sig-cloud", []MemoryTagOp{{
+		MemoryID: r1.MemoryID, ExpectedRevision: curClaim.CurrentRevision, RemoveTags: []string{"priv-only"},
+	}}, 200); err != nil || n != 0 {
+		t.Fatalf("external turn must not remove local_only tag: n=%d err=%v", n, err)
+	}
+
+	// 3. External keyword probe against restricted claim must NOT leak existence via ExcludedCount.
+	if _, err := ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{
+		OwnerID:           ownerID,
+		DeviceID:          "dev-1",
+		ClientMutationID:  "reg-priv-kw",
+		Operation:         contracts.MutationCreate,
+		RecordType:        contracts.ClaimRecordFact,
+		Scope:             "vault",
+		Subject:           "secret",
+		ClaimStatus:       contracts.ClaimSupported,
+		VerificationState: contracts.VerifyUserVerified,
+		DataClass:         contracts.DataClassRestricted,
+		PermittedRoutes:   []string{"local_only"},
+		ContentBody:       "unique-restricted-probe-token",
+		Actor:             "owner",
+		SourceType:        "companion_explicit",
+	}); err != nil {
+		t.Fatalf("create restricted claim: %v", err)
+	}
+	kwProbe, err := ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
+		RequestID:  "kw-oracle-probe",
+		OwnerID:    ownerID,
+		Purpose:    "assistant_context",
+		ModelRoute: "pool/cloud-default",
+		Keyword:    "unique-restricted-probe-token",
+		AtTime:     &now,
+	})
+	if err != nil || len(kwProbe.Items) != 0 || kwProbe.ExcludedCount != 0 {
+		t.Fatalf("external keyword probe leaked existence: items=%d excluded=%d err=%v", len(kwProbe.Items), kwProbe.ExcludedCount, err)
+	}
+
+	// 4. SQLite >500 eligible rows closes cursor before audit insert (no MaxOpenConns(1) deadlock).
+	for i := 0; i < 505; i++ {
+		id := deterministicID("mem", "bulk505", string(rune('a'+(i%26))), time.Duration(i).String())
+		if _, err := ledger.db.ExecContext(ctx, `
+			INSERT INTO memory_claims (
+				memory_id, owner_id, schema_version, record_type, scope, subject, current_revision,
+				claim_status, verification_state, data_class, allowed_purposes, permitted_routes,
+				tags, pinned, content_type, content_body, artifact_refs, actor, source_device_id,
+				source_type, imported, recorded_at, search_tokens
+			) VALUES (
+				$1, 'owner-505', '1', 'fact', 'load', 's', 1,
+				'supported', 'user_verified', 'personal', '["assistant_context"]', '["*"]',
+				'[]', FALSE, 'text/plain', 'bulk row', '[]', 'owner', 'dev-1',
+				'companion_explicit', FALSE, $2, 'load bulk row'
+			)`, id, now.Add(-time.Duration(i)*time.Minute)); err != nil {
+			t.Fatalf("insert bulk row %d: %v", i, err)
+		}
+	}
+	ret505, err := ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
+		RequestID:  "ret-505",
+		OwnerID:    "owner-505",
+		Purpose:    "assistant_context",
+		ModelRoute: "pool/local-fast",
+		MaxItems:   10,
+		AtTime:     &now,
+	})
+	if err != nil || len(ret505.Items) != 10 {
+		t.Fatalf("505-row Retrieve failed or deadlocked: len=%d err=%v", len(ret505.Items), err)
+	}
+
+	// 5. MemoryLedger MemoryTagRegistry parity check.
+	mem := NewMemoryLedger()
+	m1, err := mem.CreateTag(ctx, ownerID, MemoryTagCreateRequest{Slug: "mem-tag", Visibility: MemoryTagVisibilityShared}, 50)
+	if err != nil {
+		t.Fatalf("MemoryLedger.CreateTag: %v", err)
+	}
+	if _, err := mem.CreateTag(ctx, ownerID, MemoryTagCreateRequest{Slug: "mem-priv", Visibility: MemoryTagVisibilityLocalOnly}, 50); err != nil {
+		t.Fatalf("MemoryLedger.CreateTag local_only: %v", err)
+	}
+	extMemTags, err := mem.ListTags(ctx, ownerID, false, "pool/cloud-default")
+	if err != nil || len(extMemTags) != 1 || extMemTags[0].TagID != m1.TagID {
+		t.Fatalf("MemoryLedger external ListTags leaked local_only: %+v err=%v", extMemTags, err)
+	}
+
+	// 6. LLMSleepConsolidator injects TagVocabFn and decodes world_tags.
+	var capturedPrompt string
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for _, m := range body.Messages {
+			capturedPrompt += m.Content + "\n"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"world_memory\":[{\"scope\":\"infra\",\"subject\":\"k8s\",\"statement\":\"Runs local cluster\",\"world_tags\":[\"Infra\",\"homelab\"],\"rationale\":\"noted\",\"source_diary_ids\":[\"d1\"]}]}"}}]}`))
+	}))
+	defer mockLLM.Close()
+	consolidator := NewLLMSleepConsolidator(mockLLM.URL, "", func() string { return "pool/local-fast" }, nil, mockLLM.Client())
+	consolidator.TagVocabFn = func(context.Context, string, string) string {
+		return "REUSABLE MEMORY TAGS:\nhomelab (3)"
+	}
+	props, err := consolidator.Consolidate(ctx, SelfEvolvePersonaState{OwnerID: ownerID}, []SelfEvolveDiaryEntry{
+		{ID: "d1", DiaryDate: "2026-12-16", Content: "Worked on homelab cluster."},
+	})
+	if err != nil || len(props) != 1 || len(props[0].WorldTags) != 2 || !strings.Contains(capturedPrompt, "REUSABLE MEMORY TAGS") {
+		t.Fatalf("LLMSleepConsolidator world_tags/vocab failed: props=%+v err=%v prompt=%q", props, err, capturedPrompt)
+	}
+}

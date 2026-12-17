@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -18,10 +19,12 @@ import (
 // SQLLedger implements SharedMemoryStore against PostgreSQL using standard database/sql
 // and the schema defined in migrations/002_shared_memory_ledger.sql.
 type SQLLedger struct {
-	db             *sql.DB
-	candidates     *MemoryCandidateStore
-	routeResolver  RouteEnvelopeResolver
-	daguReconciler DaguReconciler
+	db              *sql.DB
+	candidates      *MemoryCandidateStore
+	routeResolver   RouteEnvelopeResolver
+	daguReconciler  DaguReconciler
+	maxActiveTagsFn func() int
+	mu              sync.RWMutex
 }
 
 func (s *SQLLedger) ExportLedger(ctx context.Context, ownerID string) (contracts.LedgerBundle, error) {
@@ -236,9 +239,26 @@ func NewSQLLedger(db *sql.DB) (*SQLLedger, error) {
 	if db == nil {
 		return nil, errors.New("sql db is required")
 	}
-	l := &SQLLedger{db: db, candidates: NewMemoryCandidateStore(db)}
-	_ = l.BackfillMemoryTags(context.Background())
-	return l, nil
+	return &SQLLedger{db: db, candidates: NewMemoryCandidateStore(db)}, nil
+}
+
+// SetMaxActiveTagsFn configures the live owner active-tag cap used by mutations and tag ops.
+func (s *SQLLedger) SetMaxActiveTagsFn(fn func() int) {
+	s.mu.Lock()
+	s.maxActiveTagsFn = fn
+	s.mu.Unlock()
+}
+
+func (s *SQLLedger) effectiveMaxActiveTags() int {
+	s.mu.RLock()
+	fn := s.maxActiveTagsFn
+	s.mu.RUnlock()
+	if fn != nil {
+		if v := fn(); v > 0 {
+			return v
+		}
+	}
+	return DefaultMaxActiveMemoryTags
 }
 
 func (s *SQLLedger) MemoryCandidateStore() *MemoryCandidateStore { return s.candidates }
@@ -745,7 +765,7 @@ func (s *SQLLedger) insertClaimAndRevisionTx(
 		if isAutomatedInferenceSource(req.SourceType) || strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.SourceType)), "self_evolve") {
 			assignedBy = MemoryTagSourceDreaming
 		}
-		activeSlugs, sharedSlugs, serr := syncClaimTagsTx(ctx, tx, req.OwnerID, req.MemoryID, req.Tags, req.DataClass, req.PermittedRoutes, assignedBy, false, now)
+		activeSlugs, sharedSlugs, serr := syncClaimTagsTx(ctx, tx, req.OwnerID, req.MemoryID, req.Tags, req.DataClass, req.PermittedRoutes, assignedBy, false, s.effectiveMaxActiveTags(), now)
 		if serr != nil {
 			return serr
 		}
@@ -815,7 +835,7 @@ func (s *SQLLedger) updateClaimAndInsertRevisionTx(
 		if isAutomatedInferenceSource(req.SourceType) || strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.SourceType)), "self_evolve") {
 			assignedBy = MemoryTagSourceDreaming
 		}
-		activeSlugs, sharedSlugs, serr := syncClaimTagsTx(ctx, tx, req.OwnerID, req.MemoryID, req.Tags, req.DataClass, req.PermittedRoutes, assignedBy, false, now)
+		activeSlugs, sharedSlugs, serr := syncClaimTagsTx(ctx, tx, req.OwnerID, req.MemoryID, req.Tags, req.DataClass, req.PermittedRoutes, assignedBy, false, s.effectiveMaxActiveTags(), now)
 		if serr != nil {
 			return serr
 		}
@@ -1197,18 +1217,40 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 	const maxEligibleCandidates = 500
 	keywordLike := "%" + strings.TrimSpace(req.Keyword) + "%"
 
-	// Load local_only tag slugs for external-route tag projection filtering (non-fatal on legacy schemas).
-	var localOnlySlugs map[string]bool
+	// Execute tag authorization and claim retrieval inside a single read snapshot so concurrent
+	// tag visibility or archive mutations cannot desynchronize the external-route tag projection.
+	readTx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return contracts.MemoryRetrieveResponse{}, fmt.Errorf("begin retrieval snapshot: %w", err)
+	}
+	defer func() { _ = readTx.Rollback() }()
+
+	var allowedSharedSlugs map[string]bool
+	hasTagRegistryTable := false
 	if !isLocalRoute {
-		if lrows, lerr := s.db.QueryContext(ctx, `SELECT slug FROM memory_tags WHERE owner_id = $1 AND visibility = 'local_only'`, req.OwnerID); lerr == nil {
-			localOnlySlugs = map[string]bool{}
+		lrows, lerr := readTx.QueryContext(ctx, `SELECT slug FROM memory_tags WHERE owner_id = $1 AND archived_at IS NULL AND visibility = 'shared'`, req.OwnerID)
+		if lerr != nil {
+			if !isMissingTableErr(lerr) {
+				return contracts.MemoryRetrieveResponse{}, fmt.Errorf("load authorized shared tags: %w", lerr)
+			}
+		} else {
+			hasTagRegistryTable = true
+			allowedSharedSlugs = map[string]bool{}
 			for lrows.Next() {
 				var sl string
-				if lrows.Scan(&sl) == nil && sl != "" {
-					localOnlySlugs[strings.ToLower(strings.TrimSpace(sl))] = true
+				if serr := lrows.Scan(&sl); serr != nil {
+					_ = lrows.Close()
+					return contracts.MemoryRetrieveResponse{}, fmt.Errorf("scan authorized shared tag: %w", serr)
+				}
+				if sl = strings.ToLower(strings.TrimSpace(sl)); sl != "" {
+					allowedSharedSlugs[sl] = true
 				}
 			}
-			lrows.Close()
+			lrowsErr := lrows.Err()
+			_ = lrows.Close()
+			if lrowsErr != nil {
+				return contracts.MemoryRetrieveResponse{}, fmt.Errorf("iterate authorized shared tags: %w", lrowsErr)
+			}
 		}
 	}
 
@@ -1231,7 +1273,7 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 	if len(reqTags) > 0 {
 		// Verify memory_tags table exists before pushing relational M-M tag subquery.
 		var probe int
-		if perr := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_tags WHERE owner_id = $1`, req.OwnerID).Scan(&probe); perr == nil {
+		if perr := readTx.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_tags WHERE owner_id = $1`, req.OwnerID).Scan(&probe); perr == nil {
 			pushedTagSQL = true
 			query.WriteString(` AND memory_id IN (SELECT mct.memory_id FROM memory_claim_tags mct JOIN memory_tags mt ON mt.tag_id = mct.tag_id WHERE mt.owner_id = $1 AND mt.archived_at IS NULL`)
 			if !isLocalRoute {
@@ -1247,6 +1289,8 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 			}
 			args = append(args, len(reqTags))
 			query.WriteString(`) GROUP BY mct.memory_id HAVING COUNT(DISTINCT mt.tag_id) = $` + strconv.Itoa(len(args)) + `)`)
+		} else if !isMissingTableErr(perr) {
+			return contracts.MemoryRetrieveResponse{}, fmt.Errorf("probe memory_tags: %w", perr)
 		}
 	}
 	if strings.TrimSpace(req.Keyword) != "" {
@@ -1278,14 +1322,13 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 		 CASE verification_state WHEN 'user_verified' THEN 3 WHEN 'observed' THEN 2 WHEN 'imported' THEN 2 WHEN 'inferred' THEN 1 ELSE 0 END DESC,
 		 recorded_at DESC, current_revision DESC, memory_id ASC`)
 	}
-	rows, err := s.db.QueryContext(
+	rows, err := readTx.QueryContext(
 		ctx,
 		query.String(), args...,
 	)
 	if err != nil {
 		return contracts.MemoryRetrieveResponse{}, fmt.Errorf("query claims for retrieval: %w", err)
 	}
-	defer rows.Close()
 
 	typeFilter := make(map[contracts.ClaimRecordType]struct{}, len(req.RecordTypes))
 	for _, rt := range req.RecordTypes {
@@ -1294,7 +1337,9 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 
 	candidates := make([]rankedMemoryClaim, 0, min(maxItems*12, maxEligibleCandidates))
 	excluded := 0
-	suppressPolicyExcluded := len(reqTags) > 0
+	// Suppress policy exclusions on tag-filtered queries and external keyword probes to prevent
+	// private-tag / restricted-claim existence oracles while keeping unfiltered stats intact.
+	suppressPolicyExcluded := len(reqTags) > 0 || (strings.TrimSpace(req.Keyword) != "" && !isLocalRoute)
 
 	for rows.Next() {
 		if len(candidates) >= maxEligibleCandidates {
@@ -1302,10 +1347,11 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 		}
 		c, err := scanSharedClaimRow(rows)
 		if err != nil {
+			_ = rows.Close()
 			return contracts.MemoryRetrieveResponse{}, err
 		}
-		if !isLocalRoute && len(localOnlySlugs) > 0 {
-			c.Tags = filterTagsForExternalRoute(c.Tags, localOnlySlugs)
+		if !isLocalRoute && hasTagRegistryTable {
+			c.Tags = filterTagsAllowlist(c.Tags, allowedSharedSlugs)
 		}
 		if c.SearchTokens == "" {
 			c.SearchTokens = FormatSearchTokens(c.Scope, c.Subject, c.ContentBody, c.Tags)
@@ -1348,8 +1394,11 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 		}
 		candidates = append(candidates, rankedMemoryClaim{claim: c, match: match})
 	}
-	if err := rows.Err(); err != nil {
-		return contracts.MemoryRetrieveResponse{}, err
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	_ = readTx.Rollback()
+	if rowsErr != nil {
+		return contracts.MemoryRetrieveResponse{}, rowsErr
 	}
 	rankEligibleMemoryClaims(candidates, queryTokens, req.SortMode, atTime, req.DecayHalfLifeDays, req.DecayFloor)
 	items := make([]contracts.MemoryRetrieveItem, 0, maxItems)

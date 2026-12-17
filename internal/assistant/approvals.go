@@ -491,6 +491,7 @@ func DefaultReceptionistWithOptions(
 			memoryProposeOwner = selfEvolveOwner
 		}
 		memoryProposeEnabled := !memoryDisabled && opts.MemoryLedger != nil && memoryProposeOwner != "" && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts)
+		memoryAutoTagEnabled := !memoryDisabled && (opts.MemoryAutoTagEnabled == nil || opts.MemoryAutoTagEnabled()) && opts.MemoryLedger != nil && memoryProposeOwner != "" && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts)
 
 		stickersEnabled := false
 		stickersSelfGenEnabled := false
@@ -635,6 +636,7 @@ func DefaultReceptionistWithOptions(
 			affectEnabled:            rt.affectEnabled,
 			affectMode:               rt.affectMode,
 			memoryProposeEnabled:     memoryProposeEnabled,
+			memoryAutoTagEnabled:     memoryAutoTagEnabled,
 			stickersEnabled:          stickersEnabled,
 			stickersSelfGenEnabled:   stickersSelfGenEnabled,
 			reactionsOutboundEnabled: reactionsOutboundEnabled,
@@ -651,6 +653,7 @@ func DefaultReceptionistWithOptions(
 				affectEnabled:            fbRT.affectEnabled,
 				affectMode:               fbRT.affectMode,
 				memoryProposeEnabled:     memoryProposeEnabled,
+			memoryAutoTagEnabled:     memoryAutoTagEnabled,
 				stickersEnabled:          stickersEnabled,
 				stickersSelfGenEnabled:   stickersSelfGenEnabled,
 				reactionsOutboundEnabled: reactionsOutboundEnabled,

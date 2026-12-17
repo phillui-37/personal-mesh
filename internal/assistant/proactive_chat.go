@@ -121,6 +121,7 @@ type ProactiveChatEngineConfig struct {
 	IsDiaryDisabled   func() bool
 	IsMemoryDisabled  func() bool
 	IsDiaryLocalOnly  func() bool
+	DecayParamsFn     func() (float64, float64)
 	NowFn             func() time.Time
 	Logger            *slog.Logger
 }
@@ -392,16 +393,24 @@ func (e *ProactiveChatEngine) assembleContext(ctx context.Context, now time.Time
 				usedRefs = u
 			}
 		}
+		decayHalfLife, decayFloor := ClampMemoryDecayParams(0, 0)
+		if e.cfg.DecayParamsFn != nil {
+			hl, fl := e.cfg.DecayParamsFn()
+			decayHalfLife, decayFloor = ClampMemoryDecayParams(hl, fl)
+		}
 		if res, err := e.cfg.Ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
-			RequestID:  fmt.Sprintf("proactive-info-%d", now.UnixNano()),
-			OwnerID:    e.cfg.OwnerID,
-			DeviceID:   "assistant-core",
-			Scope:      "info-sources",
-			Purpose:    "assistant_context",
-			ModelRoute: modelRoute,
-			MaxItems:   12,
-			MaxChars:   4000,
-			AtTime:     &now,
+			RequestID:         fmt.Sprintf("proactive-info-%d", now.UnixNano()),
+			OwnerID:           e.cfg.OwnerID,
+			DeviceID:          "assistant-core",
+			Scope:             "info-sources",
+			Purpose:           "assistant_context",
+			ModelRoute:        modelRoute,
+			MaxItems:          12,
+			MaxChars:          4000,
+			SortMode:          MemorySortDecayWeighted,
+			DecayHalfLifeDays: decayHalfLife,
+			DecayFloor:        decayFloor,
+			AtTime:            &now,
 		}); err == nil {
 			cutoff := now.Add(-proactiveChatInfoSourceMaxAge)
 			for _, it := range res.Items {

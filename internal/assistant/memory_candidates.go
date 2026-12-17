@@ -160,25 +160,26 @@ func (s *MemoryCandidateStore) ListPending(ctx context.Context, ownerID string) 
 }
 
 // RecoverInterruptedCandidates reconciles any 'approving' candidate rows left behind by a crashed
-// process instance against memory_mutation_receipts (resetting ONLY on sql.ErrNoRows).
+// process instance against memory_mutation_receipts (resetting ONLY on sql.ErrNoRows) using
+// compare-and-swap on the observed claim_instance_id. Must be called only at single-instance startup.
 func (s *MemoryCandidateStore) RecoverInterruptedCandidates(ctx context.Context) (int, error) {
 	if s == nil || s.db == nil {
 		return 0, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT id, owner_id FROM memory_candidates WHERE status = 'approving' AND claim_instance_id <> $1`, s.instanceID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, owner_id, claim_instance_id FROM memory_candidates WHERE status = 'approving' AND claim_instance_id <> $1`, s.instanceID)
 	if err != nil {
 		if isMissingTableErr(err) {
 			return 0, nil
 		}
 		return 0, err
 	}
-	type staleRow struct{ id, owner string }
+	type staleRow struct{ id, owner, claimInstance string }
 	var stale []staleRow
 	for rows.Next() {
 		var r staleRow
-		if err := rows.Scan(&r.id, &r.owner); err != nil {
+		if err := rows.Scan(&r.id, &r.owner, &r.claimInstance); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -197,20 +198,22 @@ func (s *MemoryCandidateStore) RecoverInterruptedCandidates(ctx context.Context)
 			`SELECT 1 FROM memory_mutation_receipts WHERE device_id = 'assistant-core' AND client_mutation_id = $1 LIMIT 1`,
 			"candidate-approve-"+r.id,
 		).Scan(&exists)
+		var res sql.Result
 		switch {
 		case qerr == nil:
 			memID := deterministicID("memory", "candidate", r.id)
-			if _, err := s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='approved', approved_memory_id=$1, decided_at=COALESCE(decided_at,$2), updated_at=$2, claim_instance_id='' WHERE id=$3 AND status='approving'`, memID, now, r.id); err != nil {
-				return recovered, err
-			}
+			res, err = s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='approved', approved_memory_id=$1, decided_at=COALESCE(decided_at,$2), updated_at=$2, claim_instance_id='' WHERE id=$3 AND status='approving' AND claim_instance_id=$4`, memID, now, r.id, r.claimInstance)
 		case errors.Is(qerr, sql.ErrNoRows):
-			if _, err := s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='pending', updated_at=$1, claim_instance_id='' WHERE id=$2 AND status='approving'`, now, r.id); err != nil {
-				return recovered, err
-			}
+			res, err = s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='pending', updated_at=$1, claim_instance_id='' WHERE id=$2 AND status='approving' AND claim_instance_id=$3`, now, r.id, r.claimInstance)
 		default:
 			return recovered, fmt.Errorf("check candidate receipt for %s: %w", r.id, qerr)
 		}
-		recovered++
+		if err != nil {
+			return recovered, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			recovered++
+		}
 	}
 	return recovered, nil
 }
@@ -232,17 +235,21 @@ func (s *MemoryCandidateStore) Approve(ctx context.Context, ownerID, candidateID
 	if n, _ := claimRes.RowsAffected(); n != 1 {
 		return MemoryCandidate{}, errors.New("candidate is no longer pending")
 	}
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelCleanup()
+
 	c, err := scanMemoryCandidate(s.db.QueryRowContext(ctx, `SELECT id,owner_id,scope,record_type,subject,statement,rationale,durability,valid_to,status,evidence_count,normalized_key,source_signal_id,approved_memory_id,created_at,updated_at,decided_at,tags FROM memory_candidates WHERE id=$1 AND owner_id=$2`, candidateID, ownerID))
 	if err != nil {
-		_, _ = s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='pending', claim_instance_id='' WHERE id=$1 AND owner_id=$2 AND status='approving' AND claim_instance_id=$3`, candidateID, ownerID, s.instanceID)
+		_, _ = s.db.ExecContext(cleanupCtx, `UPDATE memory_candidates SET status='pending', claim_instance_id='' WHERE id=$1 AND owner_id=$2 AND status='approving' AND claim_instance_id=$3`, candidateID, ownerID, s.instanceID)
 		return MemoryCandidate{}, err
 	}
 	memoryID := deterministicID("memory", "candidate", c.ID)
+	clientMutID := "candidate-approve-" + c.ID
 	// Preserve legacy ClientMutationID ("candidate-approve-" + c.ID) for pre-upgrade idempotency.
 	_, err = ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{
 		OwnerID:           ownerID,
 		DeviceID:          "assistant-core",
-		ClientMutationID:  "candidate-approve-" + c.ID,
+		ClientMutationID:  clientMutID,
 		Actor:             "owner:cockpit",
 		Operation:         contracts.MutationCreate,
 		MemoryID:          memoryID,
@@ -259,11 +266,29 @@ func (s *MemoryCandidateStore) Approve(ctx context.Context, ownerID, candidateID
 		ValidTo:           c.ValidTo,
 	})
 	if err != nil {
-		_, _ = s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='pending', claim_instance_id='' WHERE id=$1 AND owner_id=$2 AND status='approving' AND claim_instance_id=$3`, c.ID, ownerID, s.instanceID)
+		// Reconcile against committed mutation receipt using detached cleanup context so an
+		// ambiguous commit / cancelled request context never reverts an already-committed approval.
+		var exists int
+		rerr := s.db.QueryRowContext(cleanupCtx,
+			`SELECT 1 FROM memory_mutation_receipts WHERE device_id = 'assistant-core' AND client_mutation_id = $1 LIMIT 1`,
+			clientMutID,
+		).Scan(&exists)
+		if rerr == nil {
+			now := time.Now().UTC()
+			if _, ferr := s.db.ExecContext(cleanupCtx, `UPDATE memory_candidates SET status='approved',approved_memory_id=$1,decided_at=$2,updated_at=$2,claim_instance_id='' WHERE id=$3 AND owner_id=$4 AND status='approving' AND claim_instance_id=$5`, memoryID, now, c.ID, ownerID, s.instanceID); ferr == nil {
+				c.Status = "approved"
+				c.ApprovedMemoryID = memoryID
+				c.DecidedAt = &now
+				c.UpdatedAt = now
+				return c, nil
+			}
+		} else if errors.Is(rerr, sql.ErrNoRows) {
+			_, _ = s.db.ExecContext(cleanupCtx, `UPDATE memory_candidates SET status='pending', claim_instance_id='' WHERE id=$1 AND owner_id=$2 AND status='approving' AND claim_instance_id=$3`, c.ID, ownerID, s.instanceID)
+		}
 		return MemoryCandidate{}, err
 	}
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='approved',approved_memory_id=$1,decided_at=$2,updated_at=$2,claim_instance_id='' WHERE id=$3 AND owner_id=$4 AND status='approving' AND claim_instance_id=$5`, memoryID, now, c.ID, ownerID, s.instanceID)
+	res, err := s.db.ExecContext(cleanupCtx, `UPDATE memory_candidates SET status='approved',approved_memory_id=$1,decided_at=$2,updated_at=$2,claim_instance_id='' WHERE id=$3 AND owner_id=$4 AND status='approving' AND claim_instance_id=$5`, memoryID, now, c.ID, ownerID, s.instanceID)
 	if err != nil {
 		return MemoryCandidate{}, err
 	}
