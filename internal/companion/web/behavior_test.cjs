@@ -1994,6 +1994,44 @@ const run = async () => {
   const approveChatCall = calls.findLast((c) => c.method === "POST" && c.url === "/local/chat");
   assert.deepEqual(JSON.parse(approveChatCall.body), { text: "/approve seprop-1" });
 
+  // Proactive Companion Chat dry-run and manual trigger controls
+  get("cfg-proactive-chat-enabled").checked = true;
+  get("cfg-proactive-chat-model").value = "pool/local-fast";
+  get("cfg-proactive-chat-daily-cap").value = "2";
+  get("cfg-proactive-chat-min-idle").value = "180";
+  get("cfg-proactive-chat-min-gap").value = "4";
+  get("cfg-proactive-chat-cooldown").value = "48";
+  get("cfg-proactive-trig-open-thread").checked = true;
+  get("cfg-proactive-trig-info").checked = true;
+  get("cfg-proactive-trig-diary").checked = true;
+  get("cfg-proactive-trig-ambient").checked = true;
+  get("cfg-proactive-chat-stickers").checked = true;
+
+  enqueue("POST", "/local/proactive/chat/dry-run", response(200, {
+    dispatched: false,
+    dry_run: true,
+    pre_gate: { blocked: false },
+    decision: { should_speak: true, trigger_source: "ambient_hybrid", text: "Hello " + hostile }
+  }));
+  await get("proactive-chat-dryrun-btn").dispatch("click");
+  assert.ok(get("proactive-chat-preview").textContent.includes("ambient_hybrid"));
+  assert.ok(get("proactive-chat-preview").textContent.includes(hostile));
+
+  enqueue("POST", "/local/proactive/chat/trigger", response(200, {
+    dispatched: true,
+    channel: "telegram",
+    turn_id: "pro-1",
+    message: "Queued proactive chat (ambient_hybrid) via telegram."
+  }));
+  enqueue("GET", "/local/proactive/status", response(200, {
+    resolved_channel: "telegram",
+    quiet_hours_timezone: "Asia/Hong_Kong",
+    quiet_hours_active: false,
+    unnotified_self_evolve_count: 0
+  }));
+  await get("proactive-chat-trigger-btn").dispatch("click");
+  assert.ok(get("proactive-chat-preview").textContent.includes("Queued proactive chat"));
+
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");
 };

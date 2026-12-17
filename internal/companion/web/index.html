@@ -3050,6 +3050,30 @@
                       <button id="proactive-digest-now-btn" type="button" class="secondary" style="margin: 0;">Push Self-Evolve Digest Now</button>
                     </div>
 
+                    <h4>Proactive Companion Chat (Opt-in Hybrid)</h4>
+                    <div class="toolbar" style="gap: 14px; flex-wrap: wrap;">
+                      <label><input id="cfg-proactive-chat-enabled" name="proactive_chat_enabled" type="checkbox"> Enable Proactive Companion Chat</label>
+                      <label style="flex: 1 1 180px;">Evaluator Model (blank = triage)<input id="cfg-proactive-chat-model" name="proactive_chat_model" placeholder="pool/local-fast"></label>
+                    </div>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 110px;">Max / Day<input id="cfg-proactive-chat-daily-cap" name="proactive_chat_daily_cap" type="number" min="1" max="10"></label>
+                      <label style="flex: 1 1 120px;">Min Idle (min)<input id="cfg-proactive-chat-min-idle" name="proactive_chat_min_idle" type="number" min="15" max="1440"></label>
+                      <label style="flex: 1 1 110px;">Min Gap (h)<input id="cfg-proactive-chat-min-gap" name="proactive_chat_min_gap" type="number" min="1" max="48"></label>
+                      <label style="flex: 1 1 150px;">Unanswered Cooldown (h, 0=lock)<input id="cfg-proactive-chat-cooldown" name="proactive_chat_cooldown" type="number" min="0" max="168"></label>
+                    </div>
+                    <div class="toolbar" style="gap: 14px; flex-wrap: wrap;">
+                      <label><input id="cfg-proactive-trig-open-thread" name="proactive_trig_open_thread" type="checkbox"> Open Thread / Affect</label>
+                      <label><input id="cfg-proactive-trig-info" name="proactive_trig_info" type="checkbox"> Info Sources</label>
+                      <label><input id="cfg-proactive-trig-diary" name="proactive_trig_diary" type="checkbox"> Diary Follow-up</label>
+                      <label><input id="cfg-proactive-trig-ambient" name="proactive_trig_ambient" type="checkbox"> Ambient Hybrid</label>
+                      <label><input id="cfg-proactive-chat-stickers" name="proactive_chat_stickers" type="checkbox"> Allow Stickers</label>
+                    </div>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <button id="proactive-chat-dryrun-btn" type="button" class="secondary" style="margin: 0;">Dry Run Proactive Chat</button>
+                      <button id="proactive-chat-trigger-btn" type="button" class="secondary" style="margin: 0;">Send Test Proactive Chat</button>
+                    </div>
+                    <p id="proactive-chat-preview" class="muted" style="margin: 4px 0 8px;"></p>
+
                     <h4>Nightly Persona Digest</h4>
                     <label><input id="cfg-pdigest-enabled" name="pdigest_enabled" type="checkbox"> Enable Persona Digest</label>
                     <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
@@ -8014,6 +8038,17 @@
         settingsSetVal("cfg-proactive-reminder", eff.proactive?.approvals?.reminder_hours ?? 4);
         settingsSetCheck("cfg-tg-react-in", eff.proactive?.telegram_reactions?.inbound_enabled !== false);
         settingsSetCheck("cfg-tg-react-out", eff.proactive?.telegram_reactions?.outbound_enabled !== false);
+        settingsSetCheck("cfg-proactive-chat-enabled", Boolean(eff.proactive?.chat?.enabled));
+        settingsSetVal("cfg-proactive-chat-model", eff.proactive?.chat?.model || "");
+        settingsSetVal("cfg-proactive-chat-daily-cap", eff.proactive?.chat?.daily_cap ?? 2);
+        settingsSetVal("cfg-proactive-chat-min-idle", eff.proactive?.chat?.min_idle_minutes ?? 180);
+        settingsSetVal("cfg-proactive-chat-min-gap", eff.proactive?.chat?.min_gap_hours ?? 4);
+        settingsSetVal("cfg-proactive-chat-cooldown", eff.proactive?.chat?.unanswered_cooldown_hours ?? 48);
+        settingsSetCheck("cfg-proactive-trig-open-thread", eff.proactive?.chat?.trigger_open_thread !== false);
+        settingsSetCheck("cfg-proactive-trig-info", eff.proactive?.chat?.trigger_info_sources !== false);
+        settingsSetCheck("cfg-proactive-trig-diary", eff.proactive?.chat?.trigger_diary_followup !== false);
+        settingsSetCheck("cfg-proactive-trig-ambient", eff.proactive?.chat?.trigger_ambient !== false);
+        settingsSetCheck("cfg-proactive-chat-stickers", eff.proactive?.chat?.allow_stickers !== false);
         refreshProactiveStatus();
         settingsSetCheck("cfg-pdigest-enabled", eff.persona_digest?.enabled);
         settingsSetVal("cfg-pdigest-owner", eff.persona_digest?.owner_id || "");
@@ -8258,6 +8293,19 @@
               telegram_reactions: {
                 inbound_enabled: Boolean(document.getElementById("cfg-tg-react-in")?.checked),
                 outbound_enabled: Boolean(document.getElementById("cfg-tg-react-out")?.checked)
+              },
+              chat: {
+                enabled: Boolean(document.getElementById("cfg-proactive-chat-enabled")?.checked),
+                model: String(document.getElementById("cfg-proactive-chat-model")?.value || "").trim(),
+                daily_cap: settingsNum("cfg-proactive-chat-daily-cap", 2),
+                min_idle_minutes: settingsNum("cfg-proactive-chat-min-idle", 180),
+                min_gap_hours: settingsNum("cfg-proactive-chat-min-gap", 4),
+                unanswered_cooldown_hours: settingsNum("cfg-proactive-chat-cooldown", 48),
+                trigger_open_thread: Boolean(document.getElementById("cfg-proactive-trig-open-thread")?.checked),
+                trigger_info_sources: Boolean(document.getElementById("cfg-proactive-trig-info")?.checked),
+                trigger_diary_followup: Boolean(document.getElementById("cfg-proactive-trig-diary")?.checked),
+                trigger_ambient: Boolean(document.getElementById("cfg-proactive-trig-ambient")?.checked),
+                allow_stickers: Boolean(document.getElementById("cfg-proactive-chat-stickers")?.checked)
               }
             },
             persona_digest: {
@@ -8293,6 +8341,44 @@
         try {
           const res = await request("/local/proactive/approvals/digest-now", { method: "POST" });
           showMessage(String(res?.message || "Self-evolve digest triggered."));
+          await refreshProactiveStatus();
+          await refreshTasks();
+        } catch (error) {
+          showMessage(error.message, true);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+
+      document.getElementById("proactive-chat-dryrun-btn")?.addEventListener("click", async () => {
+        const btn = document.getElementById("proactive-chat-dryrun-btn");
+        const out = document.getElementById("proactive-chat-preview");
+        if (btn) btn.disabled = true;
+        try {
+          const res = await request("/local/proactive/chat/dry-run", { method: "POST" });
+          const gate = res?.pre_gate?.blocked ? `pre-gate blocked (${res.pre_gate.reason || "policy"})` : "pre-gate open";
+          const dec = res?.decision
+            ? (res.decision.should_speak
+              ? `would speak [${res.decision.trigger_source || "hybrid"}]: ${res.decision.text || ""}`
+              : `would skip: ${res.decision.rationale || res.message || ""}`)
+            : String(res?.message || "Dry-run completed.");
+          if (out) out.textContent = `Dry Run — ${gate} | ${dec}`;
+          showMessage("Proactive chat dry-run complete.");
+        } catch (error) {
+          showMessage(error.message, true);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+
+      document.getElementById("proactive-chat-trigger-btn")?.addEventListener("click", async () => {
+        const btn = document.getElementById("proactive-chat-trigger-btn");
+        const out = document.getElementById("proactive-chat-preview");
+        if (btn) btn.disabled = true;
+        try {
+          const res = await request("/local/proactive/chat/trigger", { method: "POST" });
+          if (out) out.textContent = String(res?.message || "Proactive chat trigger completed.");
+          showMessage(String(res?.message || "Proactive chat trigger completed."));
           await refreshProactiveStatus();
           await refreshTasks();
         } catch (error) {

@@ -150,12 +150,20 @@ type RuntimeProactiveApprovalsOverride struct {
 
 // RuntimeProactiveChatOverride holds Cockpit-editable proactive companion chat guardrails.
 type RuntimeProactiveChatOverride struct {
-	Enabled        *bool `json:"enabled,omitempty"`
-	DailyCap       *int  `json:"daily_cap,omitempty"`
-	MinIdleMinutes *int  `json:"min_idle_minutes,omitempty"`
-	MinGapHours    *int  `json:"min_gap_hours,omitempty"`
-	MaxJitterMins  *int  `json:"max_jitter_mins,omitempty"`
-	MaxUnanswered  *int  `json:"max_unanswered,omitempty"`
+	Enabled                 *bool   `json:"enabled,omitempty"`
+	Model                   *string `json:"model,omitempty"`
+	DailyCap                *int    `json:"daily_cap,omitempty"`
+	MinIdleMinutes          *int    `json:"min_idle_minutes,omitempty"`
+	MinGapHours             *int    `json:"min_gap_hours,omitempty"`
+	MaxJitterMins           *int    `json:"max_jitter_mins,omitempty"`
+	MaxUnanswered           *int    `json:"max_unanswered,omitempty"`
+	UnansweredCooldownHours *int    `json:"unanswered_cooldown_hours,omitempty"`
+	EvalBackoffMinutes      *int    `json:"eval_backoff_minutes,omitempty"`
+	TriggerOpenThread       *bool   `json:"trigger_open_thread,omitempty"`
+	TriggerInfoSources      *bool   `json:"trigger_info_sources,omitempty"`
+	TriggerDiaryFollowup    *bool   `json:"trigger_diary_followup,omitempty"`
+	TriggerAmbient          *bool   `json:"trigger_ambient,omitempty"`
+	AllowStickers           *bool   `json:"allow_stickers,omitempty"`
 }
 
 // RuntimeTelegramReactionsOverride holds Cockpit-editable Telegram reaction toggles.
@@ -326,12 +334,20 @@ type RuntimeSettingsEffective struct {
 			UrgentBypassQuiet    bool   `json:"urgent_bypass_quiet"`
 		} `json:"approvals"`
 		Chat struct {
-			Enabled        bool `json:"enabled"`
-			DailyCap       int  `json:"daily_cap"`
-			MinIdleMinutes int  `json:"min_idle_minutes"`
-			MinGapHours    int  `json:"min_gap_hours"`
-			MaxJitterMins  int  `json:"max_jitter_mins"`
-			MaxUnanswered  int  `json:"max_unanswered"`
+			Enabled                 bool   `json:"enabled"`
+			Model                   string `json:"model"`
+			DailyCap                int    `json:"daily_cap"`
+			MinIdleMinutes          int    `json:"min_idle_minutes"`
+			MinGapHours             int    `json:"min_gap_hours"`
+			MaxJitterMins           int    `json:"max_jitter_mins"`
+			MaxUnanswered           int    `json:"max_unanswered"`
+			UnansweredCooldownHours int    `json:"unanswered_cooldown_hours"`
+			EvalBackoffMinutes      int    `json:"eval_backoff_minutes"`
+			TriggerOpenThread       bool   `json:"trigger_open_thread"`
+			TriggerInfoSources      bool   `json:"trigger_info_sources"`
+			TriggerDiaryFollowup    bool   `json:"trigger_diary_followup"`
+			TriggerAmbient          bool   `json:"trigger_ambient"`
+			AllowStickers           bool   `json:"allow_stickers"`
 		} `json:"chat"`
 		TelegramReactions struct {
 			InboundEnabled  bool `json:"inbound_enabled"`
@@ -750,6 +766,38 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 				v := *patch.Proactive.Chat.MaxUnanswered
 				out.Proactive.Chat.MaxUnanswered = &v
 			}
+			if patch.Proactive.Chat.Model != nil {
+				v := *patch.Proactive.Chat.Model
+				out.Proactive.Chat.Model = &v
+			}
+			if patch.Proactive.Chat.UnansweredCooldownHours != nil {
+				v := *patch.Proactive.Chat.UnansweredCooldownHours
+				out.Proactive.Chat.UnansweredCooldownHours = &v
+			}
+			if patch.Proactive.Chat.EvalBackoffMinutes != nil {
+				v := *patch.Proactive.Chat.EvalBackoffMinutes
+				out.Proactive.Chat.EvalBackoffMinutes = &v
+			}
+			if patch.Proactive.Chat.TriggerOpenThread != nil {
+				v := *patch.Proactive.Chat.TriggerOpenThread
+				out.Proactive.Chat.TriggerOpenThread = &v
+			}
+			if patch.Proactive.Chat.TriggerInfoSources != nil {
+				v := *patch.Proactive.Chat.TriggerInfoSources
+				out.Proactive.Chat.TriggerInfoSources = &v
+			}
+			if patch.Proactive.Chat.TriggerDiaryFollowup != nil {
+				v := *patch.Proactive.Chat.TriggerDiaryFollowup
+				out.Proactive.Chat.TriggerDiaryFollowup = &v
+			}
+			if patch.Proactive.Chat.TriggerAmbient != nil {
+				v := *patch.Proactive.Chat.TriggerAmbient
+				out.Proactive.Chat.TriggerAmbient = &v
+			}
+			if patch.Proactive.Chat.AllowStickers != nil {
+				v := *patch.Proactive.Chat.AllowStickers
+				out.Proactive.Chat.AllowStickers = &v
+			}
 		}
 		if patch.Proactive.TelegramReactions != nil {
 			if out.Proactive.TelegramReactions == nil {
@@ -1134,6 +1182,37 @@ func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
 			if ov.Proactive.Chat.MaxUnanswered != nil {
 				cfg.Proactive.Chat.MaxUnanswered = *ov.Proactive.Chat.MaxUnanswered
 			}
+			if ov.Proactive.Chat.Model != nil {
+				cfg.Proactive.Chat.Model = strings.TrimSpace(*ov.Proactive.Chat.Model)
+			}
+			if ov.Proactive.Chat.UnansweredCooldownHours != nil {
+				v := *ov.Proactive.Chat.UnansweredCooldownHours
+				cfg.Proactive.Chat.UnansweredCooldownHours = &v
+			}
+			if ov.Proactive.Chat.EvalBackoffMinutes != nil {
+				v := *ov.Proactive.Chat.EvalBackoffMinutes
+				cfg.Proactive.Chat.EvalBackoffMinutes = &v
+			}
+			if ov.Proactive.Chat.TriggerOpenThread != nil {
+				v := *ov.Proactive.Chat.TriggerOpenThread
+				cfg.Proactive.Chat.TriggerOpenThread = &v
+			}
+			if ov.Proactive.Chat.TriggerInfoSources != nil {
+				v := *ov.Proactive.Chat.TriggerInfoSources
+				cfg.Proactive.Chat.TriggerInfoSources = &v
+			}
+			if ov.Proactive.Chat.TriggerDiaryFollowup != nil {
+				v := *ov.Proactive.Chat.TriggerDiaryFollowup
+				cfg.Proactive.Chat.TriggerDiaryFollowup = &v
+			}
+			if ov.Proactive.Chat.TriggerAmbient != nil {
+				v := *ov.Proactive.Chat.TriggerAmbient
+				cfg.Proactive.Chat.TriggerAmbient = &v
+			}
+			if ov.Proactive.Chat.AllowStickers != nil {
+				v := *ov.Proactive.Chat.AllowStickers
+				cfg.Proactive.Chat.AllowStickers = &v
+			}
 		}
 		if ov.Proactive.TelegramReactions != nil {
 			if ov.Proactive.TelegramReactions.InboundEnabled != nil {
@@ -1403,6 +1482,17 @@ func ValidateRuntimeSettingsOverride(base Config, ov RuntimeSettingsOverride, ha
 			}
 			if ov.Proactive.Chat.MaxUnanswered != nil && (*ov.Proactive.Chat.MaxUnanswered < 1 || *ov.Proactive.Chat.MaxUnanswered > 5) {
 				return Config{}, fmt.Errorf("%w: proactive.chat.max_unanswered must be between 1 and 5", ErrRuntimeSettingsInvalid)
+			}
+			if ov.Proactive.Chat.UnansweredCooldownHours != nil && (*ov.Proactive.Chat.UnansweredCooldownHours < 0 || *ov.Proactive.Chat.UnansweredCooldownHours > 168) {
+				return Config{}, fmt.Errorf("%w: proactive.chat.unanswered_cooldown_hours must be between 0 and 168", ErrRuntimeSettingsInvalid)
+			}
+			if ov.Proactive.Chat.EvalBackoffMinutes != nil && (*ov.Proactive.Chat.EvalBackoffMinutes < 10 || *ov.Proactive.Chat.EvalBackoffMinutes > 360) {
+				return Config{}, fmt.Errorf("%w: proactive.chat.eval_backoff_minutes must be between 10 and 360", ErrRuntimeSettingsInvalid)
+			}
+			if ov.Proactive.Chat.Model != nil && strings.TrimSpace(*ov.Proactive.Chat.Model) != "" {
+				if err := validateSafeModelName("proactive.chat.model", *ov.Proactive.Chat.Model); err != nil {
+					return Config{}, err
+				}
 			}
 		}
 	}
@@ -1693,11 +1783,19 @@ func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 	out.Proactive.Approvals.ReminderHours = cfg.Proactive.Approvals.EffectiveReminderHours()
 	out.Proactive.Approvals.UrgentBypassQuiet = cfg.Proactive.Approvals.IsUrgentBypassQuiet()
 	out.Proactive.Chat.Enabled = cfg.Proactive.Chat.Enabled
+	out.Proactive.Chat.Model = cfg.Proactive.Chat.Model
 	out.Proactive.Chat.DailyCap = cfg.Proactive.Chat.DailyCap
 	out.Proactive.Chat.MinIdleMinutes = cfg.Proactive.Chat.MinIdleMinutes
 	out.Proactive.Chat.MinGapHours = cfg.Proactive.Chat.MinGapHours
 	out.Proactive.Chat.MaxJitterMins = cfg.Proactive.Chat.EffectiveMaxJitterMins()
 	out.Proactive.Chat.MaxUnanswered = cfg.Proactive.Chat.MaxUnanswered
+	out.Proactive.Chat.UnansweredCooldownHours = cfg.Proactive.Chat.EffectiveUnansweredCooldownHours()
+	out.Proactive.Chat.EvalBackoffMinutes = cfg.Proactive.Chat.EffectiveEvalBackoffMinutes()
+	out.Proactive.Chat.TriggerOpenThread = cfg.Proactive.Chat.IsTriggerOpenThread()
+	out.Proactive.Chat.TriggerInfoSources = cfg.Proactive.Chat.IsTriggerInfoSources()
+	out.Proactive.Chat.TriggerDiaryFollowup = cfg.Proactive.Chat.IsTriggerDiaryFollowup()
+	out.Proactive.Chat.TriggerAmbient = cfg.Proactive.Chat.IsTriggerAmbient()
+	out.Proactive.Chat.AllowStickers = cfg.Proactive.Chat.IsAllowStickers()
 	out.Proactive.TelegramReactions.InboundEnabled = cfg.Proactive.TelegramReactions.IsInboundEnabled()
 	out.Proactive.TelegramReactions.OutboundEnabled = cfg.Proactive.TelegramReactions.IsOutboundEnabled()
 

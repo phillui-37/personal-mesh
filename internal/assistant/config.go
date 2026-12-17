@@ -84,12 +84,20 @@ func (c ProactiveApprovalsConfig) EffectiveReminderHours() int {
 
 // ProactiveChatConfig controls proactive hybrid companion chat outreach.
 type ProactiveChatConfig struct {
-	Enabled        bool `json:"enabled,omitempty"`
-	DailyCap       int  `json:"daily_cap,omitempty"`        // 1..10 (default 2)
-	MinIdleMinutes int  `json:"min_idle_minutes,omitempty"` // 15..1440 (default 120)
-	MinGapHours    int  `json:"min_gap_hours,omitempty"`    // 1..48 (default 4)
-	MaxJitterMins  *int `json:"max_jitter_mins,omitempty"`  // 0..120 (nil defaults to 25)
-	MaxUnanswered  int  `json:"max_unanswered,omitempty"`   // 1..5 (default 1)
+	Enabled                 bool   `json:"enabled,omitempty"`
+	Model                   string `json:"model,omitempty"`                     // empty = triage_model
+	DailyCap                int    `json:"daily_cap,omitempty"`                 // 1..6 (default 2)
+	MinIdleMinutes          int    `json:"min_idle_minutes,omitempty"`          // 15..1440 (default 180)
+	MinGapHours             int    `json:"min_gap_hours,omitempty"`             // 1..48 (default 4)
+	MaxJitterMins           *int   `json:"max_jitter_mins,omitempty"`           // 0..120 (nil defaults to 25)
+	MaxUnanswered           int    `json:"max_unanswered,omitempty"`            // 1..5 (default 1)
+	UnansweredCooldownHours *int   `json:"unanswered_cooldown_hours,omitempty"` // 0..168 (nil defaults to 48; 0 = strict stop until reply)
+	EvalBackoffMinutes      *int   `json:"eval_backoff_minutes,omitempty"`      // 10..360 (nil defaults to 60)
+	TriggerOpenThread       *bool  `json:"trigger_open_thread,omitempty"`       // nil defaults to true
+	TriggerInfoSources      *bool  `json:"trigger_info_sources,omitempty"`      // nil defaults to true
+	TriggerDiaryFollowup    *bool  `json:"trigger_diary_followup,omitempty"`    // nil defaults to true
+	TriggerAmbient          *bool  `json:"trigger_ambient,omitempty"`           // nil defaults to true
+	AllowStickers           *bool  `json:"allow_stickers,omitempty"`            // nil defaults to true
 }
 
 func (c ProactiveChatConfig) EffectiveMaxJitterMins() int {
@@ -97,6 +105,40 @@ func (c ProactiveChatConfig) EffectiveMaxJitterMins() int {
 		return 25
 	}
 	return *c.MaxJitterMins
+}
+
+func (c ProactiveChatConfig) EffectiveUnansweredCooldownHours() int {
+	if c.UnansweredCooldownHours == nil {
+		return 48
+	}
+	return *c.UnansweredCooldownHours
+}
+
+func (c ProactiveChatConfig) EffectiveEvalBackoffMinutes() int {
+	if c.EvalBackoffMinutes == nil {
+		return 60
+	}
+	return *c.EvalBackoffMinutes
+}
+
+func (c ProactiveChatConfig) IsTriggerOpenThread() bool {
+	return c.TriggerOpenThread == nil || *c.TriggerOpenThread
+}
+
+func (c ProactiveChatConfig) IsTriggerInfoSources() bool {
+	return c.TriggerInfoSources == nil || *c.TriggerInfoSources
+}
+
+func (c ProactiveChatConfig) IsTriggerDiaryFollowup() bool {
+	return c.TriggerDiaryFollowup == nil || *c.TriggerDiaryFollowup
+}
+
+func (c ProactiveChatConfig) IsTriggerAmbient() bool {
+	return c.TriggerAmbient == nil || *c.TriggerAmbient
+}
+
+func (c ProactiveChatConfig) IsAllowStickers() bool {
+	return c.AllowStickers == nil || *c.AllowStickers
 }
 
 // TelegramReactionsConfig controls bidirectional Telegram emoji reaction handling.
@@ -384,7 +426,7 @@ func (c *Config) ApplyDefaults() {
 		c.Proactive.Chat.DailyCap = 2
 	}
 	if c.Proactive.Chat.MinIdleMinutes <= 0 {
-		c.Proactive.Chat.MinIdleMinutes = 120
+		c.Proactive.Chat.MinIdleMinutes = 180
 	}
 	if c.Proactive.Chat.MinGapHours <= 0 {
 		c.Proactive.Chat.MinGapHours = 4
@@ -559,6 +601,17 @@ func (c Config) Validate() error {
 	}
 	if c.Proactive.Chat.MaxUnanswered < 0 || c.Proactive.Chat.MaxUnanswered > 5 {
 		return errors.New("proactive.chat.max_unanswered must be between 1 and 5")
+	}
+	if c.Proactive.Chat.UnansweredCooldownHours != nil && (*c.Proactive.Chat.UnansweredCooldownHours < 0 || *c.Proactive.Chat.UnansweredCooldownHours > 168) {
+		return errors.New("proactive.chat.unanswered_cooldown_hours must be between 0 and 168")
+	}
+	if c.Proactive.Chat.EvalBackoffMinutes != nil && (*c.Proactive.Chat.EvalBackoffMinutes < 10 || *c.Proactive.Chat.EvalBackoffMinutes > 360) {
+		return errors.New("proactive.chat.eval_backoff_minutes must be between 10 and 360")
+	}
+	if cm := strings.TrimSpace(c.Proactive.Chat.Model); cm != "" {
+		if len(cm) > 128 || strings.ContainsAny(cm, " \t\r\n\x00;\"'`$") {
+			return errors.New("proactive.chat.model is invalid")
+		}
 	}
 	if c.PersonaDigest.Enabled {
 		if strings.TrimSpace(c.PersonaDigest.OwnerID) == "" || strings.TrimSpace(c.PersonaDigest.TelegramChatID) == "" {
