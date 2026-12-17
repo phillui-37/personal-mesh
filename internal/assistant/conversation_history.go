@@ -22,9 +22,37 @@ const (
 )
 
 type ConversationTurn struct {
-	User        string    `json:"user"`
-	Assistant   string    `json:"assistant"`
-	ProcessedAt time.Time `json:"-"`
+	User            string    `json:"user"`
+	Assistant       string    `json:"assistant"`
+	ProcessedAt     time.Time `json:"-"`
+	LocalOnly       bool      `json:"-"`
+	UntrustedSource bool      `json:"-"`
+}
+
+func filterTurnsForRoute(turns []ConversationTurn, isLocalRoute bool) []ConversationTurn {
+	if len(turns) == 0 || isLocalRoute {
+		return turns
+	}
+	out := make([]ConversationTurn, 0, len(turns))
+	for _, t := range turns {
+		if t.LocalOnly {
+			continue
+		}
+		out = append(out, t)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func hasUntrustedTurn(turns []ConversationTurn) bool {
+	for _, t := range turns {
+		if t.UntrustedSource {
+			return true
+		}
+	}
+	return false
 }
 
 func filterTurnsAfterPersonaUpdate(turns []ConversationTurn, updatedAt time.Time) []ConversationTurn {

@@ -13,9 +13,10 @@ type ProactiveStatusResponse struct {
 	ResolvedChannel           string          `json:"resolved_channel"`
 	TelegramReady             bool            `json:"telegram_ready"`
 	QuietHoursActive          bool            `json:"quiet_hours_active"`
-	QuietHoursTimezone        string          `json:"quiet_hours_timezone"`
-	UnnotifiedSelfEvolveCount int                   `json:"unnotified_self_evolve_count"`
-	RecentTurns               []ProactiveTurnRecord `json:"recent_turns"`
+	QuietHoursTimezone        string                 `json:"quiet_hours_timezone"`
+	UnnotifiedSelfEvolveCount int                    `json:"unnotified_self_evolve_count"`
+	PreGate                   *ProactivePreGateState `json:"pre_gate,omitempty"`
+	RecentTurns               []ProactiveTurnRecord  `json:"recent_turns"`
 }
 
 // ProactiveDigestResult summarizes one manual or scheduled self-evolve approval digest dispatch.
@@ -27,11 +28,13 @@ type ProactiveDigestResult struct {
 	Message     string   `json:"message"`
 }
 
-// ProactiveController exposes status inspection and manual digest triggering for Cockpit.
+// ProactiveController exposes status inspection and manual digest/chat actions for Cockpit.
 type ProactiveController struct {
-	OwnerID   string
-	Status    func(ctx context.Context, ownerID string) (ProactiveStatusResponse, error)
-	DigestNow func(ctx context.Context, ownerID string) (ProactiveDigestResult, error)
+	OwnerID     string
+	Status      func(ctx context.Context, ownerID string) (ProactiveStatusResponse, error)
+	DigestNow   func(ctx context.Context, ownerID string) (ProactiveDigestResult, error)
+	DryRunChat  func(ctx context.Context, ownerID string) (ProactiveChatRunResult, error)
+	TriggerChat func(ctx context.Context, ownerID string) (ProactiveChatRunResult, error)
 }
 
 // SetProactiveController attaches proactive outreach status/action handlers to the API server.
@@ -116,6 +119,52 @@ func (s *Server) handlePostProactiveDigestNow(w http.ResponseWriter, r *http.Req
 	}
 	if res.ProposalIDs == nil {
 		res.ProposalIDs = []string{}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handlePostProactiveChatDryRun(w http.ResponseWriter, r *http.Request) {
+	ctrl, owner, ok := s.requireProactiveOwner(w, r)
+	if !ok {
+		return
+	}
+	if ctrl.DryRunChat == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":  "unavailable",
+			"error": "proactive chat engine is not configured",
+		})
+		return
+	}
+	res, err := ctrl.DryRunChat(r.Context(), owner)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"code":  "internal_error",
+			"error": err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handlePostProactiveChatTrigger(w http.ResponseWriter, r *http.Request) {
+	ctrl, owner, ok := s.requireProactiveOwner(w, r)
+	if !ok {
+		return
+	}
+	if ctrl.TriggerChat == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":  "unavailable",
+			"error": "proactive chat engine is not configured",
+		})
+		return
+	}
+	res, err := ctrl.TriggerChat(r.Context(), owner)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"code":  "internal_error",
+			"error": err.Error(),
+		})
+		return
 	}
 	writeJSON(w, http.StatusOK, res)
 }

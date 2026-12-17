@@ -676,7 +676,18 @@ func (s *MemoryQuerySkill) runRawSearch(ctx context.Context, query string, limit
 }
 
 func (s *MemoryQuerySkill) formatRawGroundTruthSection(ctx context.Context, query string, limit int) string {
-	turns, _ := s.cfg.GroundTruth.SearchTranscripts(ctx, query, time.Time{}, limit)
+	var turns []dreaming.GroundTruthRecord
+	if routeAware, ok := s.cfg.GroundTruth.(interface {
+		SearchTranscriptsForRoute(ctx context.Context, ownerID, modelRoute, query string, since time.Time, limit int) ([]dreaming.GroundTruthRecord, error)
+	}); ok {
+		route := turnModelRouteFromContext(ctx)
+		if route == "" {
+			route = s.cfg.ModelRoute
+		}
+		turns, _ = routeAware.SearchTranscriptsForRoute(ctx, s.cfg.OwnerID, route, query, time.Time{}, limit)
+	} else {
+		turns, _ = s.cfg.GroundTruth.SearchTranscripts(ctx, query, time.Time{}, limit)
+	}
 	events, _ := s.cfg.GroundTruth.SearchTaskEvents(ctx, query, time.Time{}, limit)
 	if len(turns) == 0 && len(events) == 0 {
 		return ""

@@ -30,6 +30,7 @@ type proactiveRuntimeDeps struct {
 	proactiveStore *assistant.ProactiveStore
 	telegramRefs   *assistant.TelegramMessageRefStore
 	seStore        *assistant.SelfEvolveStore
+	chatEngine     *assistant.ProactiveChatEngine
 	webReplyFeed   *assistant.WebReplyFeed
 	tgConsumer     *reply.Consumer
 	tgPollerCfg    assistant.TelegramPollerConfig
@@ -362,6 +363,12 @@ func (d *proactiveRuntimeDeps) buildController() *assistant.ProactiveController 
 					recent = list
 				}
 			}
+			var preGate *assistant.ProactivePreGateState
+			if d.chatEngine != nil {
+				if pg, err := d.chatEngine.InspectPreGate(ctx, time.Now().UTC(), false); err == nil {
+					preGate = &pg
+				}
+			}
 			return assistant.ProactiveStatusResponse{
 				OwnerID:                   ownerID,
 				ChannelOrder:              append([]string(nil), pCfg.ChannelOrder...),
@@ -370,11 +377,24 @@ func (d *proactiveRuntimeDeps) buildController() *assistant.ProactiveController 
 				QuietHoursActive:          quietHoursActive(qh, time.Now().UTC()),
 				QuietHoursTimezone:        qh.Timezone,
 				UnnotifiedSelfEvolveCount: unnotified,
+				PreGate:                   preGate,
 				RecentTurns:               recent,
 			}, nil
 		},
 		DigestNow: func(ctx context.Context, ownerID string) (assistant.ProactiveDigestResult, error) {
 			return d.dispatchSelfEvolveDigest(ctx, "manual_digest", time.Now().UTC())
+		},
+		DryRunChat: func(ctx context.Context, ownerID string) (assistant.ProactiveChatRunResult, error) {
+			if d.chatEngine == nil {
+				return assistant.ProactiveChatRunResult{DryRun: true, Message: "Proactive chat engine is not enabled on this node."}, nil
+			}
+			return d.chatEngine.DryRun(ctx, time.Now().UTC())
+		},
+		TriggerChat: func(ctx context.Context, ownerID string) (assistant.ProactiveChatRunResult, error) {
+			if d.chatEngine == nil {
+				return assistant.ProactiveChatRunResult{Message: "Proactive chat engine is not enabled on this node."}, nil
+			}
+			return d.chatEngine.TriggerManual(ctx, time.Now().UTC())
 		},
 	}
 }

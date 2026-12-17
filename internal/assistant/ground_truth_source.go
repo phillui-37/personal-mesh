@@ -10,6 +10,7 @@ import (
 
 	"github.com/phillui-37/personal-mesh/internal/dreaming"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
+	"slices"
 )
 
 const (
@@ -67,6 +68,12 @@ func groundTruthSafeText(s string) bool {
 
 // SearchTranscripts searches sanitized direct conversation turns newest-first.
 func (s *StoreGroundTruthSource) SearchTranscripts(ctx context.Context, query string, since time.Time, limit int) ([]dreaming.GroundTruthRecord, error) {
+	return s.SearchTranscriptsForRoute(ctx, "", "", query, since, limit)
+}
+
+// SearchTranscriptsForRoute searches sanitized direct conversation turns and delivered
+// owner proactive_chat turns newest-first, enforcing route-scoped local_only isolation.
+func (s *StoreGroundTruthSource) SearchTranscriptsForRoute(ctx context.Context, ownerID, modelRoute, query string, since time.Time, limit int) ([]dreaming.GroundTruthRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -74,10 +81,101 @@ func (s *StoreGroundTruthSource) SearchTranscripts(ctx context.Context, query st
 		return nil, nil
 	}
 	lim := groundTruthClampLimit(limit)
+	var base []dreaming.GroundTruthRecord
+	var err error
 	if s.memStore != nil {
-		return s.searchTranscriptsMem(query, since, lim), nil
+		base = s.searchTranscriptsMem(query, since, lim)
+	} else {
+		base, err = s.searchTranscriptsSQL(ctx, query, since, lim)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return s.searchTranscriptsSQL(ctx, query, since, lim)
+	owner := strings.TrimSpace(ownerID)
+	if s.sqlStore == nil || s.sqlStore.db == nil || owner == "" {
+		return base, nil
+	}
+	// Fail closed: empty or unknown routes are never treated as local for local_only proactive turns.
+	isLocal := IsLocalModelRoute(modelRoute)
+	proactiveRecs, perr := s.searchProactiveTurnsSQL(ctx, owner, isLocal, query, since, lim)
+	if perr != nil {
+		// Fail closed if table is missing on legacy fixtures; otherwise propagate error.
+		if isMissingTableErr(perr) {
+			return base, nil
+		}
+		return nil, perr
+	}
+	if len(proactiveRecs) == 0 {
+		return base, nil
+	}
+	combined := append(base, proactiveRecs...)
+	slices.SortStableFunc(combined, func(a, b dreaming.GroundTruthRecord) int {
+		if a.Timestamp.After(b.Timestamp) {
+			return -1
+		}
+		if a.Timestamp.Before(b.Timestamp) {
+			return 1
+		}
+		return strings.Compare(b.Ref, a.Ref)
+	})
+	if len(combined) > lim {
+		combined = combined[:lim]
+	}
+	return combined, nil
+}
+
+func (s *StoreGroundTruthSource) searchProactiveTurnsSQL(ctx context.Context, ownerID string, isLocalRoute bool, query string, since time.Time, limit int) ([]dreaming.GroundTruthRecord, error) {
+	q := `SELECT id, channel, text, local_only, delivered_at
+	      FROM proactive_turns
+	      WHERE owner_id = $1
+	        AND kind = 'proactive_chat'
+	        AND status = 'delivered'
+	        AND delivered_at IS NOT NULL`
+	args := []any{ownerID}
+	if !isLocalRoute {
+		q += ` AND local_only = FALSE`
+	}
+	if !since.IsZero() {
+		args = append(args, since.UTC())
+		q += fmt.Sprintf(` AND delivered_at >= $%d`, len(args))
+	}
+	args = append(args, groundTruthScanCap)
+	q += fmt.Sprintf(` ORDER BY delivered_at DESC LIMIT $%d`, len(args))
+
+	rows, err := s.sqlStore.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]dreaming.GroundTruthRecord, 0, limit)
+	for rows.Next() && len(out) < limit {
+		var id, channel, text string
+		var localOnly bool
+		var delAt time.Time
+		if err := rows.Scan(&id, &channel, &text, &localOnly, &delAt); err != nil {
+			return nil, err
+		}
+		if localOnly && !isLocalRoute {
+			continue
+		}
+		text = strings.TrimSpace(text)
+		if text == "" || !groundTruthSafeText(text) {
+			continue
+		}
+		summary := historyTextLimit("Assistant (proactive): "+text, groundTruthMaxSnippetBytes)
+		if !groundTruthMatches(summary+" "+channel, query) {
+			continue
+		}
+		out = append(out, dreaming.GroundTruthRecord{
+			Ref:       "proactive:" + id,
+			Kind:      "proactive_chat",
+			Timestamp: delAt.UTC(),
+			Scope:     nonEmptyOr(strings.TrimSpace(channel), "proactive"),
+			Summary:   summary,
+		})
+	}
+	return out, rows.Err()
 }
 
 func (s *StoreGroundTruthSource) searchTranscriptsMem(query string, since time.Time, limit int) []dreaming.GroundTruthRecord {

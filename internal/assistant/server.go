@@ -157,6 +157,8 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("POST /v1/settings/cron/{name}/run", s.requireAuth(s.requireUserRole(s.handleRunCronNow)))
 	s.mux.HandleFunc("GET /v1/proactive/status", s.requireAuth(s.requireUserRole(s.handleGetProactiveStatus)))
 	s.mux.HandleFunc("POST /v1/proactive/approvals/digest-now", s.requireAuth(s.requireUserRole(s.handlePostProactiveDigestNow)))
+	s.mux.HandleFunc("POST /v1/proactive/chat/dry-run", s.requireAuth(s.requireUserRole(s.handlePostProactiveChatDryRun)))
+	s.mux.HandleFunc("POST /v1/proactive/chat/trigger", s.requireAuth(s.requireUserRole(s.handlePostProactiveChatTrigger)))
 	for _, pattern := range []string{"POST /v1/devices/managed", "PUT /v1/devices/managed/{id}", "DELETE /v1/devices/managed/{id}", "POST /v1/devices/managed/{id}/attach", "POST /v1/devices/managed/{id}/detach"} {
 		s.mux.HandleFunc(pattern, s.requireAuth(s.requireUserRole(s.manageDevice)))
 	}

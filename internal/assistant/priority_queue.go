@@ -73,18 +73,22 @@ func (m *MemoryStore) LastInteractiveActivity(_ context.Context) (time.Time, err
 }
 
 func (s *SQLStore) LastInteractiveActivity(ctx context.Context) (time.Time, error) {
-	var latest sql.NullTime
+	var processedAt sql.NullTime
+	var receivedAt time.Time
 	err := s.db.QueryRowContext(ctx,
-		`SELECT MAX(COALESCE(processed_at, received_at)) FROM signals WHERE lane = $1`,
+		`SELECT processed_at, received_at FROM signals WHERE lane = $1 ORDER BY COALESCE(processed_at, received_at) DESC, id DESC LIMIT 1`,
 		contracts.LaneInteractive,
-	).Scan(&latest)
+	).Scan(&processedAt, &receivedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
 	if err != nil {
 		return time.Time{}, err
 	}
-	if !latest.Valid {
-		return time.Time{}, nil
+	if processedAt.Valid {
+		return processedAt.Time.UTC(), nil
 	}
-	return latest.Time, nil
+	return receivedAt.UTC(), nil
 }
 
 func effectiveSignalPriorityAndLane(sig contracts.Signal) (int, string) {

@@ -245,6 +245,7 @@ type ReceptionistOptions struct {
 	TelegramReactionsInboundEnabled  func() bool
 	TelegramReactionsOutboundEnabled func() bool
 	ApprovalMarkupCleaner            func(ctx context.Context, refID string)
+	ProactiveStore                   *ProactiveStore
 }
 
 // DefaultReceptionist returns a Lane 1 ReceptionistFunc that:
@@ -306,6 +307,16 @@ func DefaultReceptionistWithOptions(
 				CreatedAt: now,
 			})
 			rcancel()
+		}
+
+		// Owner-initiated direct message acknowledges any delivered/uncertain proactive_chat lock.
+		if opts.ProactiveStore != nil && sig.EventKind != contracts.EventReaction &&
+			isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
+			if pOwner := strings.TrimSpace(nonEmptyOr(opts.AuthorizedOwnerID, nonEmptyOr(opts.MemoryOwnerID, opts.SelfEvolveOwnerID))); pOwner != "" {
+				actx, acancel := context.WithTimeout(ctx, 1000*time.Millisecond)
+				_, _ = opts.ProactiveStore.AckActiveProactiveChats(actx, pOwner, now)
+				acancel()
+			}
 		}
 
 		var reactedRef *TelegramMessageRef
@@ -501,10 +512,29 @@ func DefaultReceptionistWithOptions(
 			(opts.TelegramReactionsOutboundEnabled == nil || opts.TelegramReactionsOutboundEnabled()) &&
 			isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts)
 
+		var turns []ConversationTurn
+		if isInteractiveOwnerSignal(sig) && strings.TrimSpace(sig.ConversationID) != "" {
+			turns, err = store.RecentConversationTurns(ctx, stored)
+			if err != nil {
+				return TriageOutcome{}, fmt.Errorf("read recent conversation turns: %w", err)
+			}
+			if opts.ProactiveStore != nil && canReadOwnerMemory(sig, opts) {
+				if pOwner := strings.TrimSpace(nonEmptyOr(opts.AuthorizedOwnerID, nonEmptyOr(opts.MemoryOwnerID, opts.SelfEvolveOwnerID))); pOwner != "" {
+					if merged, merr := opts.ProactiveStore.MergeConversationTurns(ctx, pOwner, turns, historyTurns); merr == nil {
+						turns = merged
+					}
+				}
+			}
+			if pm, ok := triageModel.(interface{ PersonaUpdatedAt() time.Time }); ok {
+				turns = filterTurnsAfterPersonaUpdate(turns, pm.PersonaUpdatedAt())
+			}
+		}
+
 		type routeTurnState struct {
 			turnRoute     string
 			turnCtx       context.Context
 			turnSig       contracts.Signal
+			turns         []ConversationTurn
 			notes         []string
 			diaryAllowed  bool
 			diaryEnabled  bool
@@ -518,6 +548,7 @@ func DefaultReceptionistWithOptions(
 			if quotedRef != nil && quotedRef.LocalOnly && !isLocalRoute {
 				turnSig = redactTelegramQuotedReply(sig)
 			}
+			routeTurns := filterTurnsForRoute(turns, isLocalRoute)
 			notes := slices.Clone(baseNotes)
 			if sig.EventKind == contracts.EventReaction {
 				notes = append(notes, FormatTelegramReactionContext(body.Metadata.Reaction.AddedEmojis, reactedMsgID, reactedRef, isLocalRoute))
@@ -566,6 +597,7 @@ func DefaultReceptionistWithOptions(
 				turnRoute:     route,
 				turnCtx:       tCtx,
 				turnSig:       turnSig,
+				turns:         routeTurns,
 				notes:         notes,
 				diaryAllowed:  diaryAllowed,
 				diaryEnabled:  diaryOn,
@@ -579,21 +611,10 @@ func DefaultReceptionistWithOptions(
 			turnWM = opts.WorkingMemory
 		}
 
-		var turns []ConversationTurn
-		if isInteractiveOwnerSignal(sig) && strings.TrimSpace(sig.ConversationID) != "" {
-			turns, err = store.RecentConversationTurns(ctx, stored)
-			if err != nil {
-				return TriageOutcome{}, fmt.Errorf("read recent conversation turns: %w", err)
-			}
-			if pm, ok := triageModel.(interface{ PersonaUpdatedAt() time.Time }); ok {
-				turns = filterTurnsAfterPersonaUpdate(turns, pm.PersonaUpdatedAt())
-			}
-		}
-
 		rt := buildRouteState(mainRoute)
 		decision, err := triageWithWorkingMemory(rt.turnCtx, triageModel, turnWM, TriageRequest{
 			Signal:                   rt.turnSig,
-			RecentTurns:              turns,
+			RecentTurns:              rt.turns,
 			ActiveTasks:              activeTasks,
 			ContextNotes:             rt.notes,
 			ModelOverride:            rt.turnRoute,
@@ -609,7 +630,7 @@ func DefaultReceptionistWithOptions(
 			fbRT := buildRouteState(fallbackRoute)
 			fbDecision, fbErr := triageWithWorkingMemory(fbRT.turnCtx, triageModel, turnWM, TriageRequest{
 				Signal:                   fbRT.turnSig,
-				RecentTurns:              turns,
+				RecentTurns:              fbRT.turns,
 				ActiveTasks:              activeTasks,
 				ContextNotes:             fbRT.notes,
 				ModelOverride:            fbRT.turnRoute,
@@ -633,6 +654,33 @@ func DefaultReceptionistWithOptions(
 		}
 		if !decision.Decision.Valid() {
 			return TriageOutcome{}, fmt.Errorf("invalid lane1 triage decision %q", decision.Decision)
+		}
+		// G2 deterministic full-window fence: when ANY model-visible turn in history—or an aged-out
+		// quoted/reacted Telegram proactive_chat ref—originated from an untrusted external info_source,
+		// strip unconfirmed auto side effects and block autonomous delegation or existing-task mutation.
+		refHasUntrustedProactive := func(ref *TelegramMessageRef) bool {
+			if ref == nil || ref.Kind != ProactiveKindChat || strings.TrimSpace(ref.RefID) == "" || opts.ProactiveStore == nil {
+				return false
+			}
+			pt, perr := opts.ProactiveStore.LookupByID(ctx, ref.RefID)
+			return perr == nil && pt != nil && (pt.UntrustedSource || strings.EqualFold(strings.TrimSpace(pt.TriggerSource), "info_source"))
+		}
+		untrustedInContext := hasUntrustedTurn(rt.turns) || refHasUntrustedProactive(reactedRef) || refHasUntrustedProactive(quotedRef)
+		if untrustedInContext {
+			decision.WorkingMemoryOps = nil
+			decision.AffectEvent = nil
+			decision.DiaryAppend = nil
+			decision.StickerGen = nil
+			if decision.Decision == DecisionDelegate {
+				fallback := strings.TrimSpace(decision.ReplyText)
+				if fallback == "" {
+					fallback = "最近對話包含外部資訊來源，為免觸發未授權操作，請直接用指令（例如 /issue、/dispatch 或 /approve）明確指示後續動作。"
+				}
+				decision.Decision = DecisionFastReply
+				decision.ReplyText = fallback
+				decision.TaskID = ""
+				decision.Delegates = nil
+			}
 		}
 		if rt.diaryEnabled && decision.Decision != DecisionToolCall && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) && decision.DiaryAppend != nil && strings.TrimSpace(decision.DiaryAppend.Entry) != "" {
 			dctx, dcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
@@ -752,8 +800,8 @@ func DefaultReceptionistWithOptions(
 			toolOut, toolErr := skill.Execute(rt.turnCtx, skillInput)
 			synthNotes := formatToolSynthNote(rt.notes, toolOut, toolErr)
 			decision, err = triageWithWorkingMemory(rt.turnCtx, triageModel, turnWM, TriageRequest{
-				Signal:                 sig,
-				RecentTurns:            turns,
+				Signal:                 rt.turnSig,
+				RecentTurns:            rt.turns,
 				ActiveTasks:            activeTasks,
 				ContextNotes:           synthNotes,
 				ModelOverride:          rt.turnRoute,
@@ -773,8 +821,8 @@ func DefaultReceptionistWithOptions(
 				}
 				fbSynthNotes := formatToolSynthNote(fbRT.notes, fbToolOut, fbToolErr)
 				fbDecision, fbErr := triageWithWorkingMemory(fbRT.turnCtx, triageModel, turnWM, TriageRequest{
-					Signal:                 sig,
-					RecentTurns:            turns,
+					Signal:                 fbRT.turnSig,
+					RecentTurns:            fbRT.turns,
 					ActiveTasks:            activeTasks,
 					ContextNotes:           fbSynthNotes,
 					ModelOverride:          fbRT.turnRoute,
@@ -803,6 +851,9 @@ func DefaultReceptionistWithOptions(
 			decision.MemoryProposals = nil
 			if !isStickerSearch {
 				decision.StickerID = ""
+				decision.StickerGen = nil
+			}
+			if untrustedInContext || hasUntrustedTurn(rt.turns) {
 				decision.StickerGen = nil
 			}
 			if decision.Decision == DecisionToolCall || decision.Decision == DecisionDelegate {
