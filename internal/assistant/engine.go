@@ -24,17 +24,23 @@ type ReplyButton struct {
 
 // ReplyPayload is the normalized input payload emitted for reply.<channel> outbox actions.
 type ReplyPayload struct {
-	Channel       string          `json:"channel"`
-	Address       string          `json:"address"`
-	Text          string          `json:"text"`
-	Urgency       string          `json:"urgency,omitempty"`
-	PhotoPath     string          `json:"photo_path,omitempty"`
-	PhotoBase64   string          `json:"photo_base64,omitempty"`
-	PhotoFilename string          `json:"photo_filename,omitempty"`
-	PhotoURL      string          `json:"photo_url,omitempty"`
-	StickerID     string          `json:"sticker_id,omitempty"`
-	StickerPath   string          `json:"sticker_path,omitempty"`
-	Buttons       [][]ReplyButton `json:"buttons,omitempty"`
+	Channel           string          `json:"channel"`
+	Address           string          `json:"address"`
+	Text              string          `json:"text"`
+	Urgency           string          `json:"urgency,omitempty"`
+	QuietPolicy       string          `json:"quiet_policy,omitempty"` // "" | "defer" | "drop" | "bypass"
+	OwnerID           string          `json:"owner_id,omitempty"`
+	Kind              string          `json:"kind,omitempty"`
+	PhotoPath         string          `json:"photo_path,omitempty"`
+	PhotoBase64       string          `json:"photo_base64,omitempty"`
+	PhotoFilename     string          `json:"photo_filename,omitempty"`
+	PhotoURL          string          `json:"photo_url,omitempty"`
+	StickerID         string          `json:"sticker_id,omitempty"`
+	StickerPath       string          `json:"sticker_path,omitempty"`
+	ReactionEmoji     string          `json:"reaction_emoji,omitempty"`
+	ReactionMessageID int64           `json:"reaction_message_id,omitempty"`
+	ReactionIsBig     bool            `json:"reaction_is_big,omitempty"`
+	Buttons           [][]ReplyButton `json:"buttons,omitempty"`
 }
 
 // NodeReadyPayload is expected for signals with kind == "node.ready".

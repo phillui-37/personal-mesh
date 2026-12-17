@@ -514,19 +514,84 @@ LIMIT $1`
 }
 
 func (s *SQLStore) MarkOutboxUncertain(ctx context.Context, actionID string, _ time.Time) (bool, error) {
-	result, err := s.db.ExecContext(ctx, `UPDATE outbox_actions SET status='uncertain', attempts=attempts+1 WHERE action_id=$1 AND status='pending'`, actionID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx, `UPDATE outbox_actions SET status='uncertain', attempts=attempts+1 WHERE action_id=$1 AND status='pending'`, actionID)
 	if err != nil {
 		return false, err
 	}
 	count, err := result.RowsAffected()
-	return count == 1, err
+	if err != nil || count != 1 {
+		return count == 1, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE proactive_turns SET status='uncertain' WHERE outbox_action_id=$1 AND status='pending'`, actionID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *SQLStore) RevertOutboxPending(ctx context.Context, actionID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	// Rotate deferred actions (e.g. quiet-hours replies) to the back of the pending queue
 	// so a burst of deferred replies cannot head-of-line block urgent replies or backend work.
-	_, err := s.db.ExecContext(ctx, `UPDATE outbox_actions SET status='pending', attempts=CASE WHEN attempts > 0 THEN attempts-1 ELSE 0 END, created_at=CASE WHEN created_at < $2 THEN $2 ELSE created_at END WHERE action_id=$1 AND status='uncertain'`, actionID, time.Now().UTC())
-	return err
+	if _, err := tx.ExecContext(ctx, `UPDATE outbox_actions SET status='pending', attempts=CASE WHEN attempts > 0 THEN attempts-1 ELSE 0 END, created_at=CASE WHEN created_at < $2 THEN $2 ELSE created_at END WHERE action_id=$1 AND status='uncertain'`, actionID, time.Now().UTC()); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE proactive_turns SET status='pending' WHERE outbox_action_id=$1 AND status='uncertain'`, actionID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLStore) AckOutboxDropped(ctx context.Context, actionID string, droppedAt time.Time) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin outbox drop: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if droppedAt.IsZero() {
+		droppedAt = time.Now().UTC()
+	}
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE outbox_actions SET status = 'dropped', attempts = attempts + CASE WHEN status = 'pending' THEN 1 ELSE 0 END, last_error = '', delivered_at = $1 WHERE action_id = $2 AND status IN ('pending','uncertain')`,
+		droppedAt.UTC(), actionID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("drop outbox %q: %w", actionID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if n == 0 {
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM outbox_actions WHERE action_id = $1`, actionID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		if err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE proactive_turns SET status = 'dropped_quiet' WHERE outbox_action_id = $1 AND status IN ('pending','uncertain')`, actionID); err != nil {
+		return false, fmt.Errorf("mark proactive_turn dropped for %q: %w", actionID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *SQLStore) AckOutbox(ctx context.Context, actionID string, deliveredAt time.Time) error {
@@ -566,6 +631,9 @@ func (s *SQLStore) AckOutboxWithResult(ctx context.Context, actionID string, del
 			return false, fmt.Errorf("check outbox action %q: %w", actionID, err)
 		}
 		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE proactive_turns SET status = 'delivered', delivered_at = COALESCE(delivered_at, $1) WHERE outbox_action_id = $2 AND status IN ('pending','uncertain')`, deliveredAt.UTC(), actionID); err != nil {
+		return false, fmt.Errorf("mark proactive_turn delivered for %q: %w", actionID, err)
 	}
 	if resultSignal != nil {
 		sig := *resultSignal
@@ -629,6 +697,13 @@ func (s *SQLStore) FailOutbox(ctx context.Context, actionID string, errMsg strin
 			return fmt.Errorf("check outbox action %q: %w", actionID, err)
 		}
 		return nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE proactive_turns SET status = 'failed' WHERE outbox_action_id = $1 AND status IN ('pending','uncertain')
+		 AND EXISTS (SELECT 1 FROM outbox_actions WHERE action_id = $1 AND status = 'failed')`,
+		actionID,
+	); err != nil {
+		return fmt.Errorf("mark proactive_turn failed for %q: %w", actionID, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return err

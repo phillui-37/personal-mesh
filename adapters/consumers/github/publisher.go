@@ -30,12 +30,14 @@ var (
 
 // PublisherConfig configures the fail-closed, approval-bound GitHub REST action publisher.
 type PublisherConfig struct {
-	CurrentToken func() string
-	RepoOverride func(string) (bool, bool)
-	APIBase      string
-	Token        string
-	AllowedRepos []string
-	HTTPClient   *http.Client
+	CurrentToken   func() string
+	CurrentAccount func() string
+	RepoOverride   func(string) (bool, bool)
+	NowFn          func() time.Time
+	APIBase        string
+	Token          string
+	AllowedRepos   []string
+	HTTPClient     *http.Client
 }
 
 // CreateIssuePayload defines the canonical approved payload for creating a GitHub issue.
@@ -64,13 +66,15 @@ type PublishResult struct {
 
 // Publisher executes strictly owner-approved, cryptographically bound GitHub write actions.
 type Publisher struct {
-	currentToken  func() string
-	repoOverride  func(string) (bool, bool)
-	apiBase       string
-	token         string
-	allowedRepos  map[string]bool
-	allowedOwners map[string]bool
-	client        *http.Client
+	currentToken   func() string
+	currentAccount func() string
+	repoOverride   func(string) (bool, bool)
+	nowFn          func() time.Time
+	apiBase        string
+	token          string
+	allowedRepos   map[string]bool
+	allowedOwners  map[string]bool
+	client         *http.Client
 }
 
 // NewPublisher validates cfg fail-closed (requiring Token and non-empty AllowedRepos).
@@ -112,14 +116,20 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second}
 	}
+	nowFn := cfg.NowFn
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
 	return &Publisher{
-		apiBase:       base,
-		currentToken:  cfg.CurrentToken,
-		repoOverride:  cfg.RepoOverride,
-		token:         tok,
-		allowedRepos:  allowed,
-		allowedOwners: owners,
-		client:        client,
+		apiBase:        base,
+		currentToken:   cfg.CurrentToken,
+		currentAccount: cfg.CurrentAccount,
+		repoOverride:   cfg.RepoOverride,
+		nowFn:          nowFn,
+		token:          tok,
+		allowedRepos:   allowed,
+		allowedOwners:  owners,
+		client:         client,
 	}, nil
 }
 
@@ -202,9 +212,32 @@ func (p *Publisher) UpdateIssueStatus(ctx context.Context, repo string, issueNum
 	}, nil
 }
 
-// ExecuteApproved revalidates repository allowlist, binding equality, and SHA-256 payload digest
+func (p *Publisher) activeAccount() string {
+	if p.currentAccount != nil {
+		return strings.TrimSpace(p.currentAccount())
+	}
+	return ""
+}
+
+func (p *Publisher) now() time.Time {
+	if p.nowFn != nil {
+		return p.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// ExecuteApproved revalidates repository allowlist, binding equality, expiry, account, and SHA-256 payload digest
 // before executing a deterministic GitHub REST mutation.
 func (p *Publisher) ExecuteApproved(ctx context.Context, req ApprovedActionRequest) (PublishResult, error) {
+	now := p.now()
+	if req.Binding.ExpiresAt != nil && !req.Binding.ExpiresAt.IsZero() && now.After(req.Binding.ExpiresAt.UTC()) {
+		return PublishResult{}, fmt.Errorf("approval_binding expired at %s", req.Binding.ExpiresAt.UTC().Format(time.RFC3339))
+	}
+	if wantAcct := strings.TrimSpace(req.Binding.Account); wantAcct != "" {
+		if activeAcct := p.activeAccount(); activeAcct != "" && !strings.EqualFold(wantAcct, activeAcct) {
+			return PublishResult{}, fmt.Errorf("approval_binding.account mismatch: approved %q, active %q", wantAcct, activeAcct)
+		}
+	}
 	repo := strings.TrimSpace(req.Repo)
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	if !p.isRepoAllowed(repo) {
@@ -388,9 +421,20 @@ func (p *Publisher) Dispatch(ctx context.Context, action contracts.OutboxAction)
 	if err := json.Unmarshal(action.Payload, &intent); err != nil {
 		return nil, fmt.Errorf("decode github work intent: %w", err)
 	}
+	if intent.Constraints.DeadlineAt != nil && !intent.Constraints.DeadlineAt.IsZero() && p.now().After(intent.Constraints.DeadlineAt.UTC()) {
+		return nil, fmt.Errorf("github work intent deadline expired at %s", intent.Constraints.DeadlineAt.UTC().Format(time.RFC3339))
+	}
 	var binding contracts.ApprovalBinding
 	if err := json.Unmarshal(intent.Input, &binding); err != nil {
 		return nil, fmt.Errorf("decode github approval binding: %w", err)
+	}
+	if intent.ApprovalBinding != nil {
+		if binding.ExpiresAt == nil && intent.ApprovalBinding.ExpiresAt != nil {
+			binding.ExpiresAt = intent.ApprovalBinding.ExpiresAt
+		}
+		if binding.Account == "" {
+			binding.Account = intent.ApprovalBinding.Account
+		}
 	}
 	res, err := p.ExecuteApproved(ctx, ApprovedActionRequest{
 		Repo:    binding.Repo,

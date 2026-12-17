@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	_ "time/tzdata"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -33,10 +34,12 @@ const (
 	WebhookConsumerName  = "reply.webhook"
 )
 
-// QuietHours defines a daily UTC window (HH:MM to HH:MM) during which non-urgent replies are deferred.
+// QuietHours defines a daily window (HH:MM to HH:MM) in an IANA timezone (default UTC)
+// during which non-urgent replies are deferred or dropped according to QuietPolicy.
 type QuietHours struct {
-	Start string // e.g. "23:00"
-	End   string // e.g. "07:00"
+	Start    string // e.g. "23:00"
+	End      string // e.g. "07:00"
+	Timezone string // IANA timezone, e.g. "Asia/Hong_Kong"; empty defaults to UTC
 }
 
 // ActiveAt reports whether timestamp t falls inside the configured quiet hours window.
@@ -55,13 +58,41 @@ func (q QuietHours) ActiveAt(t time.Time) (bool, error) {
 	if startMin == endMin {
 		return false, nil
 	}
-	utc := t.UTC()
-	curMin := utc.Hour()*60 + utc.Minute()
+	loc := time.UTC
+	if tz := strings.TrimSpace(q.Timezone); tz != "" && !strings.EqualFold(tz, "UTC") {
+		loaded, lerr := time.LoadLocation(tz)
+		if lerr != nil {
+			return false, fmt.Errorf("invalid quiet hours timezone %q: %w", tz, lerr)
+		}
+		loc = loaded
+	}
+	local := t.In(loc)
+	curMin := local.Hour()*60 + local.Minute()
 	if startMin < endMin {
 		return curMin >= startMin && curMin < endMin, nil
 	}
 	// Overnight wrap (e.g. 23:00 -> 07:00).
 	return curMin >= startMin || curMin < endMin, nil
+}
+
+// AllowedTelegramReactionEmojis lists Telegram Bot API's standard reaction emoji whitelist.
+var allowedTelegramReactionEmojiSet = map[string]struct{}{
+	"👍": {}, "👎": {}, "❤️": {}, "🔥": {}, "🥰": {}, "👏": {}, "😁": {}, "🤔": {},
+	"🤯": {}, "😱": {}, "🤬": {}, "😢": {}, "🎉": {}, "🤩": {}, "🤮": {}, "💩": {},
+	"🙏": {}, "👌": {}, "🕊": {}, "🤡": {}, "🥱": {}, "🥴": {}, "😍": {}, "🐳": {},
+	"❤️‍🔥": {}, "🌚": {}, "🌭": {}, "💯": {}, "🤣": {}, "⚡": {}, "🍌": {}, "🏆": {},
+	"💔": {}, "🤨": {}, "😐": {}, "🍓": {}, "🍾": {}, "💋": {}, "🖕": {}, "😈": {},
+	"😴": {}, "😭": {}, "🤓": {}, "👻": {}, "👨‍💻": {}, "👀": {}, "🎃": {}, "🙈": {},
+	"😇": {}, "😨": {}, "🤝": {}, "✍️": {}, "🤗": {}, "🫡": {}, "🎅": {}, "🎄": {},
+	"☃️": {}, "💅": {}, "🤪": {}, "🗿": {}, "🆒": {}, "💘": {}, "🙉": {}, "🦄": {},
+	"😘": {}, "💊": {}, "🙊": {}, "😎": {}, "👾": {}, "🤷‍♂️": {}, "🤷": {}, "🤷‍♀️": {},
+	"😡": {},
+}
+
+// IsAllowedTelegramReactionEmoji reports whether emoji is in Telegram Bot API's standard reaction whitelist.
+func IsAllowedTelegramReactionEmoji(emoji string) bool {
+	_, ok := allowedTelegramReactionEmojiSet[strings.TrimSpace(emoji)]
+	return ok
 }
 
 func parseClockMinutes(hhmm string) (int, error) {
@@ -183,6 +214,7 @@ type Consumer struct {
 	allowedStickerDir string
 	webhookURL        string
 	webhookToken      string
+	quietMu           sync.RWMutex
 	quietHours        QuietHours
 	httpClient        *http.Client
 	nowFn             func() time.Time
@@ -234,23 +266,94 @@ func (c *Consumer) Name() string {
 	return c.name
 }
 
+// UpdateQuietHours hot-reloads the consumer's quiet hours configuration safely.
+func (c *Consumer) UpdateQuietHours(q QuietHours) {
+	c.quietMu.Lock()
+	c.quietHours = q
+	c.quietMu.Unlock()
+}
+
+func (c *Consumer) currentQuietHours() QuietHours {
+	c.quietMu.RLock()
+	q := c.quietHours
+	c.quietMu.RUnlock()
+	return q
+}
+
+// InlineButton describes a clickable inline button for EditMessageReplyMarkup.
+type InlineButton struct {
+	Label string `json:"label"`
+	Data  string `json:"data"`
+}
+
+// EditMessageReplyMarkup updates or clears (when rows is empty) the inline keyboard on a Telegram message.
+func (c *Consumer) EditMessageReplyMarkup(ctx context.Context, chatID string, messageID int64, rows [][]InlineButton) error {
+	if c.name != TelegramConsumerName {
+		return nil
+	}
+	if c.telegramToken == "" {
+		return errors.New("telegram bot token is not configured")
+	}
+	if strings.TrimSpace(chatID) == "" || messageID <= 0 {
+		return errors.New("telegram chat_id and positive message_id are required")
+	}
+	var converted [][]replyButton
+	for _, row := range rows {
+		var r []replyButton
+		for _, btn := range row {
+			r = append(r, replyButton{Label: btn.Label, Data: btn.Data})
+		}
+		if len(r) > 0 {
+			converted = append(converted, r)
+		}
+	}
+	keyboard := buildInlineKeyboard(converted)
+	if keyboard == nil {
+		keyboard = [][]telegramInlineButton{}
+	}
+	payload := map[string]any{
+		"chat_id":      strings.TrimSpace(chatID),
+		"message_id":   messageID,
+		"reply_markup": map[string]any{"inline_keyboard": keyboard},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	endpoint := fmt.Sprintf("%s/bot%s/editMessageReplyMarkup", c.telegramAPIBase, c.telegramToken)
+	resp, err := c.doTelegramPost(ctx, endpoint, "application/json", body)
+	if err != nil {
+		return fmt.Errorf("edit telegram reply markup: %w", sanitizeTransportErr(err, c.telegramToken))
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("telegram editMessageReplyMarkup returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	return nil
+}
+
 type replyButton struct {
 	Label string `json:"label"`
 	Data  string `json:"data"`
 }
 
 type replyInput struct {
-	Channel       string          `json:"channel"`
-	Address       string          `json:"address"`
-	Text          string          `json:"text"`
-	Urgency       string          `json:"urgency,omitempty"`
-	Buttons       [][]replyButton `json:"buttons,omitempty"`
-	PhotoPath     string          `json:"photo_path,omitempty"`
-	PhotoBase64   string          `json:"photo_base64,omitempty"`
-	PhotoFilename string          `json:"photo_filename,omitempty"`
-	PhotoURL      string          `json:"photo_url,omitempty"`
-	StickerID     string          `json:"sticker_id,omitempty"`
-	StickerPath   string          `json:"sticker_path,omitempty"`
+	Channel           string          `json:"channel"`
+	Address           string          `json:"address"`
+	Text              string          `json:"text"`
+	Urgency           string          `json:"urgency,omitempty"`
+	QuietPolicy       string          `json:"quiet_policy,omitempty"` // "" | "defer" | "drop" | "bypass"
+	Buttons           [][]replyButton `json:"buttons,omitempty"`
+	PhotoPath         string          `json:"photo_path,omitempty"`
+	PhotoBase64       string          `json:"photo_base64,omitempty"`
+	PhotoFilename     string          `json:"photo_filename,omitempty"`
+	PhotoURL          string          `json:"photo_url,omitempty"`
+	StickerID         string          `json:"sticker_id,omitempty"`
+	StickerPath       string          `json:"sticker_path,omitempty"`
+	ReactionEmoji     string          `json:"reaction_emoji,omitempty"`
+	ReactionMessageID int64           `json:"reaction_message_id,omitempty"`
+	ReactionIsBig     bool            `json:"reaction_is_big,omitempty"`
 }
 
 type telegramInlineButton struct {
@@ -291,6 +394,43 @@ func (in replyInput) hasSticker() bool {
 	return strings.TrimSpace(in.StickerPath) != ""
 }
 
+func (in replyInput) hasReaction() bool {
+	return IsAllowedTelegramReactionEmoji(in.ReactionEmoji) && in.ReactionMessageID > 0
+}
+
+func parseTelegramMessageID(respBody []byte) string {
+	var parsed struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			MessageID int64 `json:"message_id"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(respBody, &parsed) == nil && parsed.Result.MessageID > 0 {
+		return strconv.FormatInt(parsed.Result.MessageID, 10)
+	}
+	return ""
+}
+
+func appendMessageID(ids []string, id string) []string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ids
+	}
+	for _, existing := range ids {
+		if existing == id {
+			return ids
+		}
+	}
+	return append(ids, id)
+}
+
+func primaryMessageID(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	return ids[0]
+}
+
 func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) (*contracts.ConsumerResult, error) {
 	intent, err := consumers.ParseWorkIntent(action)
 	if err != nil {
@@ -301,15 +441,25 @@ func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) 
 	if err := json.Unmarshal(intent.Input, &in); err != nil {
 		return nil, fmt.Errorf("decode reply input: %w", err)
 	}
-	if strings.TrimSpace(in.Text) == "" && !in.hasPhoto() && !in.hasSticker() {
-		return nil, errors.New("reply input text, photo, or sticker is required")
+	if strings.TrimSpace(in.Text) == "" && !in.hasPhoto() && !in.hasSticker() && !in.hasReaction() {
+		return nil, errors.New("reply input text, photo, sticker, or valid reaction is required")
 	}
 
-	inQuiet, err := c.quietHours.ActiveAt(c.nowFn())
+	inQuiet, err := c.currentQuietHours().ActiveAt(c.nowFn())
 	if err != nil {
 		return nil, err
 	}
-	if inQuiet && !strings.EqualFold(strings.TrimSpace(in.Urgency), "urgent") {
+	quietPolicy := strings.ToLower(strings.TrimSpace(in.QuietPolicy))
+	bypass := quietPolicy == "bypass" || strings.EqualFold(strings.TrimSpace(in.Urgency), "urgent")
+	if inQuiet && !bypass {
+		if quietPolicy == "drop" {
+			return &contracts.ConsumerResult{
+				ActionID: action.ActionID,
+				TaskID:   action.TaskID,
+				Status:   "dropped",
+				Summary:  "dropped by quiet hours policy",
+			}, nil
+		}
 		return &contracts.ConsumerResult{
 			ActionID: action.ActionID,
 			TaskID:   action.TaskID,
@@ -443,6 +593,39 @@ func (c *Consumer) clearSentChunkCursor(actionID string) {
 	c.chunkCursorMu.Unlock()
 }
 
+func (c *Consumer) sendTelegramReaction(ctx context.Context, chatID string, messageID int64, emoji string, isBig bool) error {
+	emoji = strings.TrimSpace(emoji)
+	if !IsAllowedTelegramReactionEmoji(emoji) {
+		return fmt.Errorf("unsupported telegram reaction emoji %q", emoji)
+	}
+	if strings.TrimSpace(chatID) == "" || messageID <= 0 {
+		return errors.New("telegram chat_id and positive message_id are required for reaction")
+	}
+	payload := map[string]any{
+		"chat_id":    strings.TrimSpace(chatID),
+		"message_id": messageID,
+		"reaction": []map[string]string{
+			{"type": "emoji", "emoji": emoji},
+		},
+		"is_big": isBig,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	endpoint := fmt.Sprintf("%s/bot%s/setMessageReaction", c.telegramAPIBase, c.telegramToken)
+	resp, err := c.doTelegramPost(ctx, endpoint, "application/json", body)
+	if err != nil {
+		return fmt.Errorf("send telegram reaction: %w", sanitizeTransportErr(err, c.telegramToken))
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("telegram setMessageReaction returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	return nil
+}
+
 func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxAction, in replyInput) (*contracts.ConsumerResult, error) {
 	if c.telegramToken == "" {
 		return nil, errors.New("telegram bot token is not configured")
@@ -451,10 +634,34 @@ func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxActi
 		return nil, errors.New("telegram chat_id address is required")
 	}
 	if in.hasPhoto() {
-		return c.sendTelegramPhoto(ctx, action, in)
+		res, err := c.sendTelegramPhoto(ctx, action, in)
+		if err == nil && res != nil && in.hasReaction() {
+			if rerr := c.sendTelegramReaction(ctx, in.Address, in.ReactionMessageID, in.ReactionEmoji, in.ReactionIsBig); rerr != nil {
+				res.Summary += " (paired reaction skipped: " + rerr.Error() + ")"
+			}
+		}
+		return res, err
 	}
 	if in.hasSticker() && strings.TrimSpace(in.Text) == "" {
-		return c.sendTelegramSticker(ctx, action, in)
+		res, err := c.sendTelegramSticker(ctx, action, in)
+		if err == nil && res != nil && in.hasReaction() {
+			if rerr := c.sendTelegramReaction(ctx, in.Address, in.ReactionMessageID, in.ReactionEmoji, in.ReactionIsBig); rerr != nil {
+				res.Summary += " (paired reaction skipped: " + rerr.Error() + ")"
+			}
+		}
+		return res, err
+	}
+	if strings.TrimSpace(in.Text) == "" && in.hasReaction() {
+		if err := c.sendTelegramReaction(ctx, in.Address, in.ReactionMessageID, in.ReactionEmoji, in.ReactionIsBig); err != nil {
+			return nil, err
+		}
+		return &contracts.ConsumerResult{
+			ActionID:      action.ActionID,
+			TaskID:        action.TaskID,
+			Status:        "succeeded",
+			ExternalRunID: action.ActionID,
+			Summary:       "delivered telegram reaction",
+		}, nil
 	}
 	endpoint := fmt.Sprintf("%s/bot%s/sendMessage", c.telegramAPIBase, c.telegramToken)
 	keyboard := buildInlineKeyboard(in.Buttons)
@@ -466,6 +673,7 @@ func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxActi
 			startIdx = 0
 		}
 	}
+	var sentMsgIDs []string
 	for i := startIdx; i < len(chunks); i++ {
 		chunk := chunks[i]
 		payload := map[string]any{
@@ -490,6 +698,7 @@ func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxActi
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, fmt.Errorf("telegram sendMessage (chunk %d/%d) returned HTTP %d: %s", i+1, len(chunks), resp.StatusCode, strings.TrimSpace(string(respBody)))
 		}
+		sentMsgIDs = appendMessageID(sentMsgIDs, parseTelegramMessageID(respBody))
 		if len(chunks) > 1 && i+1 < len(chunks) {
 			c.setSentChunkCursor(action.ActionID, i+1)
 		}
@@ -504,18 +713,31 @@ func (c *Consumer) sendTelegram(ctx context.Context, action contracts.OutboxActi
 	if in.hasSticker() {
 		// Paired sticker delivery is best-effort after text succeeds so outbox retries
 		// never resend a duplicate text message.
-		if _, serr := c.sendTelegramSticker(ctx, action, in); serr != nil {
+		if stRes, serr := c.sendTelegramSticker(ctx, action, in); serr != nil {
 			summary = "delivered telegram reply (paired sticker skipped: " + serr.Error() + ")"
 		} else {
 			summary = "delivered telegram reply with sticker"
+			if stRes != nil {
+				for _, mid := range stRes.ExternalMessageIDs {
+					sentMsgIDs = appendMessageID(sentMsgIDs, mid)
+				}
+				sentMsgIDs = appendMessageID(sentMsgIDs, stRes.ExternalMessageID)
+			}
+		}
+	}
+	if in.hasReaction() {
+		if rerr := c.sendTelegramReaction(ctx, in.Address, in.ReactionMessageID, in.ReactionEmoji, in.ReactionIsBig); rerr != nil {
+			summary += " (paired reaction skipped: " + rerr.Error() + ")"
 		}
 	}
 	return &contracts.ConsumerResult{
-		ActionID:      action.ActionID,
-		TaskID:        action.TaskID,
-		Status:        "succeeded",
-		ExternalRunID: action.ActionID,
-		Summary:       summary,
+		ActionID:           action.ActionID,
+		TaskID:             action.TaskID,
+		Status:             "succeeded",
+		ExternalRunID:      action.ActionID,
+		ExternalMessageID:  primaryMessageID(sentMsgIDs),
+		ExternalMessageIDs: sentMsgIDs,
+		Summary:            summary,
 	}, nil
 }
 
@@ -573,12 +795,16 @@ func (c *Consumer) sendTelegramStickerByFileID(ctx context.Context, action contr
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("telegram sendSticker (file_id) returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
+	var sentIDs []string
+	sentIDs = appendMessageID(sentIDs, parseTelegramMessageID(respBody))
 	return &contracts.ConsumerResult{
-		ActionID:      action.ActionID,
-		TaskID:        action.TaskID,
-		Status:        "succeeded",
-		ExternalRunID: action.ActionID,
-		Summary:       "delivered telegram sticker",
+		ActionID:           action.ActionID,
+		TaskID:             action.TaskID,
+		Status:             "succeeded",
+		ExternalRunID:      action.ActionID,
+		ExternalMessageID:  primaryMessageID(sentIDs),
+		ExternalMessageIDs: sentIDs,
+		Summary:            "delivered telegram sticker",
 	}, nil
 }
 
@@ -668,12 +894,16 @@ func (c *Consumer) sendTelegramSticker(ctx context.Context, action contracts.Out
 			}
 		}
 	}
+	var sentIDs []string
+	sentIDs = appendMessageID(sentIDs, parseTelegramMessageID(respBody))
 	return &contracts.ConsumerResult{
-		ActionID:      action.ActionID,
-		TaskID:        action.TaskID,
-		Status:        "succeeded",
-		ExternalRunID: action.ActionID,
-		Summary:       "delivered telegram sticker",
+		ActionID:           action.ActionID,
+		TaskID:             action.TaskID,
+		Status:             "succeeded",
+		ExternalRunID:      action.ActionID,
+		ExternalMessageID:  primaryMessageID(sentIDs),
+		ExternalMessageIDs: sentIDs,
+		Summary:            "delivered telegram sticker",
 	}, nil
 }
 
@@ -811,12 +1041,16 @@ func (c *Consumer) sendTelegramPhoto(ctx context.Context, action contracts.Outbo
 		inTextOnly := replyInput{Channel: in.Channel, Address: in.Address, Text: extraText, Urgency: in.Urgency}
 		_, _ = c.sendTelegram(ctx, action, inTextOnly)
 	}
+	var sentIDs []string
+	sentIDs = appendMessageID(sentIDs, parseTelegramMessageID(respBody))
 	return &contracts.ConsumerResult{
-		ActionID:      action.ActionID,
-		TaskID:        action.TaskID,
-		Status:        "succeeded",
-		ExternalRunID: action.ActionID,
-		Summary:       "delivered telegram photo",
+		ActionID:           action.ActionID,
+		TaskID:             action.TaskID,
+		Status:             "succeeded",
+		ExternalRunID:      action.ActionID,
+		ExternalMessageID:  primaryMessageID(sentIDs),
+		ExternalMessageIDs: sentIDs,
+		Summary:            "delivered telegram photo",
 	}, nil
 }
 

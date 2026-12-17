@@ -28,6 +28,7 @@ type Config struct {
 	PollInterval time.Duration
 	PollTimeout  time.Duration
 	HTTPClient   *http.Client
+	NowFn        func() time.Time
 }
 
 // Consumer dispatches WorkIntents to Dagu v1 REST API using dagRunId = action.ActionID for idempotency.
@@ -39,6 +40,7 @@ type Consumer struct {
 	pollInterval time.Duration
 	pollTimeout  time.Duration
 	httpClient   *http.Client
+	nowFn        func() time.Time
 }
 
 // NewConsumer creates a Dagu consumer adapter.
@@ -55,6 +57,10 @@ func NewConsumer(cfg Config) *Consumer {
 	if pollTimeout <= 0 {
 		pollTimeout = 30 * time.Second
 	}
+	nowFn := cfg.NowFn
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
 	return &Consumer{
 		selectWorker: cfg.SelectWorker,
 		baseURL:      strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
@@ -63,6 +69,7 @@ func NewConsumer(cfg Config) *Consumer {
 		pollInterval: pollInterval,
 		pollTimeout:  pollTimeout,
 		httpClient:   client,
+		nowFn:        nowFn,
 	}
 }
 
@@ -118,10 +125,23 @@ func (c *Consumer) Dispatch(ctx context.Context, action contracts.OutboxAction) 
 		return nil, errors.New("dagu input requires non-empty dag name")
 	}
 
+	now := time.Now().UTC()
+	if c.nowFn != nil {
+		now = c.nowFn().UTC()
+	}
 	var deadlineAt *time.Time
 	if intent.Constraints.DeadlineAt != nil && !intent.Constraints.DeadlineAt.IsZero() {
-		dl := *intent.Constraints.DeadlineAt
+		dl := intent.Constraints.DeadlineAt.UTC()
+		if now.After(dl) {
+			return nil, fmt.Errorf("dagu work intent deadline expired at %s", dl.Format(time.RFC3339))
+		}
 		deadlineAt = &dl
+	}
+	if intent.ApprovalBinding != nil && intent.ApprovalBinding.ExpiresAt != nil && !intent.ApprovalBinding.ExpiresAt.IsZero() {
+		exp := intent.ApprovalBinding.ExpiresAt.UTC()
+		if now.After(exp) {
+			return nil, fmt.Errorf("dagu approval binding expired at %s", exp.Format(time.RFC3339))
+		}
 	}
 	enqReq := enqueueRequest{
 		DAGRunID:       action.ActionID,

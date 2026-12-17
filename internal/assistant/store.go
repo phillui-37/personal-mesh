@@ -242,3 +242,9 @@ type UncertainOutboxStore interface {
 	MarkOutboxUncertain(ctx context.Context, actionID string, attemptTime time.Time) (bool, error)
 	RevertOutboxPending(ctx context.Context, actionID string) error
 }
+
+// DropOutboxStore atomically marks an outbox action dropped (e.g. quiet-hours drop policy)
+// alongside any linked proactive_turns record.
+type DropOutboxStore interface {
+	AckOutboxDropped(ctx context.Context, actionID string, droppedAt time.Time) (bool, error)
+}

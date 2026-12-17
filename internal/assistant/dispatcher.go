@@ -36,6 +36,14 @@ type Dispatcher struct {
 	// BeforeAckHook is an optional seam (used in crash-recovery tests) invoked after
 	// Consumer.Dispatch succeeds but before the outbox acknowledgement is committed.
 	BeforeAckHook func(action contracts.OutboxAction, res *contracts.ConsumerResult) error
+
+	// BindingRevalidator optionally re-validates WorkIntent approval bindings (expiry, account,
+	// target, policy revision, payload digest) immediately before non-reply consumer dispatch.
+	BindingRevalidator func(ctx context.Context, action contracts.OutboxAction, intent contracts.WorkIntent, now time.Time) error
+
+	// OnReplyDelivered is invoked best-effort after a reply.* outbox action is acknowledged
+	// delivered (e.g., to record Telegram message_id correlation refs).
+	OnReplyDelivered func(ctx context.Context, action contracts.OutboxAction, res *contracts.ConsumerResult, deliveredAt time.Time)
 }
 
 // NewDispatcher creates an outbox Dispatcher backed by store.
@@ -106,6 +114,38 @@ func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) 
 			if !marked {
 				continue
 			}
+		} else {
+			var intent contracts.WorkIntent
+			if uerr := json.Unmarshal(action.Payload, &intent); uerr == nil {
+				now := d.nowFn().UTC()
+				if intent.Constraints.DeadlineAt != nil && !intent.Constraints.DeadlineAt.IsZero() && now.After(*intent.Constraints.DeadlineAt) {
+					msg := "work intent deadline expired before dispatch"
+					if ferr := d.store.FailOutbox(ctx, action.ActionID, msg, 1); ferr != nil {
+						return delivered, ferr
+					}
+					d.logger.Warn("outbox dispatch rejected: deadline expired", "action_id", action.ActionID, "consumer", action.Consumer)
+					continue
+				}
+				if intent.ApprovalBinding != nil {
+					if intent.ApprovalBinding.ExpiresAt != nil && !intent.ApprovalBinding.ExpiresAt.IsZero() && now.After(*intent.ApprovalBinding.ExpiresAt) {
+						msg := "approval binding expired before dispatch"
+						if ferr := d.store.FailOutbox(ctx, action.ActionID, msg, 1); ferr != nil {
+							return delivered, ferr
+						}
+						d.logger.Warn("outbox dispatch rejected: approval expired", "action_id", action.ActionID, "consumer", action.Consumer)
+						continue
+					}
+					if d.BindingRevalidator != nil {
+						if rerr := d.BindingRevalidator(ctx, action, intent, now); rerr != nil {
+							if ferr := d.store.FailOutbox(ctx, action.ActionID, "approval revalidation failed: "+rerr.Error(), 1); ferr != nil {
+								return delivered, ferr
+							}
+							d.logger.Warn("outbox dispatch rejected: approval revalidation failed", "action_id", action.ActionID, "consumer", action.Consumer, "error", rerr.Error())
+							continue
+						}
+					}
+				}
+			}
 		}
 
 		res, err := consumer.Dispatch(ctx, action)
@@ -137,6 +177,23 @@ func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) 
 				return delivered, err
 			}
 			d.logger.Info("reply deferred by policy",
+				"action_id", action.ActionID,
+				"consumer", action.Consumer,
+				"reason", res.Summary,
+			)
+			continue
+		}
+
+		// Reply consumers dropped by quiet hours commit atomically as dropped (never delivered).
+		if res != nil && res.Status == "dropped" {
+			dropStore, ok := d.store.(DropOutboxStore)
+			if !ok {
+				return delivered, fmt.Errorf("store cannot atomically drop outbox action %q", action.ActionID)
+			}
+			if _, err := dropStore.AckOutboxDropped(ctx, action.ActionID, d.nowFn()); err != nil {
+				return delivered, fmt.Errorf("drop outbox %q: %w", action.ActionID, err)
+			}
+			d.logger.Info("reply dropped by policy",
 				"action_id", action.ActionID,
 				"consumer", action.Consumer,
 				"reason", res.Summary,
@@ -191,6 +248,9 @@ func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) 
 		}
 		if acked {
 			delivered++
+			if d.OnReplyDelivered != nil && strings.HasPrefix(action.Consumer, "reply.") {
+				d.OnReplyDelivered(ctx, action, res, now)
+			}
 		}
 	}
 	return delivered, nil
