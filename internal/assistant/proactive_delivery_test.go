@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -230,5 +231,101 @@ func TestApprovalBinding_StrictExpiryCancelsTaskAndWebReplyOwnerIsolation(t *tes
 	}
 	if got := feed.ListForOwner("owner1", "dev-a", 10); len(got) != 1 || len(got[0].Buttons) != 1 {
 		t.Fatalf("expected owner1 to see 1 reply with button, got %+v", got)
+	}
+}
+
+func TestDeliveryChainAmbiguousMultiUserFallsBackToWeb(t *testing.T) {
+	ctx := context.Background()
+	db, _, err := OpenDatabase(ctx, filepath.Join(t.TempDir(), "ambig.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Insert a DM signal from one of two allowlisted users.
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO signals (source, event_id, emitted_at, actor, kind, payload, provider, account_id, is_direct, reply_target, received_at)
+		VALUES ('telegram:bot', 'ev-dm-2', $1, '2002', 'message', '{}', 'telegram', 'bot', TRUE, '{"channel":"telegram","address":"2002"}', $1)`,
+		time.Now().UTC(),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// With multiple allowlisted users and no explicit chat_id, must fall back to Web (never guess).
+	target, err := ResolveOwnerProactiveTarget(ctx, db, ProactiveTargetConfig{
+		OwnerID:                "owner1",
+		ChannelOrder:           []string{"telegram", "web"},
+		TelegramEnabled:        true,
+		TelegramAllowedUserIDs: []int64{1001, 2002},
+	})
+	if err != nil {
+		t.Fatalf("ResolveOwnerProactiveTarget: %v", err)
+	}
+	if target.Channel != "web" {
+		t.Fatalf("expected ambiguous multi-user allowlist to fall back to web, got %+v", target)
+	}
+}
+
+func TestSelfEvolveFreezeCheckBeyond50Proposals(t *testing.T) {
+	ctx := context.Background()
+	db, _, err := OpenDatabase(ctx, filepath.Join(t.TempDir(), "freeze51.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ledger := NewMemoryLedger()
+	seStore, err := NewSelfEvolveStore(db, ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := NewSelfEvolveEngine(seStore, nil, nil)
+	baseTime := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	// Create 51 proposals; the oldest one is outside the top-50 window of ListProposals.
+	var oldestID string
+	for i := 0; i < 51; i++ {
+		pid := fmt.Sprintf("seprop-%016x", i+1)
+		if i == 0 {
+			oldestID = pid
+		}
+		if _, err := db.ExecContext(ctx, `
+			INSERT INTO self_evolve_proposals (
+				id, owner_id, persona_id, target_layer, status, base_version,
+				world_scope, world_subject, world_statement, rationale, source_diary_ids, created_at
+			) VALUES ($1, 'owner1', 'default', 'world_memory', 'pending', 1, 'core', 'fact', 'older fact', 'test', '[]', $2)`,
+			pid, baseTime.Add(time.Duration(i)*time.Minute),
+		); err != nil {
+			t.Fatalf("insert proposal %d: %v", i, err)
+		}
+	}
+
+	store := NewMemoryStore()
+	rec := DefaultReceptionistWithOptions(store, nil, nil, nil, ReceptionistOptions{
+		AuthorizedOwnerID:     "owner1",
+		AllowedTelegramActors: []string{"9001"},
+		SelfEvolve:            engine,
+		SelfEvolveOwnerID:     "owner1",
+		MemoryDisabled:        func() bool { return true },
+	})
+	isDirect := true
+	out, err := rec(ctx, StoredSignal{
+		Seq: 1,
+		Signal: contracts.Signal{
+			Source: "telegram:bot", EventID: "tg-app-se51", Actor: "9001", Provider: "telegram", AccountID: "bot",
+			ConversationID: "telegram:bot:9001", EventKind: contracts.EventApproval, Lane: contracts.LaneInteractive,
+			IsDirect: &isDirect, ReplyTarget: &contracts.ReplyTarget{Channel: "telegram", Address: "9001"},
+			Payload: []byte(fmt.Sprintf(`{"text":"/approve %s"}`, oldestID)),
+		},
+	})
+	if err != nil {
+		t.Fatalf("receptionist returned error: %v", err)
+	}
+	if out.Reply == nil || !strings.Contains(out.Reply.Text, "凍結") {
+		t.Fatalf("expected memory freeze block on proposal #51, got reply=%+v", out.Reply)
+	}
+	got, err := seStore.GetProposal(ctx, "owner1", oldestID)
+	if err != nil || got.Status != "pending" {
+		t.Fatalf("expected frozen proposal %s to stay pending, got status=%q err=%v", oldestID, got.Status, err)
 	}
 }

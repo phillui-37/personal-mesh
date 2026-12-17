@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,17 +85,55 @@ func (d *proactiveRuntimeDeps) cleanApprovalMarkup(ctx context.Context, refID st
 	}
 }
 
-func buildProactiveBindingRevalidator(store assistant.Store) func(ctx context.Context, action contracts.OutboxAction, intent contracts.WorkIntent, now time.Time) error {
+func githubCredentialIdentity(token string) string {
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("github-token-id:" + tok))
+	return "ghacct:" + hex.EncodeToString(sum[:8])
+}
+
+func matchRepoAllowlist(repo string, allowed []string) bool {
+	target := strings.ToLower(strings.TrimSpace(repo))
+	parts := strings.Split(target, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return false
+	}
+	for _, entry := range allowed {
+		e := strings.ToLower(strings.TrimSpace(entry))
+		if e == "" || e == "*" {
+			continue
+		}
+		if e == target {
+			return true
+		}
+		if strings.HasSuffix(e, "/*") && strings.TrimSuffix(e, "/*") == parts[0] {
+			return true
+		}
+	}
+	return false
+}
+
+type bindingRevalidatorPolicy struct {
+	dispatchAllowed func(string) bool
+	repoAllowed     func(string) bool
+	currentAccount  func() string
+}
+
+func buildProactiveBindingRevalidator(store assistant.Store, policy bindingRevalidatorPolicy) func(ctx context.Context, action contracts.OutboxAction, intent contracts.WorkIntent, now time.Time) error {
 	return func(ctx context.Context, action contracts.OutboxAction, intent contracts.WorkIntent, now time.Time) error {
 		if now.IsZero() {
 			now = time.Now().UTC()
 		}
-		if intent.ApprovalBinding != nil {
-			if err := assistant.ValidateApprovalBindingAt(intent.ApprovalBinding, intent.ApprovalBinding.TaskRevision, now); err != nil {
-				return fmt.Errorf("approval binding invalid at dispatch: %w", err)
-			}
+		if intent.ApprovalBinding == nil {
+			return nil
 		}
-		if store != nil && strings.TrimSpace(action.TaskID) != "" && intent.ApprovalBinding != nil {
+		binding := intent.ApprovalBinding
+		if err := assistant.ValidateApprovalBindingAt(binding, binding.TaskRevision, now); err != nil {
+			return fmt.Errorf("approval binding invalid at dispatch: %w", err)
+		}
+		if store != nil && strings.TrimSpace(action.TaskID) != "" {
 			task, err := store.GetTask(ctx, action.TaskID)
 			if err != nil {
 				if errors.Is(err, assistant.ErrNotFound) {
@@ -103,6 +143,32 @@ func buildProactiveBindingRevalidator(store assistant.Store) func(ctx context.Co
 			}
 			if task.Status == contracts.TaskCancelled || task.Status == contracts.TaskFailed {
 				return fmt.Errorf("owning approval task %s is %s", task.ID, task.Status)
+			}
+			if task.ApprovalBinding == nil {
+				return fmt.Errorf("owning approval task %s has no stored approval_binding", task.ID)
+			}
+			if err := assistant.VerifyApprovalBindingMatchAt(task.ApprovalBinding, binding, task.ApprovalBinding.TaskRevision, now); err != nil {
+				return fmt.Errorf("stored approval binding mismatch at dispatch: %w", err)
+			}
+			binding = task.ApprovalBinding
+		}
+		if strings.EqualFold(strings.TrimSpace(binding.Action), "dispatch_github_issue") {
+			if policy.dispatchAllowed != nil && !policy.dispatchAllowed(binding.Repo) {
+				return fmt.Errorf("repository %q is no longer allowed for dispatch", binding.Repo)
+			}
+		} else if policy.repoAllowed != nil && !policy.repoAllowed(binding.Repo) {
+			return fmt.Errorf("repository %q is no longer allowlisted", binding.Repo)
+		}
+		if wantAcct := strings.TrimSpace(binding.Account); wantAcct != "" {
+			activeAcct := ""
+			if policy.currentAccount != nil {
+				activeAcct = strings.TrimSpace(policy.currentAccount())
+			}
+			if activeAcct == "" {
+				return fmt.Errorf("approval_binding.account %q cannot be verified because active account identity is unavailable", wantAcct)
+			}
+			if !strings.EqualFold(wantAcct, activeAcct) {
+				return fmt.Errorf("approval_binding.account mismatch: approved %q, active %q", wantAcct, activeAcct)
 			}
 		}
 		return nil

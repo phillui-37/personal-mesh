@@ -507,8 +507,6 @@ func runContext(ctx context.Context, args []string) error {
 	if rerr := proactiveStore.ReconcilePendingTurns(ctx); rerr != nil {
 		logger.Warn("proactive turns startup reconcile failed", "error", rerr.Error())
 	}
-	bindingRevalidator := buildProactiveBindingRevalidator(store)
-	dispatcher.BindingRevalidator = bindingRevalidator
 	wireDispatcherReplyTracking(dispatcher, telegramRefs, proactiveStore, logger)
 	if sqlDB != nil {
 		apiServer.SetHousekeepRunner(func(hctx context.Context, dryRun bool) (assistant.HousekeepReport, error) {
@@ -628,6 +626,33 @@ func runContext(ctx context.Context, args []string) error {
 		defaultRepo = integration.defaultRepo
 		dispatchAllowed = integration.dispatchAllowed
 	}
+	currentGitHubAccount := func() string {
+		tok := ghPublisherToken
+		if tokenProvider != nil {
+			tok = tokenProvider()
+		}
+		return githubCredentialIdentity(tok)
+	}
+	repoAllowedFn := func(repo string) bool {
+		if repoOverride != nil {
+			if handled, allow := repoOverride(repo); handled {
+				return allow
+			}
+		}
+		return matchRepoAllowlist(repo, allowedRepos)
+	}
+	dispatchAllowedFn := func(repo string) bool {
+		if dispatchAllowed != nil {
+			return dispatchAllowed(repo)
+		}
+		return repoAllowedFn(repo)
+	}
+	bindingRevalidator := buildProactiveBindingRevalidator(store, bindingRevalidatorPolicy{
+		dispatchAllowed: dispatchAllowedFn,
+		repoAllowed:     repoAllowedFn,
+		currentAccount:  currentGitHubAccount,
+	})
+	dispatcher.BindingRevalidator = bindingRevalidator
 	var extraLoops []func(context.Context)
 	var fileInfoRunner *fileInfoSourcesRunner
 	var ghPublisher *ghpub.Publisher
@@ -637,11 +662,12 @@ func runContext(ctx context.Context, args []string) error {
 			pubRepos = nil
 		}
 		ghPublisher, err = ghpub.NewPublisher(ghpub.PublisherConfig{
-			APIBase:      cfg.GitHubPublisher.APIBase,
-			Token:        ghPublisherToken,
-			AllowedRepos: pubRepos,
-			CurrentToken: tokenProvider,
-			RepoOverride: repoOverride,
+			APIBase:        cfg.GitHubPublisher.APIBase,
+			Token:          ghPublisherToken,
+			AllowedRepos:   pubRepos,
+			CurrentToken:   tokenProvider,
+			CurrentAccount: currentGitHubAccount,
+			RepoOverride:   repoOverride,
 		})
 		if err != nil {
 			return fmt.Errorf("init github publisher: %w", err)
@@ -999,6 +1025,7 @@ func runContext(ctx context.Context, args []string) error {
 			RedactorSecretsFn:    redactorSecretsFn,
 			ProactiveDeps:        proactiveDeps,
 			BindingRevalidator:   bindingRevalidator,
+			CurrentGitHubAccount: currentGitHubAccount,
 		}
 		pools := map[string]assistant.PoolHandler{
 			contracts.PoolDeterministic:  buildBackendPoolHandlerWithOptions(store, nil, ghPublisher, snapshotStore, logger, poolOpts),
@@ -1822,6 +1849,23 @@ type backendPoolOptions struct {
 	RedactorSecretsFn    func() []string
 	ProactiveDeps        *proactiveRuntimeDeps
 	BindingRevalidator   func(ctx context.Context, action contracts.OutboxAction, intent contracts.WorkIntent, now time.Time) error
+	CurrentGitHubAccount func() string
+}
+
+func effectiveApprovalTTLHours(opts backendPoolOptions) int {
+	if opts.ProactiveDeps != nil && opts.ProactiveDeps.getProactive != nil {
+		if h := opts.ProactiveDeps.getProactive().Approvals.ApprovalTTLHours; h > 0 {
+			return h
+		}
+	}
+	return 24
+}
+
+func effectiveGitHubAccount(opts backendPoolOptions) string {
+	if opts.CurrentGitHubAccount != nil {
+		return strings.TrimSpace(opts.CurrentGitHubAccount())
+	}
+	return ""
 }
 
 func effectiveNotifications(opts backendPoolOptions) assistant.NotificationsConfig {
@@ -2688,12 +2732,17 @@ func handleLane2DraftGitHubIssue(
 				summary = draftOut.Summary
 				replyText = draftOut.ReplyText
 				draftTemplateSlug = draftOut.TemplateSlug
+				draftExpiresAt := now.Add(time.Duration(effectiveApprovalTTLHours(opts)) * time.Hour).UTC()
 				binding = &contracts.ApprovalBinding{
-					Repo:          draftOut.Repo,
-					Action:        "create_issue",
-					PayloadBase64: draftOut.PayloadBase64,
-					PayloadSHA256: draftOut.PayloadSHA256,
-					TaskRevision:  nextRevision,
+					Account:        effectiveGitHubAccount(opts),
+					Repo:           draftOut.Repo,
+					Target:         draftOut.Repo,
+					Action:         "create_issue",
+					PayloadBase64:  draftOut.PayloadBase64,
+					PayloadSHA256:  draftOut.PayloadSHA256,
+					TaskRevision:   nextRevision,
+					ExpiresAt:      &draftExpiresAt,
+					PolicyRevision: "v1",
 				}
 				if len(draftOuts) > 1 {
 					extraDrafts = draftOuts[1:]
@@ -2810,12 +2859,17 @@ func handleLane2DraftGitHubIssue(
 	if cur == contracts.TaskWaitingApproval && binding != nil && len(extraDrafts) > 0 {
 		for idx, extra := range extraDrafts {
 			childID, childRev := itemTaskMeta(idx + 1)
+			childExpiresAt := now.Add(time.Duration(effectiveApprovalTTLHours(opts)) * time.Hour).UTC()
 			childBinding := &contracts.ApprovalBinding{
-				Repo:          extra.Repo,
-				Action:        "create_issue",
-				PayloadBase64: extra.PayloadBase64,
-				PayloadSHA256: extra.PayloadSHA256,
-				TaskRevision:  childRev,
+				Account:        effectiveGitHubAccount(opts),
+				Repo:           extra.Repo,
+				Target:         extra.Repo,
+				Action:         "create_issue",
+				PayloadBase64:  extra.PayloadBase64,
+				PayloadSHA256:  extra.PayloadSHA256,
+				TaskRevision:   childRev,
+				ExpiresAt:      &childExpiresAt,
+				PolicyRevision: "v1",
 			}
 			childTask := contracts.Task{
 				ID:              childID,
@@ -3531,58 +3585,63 @@ func buildBackendPoolHandlerWithOptions(
 					}
 					notifyText += fmt.Sprintf("\nTask: %s — Use /approve %s or /reject %s", taskID, taskID, taskID)
 					buttons := assistant.ApprovalButtonsForTask(taskID, 0)
-					ttlHours := 24
+					ttlHours := effectiveApprovalTTLHours(opts)
 					var notifyOutbox []contracts.OutboxAction
-					if opts.ProactiveDeps != nil && opts.ProactiveDeps.ownerID != "" {
-						pCfg := opts.ProactiveDeps.getProactive()
-						if pCfg.Approvals.ApprovalTTLHours > 0 {
-							ttlHours = pCfg.Approvals.ApprovalTTLHours
-						}
-						if pCfg.Approvals.IsGitHubEnabled() {
-							if target, terr := opts.ProactiveDeps.resolveTarget(ctx); terr == nil {
-								quietPolicy := "defer"
-								if pCfg.Approvals.IsUrgentBypassQuiet() {
-									quietPolicy = "bypass"
-								}
-								actionID := fmt.Sprintf("act-proactive-gh-%d", stored.Seq)
-								consumer := "reply." + target.Channel
-								rpBytes, _ := json.Marshal(assistant.ReplyPayload{
-									Address:     target.Address,
-									OwnerID:     target.OwnerID,
-									Kind:        assistant.ProactiveKindApprovalAlert,
-									Text:        notifyText,
-									Urgency:     "urgent",
-									QuietPolicy: quietPolicy,
-									Buttons:     buttons,
-								})
-								wiBytes, _ := json.Marshal(contracts.WorkIntent{
-									SchemaVersion: "1",
-									ActionID:      actionID,
-									TaskID:        taskID,
-									Consumer:      consumer,
-									Operation:     "send_reply",
-									Input:         rpBytes,
-								})
-								notifyOutbox = append(notifyOutbox, contracts.OutboxAction{
-									ActionID:  actionID,
-									TaskID:    taskID,
-									Consumer:  consumer,
-									Operation: "send_reply",
-									Payload:   wiBytes,
-									Status:    contracts.OutboxPending,
-									CreatedAt: now,
-								})
-								if target.Channel != "web" && opts.ProactiveDeps.webReplyFeed != nil {
-									_ = opts.ProactiveDeps.webReplyFeed.Append(assistant.WebReply{
-										ActionID:    actionID + "-webmirror",
-										TaskID:      taskID,
+					if opts.ProactiveDeps != nil {
+						if strings.TrimSpace(opts.ProactiveDeps.ownerID) == "" {
+							// Fail closed: never revert to legacy notification fan-out (which can target groups)
+							// when proactive routing is wired without a verified single owner_id.
+							if logger != nil {
+								logger.Warn("suppressing proactive github approval alert: no verified owner_id configured", "task_id", taskID, "repo", ghMeta.Repo)
+							}
+						} else {
+							pCfg := opts.ProactiveDeps.getProactive()
+							if pCfg.Approvals.IsGitHubEnabled() {
+								if target, terr := opts.ProactiveDeps.resolveTarget(ctx); terr == nil {
+									quietPolicy := "defer"
+									if pCfg.Approvals.IsUrgentBypassQuiet() {
+										quietPolicy = "bypass"
+									}
+									actionID := fmt.Sprintf("act-proactive-gh-%d", stored.Seq)
+									consumer := "reply." + target.Channel
+									rpBytes, _ := json.Marshal(assistant.ReplyPayload{
+										Address:     target.Address,
 										OwnerID:     target.OwnerID,
 										Kind:        assistant.ProactiveKindApprovalAlert,
 										Text:        notifyText,
-										Buttons:     buttons,
 										Urgency:     "urgent",
-										DeliveredAt: now.UTC(),
+										QuietPolicy: quietPolicy,
+										Buttons:     buttons,
 									})
+									wiBytes, _ := json.Marshal(contracts.WorkIntent{
+										SchemaVersion: "1",
+										ActionID:      actionID,
+										TaskID:        taskID,
+										Consumer:      consumer,
+										Operation:     "send_reply",
+										Input:         rpBytes,
+									})
+									notifyOutbox = append(notifyOutbox, contracts.OutboxAction{
+										ActionID:  actionID,
+										TaskID:    taskID,
+										Consumer:  consumer,
+										Operation: "send_reply",
+										Payload:   wiBytes,
+										Status:    contracts.OutboxPending,
+										CreatedAt: now,
+									})
+									if target.Channel != "web" && opts.ProactiveDeps.webReplyFeed != nil {
+										_ = opts.ProactiveDeps.webReplyFeed.Append(assistant.WebReply{
+											ActionID:    actionID + "-webmirror",
+											TaskID:      taskID,
+											OwnerID:     target.OwnerID,
+											Kind:        assistant.ProactiveKindApprovalAlert,
+											Text:        notifyText,
+											Buttons:     buttons,
+											Urgency:     "urgent",
+											DeliveredAt: now.UTC(),
+										})
+									}
 								}
 							}
 						}
@@ -3610,6 +3669,7 @@ func buildBackendPoolHandlerWithOptions(
 						Pool:           cls.Pool,
 						Revision:       1,
 						ApprovalBinding: &contracts.ApprovalBinding{
+							Account:        effectiveGitHubAccount(opts),
 							Repo:           ghMeta.Repo,
 							Target:         fmt.Sprintf("%s#%d", ghMeta.Repo, ghMeta.Number),
 							HeadSHA:        contentDigest,

@@ -2,6 +2,9 @@ package github_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +13,7 @@ import (
 
 	ghpub "github.com/phillui-37/personal-mesh/adapters/consumers/github"
 	"github.com/phillui-37/personal-mesh/internal/assistant"
+	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
 func TestGitHubPublisherBindingVerificationAndMerge(t *testing.T) {
@@ -583,5 +587,36 @@ func TestGitHubPublisher_ListOpenIssuesDecodesAuthorBodyAndHTMLURL(t *testing.T)
 	}
 	if items[1].Number != 103 || items[1].Author != "" || items[1].Status != "Backlog" {
 		t.Fatalf("unexpected decoded issue #103: %+v", items[1])
+	}
+}
+
+func TestExecuteApprovedFailsClosedWhenAccountUnavailable(t *testing.T) {
+	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase:        "http://127.0.0.1:1",
+		Token:          "ghp-test",
+		AllowedRepos:   []string{"example/app"},
+		CurrentAccount: func() string { return "" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"title":"t","body":"b"}`)
+	sum := sha256.Sum256(payload)
+	_, err = pub.ExecuteApproved(context.Background(), ghpub.ApprovedActionRequest{
+		Repo:    "example/app",
+		Action:  "create_issue",
+		TaskID:  "task-acct-1",
+		Payload: payload,
+		Binding: contracts.ApprovalBinding{
+			Account:       "ghacct:abcdef0123456789",
+			Repo:          "example/app",
+			Action:        "create_issue",
+			PayloadBase64: base64.StdEncoding.EncodeToString(payload),
+			PayloadSHA256: hex.EncodeToString(sum[:]),
+			TaskRevision:  1,
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "active GitHub account identity is unavailable") {
+		t.Fatalf("expected fail-closed account unavailable error, got %v", err)
 	}
 }

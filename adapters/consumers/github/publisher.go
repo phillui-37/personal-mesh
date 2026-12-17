@@ -234,7 +234,11 @@ func (p *Publisher) ExecuteApproved(ctx context.Context, req ApprovedActionReque
 		return PublishResult{}, fmt.Errorf("approval_binding expired at %s", req.Binding.ExpiresAt.UTC().Format(time.RFC3339))
 	}
 	if wantAcct := strings.TrimSpace(req.Binding.Account); wantAcct != "" {
-		if activeAcct := p.activeAccount(); activeAcct != "" && !strings.EqualFold(wantAcct, activeAcct) {
+		activeAcct := p.activeAccount()
+		if activeAcct == "" {
+			return PublishResult{}, fmt.Errorf("approval_binding.account %q cannot be verified because active GitHub account identity is unavailable", wantAcct)
+		}
+		if !strings.EqualFold(wantAcct, activeAcct) {
 			return PublishResult{}, fmt.Errorf("approval_binding.account mismatch: approved %q, active %q", wantAcct, activeAcct)
 		}
 	}

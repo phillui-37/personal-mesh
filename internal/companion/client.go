@@ -432,15 +432,24 @@ type PersonaBaseDoc struct {
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 }
 
+// WebReplyButton mirrors assistant.ReplyButton for clickable fallback approval controls.
+type WebReplyButton struct {
+	Label string `json:"label"`
+	Data  string `json:"data"`
+}
+
 // WebReplyItem mirrors assistant-core GET /v1/web/replies entries.
 type WebReplyItem struct {
-	ActionID    string    `json:"action_id"`
-	TaskID      string    `json:"task_id"`
-	DeviceID    string    `json:"device_id"`
-	Text        string    `json:"text"`
-	StickerID   string    `json:"sticker_id,omitempty"`
-	Urgency     string    `json:"urgency,omitempty"`
-	DeliveredAt time.Time `json:"delivered_at"`
+	ActionID    string             `json:"action_id"`
+	TaskID      string             `json:"task_id"`
+	OwnerID     string             `json:"owner_id,omitempty"`
+	DeviceID    string             `json:"device_id"`
+	Kind        string             `json:"kind,omitempty"`
+	Text        string             `json:"text"`
+	StickerID   string             `json:"sticker_id,omitempty"`
+	Buttons     [][]WebReplyButton `json:"buttons,omitempty"`
+	Urgency     string             `json:"urgency,omitempty"`
+	DeliveredAt time.Time          `json:"delivered_at"`
 }
 
 // ListWebReplies fetches actual reply.web messages persisted for this device.

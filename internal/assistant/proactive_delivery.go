@@ -132,19 +132,20 @@ func ResolveOwnerProactiveTarget(ctx context.Context, db *sql.DB, cfg ProactiveT
 					OwnerID:        owner,
 				}, nil
 			}
-			// Auto-detect from most recent direct allowlisted owner Telegram signal when unambiguous.
-			if db != nil {
-				if chatID := lookupLatestDirectOwnerTelegramChat(ctx, db, cfg.TelegramAllowedUserIDs); chatID != "" {
-					return ResolvedDeliveryTarget{
-						Channel:        "telegram",
-						Address:        chatID,
-						ConversationID: fmt.Sprintf("telegram:%s:%s", acct, chatID),
-						OwnerID:        owner,
-					}, nil
-				}
-			}
-			// Single allowlisted Telegram user ID is itself the private DM chat_id in Telegram Bot API.
+			// Only auto-detect from DM history or single allowlisted ID when the allowlist is unambiguous
+			// (1 user). With multiple allowlisted users and no explicit owner chat_id, fall back to Web
+			// rather than risking delivery to a different allowlisted user.
 			if len(cfg.TelegramAllowedUserIDs) == 1 && cfg.TelegramAllowedUserIDs[0] > 0 {
+				if db != nil {
+					if chatID := lookupLatestDirectOwnerTelegramChat(ctx, db, cfg.TelegramAllowedUserIDs); chatID != "" {
+						return ResolvedDeliveryTarget{
+							Channel:        "telegram",
+							Address:        chatID,
+							ConversationID: fmt.Sprintf("telegram:%s:%s", acct, chatID),
+							OwnerID:        owner,
+						}, nil
+					}
+				}
 				chatID := strconv.FormatInt(cfg.TelegramAllowedUserIDs[0], 10)
 				return ResolvedDeliveryTarget{
 					Channel:        "telegram",

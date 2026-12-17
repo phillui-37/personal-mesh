@@ -1620,18 +1620,19 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 				}
 				msg = fmt.Sprintf("已拒絕 Self-Evolve 提案 %s。", propID)
 			} else {
-				// Enforce persona/memory freeze boundaries before applying.
-				list, _ := opts.SelfEvolve.Store().ListProposals(ctx, owner, defaultSelfEvolvePersonaID, 50)
-				for _, p := range list {
-					if p.ID == propID {
-						if p.TargetLayer == "persona_notes" && opts.PersonaDisabled != nil && opts.PersonaDisabled() {
-							return TriageOutcome{Reply: &ReplyPayload{Text: "Persona 目前已凍結（frozen），暫停批准 persona_notes 提案。"}}, nil
-						}
-						if p.TargetLayer == "world_memory" && opts.MemoryDisabled != nil && opts.MemoryDisabled() {
-							return TriageOutcome{Reply: &ReplyPayload{Text: "Memory 目前已凍結（frozen），暫停批准 world_memory 提案。"}}, nil
-						}
-						break
+				// Enforce persona/memory freeze boundaries fail-closed on the exact owner-scoped proposal.
+				targetProp, gerr := opts.SelfEvolve.Store().GetProposal(ctx, owner, propID)
+				if gerr != nil {
+					if errors.Is(gerr, ErrSelfEvolveNotFound) {
+						return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("提案 %s 已處理或搵唔到。", propID)}}, nil
 					}
+					return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("讀取提案 %s 失敗：%s", propID, gerr.Error())}}, nil
+				}
+				if targetProp.TargetLayer == "persona_notes" && opts.PersonaDisabled != nil && opts.PersonaDisabled() {
+					return TriageOutcome{Reply: &ReplyPayload{Text: "Persona 目前已凍結（frozen），暫停批准 persona_notes 提案。"}}, nil
+				}
+				if targetProp.TargetLayer == "world_memory" && opts.MemoryDisabled != nil && opts.MemoryDisabled() {
+					return TriageOutcome{Reply: &ReplyPayload{Text: "Memory 目前已凍結（frozen），暫停批准 world_memory 提案。"}}, nil
 				}
 				prop, state, err := opts.SelfEvolve.Store().ApproveProposal(ctx, owner, propID)
 				if err != nil {

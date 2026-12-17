@@ -309,7 +309,14 @@ func (s *SelfEvolveStore) RecoverInterruptedProposals(ctx context.Context) (int,
 				`SELECT 1 FROM memory_mutation_receipts WHERE device_id = 'assistant-core' AND client_mutation_id = $1 LIMIT 1`,
 				"self-evolve-"+r.id,
 			).Scan(&exists)
-			committed = (qerr == nil)
+			switch {
+			case qerr == nil:
+				committed = true
+			case errors.Is(qerr, sql.ErrNoRows):
+				committed = false
+			default:
+				return recovered, fmt.Errorf("check world_memory receipt for proposal %s: %w", r.id, qerr)
+			}
 		}
 		if committed {
 			if _, err := s.db.ExecContext(ctx,
@@ -329,6 +336,42 @@ func (s *SelfEvolveStore) RecoverInterruptedProposals(ctx context.Context) (int,
 		recovered++
 	}
 	return recovered, nil
+}
+
+// GetProposal fetches a single owner-scoped proposal by ID (returning ErrSelfEvolveNotFound if absent).
+func (s *SelfEvolveStore) GetProposal(ctx context.Context, ownerID, proposalID string) (SelfEvolveProposal, error) {
+	owner := strings.TrimSpace(ownerID)
+	pid := strings.TrimSpace(proposalID)
+	if owner == "" || pid == "" {
+		return SelfEvolveProposal{}, fmt.Errorf("%w: owner_id and proposal_id are required", ErrSelfEvolveInvalid)
+	}
+	var p SelfEvolveProposal
+	var rawIDs string
+	var decided sql.NullTime
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, owner_id, persona_id, target_layer, status, base_version,
+		        proposed_diary_summary, proposed_observations, world_scope, world_subject,
+		        world_statement, rationale, source_diary_ids, applied_version, created_at, decided_at
+		 FROM self_evolve_proposals
+		 WHERE id = $1 AND owner_id = $2`,
+		pid, owner,
+	).Scan(
+		&p.ID, &p.OwnerID, &p.PersonaID, &p.TargetLayer, &p.Status, &p.BaseVersion,
+		&p.ProposedDiarySummary, &p.ProposedObservations, &p.WorldScope, &p.WorldSubject,
+		&p.WorldStatement, &p.Rationale, &rawIDs, &p.AppliedVersion, &p.CreatedAt, &decided,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SelfEvolveProposal{}, ErrSelfEvolveNotFound
+	}
+	if err != nil {
+		return SelfEvolveProposal{}, err
+	}
+	_ = json.Unmarshal([]byte(rawIDs), &p.SourceDiaryIDs)
+	if decided.Valid {
+		t := decided.Time.UTC()
+		p.DecidedAt = &t
+	}
+	return p, nil
 }
 
 // ListUnnotifiedPendingProposals returns up to limit oldest pending proposals whose notified_at is NULL,
