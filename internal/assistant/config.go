@@ -276,6 +276,45 @@ type ImageGenConfig struct {
 	TimeoutSeconds      int    `json:"timeout_seconds,omitempty"`
 }
 
+// MemoryRetrievalConfig tunes recency decay weighting for memory grep/BM25/RRF retrieval.
+type MemoryRetrievalConfig struct {
+	DecayHalfLifeDays float64 `json:"decay_half_life_days,omitempty"` // 7..365 (default 45)
+	DecayFloor        float64 `json:"decay_floor,omitempty"`          // 0.1..1.0 (default 0.35)
+}
+
+func (c MemoryRetrievalConfig) EffectiveDecayHalfLifeDays() float64 {
+	hl, _ := ClampMemoryDecayParams(c.DecayHalfLifeDays, c.DecayFloor)
+	return hl
+}
+
+func (c MemoryRetrievalConfig) EffectiveDecayFloor() float64 {
+	_, fl := ClampMemoryDecayParams(c.DecayHalfLifeDays, c.DecayFloor)
+	return fl
+}
+
+// MemoryTagsConfig controls reuse-first assistant auto-tagging and per-owner active tag cap.
+type MemoryTagsConfig struct {
+	AssistantAutoTag *bool `json:"assistant_auto_tag,omitempty"` // nil defaults to true
+	MaxActiveTags    int   `json:"max_active_tags,omitempty"`    // 20..1000 (default 200)
+}
+
+func (c MemoryTagsConfig) IsAssistantAutoTag() bool {
+	return c.AssistantAutoTag == nil || *c.AssistantAutoTag
+}
+
+func (c MemoryTagsConfig) EffectiveMaxActiveTags() int {
+	if c.MaxActiveTags <= 0 {
+		return DefaultMaxActiveMemoryTags
+	}
+	if c.MaxActiveTags < 20 {
+		return 20
+	}
+	if c.MaxActiveTags > 1000 {
+		return 1000
+	}
+	return c.MaxActiveTags
+}
+
 // Config defines strict fail-fast configuration for assistant-core.
 type Config struct {
 	ListenAddr              string                   `json:"listen_addr"`
@@ -306,6 +345,8 @@ type Config struct {
 	PersonaDigest           PersonaDreamDigestConfig `json:"persona_digest,omitempty"`
 	Notifications           NotificationsConfig      `json:"notifications,omitempty"`
 	Proactive               ProactiveConfig          `json:"proactive,omitempty"`
+	MemoryRetrieval         MemoryRetrievalConfig    `json:"memory_retrieval,omitempty"`
+	MemoryTags              MemoryTagsConfig         `json:"memory_tags,omitempty"`
 	Cockpit                 CockpitConfig            `json:"cockpit,omitempty"`
 	Housekeep               HousekeepConfig          `json:"housekeep,omitempty"`
 	DatabaseURLEnv          string                   `json:"database_url_env,omitempty"`
@@ -433,6 +474,15 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Proactive.Chat.MaxUnanswered <= 0 {
 		c.Proactive.Chat.MaxUnanswered = 1
+	}
+	if c.MemoryRetrieval.DecayHalfLifeDays <= 0 {
+		c.MemoryRetrieval.DecayHalfLifeDays = DefaultMemoryDecayHalfLifeDays
+	}
+	if c.MemoryRetrieval.DecayFloor <= 0 {
+		c.MemoryRetrieval.DecayFloor = DefaultMemoryDecayFloor
+	}
+	if c.MemoryTags.MaxActiveTags <= 0 {
+		c.MemoryTags.MaxActiveTags = DefaultMaxActiveMemoryTags
 	}
 }
 
@@ -612,6 +662,15 @@ func (c Config) Validate() error {
 		if len(cm) > 128 || strings.ContainsAny(cm, " \t\r\n\x00;\"'`$") {
 			return errors.New("proactive.chat.model is invalid")
 		}
+	}
+	if c.MemoryRetrieval.DecayHalfLifeDays != 0 && (c.MemoryRetrieval.DecayHalfLifeDays < MinMemoryDecayHalfLifeDays || c.MemoryRetrieval.DecayHalfLifeDays > MaxMemoryDecayHalfLifeDays) {
+		return errors.New("memory_retrieval.decay_half_life_days must be between 7 and 365")
+	}
+	if c.MemoryRetrieval.DecayFloor != 0 && (c.MemoryRetrieval.DecayFloor < MinMemoryDecayFloor || c.MemoryRetrieval.DecayFloor > MaxMemoryDecayFloor) {
+		return errors.New("memory_retrieval.decay_floor must be between 0.1 and 1.0")
+	}
+	if c.MemoryTags.MaxActiveTags != 0 && (c.MemoryTags.MaxActiveTags < 20 || c.MemoryTags.MaxActiveTags > 1000) {
+		return errors.New("memory_tags.max_active_tags must be between 20 and 1000")
 	}
 	if c.PersonaDigest.Enabled {
 		if strings.TrimSpace(c.PersonaDigest.OwnerID) == "" || strings.TrimSpace(c.PersonaDigest.TelegramChatID) == "" {

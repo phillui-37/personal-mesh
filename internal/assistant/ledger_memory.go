@@ -761,8 +761,9 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 		return 0
 	}
 
-	candidates := make([]contracts.SharedMemoryClaim, 0)
+	candidates := make([]rankedMemoryClaim, 0)
 	excluded := 0
+	suppressPolicyExcluded := len(req.Tags) > 0
 
 	for _, c := range m.claims {
 		if c.OwnerID != req.OwnerID || c.ForgottenAt != nil || c.ClaimStatus == contracts.ClaimForgotten || c.ClaimStatus == contracts.ClaimSuperseded {
@@ -792,82 +793,35 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 		if len(req.Tags) > 0 && !contracts.ClaimHasAllTags(c.Tags, req.Tags) {
 			continue
 		}
+		match := 0
 		if kw != "" {
-			if termRank(*c) == 0 {
+			match = termRank(*c)
+			if match == 0 {
 				continue
 			}
 		}
 		if !contracts.PurposePermitted(req.Purpose, c.AllowedPurposes) ||
 			!contracts.RoutePermitsClaim(req.ModelRoute, c.PermittedRoutes, c.DataClass) {
-			excluded++
+			if !suppressPolicyExcluded {
+				excluded++
+			}
 			continue
 		}
-		candidates = append(candidates, cloneSharedClaim(*c))
+		cl := cloneSharedClaim(*c)
+		if cl.SearchTokens == "" {
+			cl.SearchTokens = FormatSearchTokens(cl.Scope, cl.Subject, cl.ContentBody, cl.Tags)
+		}
+		candidates = append(candidates, rankedMemoryClaim{claim: cl, match: match})
 	}
 
-	docFreq := make(map[string]int)
-	totalDocLen := 0
-	totalDocs := 0
-	for _, claim := range m.claims {
-		if claim.OwnerID != req.OwnerID || claim.ForgottenAt != nil || claim.ClaimStatus == contracts.ClaimForgotten || claim.ClaimStatus == contracts.ClaimSuperseded {
-			continue
-		}
-		c := *claim
-		totalDocs++
-		tokens := strings.Fields(c.SearchTokens)
-		if len(tokens) == 0 {
-			tokens = TokenizeBilingual(c.Scope + " " + c.Subject + " " + c.ContentBody + " " + strings.Join(c.Tags, " "))
-		}
-		totalDocLen += len(tokens)
-		seen := make(map[string]struct{}, len(tokens))
-		for _, token := range tokens {
-			seen[token] = struct{}{}
-		}
-		for token := range seen {
-			docFreq[token]++
-		}
-	}
-	avgDocLen := 0.0
-	if totalDocs > 0 {
-		avgDocLen = float64(totalDocLen) / float64(totalDocs)
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].Pinned != candidates[j].Pinned {
-			return candidates[i].Pinned
-		}
-		if kw != "" {
-			tokensI, tokensJ := strings.Fields(candidates[i].SearchTokens), strings.Fields(candidates[j].SearchTokens)
-			if len(tokensI) == 0 {
-				tokensI = TokenizeBilingual(candidates[i].Scope + " " + candidates[i].Subject + " " + candidates[i].ContentBody + " " + strings.Join(candidates[i].Tags, " "))
-			}
-			if len(tokensJ) == 0 {
-				tokensJ = TokenizeBilingual(candidates[j].Scope + " " + candidates[j].Subject + " " + candidates[j].ContentBody + " " + strings.Join(candidates[j].Tags, " "))
-			}
-			scoreI := ScoreBilingualBM25(queryTokens, tokensI, docFreq, totalDocs, avgDocLen)
-			scoreJ := ScoreBilingualBM25(queryTokens, tokensJ, docFreq, totalDocs, avgDocLen)
-			if scoreI != scoreJ {
-				return scoreI > scoreJ
-			}
-		}
-		vi := verificationRank(candidates[i].VerificationState)
-		vj := verificationRank(candidates[j].VerificationState)
-		if vi != vj {
-			return vi > vj
-		}
-		if !candidates[i].RecordedAt.Equal(candidates[j].RecordedAt) {
-			return candidates[i].RecordedAt.After(candidates[j].RecordedAt)
-		}
-		if candidates[i].CurrentRevision != candidates[j].CurrentRevision {
-			return candidates[i].CurrentRevision > candidates[j].CurrentRevision
-		}
-		return candidates[i].MemoryID < candidates[j].MemoryID
-	})
+	rankEligibleMemoryClaims(candidates, queryTokens, req.SortMode, atTime, req.DecayHalfLifeDays, req.DecayFloor)
 
 	items := make([]contracts.MemoryRetrieveItem, 0, min(len(candidates), maxItems))
 	supplied := make([]contracts.SuppliedRevisionRef, 0, min(len(candidates), maxItems))
 	usedChars := 0
 
-	for _, c := range candidates {
+	for _, candidate := range candidates {
+		c := candidate.claim
 		if len(items) >= maxItems {
 			excluded++
 			continue

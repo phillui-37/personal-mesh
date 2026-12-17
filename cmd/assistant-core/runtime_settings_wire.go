@@ -133,6 +133,10 @@ type runtimeHotReloadRefs struct {
 	notificationsCfg      *assistant.NotificationsConfig
 	proactiveMu           *sync.RWMutex
 	proactiveCfg          *assistant.ProactiveConfig
+	memoryRetrievalMu     *sync.RWMutex
+	memoryRetrievalCfg    *assistant.MemoryRetrievalConfig
+	memoryTagsMu          *sync.RWMutex
+	memoryTagsCfg         *assistant.MemoryTagsConfig
 	quietHoursMu          *sync.RWMutex
 	quietHoursCfg         *reply.QuietHours
 	replyConsumers        []*reply.Consumer
@@ -218,6 +222,15 @@ func cloneProactiveConfig(cfg assistant.ProactiveConfig) assistant.ProactiveConf
 	if cfg.TelegramReactions.OutboundEnabled != nil {
 		v := *cfg.TelegramReactions.OutboundEnabled
 		out.TelegramReactions.OutboundEnabled = &v
+	}
+	return out
+}
+
+func cloneMemoryTagsConfig(cfg assistant.MemoryTagsConfig) assistant.MemoryTagsConfig {
+	out := cfg
+	if cfg.AssistantAutoTag != nil {
+		v := *cfg.AssistantAutoTag
+		out.AssistantAutoTag = &v
 	}
 	return out
 }
@@ -401,6 +414,22 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 			}
 			hotReloaded = append(hotReloaded, "proactive")
 		}
+	}
+	if hasKey("memory_retrieval") {
+		if r.memoryRetrievalMu != nil && r.memoryRetrievalCfg != nil {
+			r.memoryRetrievalMu.Lock()
+			*r.memoryRetrievalCfg = eff.MemoryRetrieval
+			r.memoryRetrievalMu.Unlock()
+		}
+		hotReloaded = append(hotReloaded, "memory_retrieval")
+	}
+	if hasKey("memory_tags") {
+		if r.memoryTagsMu != nil && r.memoryTagsCfg != nil {
+			r.memoryTagsMu.Lock()
+			*r.memoryTagsCfg = cloneMemoryTagsConfig(eff.MemoryTags)
+			r.memoryTagsMu.Unlock()
+		}
+		hotReloaded = append(hotReloaded, "memory_tags")
 	}
 	if hasKey("github_webhook") {
 		if r.holdAllNonOwnerMu != nil && r.holdAllNonOwnerIssues != nil {

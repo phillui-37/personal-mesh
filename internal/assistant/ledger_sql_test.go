@@ -176,6 +176,18 @@ func (c *fakeLedgerConn) query(query string, args []driver.NamedValue) (driver.R
 		}
 	}
 	switch {
+	case strings.HasPrefix(q, "SELECT memory_id, owner_id, tags, data_class, permitted_routes"):
+		return &fakeRows{cols: []string{"memory_id", "owner_id", "tags", "data_class", "permitted_routes"}}, nil
+	case strings.Contains(q, "FROM memory_tags"):
+		if strings.Contains(q, "SELECT tag_id, visibility, archived_at") {
+			return &fakeRows{cols: []string{"tag_id", "visibility", "archived_at"}}, nil
+		}
+		if strings.Contains(q, "SELECT slug FROM memory_tags") {
+			return &fakeRows{cols: []string{"slug"}}, nil
+		}
+		return &fakeRows{cols: []string{"tag_id"}}, nil
+	case strings.Contains(q, "FROM memory_claim_tags"):
+		return &fakeRows{cols: []string{"count"}, data: [][]driver.Value{{int64(0)}}}, nil
 	case strings.HasPrefix(q, "SELECT status FROM memory_conflicts"):
 		rows := &fakeRows{cols: []string{"status"}}
 		if cf := c.state.conflicts[args[0].Value.(string)]; cf != nil && cf.memoryID == args[1].Value && cf.ownerID == args[2].Value {
@@ -486,6 +498,10 @@ func (c *fakeLedgerConn) ExecContext(_ context.Context, query string, args []dri
 	switch {
 	case strings.Contains(q, "UPDATE user_snapshot_slots"):
 		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "INSERT INTO memory_tags"),
+		strings.HasPrefix(q, "DELETE FROM memory_claim_tags"),
+		strings.HasPrefix(q, "INSERT INTO memory_claim_tags"):
+		return driver.RowsAffected(1), nil
 
 	case strings.HasPrefix(q, "INSERT INTO memory_claims"):
 		id := args[0].Value.(string)
@@ -529,8 +545,17 @@ func (c *fakeLedgerConn) ExecContext(_ context.Context, query string, args []dri
 
 	case strings.HasPrefix(q, "UPDATE memory_claims SET current_revision ="):
 		rev := args[0].Value.(int64)
-		id := args[1].Value.(string)
-		c.state.claims[id].currentRevision = rev
+		idIdx := 1
+		if len(args) >= 4 {
+			idIdx = 3
+		}
+		id := args[idIdx].Value.(string)
+		cl := c.state.claims[id]
+		cl.currentRevision = rev
+		if len(args) >= 4 {
+			cl.tags = args[1].Value.(string)
+			cl.searchTokens = args[2].Value.(string)
+		}
 		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "UPDATE memory_claims SET") && strings.Contains(q, "search_tokens = $32"):
 		cl := c.state.claims[args[32].Value.(string)]

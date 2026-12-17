@@ -246,6 +246,8 @@ type ReceptionistOptions struct {
 	TelegramReactionsOutboundEnabled func() bool
 	ApprovalMarkupCleaner            func(ctx context.Context, refID string)
 	ProactiveStore                   *ProactiveStore
+	MemoryAutoTagEnabled             func() bool
+	MemoryMaxActiveTags              func() int
 }
 
 // DefaultReceptionist returns a Lane 1 ReceptionistFunc that:
@@ -566,6 +568,17 @@ func DefaultReceptionistWithOptions(
 					notes = append(notes, memNotes...)
 				}
 			}
+			if !memoryDisabled && (memoryProposeEnabled || (opts.MemoryAutoTagEnabled == nil || opts.MemoryAutoTagEnabled())) && opts.MemoryLedger != nil && memoryProposeOwner != "" && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
+				if reg, ok := opts.MemoryLedger.(MemoryTagRegistry); ok {
+					tctx, tcancel := context.WithTimeout(tCtx, 800*time.Millisecond)
+					if tags, terr := reg.ListTags(tctx, memoryProposeOwner, false, route); terr == nil && len(tags) > 0 {
+						if vocab := FormatTagVocabularyPrompt(tags, 40); vocab != "" {
+							notes = append(notes, vocab)
+						}
+					}
+					tcancel()
+				}
+			}
 			routeAllowsDiary := opts.DiaryRouteAllowed == nil || opts.DiaryRouteAllowed(route)
 			diaryAllowed := !diaryDisabled && routeAllowsDiary
 			diaryOn := false
@@ -668,6 +681,7 @@ func DefaultReceptionistWithOptions(
 		untrustedInContext := hasUntrustedTurn(rt.turns) || refHasUntrustedProactive(reactedRef) || refHasUntrustedProactive(quotedRef)
 		if untrustedInContext {
 			decision.WorkingMemoryOps = nil
+			decision.MemoryTagOps = nil
 			decision.AffectEvent = nil
 			decision.DiaryAppend = nil
 			decision.StickerGen = nil
@@ -696,6 +710,20 @@ func DefaultReceptionistWithOptions(
 			pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
 			_ = SubmitLane1MemoryProposals(pctx, opts.MemoryLedger, memoryProposeOwner, sig.EventID, decision.MemoryProposals)
 			pcancel()
+		}
+		autoTagEnabled := opts.MemoryAutoTagEnabled == nil || opts.MemoryAutoTagEnabled()
+		if !memoryDisabled && autoTagEnabled && !untrustedInContext && decision.Decision != DecisionToolCall && len(decision.MemoryTagOps) > 0 && opts.MemoryLedger != nil && memoryProposeOwner != "" && isInteractiveOwnerSignal(sig) && canReadOwnerMemory(sig, opts) {
+			if reg, ok := opts.MemoryLedger.(MemoryTagRegistry); ok {
+				maxTags := DefaultMaxActiveMemoryTags
+				if opts.MemoryMaxActiveTags != nil {
+					if v := opts.MemoryMaxActiveTags(); v > 0 {
+						maxTags = v
+					}
+				}
+				tctx, tcancel := context.WithTimeout(ctx, 2*time.Second)
+				_, _ = reg.ApplyAssistantTagOps(tctx, memoryProposeOwner, rt.turnRoute, sig.EventID, decision.MemoryTagOps, maxTags)
+				tcancel()
+			}
 		}
 
 		// Bounded 1-step read-only Lane 1 skill execution (e.g. web_search, sticker_search).
@@ -846,6 +874,7 @@ func DefaultReceptionistWithOptions(
 			// Never allow untrusted tool output to mutate working memory,
 			// emit affect/diary/profile proposals, loop into another tool call, or hijack Lane 2 delegation.
 			decision.WorkingMemoryOps = nil
+			decision.MemoryTagOps = nil
 			decision.AffectEvent = nil
 			decision.DiaryAppend = nil
 			decision.MemoryProposals = nil

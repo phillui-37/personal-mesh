@@ -76,6 +76,7 @@ type TriageDecision struct {
 	DiaryAppend      *DiaryAppendOp     `json:"diary_append,omitempty"`
 	AffectEvent      *AffectEvent       `json:"affect_event,omitempty"`
 	MemoryProposals  []MemoryProposalOp `json:"memory_proposals,omitempty"`
+	MemoryTagOps     []MemoryTagOp      `json:"memory_tag_ops,omitempty"`
 	Delegates        []DelegateSpec     `json:"delegates,omitempty"`
 	Decision         DecisionKind       `json:"decision"`
 	TaskID           string             `json:"task_id,omitempty"`

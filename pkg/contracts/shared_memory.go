@@ -345,6 +345,9 @@ type MemoryRetrieveRequest struct {
 	AtTime            *time.Time        `json:"at_time,omitempty"`
 	MaxItems          int               `json:"max_items,omitempty"`
 	MaxChars          int               `json:"max_chars,omitempty"`
+	SortMode          string            `json:"sort_mode,omitempty"`            // "" | "relevance" | "decay_weighted" | "newest"
+	DecayHalfLifeDays float64           `json:"decay_half_life_days,omitempty"` // default 45.0 (clamped 7..365)
+	DecayFloor        float64           `json:"decay_floor,omitempty"`          // default 0.35 (clamped 0.1..1.0)
 }
 
 // MemoryRetrieveItem is a single bounded memory projection with provenance and sensitivity labels.
@@ -369,6 +372,7 @@ type MemoryRetrieveItem struct {
 	EventAt           *time.Time          `json:"event_at,omitempty"`
 	DueAt             *time.Time          `json:"due_at,omitempty"`
 	CompletedAt       *time.Time          `json:"completed_at,omitempty"`
+	RecordedAt        time.Time           `json:"recorded_at,omitempty"`
 	Provenance        SuppliedRevisionRef `json:"provenance"`
 }
 

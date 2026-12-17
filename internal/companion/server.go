@@ -152,6 +152,15 @@ func NewServer(daemon *Daemon) http.Handler {
 	for _, pattern := range []string{"GET /local/memory/embeddings", "PUT /local/memory/embeddings/settings", "POST /local/memory/embeddings/reindex"} {
 		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyMemoryEmbeddings))
 	}
+	for _, pattern := range []string{
+		"GET /local/memory/tags",
+		"POST /local/memory/tags",
+		"PUT /local/memory/tags/{tag_id}",
+		"POST /local/memory/tags/{tag_id}/merge",
+		"DELETE /local/memory/tags/{tag_id}",
+	} {
+		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyMemoryTags))
+	}
 	mux.HandleFunc("POST /local/candidates", server.addCandidate)
 	mux.HandleFunc("POST /local/candidates/{id}/confirm", server.confirm)
 	mux.HandleFunc("POST /local/candidates/{id}/dismiss", server.dismiss)
@@ -1218,6 +1227,40 @@ func (s *Server) proxyProactive(w http.ResponseWriter, r *http.Request) {
 	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
 	if err != nil {
 		write(w, http.StatusBadGateway, map[string]string{"code": "offline", "error": "proactive control plane unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) proxyMemoryTags(w http.ResponseWriter, r *http.Request) {
+	path := strings.Replace(r.URL.Path, "/local/", "/v1/", 1)
+	if !strings.HasPrefix(path, "/v1/memory/tags") || strings.Contains(path, "..") {
+		write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid memory tags path"})
+		return
+	}
+	if r.URL.RawQuery != "" {
+		path += "?" + r.URL.RawQuery
+	}
+	var body any
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<10))
+		if err != nil {
+			write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid memory tag payload"})
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if !json.Valid(raw) {
+				write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid memory tag JSON"})
+				return
+			}
+			body = json.RawMessage(raw)
+		}
+	}
+	code, raw, err := s.d.client.call(r.Context(), r.Method, path, body)
+	if err != nil {
+		write(w, http.StatusBadGateway, map[string]string{"code": "offline", "error": "memory tag registry unavailable"})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

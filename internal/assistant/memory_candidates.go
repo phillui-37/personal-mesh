@@ -2,9 +2,14 @@ package assistant
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +26,7 @@ type MemoryCandidate struct {
 	Rationale        string     `json:"rationale"`
 	Durability       string     `json:"durability"`
 	ValidTo          *time.Time `json:"valid_to,omitempty"`
+	Tags             []string   `json:"tags,omitempty"`
 	Status           string     `json:"status"`
 	EvidenceCount    int        `json:"evidence_count"`
 	NormalizedKey    string     `json:"normalized_key"`
@@ -32,13 +38,20 @@ type MemoryCandidate struct {
 }
 
 type MemoryCandidateStore struct {
-	db   *sql.DB
-	mu   sync.Mutex
-	rows map[string]MemoryCandidate
+	db         *sql.DB
+	instanceID string
+	mu         sync.Mutex
+	rows       map[string]MemoryCandidate
 }
 
 func NewMemoryCandidateStore(db *sql.DB) *MemoryCandidateStore {
-	return &MemoryCandidateStore{db: db, rows: make(map[string]MemoryCandidate)}
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return &MemoryCandidateStore{
+		db:         db,
+		instanceID: "mcinst-" + hex.EncodeToString(b[:]),
+		rows:       make(map[string]MemoryCandidate),
+	}
 }
 
 func memoryCandidateStoreFor(ledger SharedMemoryStore) *MemoryCandidateStore {
@@ -93,8 +106,9 @@ func (s *MemoryCandidateStore) Stage(ctx context.Context, candidate MemoryCandid
 		return false, err
 	}
 	rows.Close()
-	_, err = tx.ExecContext(ctx, `INSERT INTO memory_candidates (id,owner_id,scope,record_type,subject,statement,rationale,durability,valid_to,status,evidence_count,normalized_key,source_signal_id,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',1,$10,$11,$12,$12)`,
-		candidate.ID, candidate.OwnerID, candidate.Scope, candidate.RecordType, candidate.Subject, candidate.Statement, candidate.Rationale, candidate.Durability, candidate.ValidTo, candidate.NormalizedKey, candidate.SourceSignalID, now)
+	tagsJSON := mustJSONOrEmptyArray(contracts.NormalizeMemoryTags(candidate.Tags))
+	_, err = tx.ExecContext(ctx, `INSERT INTO memory_candidates (id,owner_id,scope,record_type,subject,statement,rationale,durability,valid_to,status,evidence_count,normalized_key,source_signal_id,created_at,updated_at,tags) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',1,$10,$11,$12,$12,$13)`,
+		candidate.ID, candidate.OwnerID, candidate.Scope, candidate.RecordType, candidate.Subject, candidate.Statement, candidate.Rationale, candidate.Durability, candidate.ValidTo, candidate.NormalizedKey, candidate.SourceSignalID, now, tagsJSON)
 	if err != nil {
 		return false, err
 	}
@@ -129,27 +143,76 @@ func (s *MemoryCandidateStore) ListPending(ctx context.Context, ownerID string) 
 		sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
 		return out, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,owner_id,scope,record_type,subject,statement,rationale,durability,valid_to,status,evidence_count,normalized_key,source_signal_id,approved_memory_id,created_at,updated_at,decided_at FROM memory_candidates WHERE owner_id=$1 AND status='pending' ORDER BY updated_at DESC`, ownerID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,owner_id,scope,record_type,subject,statement,rationale,durability,valid_to,status,evidence_count,normalized_key,source_signal_id,approved_memory_id,created_at,updated_at,decided_at,tags FROM memory_candidates WHERE owner_id=$1 AND status='pending' ORDER BY updated_at DESC`, ownerID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []MemoryCandidate{}
 	for rows.Next() {
-		var c MemoryCandidate
-		var validTo, decided sql.NullTime
-		if err := rows.Scan(&c.ID, &c.OwnerID, &c.Scope, &c.RecordType, &c.Subject, &c.Statement, &c.Rationale, &c.Durability, &validTo, &c.Status, &c.EvidenceCount, &c.NormalizedKey, &c.SourceSignalID, &c.ApprovedMemoryID, &c.CreatedAt, &c.UpdatedAt, &decided); err != nil {
+		c, err := scanMemoryCandidate(rows)
+		if err != nil {
 			return nil, err
-		}
-		if validTo.Valid {
-			c.ValidTo = &validTo.Time
-		}
-		if decided.Valid {
-			c.DecidedAt = &decided.Time
 		}
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// RecoverInterruptedCandidates reconciles any 'approving' candidate rows left behind by a crashed
+// process instance against memory_mutation_receipts (resetting ONLY on sql.ErrNoRows).
+func (s *MemoryCandidateStore) RecoverInterruptedCandidates(ctx context.Context) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.QueryContext(ctx, `SELECT id, owner_id FROM memory_candidates WHERE status = 'approving' AND claim_instance_id <> $1`, s.instanceID)
+	if err != nil {
+		if isMissingTableErr(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	type staleRow struct{ id, owner string }
+	var stale []staleRow
+	for rows.Next() {
+		var r staleRow
+		if err := rows.Scan(&r.id, &r.owner); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		stale = append(stale, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	now := time.Now().UTC()
+	recovered := 0
+	for _, r := range stale {
+		var exists int
+		qerr := s.db.QueryRowContext(ctx,
+			`SELECT 1 FROM memory_mutation_receipts WHERE device_id = 'assistant-core' AND client_mutation_id = $1 LIMIT 1`,
+			"candidate-approve-"+r.id,
+		).Scan(&exists)
+		switch {
+		case qerr == nil:
+			memID := deterministicID("memory", "candidate", r.id)
+			if _, err := s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='approved', approved_memory_id=$1, decided_at=COALESCE(decided_at,$2), updated_at=$2, claim_instance_id='' WHERE id=$3 AND status='approving'`, memID, now, r.id); err != nil {
+				return recovered, err
+			}
+		case errors.Is(qerr, sql.ErrNoRows):
+			if _, err := s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='pending', updated_at=$1, claim_instance_id='' WHERE id=$2 AND status='approving'`, now, r.id); err != nil {
+				return recovered, err
+			}
+		default:
+			return recovered, fmt.Errorf("check candidate receipt for %s: %w", r.id, qerr)
+		}
+		recovered++
+	}
+	return recovered, nil
 }
 
 func (s *MemoryCandidateStore) Approve(ctx context.Context, ownerID, candidateID string, ledger SharedMemoryStore) (MemoryCandidate, error) {
@@ -158,19 +221,24 @@ func (s *MemoryCandidateStore) Approve(ctx context.Context, ownerID, candidateID
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c, err := scanMemoryCandidate(s.db.QueryRowContext(ctx, `SELECT id,owner_id,scope,record_type,subject,statement,rationale,durability,valid_to,status,evidence_count,normalized_key,source_signal_id,approved_memory_id,created_at,updated_at,decided_at FROM memory_candidates WHERE id=$1 AND owner_id=$2`, candidateID, ownerID))
-	if err != nil {
-		return MemoryCandidate{}, err
-	}
-	if c.Status != "pending" {
-		return MemoryCandidate{}, errors.New("candidate is no longer pending")
-	}
 	if ledger == nil {
 		return MemoryCandidate{}, errors.New("memory ledger is unavailable")
 	}
+	// Atomically claim 'pending' -> 'approving' before mutating the shared ledger.
+	claimRes, err := s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='approving', claim_instance_id=$1, updated_at=$2 WHERE id=$3 AND owner_id=$4 AND status='pending'`, s.instanceID, time.Now().UTC(), candidateID, ownerID)
+	if err != nil {
+		return MemoryCandidate{}, err
+	}
+	if n, _ := claimRes.RowsAffected(); n != 1 {
+		return MemoryCandidate{}, errors.New("candidate is no longer pending")
+	}
+	c, err := scanMemoryCandidate(s.db.QueryRowContext(ctx, `SELECT id,owner_id,scope,record_type,subject,statement,rationale,durability,valid_to,status,evidence_count,normalized_key,source_signal_id,approved_memory_id,created_at,updated_at,decided_at,tags FROM memory_candidates WHERE id=$1 AND owner_id=$2`, candidateID, ownerID))
+	if err != nil {
+		_, _ = s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='pending', claim_instance_id='' WHERE id=$1 AND owner_id=$2 AND status='approving' AND claim_instance_id=$3`, candidateID, ownerID, s.instanceID)
+		return MemoryCandidate{}, err
+	}
 	memoryID := deterministicID("memory", "candidate", c.ID)
-	// Apply ledger mutation outside any candidate transaction so SQLite's single connection
-	// cannot deadlock, relying on deterministic ClientMutationID for idempotency across retries/replicas.
+	// Preserve legacy ClientMutationID ("candidate-approve-" + c.ID) for pre-upgrade idempotency.
 	_, err = ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{
 		OwnerID:           ownerID,
 		DeviceID:          "assistant-core",
@@ -184,22 +252,24 @@ func (s *MemoryCandidateStore) Approve(ctx context.Context, ownerID, candidateID
 		DataClass:         contracts.DataClassPersonal,
 		Scope:             c.Scope,
 		Subject:           c.Subject,
+		Tags:              contracts.NormalizeMemoryTags(c.Tags),
 		ContentBody:       c.Statement,
 		SourceType:        "lane1_candidate_approved",
 		SourceID:          c.SourceSignalID,
 		ValidTo:           c.ValidTo,
 	})
 	if err != nil {
+		_, _ = s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='pending', claim_instance_id='' WHERE id=$1 AND owner_id=$2 AND status='approving' AND claim_instance_id=$3`, c.ID, ownerID, s.instanceID)
 		return MemoryCandidate{}, err
 	}
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='approved',approved_memory_id=$1,decided_at=$2,updated_at=$2 WHERE id=$3 AND owner_id=$4 AND status='pending'`, memoryID, now, c.ID, ownerID)
+	res, err := s.db.ExecContext(ctx, `UPDATE memory_candidates SET status='approved',approved_memory_id=$1,decided_at=$2,updated_at=$2,claim_instance_id='' WHERE id=$3 AND owner_id=$4 AND status='approving' AND claim_instance_id=$5`, memoryID, now, c.ID, ownerID, s.instanceID)
 	if err != nil {
 		return MemoryCandidate{}, err
 	}
 	n, _ := res.RowsAffected()
 	if n != 1 {
-		return MemoryCandidate{}, errors.New("candidate is no longer pending")
+		return MemoryCandidate{}, errors.New("candidate approval claim lost")
 	}
 	c.Status = "approved"
 	c.ApprovedMemoryID = memoryID
@@ -219,7 +289,7 @@ func (s *MemoryCandidateStore) approveMemory(ctx context.Context, ownerID, candi
 		return MemoryCandidate{}, errors.New("memory ledger is unavailable")
 	}
 	memoryID := deterministicID("memory", "candidate", c.ID)
-	_, err := ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{OwnerID: ownerID, DeviceID: "assistant-core", ClientMutationID: "candidate-approve-" + c.ID, Actor: "owner:cockpit", Operation: contracts.MutationCreate, MemoryID: memoryID, RecordType: contracts.ClaimRecordType(c.RecordType), ClaimStatus: contracts.ClaimSupported, VerificationState: contracts.VerifyUserVerified, DataClass: contracts.DataClassPersonal, Scope: c.Scope, Subject: c.Subject, ContentBody: c.Statement, SourceType: "lane1_candidate_approved", SourceID: c.SourceSignalID, ValidTo: c.ValidTo})
+	_, err := ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{OwnerID: ownerID, DeviceID: "assistant-core", ClientMutationID: "candidate-approve-" + c.ID, Actor: "owner:cockpit", Operation: contracts.MutationCreate, MemoryID: memoryID, RecordType: contracts.ClaimRecordType(c.RecordType), ClaimStatus: contracts.ClaimSupported, VerificationState: contracts.VerifyUserVerified, DataClass: contracts.DataClassPersonal, Scope: c.Scope, Subject: c.Subject, Tags: contracts.NormalizeMemoryTags(c.Tags), ContentBody: c.Statement, SourceType: "lane1_candidate_approved", SourceID: c.SourceSignalID, ValidTo: c.ValidTo})
 	if err != nil {
 		return MemoryCandidate{}, err
 	}
@@ -284,12 +354,16 @@ type candidateRowScanner interface{ Scan(...any) error }
 func scanMemoryCandidate(row candidateRowScanner) (MemoryCandidate, error) {
 	var c MemoryCandidate
 	var validTo, decided sql.NullTime
-	err := row.Scan(&c.ID, &c.OwnerID, &c.Scope, &c.RecordType, &c.Subject, &c.Statement, &c.Rationale, &c.Durability, &validTo, &c.Status, &c.EvidenceCount, &c.NormalizedKey, &c.SourceSignalID, &c.ApprovedMemoryID, &c.CreatedAt, &c.UpdatedAt, &decided)
+	var rawTags string
+	err := row.Scan(&c.ID, &c.OwnerID, &c.Scope, &c.RecordType, &c.Subject, &c.Statement, &c.Rationale, &c.Durability, &validTo, &c.Status, &c.EvidenceCount, &c.NormalizedKey, &c.SourceSignalID, &c.ApprovedMemoryID, &c.CreatedAt, &c.UpdatedAt, &decided, &rawTags)
 	if validTo.Valid {
 		c.ValidTo = &validTo.Time
 	}
 	if decided.Valid {
 		c.DecidedAt = &decided.Time
+	}
+	if strings.TrimSpace(rawTags) != "" {
+		_ = json.Unmarshal([]byte(rawTags), &c.Tags)
 	}
 	return c, err
 }
