@@ -1598,6 +1598,65 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 				Reply: &ReplyPayload{Text: fmt.Sprintf("請指定 task ID：/%s <task_id>", cmd.Kind)},
 			}, nil
 		}
+		if (cmd.Kind == "approve" || cmd.Kind == "reject") && strings.HasPrefix(cmd.TaskID, "seprop-") {
+			if !canReadOwnerMemory(sig, opts) {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "Unauthorized: self-evolve proposals can only be decided from a private owner conversation."}}, nil
+			}
+			if opts.SelfEvolve == nil || opts.SelfEvolve.Store() == nil {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "Self-evolve store 未啟用。"}}, nil
+			}
+			owner := nonEmptyOr(strings.TrimSpace(opts.SelfEvolveOwnerID), strings.TrimSpace(opts.AuthorizedOwnerID))
+			if owner == "" {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "未設定 owner_id，無法處理提案。"}}, nil
+			}
+			propID := strings.TrimSpace(cmd.TaskID)
+			var msg string
+			if cmd.Kind == "reject" {
+				if _, err := opts.SelfEvolve.Store().RejectProposal(ctx, owner, propID); err != nil {
+					if errors.Is(err, ErrSelfEvolveNotFound) {
+						return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("提案 %s 已處理或搵唔到。", propID)}}, nil
+					}
+					return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("拒絕提案 %s 失敗：%s", propID, err.Error())}}, nil
+				}
+				msg = fmt.Sprintf("已拒絕 Self-Evolve 提案 %s。", propID)
+			} else {
+				// Enforce persona/memory freeze boundaries before applying.
+				list, _ := opts.SelfEvolve.Store().ListProposals(ctx, owner, defaultSelfEvolvePersonaID, 50)
+				for _, p := range list {
+					if p.ID == propID {
+						if p.TargetLayer == "persona_notes" && opts.PersonaDisabled != nil && opts.PersonaDisabled() {
+							return TriageOutcome{Reply: &ReplyPayload{Text: "Persona 目前已凍結（frozen），暫停批准 persona_notes 提案。"}}, nil
+						}
+						if p.TargetLayer == "world_memory" && opts.MemoryDisabled != nil && opts.MemoryDisabled() {
+							return TriageOutcome{Reply: &ReplyPayload{Text: "Memory 目前已凍結（frozen），暫停批准 world_memory 提案。"}}, nil
+						}
+						break
+					}
+				}
+				prop, state, err := opts.SelfEvolve.Store().ApproveProposal(ctx, owner, propID)
+				if err != nil {
+					if errors.Is(err, ErrSelfEvolveNotFound) || errors.Is(err, ErrSelfEvolveConflict) {
+						return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("提案 %s 無法批准（%s），請於 Cockpit 檢視。", propID, err.Error())}}, nil
+					}
+					return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("批准提案 %s 失敗：%s", propID, err.Error())}}, nil
+				}
+				if prop.TargetLayer == "persona_notes" {
+					msg = fmt.Sprintf("已批准 Self-Evolve 提案 %s（persona v%d）。", propID, state.Version)
+				} else {
+					msg = fmt.Sprintf("已批准 Self-Evolve 提案 %s，已寫入 shared memory。", propID)
+				}
+			}
+			out := TriageOutcome{Reply: &ReplyPayload{Text: msg}}
+			if opts.ApprovalMarkupCleaner != nil {
+				cleaner := opts.ApprovalMarkupCleaner
+				out.afterCommit = func() {
+					cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer ccancel()
+					cleaner(cctx, propID)
+				}
+			}
+			return out, nil
+		}
 		existing, err := store.GetTask(ctx, cmd.TaskID)
 		if errors.Is(err, ErrNotFound) {
 			return TriageOutcome{Reply: &ReplyPayload{Text: fmt.Sprintf("搵唔到任務 %s。", cmd.TaskID)}}, nil
@@ -1676,8 +1735,38 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 			replyMsg = fmt.Sprintf("已拒絕並取消任務 %s。", existing.ID)
 		} else {
 			// Fail closed: every approval MUST carry a complete cryptographic binding
-			// matching the current task revision before any approved execution signal is emitted.
-			if err := ValidateApprovalBinding(existing.ApprovalBinding, existing.Revision); err != nil {
+			// matching the current task revision and unexpired ExpiresAt before any execution signal is emitted.
+			if err := ValidateApprovalBindingAt(existing.ApprovalBinding, existing.Revision, now); err != nil {
+				if errors.Is(err, ErrApprovalExpired) {
+					cp.Status = contracts.TaskCancelled
+					cp.Revision = existing.Revision + 1
+					ev := contracts.TaskEvent{
+						ID:            deterministicID("ev", existing.ID, sig.Source, sig.EventID, "expired"),
+						TaskID:        existing.ID,
+						SignalSource:  sig.Source,
+						SignalEventID: sig.EventID,
+						FromStatus:    contracts.TaskWaitingApproval,
+						ToStatus:      contracts.TaskCancelled,
+						Rationale:     "approval expired before owner confirmation",
+						CreatedAt:     now,
+					}
+					out := TriageOutcome{
+						Task:      &cp,
+						IsNewTask: false,
+						Events:    []contracts.TaskEvent{ev},
+						Reply:     &ReplyPayload{Text: fmt.Sprintf("任務 %s 嘅批核已過期，已自動取消（fail-closed）。", existing.ID)},
+					}
+					if opts.ApprovalMarkupCleaner != nil {
+						cleaner := opts.ApprovalMarkupCleaner
+						tid := existing.ID
+						out.afterCommit = func() {
+							cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer ccancel()
+							cleaner(cctx, tid)
+						}
+					}
+					return out, nil
+				}
 				return TriageOutcome{
 					Reply: &ReplyPayload{Text: fmt.Sprintf("無法批准任務 %s：%s", existing.ID, err.Error())},
 				}, nil
@@ -1723,13 +1812,23 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 			Rationale:     fmt.Sprintf("owner %s via %s", cmd.Kind, sig.Source),
 			CreatedAt:     now,
 		}
-		return TriageOutcome{
+		out := TriageOutcome{
 			Task:      &cp,
 			IsNewTask: false,
 			Events:    []contracts.TaskEvent{ev},
 			Reply:     &ReplyPayload{Text: replyMsg},
 			Offload:   offload,
-		}, nil
+		}
+		if opts.ApprovalMarkupCleaner != nil {
+			cleaner := opts.ApprovalMarkupCleaner
+			tid := existing.ID
+			out.afterCommit = func() {
+				cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer ccancel()
+				cleaner(cctx, tid)
+			}
+		}
+		return out, nil
 
 	case "cancel":
 		if cmd.TaskID == "" {
@@ -1815,9 +1914,17 @@ func redactTelegramQuotedReply(sig contracts.Signal) contracts.Signal {
 	return cp
 }
 
+// ErrApprovalExpired is returned when an approval binding's ExpiresAt timestamp has passed.
+var ErrApprovalExpired = errors.New("approval_binding has expired")
+
 // ValidateApprovalBinding enforces fail-closed cryptographic binding requirements before
 // an approval can transition a task or trigger a privileged execution action.
 func ValidateApprovalBinding(b *contracts.ApprovalBinding, currentRevision int) error {
+	return ValidateApprovalBindingAt(b, currentRevision, time.Now().UTC())
+}
+
+// ValidateApprovalBindingAt validates cryptographic binding requirements at timestamp now.
+func ValidateApprovalBindingAt(b *contracts.ApprovalBinding, currentRevision int, now time.Time) error {
 	if b == nil {
 		return errors.New("missing approval_binding")
 	}
@@ -1827,6 +1934,9 @@ func ValidateApprovalBinding(b *contracts.ApprovalBinding, currentRevision int) 
 	}
 	if strings.TrimSpace(b.PayloadSHA256) == "" {
 		return errors.New("approval_binding.payload_sha256 is required")
+	}
+	if b.ExpiresAt != nil && !b.ExpiresAt.IsZero() && now.UTC().After(b.ExpiresAt.UTC()) {
+		return fmt.Errorf("%w at %s", ErrApprovalExpired, b.ExpiresAt.UTC().Format(time.RFC3339))
 	}
 	if b.TaskRevision > 0 && currentRevision > 0 && b.TaskRevision != currentRevision {
 		return fmt.Errorf("approval_binding.task_revision (%d) does not match task revision (%d)", b.TaskRevision, currentRevision)
@@ -1841,19 +1951,28 @@ func ValidateApprovalBinding(b *contracts.ApprovalBinding, currentRevision int) 
 }
 
 // VerifyApprovalBindingMatch confirms that an execution-time binding matches the task's
-// stored binding across repo, base/head revisions, action, payload digest, and task revision.
+// stored binding across repo, base/head revisions, action, G3 metadata, payload digest, and task revision.
 func VerifyApprovalBindingMatch(stored, provided *contracts.ApprovalBinding, currentRevision int) error {
-	if err := ValidateApprovalBinding(stored, currentRevision); err != nil {
+	return VerifyApprovalBindingMatchAt(stored, provided, currentRevision, time.Now().UTC())
+}
+
+// VerifyApprovalBindingMatchAt validates both bindings at timestamp now and verifies equality.
+func VerifyApprovalBindingMatchAt(stored, provided *contracts.ApprovalBinding, currentRevision int, now time.Time) error {
+	if err := ValidateApprovalBindingAt(stored, currentRevision, now); err != nil {
 		return fmt.Errorf("stored binding invalid: %w", err)
 	}
-	if err := ValidateApprovalBinding(provided, currentRevision); err != nil {
+	if err := ValidateApprovalBindingAt(provided, currentRevision, now); err != nil {
 		return fmt.Errorf("provided binding invalid: %w", err)
 	}
 	if stored.Repo != provided.Repo ||
 		stored.BaseSHA != provided.BaseSHA ||
 		stored.HeadSHA != provided.HeadSHA ||
 		stored.Action != provided.Action ||
-		stored.PayloadSHA256 != provided.PayloadSHA256 {
+		stored.PayloadSHA256 != provided.PayloadSHA256 ||
+		stored.Account != provided.Account ||
+		stored.Target != provided.Target ||
+		stored.ResourceVersion != provided.ResourceVersion ||
+		stored.PolicyRevision != provided.PolicyRevision {
 		return errors.New("approval_binding mismatch against stored task binding")
 	}
 	return nil

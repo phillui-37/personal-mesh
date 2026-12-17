@@ -244,9 +244,11 @@ func formatDiaryDate(now time.Time, tz string) string {
 // SelfEvolveStore persists self-evolve settings, append-only diaries, versioned persona observations,
 // and diffable sleep proposals with SQLite & PostgreSQL parity.
 type SelfEvolveStore struct {
-	db     *sql.DB
-	ledger SharedMemoryStore
-	nowFn  func() time.Time
+	db         *sql.DB
+	ledger     SharedMemoryStore
+	nowFn      func() time.Time
+	decisionMu sync.Mutex
+	instanceID string
 }
 
 // NewSelfEvolveStore creates a SQL-backed SelfEvolveStore.
@@ -255,10 +257,166 @@ func NewSelfEvolveStore(db *sql.DB, ledger SharedMemoryStore) (*SelfEvolveStore,
 		return nil, errors.New("self-evolve store requires non-nil database")
 	}
 	return &SelfEvolveStore{
-		db:     db,
-		ledger: ledger,
-		nowFn:  func() time.Time { return time.Now().UTC() },
+		db:         db,
+		ledger:     ledger,
+		nowFn:      func() time.Time { return time.Now().UTC() },
+		instanceID: randomSelfEvolveID("boot"),
 	}, nil
+}
+
+// RecoverInterruptedProposals reconciles any proposals left in 'approving' by a previous
+// crashed daemon instance (claim_instance_id != current boot token) against memory_mutation_receipts.
+func (s *SelfEvolveStore) RecoverInterruptedProposals(ctx context.Context) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	s.decisionMu.Lock()
+	defer s.decisionMu.Unlock()
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, owner_id, target_layer FROM self_evolve_proposals
+		 WHERE status = 'approving' AND (claim_instance_id = '' OR claim_instance_id <> $1)`,
+		s.instanceID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	type staleRow struct {
+		id, owner, layer string
+	}
+	var stale []staleRow
+	for rows.Next() {
+		var r staleRow
+		if err := rows.Scan(&r.id, &r.owner, &r.layer); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		stale = append(stale, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	recovered := 0
+	now := s.nowFn().UTC()
+	for _, r := range stale {
+		committed := false
+		if r.layer == "world_memory" {
+			var exists int
+			qerr := s.db.QueryRowContext(ctx,
+				`SELECT 1 FROM memory_mutation_receipts WHERE device_id = 'assistant-core' AND client_mutation_id = $1 LIMIT 1`,
+				"self-evolve-"+r.id,
+			).Scan(&exists)
+			committed = (qerr == nil)
+		}
+		if committed {
+			if _, err := s.db.ExecContext(ctx,
+				`UPDATE self_evolve_proposals SET status = 'approved', decided_at = COALESCE(decided_at, $1), claim_instance_id = '' WHERE id = $2 AND status = 'approving'`,
+				now, r.id,
+			); err != nil {
+				return recovered, err
+			}
+		} else {
+			if _, err := s.db.ExecContext(ctx,
+				`UPDATE self_evolve_proposals SET status = 'pending', claim_instance_id = '' WHERE id = $1 AND status = 'approving'`,
+				r.id,
+			); err != nil {
+				return recovered, err
+			}
+		}
+		recovered++
+	}
+	return recovered, nil
+}
+
+// ListUnnotifiedPendingProposals returns up to limit oldest pending proposals whose notified_at is NULL,
+// along with the count of any additional un-notified pending proposals beyond limit.
+func (s *SelfEvolveStore) ListUnnotifiedPendingProposals(ctx context.Context, ownerID string, limit int) ([]SelfEvolveProposal, int, error) {
+	owner := strings.TrimSpace(ownerID)
+	if owner == "" {
+		return nil, 0, fmt.Errorf("%w: owner_id is required", ErrSelfEvolveInvalid)
+	}
+	if limit <= 0 {
+		limit = maxSelfEvolveDigestItems
+	}
+	var total int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM self_evolve_proposals WHERE owner_id = $1 AND status = 'pending' AND notified_at IS NULL`,
+		owner,
+	).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if total == 0 {
+		return nil, 0, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, owner_id, persona_id, target_layer, status, base_version,
+		        proposed_diary_summary, proposed_observations, world_scope, world_subject,
+		        world_statement, rationale, source_diary_ids, applied_version, created_at, decided_at
+		 FROM self_evolve_proposals
+		 WHERE owner_id = $1 AND status = 'pending' AND notified_at IS NULL
+		 ORDER BY created_at ASC, id ASC
+		 LIMIT $2`,
+		owner, limit,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]SelfEvolveProposal, 0, min(total, limit))
+	for rows.Next() {
+		var p SelfEvolveProposal
+		var rawIDs string
+		var decided sql.NullTime
+		if err := rows.Scan(
+			&p.ID, &p.OwnerID, &p.PersonaID, &p.TargetLayer, &p.Status, &p.BaseVersion,
+			&p.ProposedDiarySummary, &p.ProposedObservations, &p.WorldScope, &p.WorldSubject,
+			&p.WorldStatement, &p.Rationale, &rawIDs, &p.AppliedVersion, &p.CreatedAt, &decided,
+		); err != nil {
+			return nil, 0, err
+		}
+		_ = json.Unmarshal([]byte(rawIDs), &p.SourceDiaryIDs)
+		if decided.Valid {
+			t := decided.Time.UTC()
+			p.DecidedAt = &t
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	rem := total - len(out)
+	if rem < 0 {
+		rem = 0
+	}
+	return out, rem, nil
+}
+
+// MarkProposalsNotified marks the given pending proposals as notified so they are not re-sent.
+func (s *SelfEvolveStore) MarkProposalsNotified(ctx context.Context, ownerID string, ids []string, now time.Time) error {
+	owner := strings.TrimSpace(ownerID)
+	if owner == "" || len(ids) == 0 {
+		return nil
+	}
+	if now.IsZero() {
+		now = s.nowFn().UTC()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE self_evolve_proposals SET notified_at = COALESCE(notified_at, $1) WHERE id = $2 AND owner_id = $3`,
+			now.UTC(), strings.TrimSpace(id), owner,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // SetClock overrides time for deterministic tests.
@@ -667,6 +825,8 @@ func (s *SelfEvolveStore) ApproveProposal(ctx context.Context, ownerID, proposal
 	if owner == "" || pid == "" {
 		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, fmt.Errorf("%w: owner_id and proposal_id are required", ErrSelfEvolveInvalid)
 	}
+	s.decisionMu.Lock()
+	defer s.decisionMu.Unlock()
 	now := s.nowFn().UTC()
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -758,9 +918,19 @@ func (s *SelfEvolveStore) ApproveProposal(ctx context.Context, ownerID, proposal
 		if _, err := sanitizeSelfEvolveText(p.WorldStatement, maxDiaryEntryBytes, true); err != nil {
 			return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
 		}
-		// Release the read transaction before calling ledger.ApplyMutation (avoids SQLite
-		// single-connection deadlock and ensures ledger failure keeps proposal pending/retryable).
-		_ = tx.Rollback()
+		claimRes, err := tx.ExecContext(ctx,
+			`UPDATE self_evolve_proposals SET status = 'approving', claim_instance_id = $1 WHERE id = $2 AND owner_id = $3 AND status = 'pending'`,
+			s.instanceID, pid, owner,
+		)
+		if err != nil {
+			return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
+		}
+		if n, _ := claimRes.RowsAffected(); n != 1 {
+			return SelfEvolveProposal{}, SelfEvolvePersonaState{}, fmt.Errorf("%w: proposal is no longer pending", ErrSelfEvolveConflict)
+		}
+		if err := tx.Commit(); err != nil {
+			return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
+		}
 		if _, err := s.ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{
 			OwnerID:           owner,
 			DeviceID:          "assistant-core",
@@ -778,13 +948,21 @@ func (s *SelfEvolveStore) ApproveProposal(ctx context.Context, ownerID, proposal
 			SourceID:          p.ID,
 			Tags:              []string{"self-evolve"},
 		}); err != nil {
+			_, _ = s.db.ExecContext(context.Background(),
+				`UPDATE self_evolve_proposals SET status = 'pending', claim_instance_id = '' WHERE id = $1 AND owner_id = $2 AND status = 'approving' AND claim_instance_id = $3`,
+				pid, owner, s.instanceID,
+			)
 			return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
 		}
-		if _, err := s.db.ExecContext(ctx,
-			`UPDATE self_evolve_proposals SET status = 'approved', applied_version = $1, decided_at = $2 WHERE id = $3 AND owner_id = $4 AND status = 'pending'`,
-			nextVersion, now, pid, owner,
-		); err != nil {
+		finRes, err := s.db.ExecContext(ctx,
+			`UPDATE self_evolve_proposals SET status = 'approved', applied_version = $1, decided_at = $2, claim_instance_id = '' WHERE id = $3 AND owner_id = $4 AND status = 'approving' AND claim_instance_id = $5`,
+			nextVersion, now, pid, owner, s.instanceID,
+		)
+		if err != nil {
 			return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
+		}
+		if n, _ := finRes.RowsAffected(); n != 1 {
+			return SelfEvolveProposal{}, SelfEvolvePersonaState{}, ErrSelfEvolveConflict
 		}
 		p.Status = "approved"
 		p.AppliedVersion = nextVersion
@@ -795,11 +973,15 @@ func (s *SelfEvolveStore) ApproveProposal(ctx context.Context, ownerID, proposal
 		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, fmt.Errorf("%w: unsupported target_layer %q", ErrSelfEvolveInvalid, p.TargetLayer)
 	}
 
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE self_evolve_proposals SET status = 'approved', applied_version = $1, decided_at = $2 WHERE id = $3 AND owner_id = $4 AND status = 'pending'`,
+	finRes, err := tx.ExecContext(ctx,
+		`UPDATE self_evolve_proposals SET status = 'approved', applied_version = $1, decided_at = $2, claim_instance_id = '' WHERE id = $3 AND owner_id = $4 AND status = 'pending'`,
 		nextVersion, now, pid, owner,
-	); err != nil {
+	)
+	if err != nil {
 		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
+	}
+	if n, _ := finRes.RowsAffected(); n != 1 {
+		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, ErrSelfEvolveConflict
 	}
 	if err := tx.Commit(); err != nil {
 		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
@@ -818,6 +1000,8 @@ func (s *SelfEvolveStore) RejectProposal(ctx context.Context, ownerID, proposalI
 	if owner == "" || pid == "" {
 		return SelfEvolveProposal{}, fmt.Errorf("%w: owner_id and proposal_id are required", ErrSelfEvolveInvalid)
 	}
+	s.decisionMu.Lock()
+	defer s.decisionMu.Unlock()
 	now := s.nowFn().UTC()
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE self_evolve_proposals SET status = 'rejected', decided_at = $1 WHERE id = $2 AND owner_id = $3 AND status = 'pending'`,

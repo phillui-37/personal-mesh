@@ -1544,9 +1544,12 @@ func (w webReplyConsumer) Dispatch(_ context.Context, action contracts.OutboxAct
 		if err := w.feed.Append(assistant.WebReply{
 			ActionID:    action.ActionID,
 			TaskID:      action.TaskID,
+			OwnerID:     strings.TrimSpace(rp.OwnerID),
 			DeviceID:    strings.TrimSpace(rp.Address),
+			Kind:        strings.TrimSpace(rp.Kind),
 			Text:        rp.Text,
 			StickerID:   strings.TrimSpace(rp.StickerID),
+			Buttons:     rp.Buttons,
 			Urgency:     rp.Urgency,
 			DeliveredAt: time.Now().UTC(),
 		}); err != nil {

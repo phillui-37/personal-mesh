@@ -15,13 +15,16 @@ const maxRetainedWebReplies = 200
 
 // WebReply is a persisted interactive reply delivered to the Companion Web Portal feed.
 type WebReply struct {
-	ActionID    string    `json:"action_id"`
-	TaskID      string    `json:"task_id"`
-	DeviceID    string    `json:"device_id"`
-	Text        string    `json:"text"`
-	StickerID   string    `json:"sticker_id,omitempty"`
-	Urgency     string    `json:"urgency,omitempty"`
-	DeliveredAt time.Time `json:"delivered_at"`
+	ActionID    string          `json:"action_id"`
+	TaskID      string          `json:"task_id"`
+	OwnerID     string          `json:"owner_id,omitempty"`
+	DeviceID    string          `json:"device_id"`
+	Kind        string          `json:"kind,omitempty"` // "chat" | "proactive_chat" | "approval_alert" | "approval_reminder" | "self_evolve_digest"
+	Text        string          `json:"text"`
+	StickerID   string          `json:"sticker_id,omitempty"`
+	Buttons     [][]ReplyButton `json:"buttons,omitempty"`
+	Urgency     string          `json:"urgency,omitempty"`
+	DeliveredAt time.Time       `json:"delivered_at"`
 }
 
 // WebReplyFeed durably stores reply.web messages so the Companion Web Portal renders
@@ -133,10 +136,16 @@ func (f *WebReplyFeed) Append(item WebReply) error {
 // Ack durably marks a web reply action_id as acknowledged so List hides it from active feeds.
 // When deviceID is non-empty, only replies belonging to that device (or broadcast replies) may be acked.
 func (f *WebReplyFeed) Ack(actionID, deviceID string) error {
+	return f.AckForOwner(actionID, "", deviceID)
+}
+
+// AckForOwner durably marks a web reply action_id acknowledged, enforcing both ownerID and deviceID boundaries.
+func (f *WebReplyFeed) AckForOwner(actionID, ownerID, deviceID string) error {
 	id := strings.TrimSpace(actionID)
 	if id == "" {
 		return errors.New("action_id is required")
 	}
+	owner := strings.TrimSpace(ownerID)
 	dev := strings.TrimSpace(deviceID)
 
 	f.mu.Lock()
@@ -145,6 +154,9 @@ func (f *WebReplyFeed) Ack(actionID, deviceID string) error {
 	found := false
 	for _, item := range f.replies {
 		if item.ActionID == id {
+			if item.OwnerID != "" && (owner == "" || !strings.EqualFold(item.OwnerID, owner)) {
+				return errors.New("reply belongs to a different owner")
+			}
 			if dev != "" && item.DeviceID != "" && item.DeviceID != dev {
 				return errors.New("reply belongs to a different device")
 			}
@@ -163,19 +175,31 @@ func (f *WebReplyFeed) Ack(actionID, deviceID string) error {
 }
 
 // List returns recent unacknowledged web replies newest-first, filtered to deviceID when non-empty.
+// Owner-scoped replies (OwnerID != "") are never exposed through unscoped List calls.
 func (f *WebReplyFeed) List(deviceID string, limit int) []WebReply {
+	return f.ListForOwner("", deviceID, limit)
+}
+
+// ListForOwner returns recent unacknowledged web replies newest-first, strictly enforcing OwnerID isolation.
+func (f *WebReplyFeed) ListForOwner(ownerID, deviceID string, limit int) []WebReply {
 	if limit <= 0 || limit > maxRetainedWebReplies {
 		limit = 50
 	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 
+	owner := strings.TrimSpace(ownerID)
 	dev := strings.TrimSpace(deviceID)
 	out := make([]WebReply, 0, limit)
 	for i := len(f.replies) - 1; i >= 0 && len(out) < limit; i-- {
 		item := f.replies[i]
 		if f.acked[item.ActionID] {
 			continue
+		}
+		if item.OwnerID != "" {
+			if owner == "" || !strings.EqualFold(item.OwnerID, owner) {
+				continue
+			}
 		}
 		if dev != "" && item.DeviceID != "" && item.DeviceID != dev {
 			continue
