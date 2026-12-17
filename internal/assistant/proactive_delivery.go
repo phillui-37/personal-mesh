@@ -811,20 +811,67 @@ func (s *ProactiveStore) ChatGateSnapshot(ctx context.Context, ownerID, tzName s
 		}
 	}
 
-	var lastAlert sql.NullTime
+	var alertCreated time.Time
+	var alertDelivered sql.NullTime
 	err = s.db.QueryRowContext(ctx, `
-		SELECT MAX(COALESCE(delivered_at, created_at))
+		SELECT created_at, delivered_at
 		FROM proactive_turns
 		WHERE owner_id = $1
 		  AND kind IN ('approval_alert', 'self_evolve_digest')
-		  AND status IN ('pending', 'delivered', 'uncertain')`,
+		  AND status IN ('pending', 'delivered', 'uncertain')
+		ORDER BY COALESCE(delivered_at, created_at) DESC
+		LIMIT 1`,
 		owner,
-	).Scan(&lastAlert)
-	if err == nil && lastAlert.Valid {
-		t := lastAlert.Time.UTC()
+	).Scan(&alertCreated, &alertDelivered)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return snap, err
+	}
+	if err == nil {
+		t := alertCreated.UTC()
+		if alertDelivered.Valid {
+			t = alertDelivered.Time.UTC()
+		}
 		snap.LastAlertAt = &t
 	}
 	return snap, nil
+}
+
+// LookupByID fetches a single proactive_turns row by primary key ID.
+func (s *ProactiveStore) LookupByID(ctx context.Context, turnID string) (*ProactiveTurnRecord, error) {
+	if s == nil || s.db == nil || strings.TrimSpace(turnID) == "" {
+		return nil, nil
+	}
+	var r ProactiveTurnRecord
+	var srcRefsRaw string
+	var ackAt, delAt sql.NullTime
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, task_id, outbox_action_id, owner_id, conversation_id, channel, kind, ref_id,
+		       trigger_source, local_only, untrusted_source, source_refs, text, sticker_id,
+		       rationale, status, acknowledged_at, created_at, delivered_at
+		FROM proactive_turns
+		WHERE id = $1`,
+		strings.TrimSpace(turnID),
+	).Scan(
+		&r.ID, &r.TaskID, &r.OutboxActionID, &r.OwnerID, &r.ConversationID, &r.Channel, &r.Kind, &r.RefID,
+		&r.TriggerSource, &r.LocalOnly, &r.UntrustedSource, &srcRefsRaw, &r.Text, &r.StickerID,
+		&r.Rationale, &r.Status, &ackAt, &r.CreatedAt, &delAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(srcRefsRaw), &r.SourceRefs)
+	if ackAt.Valid {
+		t := ackAt.Time.UTC()
+		r.AcknowledgedAt = &t
+	}
+	if delAt.Valid {
+		t := delAt.Time.UTC()
+		r.DeliveredAt = &t
+	}
+	return &r, nil
 }
 
 // RecentUsedSourceRefs returns the set of info_source IDs already mentioned in recent proactive_chat turns.

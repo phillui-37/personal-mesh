@@ -655,9 +655,18 @@ func DefaultReceptionistWithOptions(
 		if !decision.Decision.Valid() {
 			return TriageOutcome{}, fmt.Errorf("invalid lane1 triage decision %q", decision.Decision)
 		}
-		// G2 deterministic full-window fence: when ANY model-visible turn in history originated from
-		// an untrusted external info_source, strip unconfirmed auto side effects and block autonomous delegation.
-		if hasUntrustedTurn(rt.turns) {
+		// G2 deterministic full-window fence: when ANY model-visible turn in history—or an aged-out
+		// quoted/reacted Telegram proactive_chat ref—originated from an untrusted external info_source,
+		// strip unconfirmed auto side effects and block autonomous delegation or existing-task mutation.
+		refHasUntrustedProactive := func(ref *TelegramMessageRef) bool {
+			if ref == nil || ref.Kind != ProactiveKindChat || strings.TrimSpace(ref.RefID) == "" || opts.ProactiveStore == nil {
+				return false
+			}
+			pt, perr := opts.ProactiveStore.LookupByID(ctx, ref.RefID)
+			return perr == nil && pt != nil && (pt.UntrustedSource || strings.EqualFold(strings.TrimSpace(pt.TriggerSource), "info_source"))
+		}
+		untrustedInContext := hasUntrustedTurn(rt.turns) || refHasUntrustedProactive(reactedRef) || refHasUntrustedProactive(quotedRef)
+		if untrustedInContext {
 			decision.WorkingMemoryOps = nil
 			decision.AffectEvent = nil
 			decision.DiaryAppend = nil
@@ -669,6 +678,7 @@ func DefaultReceptionistWithOptions(
 				}
 				decision.Decision = DecisionFastReply
 				decision.ReplyText = fallback
+				decision.TaskID = ""
 				decision.Delegates = nil
 			}
 		}
@@ -843,7 +853,7 @@ func DefaultReceptionistWithOptions(
 				decision.StickerID = ""
 				decision.StickerGen = nil
 			}
-			if hasUntrustedTurn(rt.turns) {
+			if untrustedInContext || hasUntrustedTurn(rt.turns) {
 				decision.StickerGen = nil
 			}
 			if decision.Decision == DecisionToolCall || decision.Decision == DecisionDelegate {

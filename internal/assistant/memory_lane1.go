@@ -680,7 +680,11 @@ func (s *MemoryQuerySkill) formatRawGroundTruthSection(ctx context.Context, quer
 	if routeAware, ok := s.cfg.GroundTruth.(interface {
 		SearchTranscriptsForRoute(ctx context.Context, ownerID, modelRoute, query string, since time.Time, limit int) ([]dreaming.GroundTruthRecord, error)
 	}); ok {
-		turns, _ = routeAware.SearchTranscriptsForRoute(ctx, s.cfg.OwnerID, turnModelRouteFromContext(ctx), query, time.Time{}, limit)
+		route := turnModelRouteFromContext(ctx)
+		if route == "" {
+			route = s.cfg.ModelRoute
+		}
+		turns, _ = routeAware.SearchTranscriptsForRoute(ctx, s.cfg.OwnerID, route, query, time.Time{}, limit)
 	} else {
 		turns, _ = s.cfg.GroundTruth.SearchTranscripts(ctx, query, time.Time{}, limit)
 	}
