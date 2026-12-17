@@ -48,7 +48,8 @@ type TriageRequest struct {
 	diaryEnabled           bool
 	affectEnabled          bool
 	affectMode             string
-	memoryProposeEnabled   bool
+	memoryProposeEnabled     bool
+	memoryAutoTagEnabled     bool
 	stickersEnabled          bool
 	stickersSelfGenEnabled   bool
 	reactionsOutboundEnabled bool
@@ -336,7 +337,11 @@ You may optionally return "diary_append": {"entry":"brief personal reflection on
 	}
 	if req.memoryProposeEnabled {
 		systemPrompt += `
-You may optionally return "memory_proposals": [{"scope":"core","record_type":"preference","subject":"short_key","statement":"concise profile or memory statement","rationale":"why"}] (max 2 items) ONLY when the owner explicitly asks you to remember/save a profile trait, preference, fact, or project note. Proposals are queued as unverified candidates for owner confirmation in Cockpit -> Knowledge (never directly verified, never altering base persona, never storing secrets). Note: /memory is read-only.`
+You may optionally return "memory_proposals": [{"scope":"core","record_type":"preference","subject":"short_key","statement":"concise profile or memory statement","tags":["existing-tag"],"rationale":"why"}] (max 2 items; optional "tags" array max 5 lowercase slugs, reusing existing slugs from REUSABLE MEMORY TAGS first) ONLY when the owner explicitly asks you to remember/save a profile trait, preference, fact, or project note. Proposals are queued as unverified candidates for owner confirmation in Cockpit -> Knowledge (never directly verified, never altering base persona, never storing secrets). Note: /memory is read-only.`
+	}
+	if req.memoryAutoTagEnabled {
+		systemPrompt += `
+You may optionally return "memory_tag_ops": [{"memory_id":"mem-...","expected_revision":1,"add_tags":["existing-tag"],"remove_tags":[]}] (max 3 ops, max 5 tags per op) to organize existing verified memories ALREADY shown in this turn's context or memory_query tool output. Always reuse slugs from REUSABLE MEMORY TAGS first; invent a short lowercase slug only when none fits. Never invent memory_ids or revisions, and omit memory_tag_ops when unnecessary.`
 	}
 	if req.stickersEnabled {
 		systemPrompt += StickerProtocolPrompt(req.stickersSelfGenEnabled)

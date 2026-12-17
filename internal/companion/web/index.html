@@ -2737,6 +2737,9 @@
                       <button type="submit" style="margin: 0;">Add Tag</button>
                     </div>
                   </form>
+                  <div class="toolbar" style="margin-top: 6px;">
+                    <input id="memory-tags-search" type="search" aria-label="Search tags" placeholder="Search tags (slug, name, description)…" style="flex: 1 1 220px; margin: 0;">
+                  </div>
                   <div id="memory-tags-list" style="margin-top: 8px;"></div>
                 </section>
 
@@ -4378,11 +4381,19 @@
       });
 
       let cachedMemoryTags = [];
+      let memoryTagsSearchQuery = "";
+      let editingMemoryTagId = "";
       const renderMemoryTags = (tags) => {
-        cachedMemoryTags = Array.isArray(tags) ? tags : [];
+        if (Array.isArray(tags)) cachedMemoryTags = tags;
         const list = document.getElementById("memory-tags-list");
         const meta = document.getElementById("memory-tags-meta");
         const activeTags = cachedMemoryTags.filter((t) => !t.archived_at);
+        const q = memoryTagsSearchQuery.trim().toLowerCase();
+        const visibleTags = q
+          ? cachedMemoryTags.filter((t) =>
+              `${t.slug || ""} ${t.display_name || ""} ${t.description || ""}`.toLowerCase().includes(q)
+            )
+          : cachedMemoryTags;
         if (meta) {
           meta.textContent = `${activeTags.length} active · ${cachedMemoryTags.length} total`;
         }
@@ -4391,7 +4402,11 @@
           list.replaceChildren(emptyBox("No reusable tags registered yet."));
           return;
         }
-        const rows = cachedMemoryTags.map((tag) => {
+        if (!visibleTags.length) {
+          list.replaceChildren(emptyBox("No tags match your search."));
+          return;
+        }
+        const rows = visibleTags.map((tag) => {
           const card = element("article", "", "card");
           const head = element("div", "", "card-header");
           const title = element("strong", `#${String(tag.slug || "")}`);
@@ -4426,6 +4441,14 @@
             renderMemoriesView();
           });
           actionNodes.push(filterBtn);
+
+          const editBtn = element("button", editingMemoryTagId === tag.tag_id ? "Cancel Edit" : "Edit", "secondary");
+          editBtn.type = "button";
+          editBtn.addEventListener("click", () => {
+            editingMemoryTagId = editingMemoryTagId === tag.tag_id ? "" : String(tag.tag_id || "");
+            renderMemoryTags();
+          });
+          actionNodes.push(editBtn);
 
           const archiveBtn = element("button", tag.archived_at ? "Unarchive" : "Archive", "secondary");
           archiveBtn.type = "button";
@@ -4492,11 +4515,75 @@
 
           actions.replaceChildren(...actionNodes);
           children.push(actions);
+
+          if (editingMemoryTagId === tag.tag_id) {
+            const editRow = element("div", "", "toolbar");
+            editRow.style.gap = "6px";
+            editRow.style.flexWrap = "wrap";
+            const slugInput = document.createElement("input");
+            slugInput.value = String(tag.slug || "");
+            slugInput.placeholder = "slug";
+            slugInput.style.flex = "1 1 120px";
+            slugInput.style.margin = "0";
+            const nameInput = document.createElement("input");
+            nameInput.value = String(tag.display_name || "");
+            nameInput.placeholder = "Display name";
+            nameInput.style.flex = "1 1 120px";
+            nameInput.style.margin = "0";
+            const descInput = document.createElement("input");
+            descInput.value = String(tag.description || "");
+            descInput.placeholder = "Description";
+            descInput.style.flex = "2 1 160px";
+            descInput.style.margin = "0";
+            const visSelect = document.createElement("select");
+            const optShared = document.createElement("option");
+            optShared.value = "shared";
+            optShared.textContent = "shared";
+            const optLocal = document.createElement("option");
+            optLocal.value = "local_only";
+            optLocal.textContent = "local_only";
+            visSelect.replaceChildren(optShared, optLocal);
+            visSelect.value = String(tag.visibility || "shared");
+            visSelect.style.width = "110px";
+            visSelect.style.margin = "0";
+            const saveEditBtn = element("button", "Save Tag", "");
+            saveEditBtn.type = "button";
+            saveEditBtn.style.margin = "0";
+            saveEditBtn.addEventListener("click", async () => {
+              try {
+                await request(`/local/memory/tags/${encodeURIComponent(String(tag.tag_id || ""))}`, {
+                  method: "PUT",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    slug: String(slugInput.value || "").trim().toLowerCase(),
+                    display_name: String(nameInput.value || "").trim(),
+                    description: String(descInput.value || "").trim(),
+                    visibility: String(visSelect.value || "shared").trim()
+                  })
+                });
+                editingMemoryTagId = "";
+                await loadMemoryTags();
+              } catch (error) {
+                showMessage(error.message, true);
+              }
+            });
+            editRow.replaceChildren(slugInput, nameInput, descInput, visSelect, saveEditBtn);
+            children.push(editRow);
+          }
+
           card.replaceChildren(...children);
           return card;
         });
         list.replaceChildren(...rows);
       };
+
+      const memTagSearchEl = document.getElementById("memory-tags-search");
+      if (memTagSearchEl) {
+        memTagSearchEl.addEventListener("input", () => {
+          memoryTagsSearchQuery = String(memTagSearchEl.value || "");
+          renderMemoryTags();
+        });
+      }
 
       const loadMemoryTags = async () => {
         try {
@@ -4859,7 +4946,14 @@
             }
           });
           bar.replaceChildren(confirmBtn, dismissBtn);
-          card.replaceChildren(head, body, meta, bar);
+          const cardNodes = [head, body];
+          if (Array.isArray(candidate.tags) && candidate.tags.length) {
+            const tagRow = element("div", "", "tag-list");
+            tagRow.replaceChildren(...candidate.tags.map((rawTag) => element("span", "#" + String(rawTag || "").trim().toLowerCase(), "badge")));
+            cardNodes.push(tagRow);
+          }
+          cardNodes.push(meta, bar);
+          card.replaceChildren(...cardNodes);
           return card;
         });
         target.replaceChildren(...cards);
@@ -7389,6 +7483,11 @@
                 : "";
               const body = element("pre", previewText);
               const children = [title, body];
+              if (p.target_layer === "world_memory" && Array.isArray(p.world_tags) && p.world_tags.length) {
+                const tagRow = element("div", "", "tag-list");
+                tagRow.replaceChildren(...p.world_tags.map((rawTag) => element("span", "#" + String(rawTag || "").trim().toLowerCase(), "badge")));
+                children.push(tagRow);
+              }
               if (p.target_layer !== "world_memory") {
                 if (p.proposed_observations) children.push(element("pre", `Observations:\n${String(p.proposed_observations)}`));
                 if (p.proposed_diary_summary) children.push(element("pre", `Diary summary:\n${String(p.proposed_diary_summary)}`));

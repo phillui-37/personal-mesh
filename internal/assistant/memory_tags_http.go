@@ -128,7 +128,7 @@ func (s *Server) handleUpdateMemoryTag(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"code": "not_found", "error": err.Error()})
 	case errors.Is(err, ErrMemoryTagInvalid):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": err.Error()})
-	case errors.Is(err, ErrMemoryTagConflict):
+	case errors.Is(err, ErrMemoryTagConflict), errors.Is(err, ErrMemoryTagCapHit):
 		writeJSON(w, http.StatusConflict, map[string]string{"code": "conflict", "error": err.Error()})
 	case err != nil:
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": err.Error()})

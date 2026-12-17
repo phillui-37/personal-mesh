@@ -171,14 +171,22 @@ func syncClaimTagsTx(
 	permittedRoutes []string,
 	assignedBy string,
 	skipArchived bool,
+	maxActive int,
 	now time.Time,
 ) (activeSlugs []string, sharedSlugs []string, err error) {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_claim_tags WHERE memory_id = $1`, memoryID); err != nil {
+	// Only replace links to active (non-archived) tags so archived tag links remain preserved
+	// across claim edits until explicit tag deletion or terminal claim mutation (forget/supersede).
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM memory_claim_tags
+		WHERE memory_id = $1
+		  AND tag_id IN (SELECT tag_id FROM memory_tags WHERE owner_id = $2 AND archived_at IS NULL)`,
+		memoryID, ownerID,
+	); err != nil {
 		if isMissingTableErr(err) {
 			norm := contracts.NormalizeMemoryTags(rawTags)
 			return norm, norm, nil
 		}
-		return nil, nil, fmt.Errorf("clear memory_claim_tags: %w", err)
+		return nil, nil, fmt.Errorf("clear active memory_claim_tags: %w", err)
 	}
 	norm := contracts.NormalizeMemoryTags(rawTags)
 	if len(norm) == 0 {
@@ -202,6 +210,16 @@ func syncClaimTagsTx(
 		).Scan(&tagID, &vis, &archivedAt)
 		switch {
 		case errors.Is(qerr, sql.ErrNoRows):
+			if maxActive > 0 {
+				var activeCount int
+				if cerr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_tags WHERE owner_id = $1 AND archived_at IS NULL`, ownerID).Scan(&activeCount); cerr != nil {
+					return nil, nil, fmt.Errorf("count active memory_tags: %w", cerr)
+				}
+				if activeCount >= maxActive {
+					// Enforce per-owner active-tag cap without blocking memory persistence.
+					continue
+				}
+			}
 			tagID = newMemoryTagID()
 			vis = defaultVis
 			if _, ierr := tx.ExecContext(ctx, `
@@ -251,13 +269,27 @@ func clearClaimTagsTx(ctx context.Context, tx *sql.Tx, memoryID string) error {
 }
 
 // BackfillMemoryTags idempotently populates memory_tags and memory_claim_tags from active
-// memory_claims that carry legacy JSON tags without M-M rows yet.
+// memory_claims that carry legacy JSON tags without M-M rows yet, serialized under the ledger lock.
+// Aggregated tag visibility uses the strictest visibility across all claims sharing (owner_id, slug),
+// and claims containing any local_only tag have their search_tokens rebuilt omitting private slugs.
 func (s *SQLLedger) BackfillMemoryTags(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT memory_id, owner_id, tags, data_class, permitted_routes
+	now := time.Now().UTC()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := lockLedgerMetaTx(ctx, tx); err != nil {
+		if isMissingTableErr(err) {
+			return nil
+		}
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT memory_id, owner_id, scope, subject, COALESCE(content_body, ''), tags, data_class, permitted_routes
 		FROM memory_claims
 		WHERE forgotten_at IS NULL
 		  AND claim_status NOT IN ('forgotten', 'superseded')
@@ -272,47 +304,88 @@ func (s *SQLLedger) BackfillMemoryTags(ctx context.Context) error {
 	type claimRow struct {
 		memoryID        string
 		ownerID         string
+		scope           string
+		subject         string
+		contentBody     string
 		tags            []string
 		dataClass       contracts.DataClass
 		permittedRoutes []string
 	}
-	var pending []claimRow
+	var allClaims []claimRow
+	strictestVis := map[string]string{} // ownerID + "\x00" + slug -> visibility
 	for rows.Next() {
-		var memID, ownerID, rawTags, dc, rawRoutes string
-		if err := rows.Scan(&memID, &ownerID, &rawTags, &dc, &rawRoutes); err != nil {
-			rows.Close()
+		var memID, ownerID, scope, subject, body, rawTags, dc, rawRoutes string
+		if err := rows.Scan(&memID, &ownerID, &scope, &subject, &body, &rawTags, &dc, &rawRoutes); err != nil {
+			_ = rows.Close()
 			return err
 		}
 		var tags, routes []string
 		_ = json.Unmarshal([]byte(rawTags), &tags)
 		_ = json.Unmarshal([]byte(rawRoutes), &routes)
-		if len(tags) == 0 {
+		normTags := contracts.NormalizeMemoryTags(tags)
+		if len(normTags) == 0 {
 			continue
 		}
-		pending = append(pending, claimRow{
+		vis := inferDefaultTagVisibility(contracts.DataClass(dc), routes)
+		for _, rawSl := range normTags {
+			sl, serr := ValidateMemoryTagSlug(rawSl)
+			if serr != nil {
+				continue
+			}
+			key := ownerID + "\x00" + sl
+			if strictestVis[key] != MemoryTagVisibilityLocalOnly {
+				strictestVis[key] = vis
+			}
+		}
+		allClaims = append(allClaims, claimRow{
 			memoryID:        memID,
 			ownerID:         ownerID,
-			tags:            tags,
+			scope:           scope,
+			subject:         subject,
+			contentBody:     body,
+			tags:            normTags,
 			dataClass:       contracts.DataClass(dc),
 			permittedRoutes: routes,
 		})
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return rowsErr
 	}
-	rows.Close()
-	if len(pending) == 0 {
-		return nil
+	if len(allClaims) == 0 {
+		return tx.Commit()
 	}
 
-	now := time.Now().UTC()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	// Pre-create missing memory_tags rows with the strictest aggregated visibility per (owner, slug).
+	for key, vis := range strictestVis {
+		parts := strings.SplitN(key, "\x00", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		ownerID, slug := parts[0], parts[1]
+		var existingID string
+		qerr := tx.QueryRowContext(ctx, `SELECT tag_id FROM memory_tags WHERE owner_id = $1 AND slug = $2`, ownerID, slug).Scan(&existingID)
+		if errors.Is(qerr, sql.ErrNoRows) {
+			if _, ierr := tx.ExecContext(ctx, `
+				INSERT INTO memory_tags (tag_id, owner_id, slug, display_name, description, visibility, source, created_at, updated_at)
+				VALUES ($1, $2, $3, '', '', $4, $5, $6, $6)`,
+				newMemoryTagID(), ownerID, slug, vis, MemoryTagSourceBackfill, now,
+			); ierr != nil {
+				if isMissingTableErr(ierr) {
+					return nil
+				}
+				return fmt.Errorf("backfill insert memory_tag %q: %w", slug, ierr)
+			}
+		} else if qerr != nil {
+			if isMissingTableErr(qerr) {
+				return nil
+			}
+			return qerr
+		}
 	}
-	defer func() { _ = tx.Rollback() }()
-	for _, c := range pending {
+
+	for _, c := range allClaims {
 		var existingLinks int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_claim_tags WHERE memory_id = $1`, c.memoryID).Scan(&existingLinks); err != nil {
 			if isMissingTableErr(err) {
@@ -323,8 +396,16 @@ func (s *SQLLedger) BackfillMemoryTags(ctx context.Context) error {
 		if existingLinks > 0 {
 			continue
 		}
-		if _, _, err := syncClaimTagsTx(ctx, tx, c.ownerID, c.memoryID, c.tags, c.dataClass, c.permittedRoutes, MemoryTagSourceBackfill, false, now); err != nil {
+		activeSlugs, sharedSlugs, err := syncClaimTagsTx(ctx, tx, c.ownerID, c.memoryID, c.tags, c.dataClass, c.permittedRoutes, MemoryTagSourceBackfill, false, 0, now)
+		if err != nil {
 			return err
+		}
+		if len(sharedSlugs) < len(activeSlugs) {
+			// Rebuild search_tokens omitting local_only tag slugs so external keyword queries cannot probe them.
+			newTokens := FormatSearchTokens(c.scope, c.subject, c.contentBody, sharedSlugs)
+			if _, uerr := tx.ExecContext(ctx, `UPDATE memory_claims SET search_tokens = $1 WHERE memory_id = $2`, newTokens, c.memoryID); uerr != nil {
+				return fmt.Errorf("rebuild backfilled search_tokens for %s: %w", c.memoryID, uerr)
+			}
 		}
 	}
 	return tx.Commit()
@@ -735,6 +816,15 @@ func (s *SQLLedger) UpdateTag(ctx context.Context, ownerID, tagID string, req Me
 			cur.ArchivedAt = &ts
 			needsClaimSync = true
 		} else if !*req.Archived && cur.ArchivedAt != nil {
+			// Enforce per-owner active-tag cap on unarchive under the ledger lock.
+			maxActive := s.effectiveMaxActiveTags()
+			var activeCount int
+			if cerr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_tags WHERE owner_id = $1 AND archived_at IS NULL`, owner).Scan(&activeCount); cerr != nil {
+				return MemoryTag{}, cerr
+			}
+			if activeCount >= maxActive {
+				return MemoryTag{}, fmt.Errorf("%w: active tag limit (%d) reached", ErrMemoryTagCapHit, maxActive)
+			}
 			cur.ArchivedAt = nil
 			needsClaimSync = true
 		}
@@ -956,7 +1046,8 @@ func (s *SQLLedger) ApplyAssistantTagOps(
 		}
 
 		changed := false
-		// Remove tags (bounded).
+		isLocalTurn := IsLocalModelRoute(turnRoute)
+		// Remove tags (bounded; enforce route visibility and non-archived status inside transaction).
 		remTags := op.RemoveTags
 		if len(remTags) > MaxTagsPerAssistantOp {
 			remTags = remTags[:MaxTagsPerAssistantOp]
@@ -966,8 +1057,15 @@ func (s *SQLLedger) ApplyAssistantTagOps(
 			if serr != nil {
 				continue
 			}
-			var tagID string
-			if qerr := tx.QueryRowContext(ctx, `SELECT tag_id FROM memory_tags WHERE owner_id = $1 AND slug = $2`, owner, slug).Scan(&tagID); qerr != nil {
+			var tagID, tagVis string
+			var archivedAt sql.NullTime
+			if qerr := tx.QueryRowContext(ctx, `SELECT tag_id, visibility, archived_at FROM memory_tags WHERE owner_id = $1 AND slug = $2`, owner, slug).Scan(&tagID, &tagVis, &archivedAt); qerr != nil {
+				continue
+			}
+			if archivedAt.Valid {
+				continue
+			}
+			if !isLocalTurn && tagVis != MemoryTagVisibilityShared {
 				continue
 			}
 			res, derr := tx.ExecContext(ctx, `DELETE FROM memory_claim_tags WHERE memory_id = $1 AND tag_id = $2`, memID, tagID)
@@ -978,7 +1076,7 @@ func (s *SQLLedger) ApplyAssistantTagOps(
 			}
 		}
 
-		// Add tags (bounded, reuse-first, skip archived, enforce maxActive cap under lock).
+		// Add tags (bounded, reuse-first, skip archived, enforce route visibility + maxActive cap under lock).
 		addTags := op.AddTags
 		if len(addTags) > MaxTagsPerAssistantOp {
 			addTags = addTags[:MaxTagsPerAssistantOp]
@@ -989,10 +1087,13 @@ func (s *SQLLedger) ApplyAssistantTagOps(
 			if serr != nil {
 				continue
 			}
-			var tagID string
+			var tagID, tagVis string
 			var archivedAt sql.NullTime
-			qerr := tx.QueryRowContext(ctx, `SELECT tag_id, archived_at FROM memory_tags WHERE owner_id = $1 AND slug = $2`, owner, slug).Scan(&tagID, &archivedAt)
+			qerr := tx.QueryRowContext(ctx, `SELECT tag_id, visibility, archived_at FROM memory_tags WHERE owner_id = $1 AND slug = $2`, owner, slug).Scan(&tagID, &tagVis, &archivedAt)
 			if errors.Is(qerr, sql.ErrNoRows) {
+				if !isLocalTurn && defaultVis != MemoryTagVisibilityShared {
+					continue
+				}
 				var activeCount int
 				if cerr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_tags WHERE owner_id = $1 AND archived_at IS NULL`, owner).Scan(&activeCount); cerr != nil || activeCount >= maxActive {
 					continue
@@ -1006,6 +1107,8 @@ func (s *SQLLedger) ApplyAssistantTagOps(
 					continue
 				}
 			} else if qerr != nil || archivedAt.Valid {
+				continue
+			} else if !isLocalTurn && tagVis != MemoryTagVisibilityShared {
 				continue
 			}
 			res, ierr := tx.ExecContext(ctx, `
@@ -1082,6 +1185,23 @@ func filterTagsForExternalRoute(tags []string, localOnlySlugs map[string]bool) [
 			continue
 		}
 		out = append(out, t)
+	}
+	return out
+}
+
+// filterTagsAllowlist keeps only tags positively authorized in allowed (fail-closed projection).
+func filterTagsAllowlist(tags []string, allowed map[string]bool) []string {
+	if len(tags) == 0 {
+		return tags
+	}
+	if len(allowed) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(tags))
+	for _, t := range tags {
+		if allowed[strings.ToLower(strings.TrimSpace(t))] {
+			out = append(out, t)
+		}
 	}
 	return out
 }

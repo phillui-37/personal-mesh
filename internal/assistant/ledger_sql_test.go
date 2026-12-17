@@ -176,8 +176,8 @@ func (c *fakeLedgerConn) query(query string, args []driver.NamedValue) (driver.R
 		}
 	}
 	switch {
-	case strings.HasPrefix(q, "SELECT memory_id, owner_id, tags, data_class, permitted_routes"):
-		return &fakeRows{cols: []string{"memory_id", "owner_id", "tags", "data_class", "permitted_routes"}}, nil
+	case strings.HasPrefix(q, "SELECT memory_id, owner_id, scope, subject, COALESCE(content_body, ''), tags, data_class, permitted_routes"):
+		return &fakeRows{cols: []string{"memory_id", "owner_id", "scope", "subject", "content_body", "tags", "data_class", "permitted_routes"}}, nil
 	case strings.Contains(q, "FROM memory_tags"):
 		if strings.Contains(q, "SELECT tag_id, visibility, archived_at") {
 			return &fakeRows{cols: []string{"tag_id", "visibility", "archived_at"}}, nil

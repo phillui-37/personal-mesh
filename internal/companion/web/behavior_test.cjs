@@ -2059,6 +2059,27 @@ const run = async () => {
   assert.ok(get("memory-tags-list").textContent.includes(hostile));
   assert.equal(get("memory-tag-slug").value, "");
 
+  // Search filter + inline Edit/Rename flow on Tag Registry
+  get("memory-tags-search").value = "gpu";
+  await get("memory-tags-search").dispatch("input");
+  assert.equal(get("memory-tags-list").children.length, 1);
+  get("memory-tags-search").value = "";
+  await get("memory-tags-search").dispatch("input");
+  assert.equal(get("memory-tags-list").children.length, 2);
+
+  await findSEButtons(get("memory-tags-list"), "Edit")[0].dispatch("click");
+  enqueue("PUT", "/local/memory/tags/mtag-1", response(200, {
+    tag_id: "mtag-1", slug: "infra-gpu", display_name: "Infra GPU", description: "Nodes " + hostile, visibility: "local_only", claim_count: 2
+  }));
+  enqueue("GET", "/local/memory/tags?include_archived=true", response(200, {
+    tags: [
+      { tag_id: "mtag-1", slug: "infra-gpu", display_name: "Infra GPU", description: "Nodes " + hostile, visibility: "local_only", claim_count: 2 },
+      { tag_id: "mtag-2", slug: "infra", display_name: "Infra", description: "Core infra", visibility: "shared", claim_count: 5 }
+    ]
+  }));
+  await findSEButtons(get("memory-tags-list"), "Save Tag")[0].dispatch("click");
+  assert.ok(calls.some((c) => c.method === "PUT" && c.url === "/local/memory/tags/mtag-1"));
+
   enqueue("PUT", "/local/memory/tags/mtag-1", response(200, {
     tag: { tag_id: "mtag-1", slug: "infra-gpu", visibility: "local_only", archived_at: "2026-12-17T02:00:00Z", claim_count: 2 }
   }));
