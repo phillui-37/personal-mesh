@@ -2720,6 +2720,26 @@
                   </form>
                 </section>
 
+                <section id="memory-tags-card">
+                  <h2>
+                    <span>Reusable Tag Registry</span>
+                    <span id="memory-tags-meta" class="badge">Loading…</span>
+                  </h2>
+                  <form id="memory-tag-create-form">
+                    <div class="toolbar" style="margin-top: 0; flex-wrap: wrap; gap: 8px;">
+                      <input id="memory-tag-slug" aria-label="Tag slug" placeholder="slug (e.g. infra-gpu)" required style="flex: 1 1 140px; margin: 0;">
+                      <input id="memory-tag-display-name" aria-label="Tag display name" placeholder="Display name (optional)" style="flex: 1 1 150px; margin: 0;">
+                      <input id="memory-tag-description" aria-label="Tag description" placeholder="Description (optional)" style="flex: 2 1 180px; margin: 0;">
+                      <select id="memory-tag-visibility" aria-label="Tag visibility" style="width: 120px; margin: 0;">
+                        <option value="shared">shared</option>
+                        <option value="local_only">local_only</option>
+                      </select>
+                      <button type="submit" style="margin: 0;">Add Tag</button>
+                    </div>
+                  </form>
+                  <div id="memory-tags-list" style="margin-top: 8px;"></div>
+                </section>
+
                 <section>
                   <h2>Memory Store</h2>
                   <div class="two-col-grid">
@@ -3180,6 +3200,12 @@
                     <label><input id="cfg-diary-local-only" name="diary_local_only" type="checkbox"> Restrict Self-Evolve diary context &amp; queries to local model routes only (hot-reload)</label>
                     <label><input id="cfg-ops-logs-enabled" name="ops_logs_enabled" type="checkbox"> Enable read-only ops/Dagu/dispatch log inspection (<code>ops_logs</code> skill &amp; <code>/logs</code>, hot-reload)</label>
                     <label><input id="cfg-ops-logs-local-only" name="ops_logs_local_only" type="checkbox"> Restrict Lane 1 <code>ops_logs</code> summaries to local model routes only (hot-reload)</label>
+                    <label><input id="cfg-mem-auto-tag" name="assistant_auto_tag" type="checkbox"> Allow reuse-first assistant auto-tagging on memory recall &amp; proposals (hot-reload)</label>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 140px;">Decay Half-Life (days, 7–365)<input id="cfg-mem-decay-halflife" name="decay_half_life_days" type="number" min="7" max="365" step="1" value="45"></label>
+                      <label style="flex: 1 1 130px;">Decay Floor (0.1–1.0)<input id="cfg-mem-decay-floor" name="decay_floor" type="number" min="0.1" max="1.0" step="0.05" value="0.35"></label>
+                      <label style="flex: 1 1 140px;">Max Active Tags (20–1000)<input id="cfg-mem-max-tags" name="max_active_tags" type="number" min="20" max="1000" step="10" value="200"></label>
+                    </div>
                     <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
                       <label style="flex: 1 1 120px;">Log Level (hot-reload)
                         <select id="cfg-log-level" name="log_level">
@@ -4349,6 +4375,169 @@
       document.getElementById("emb-reindex-btn").addEventListener("click", async () => {
         await request("/local/memory/embeddings/reindex", {method:"POST"});
         await loadMemoryEmbeddings();
+      });
+
+      let cachedMemoryTags = [];
+      const renderMemoryTags = (tags) => {
+        cachedMemoryTags = Array.isArray(tags) ? tags : [];
+        const list = document.getElementById("memory-tags-list");
+        const meta = document.getElementById("memory-tags-meta");
+        const activeTags = cachedMemoryTags.filter((t) => !t.archived_at);
+        if (meta) {
+          meta.textContent = `${activeTags.length} active · ${cachedMemoryTags.length} total`;
+        }
+        if (!list) return;
+        if (!cachedMemoryTags.length) {
+          list.replaceChildren(emptyBox("No reusable tags registered yet."));
+          return;
+        }
+        const rows = cachedMemoryTags.map((tag) => {
+          const card = element("article", "", "card");
+          const head = element("div", "", "card-header");
+          const title = element("strong", `#${String(tag.slug || "")}`);
+          const badges = element("div", "", "toolbar");
+          badges.style.marginTop = "0";
+          badges.style.gap = "6px";
+          const visBadge = element("span", String(tag.visibility || "shared"), "badge");
+          const countBadge = element("span", `${Number(tag.claim_count || 0)} claims`, "badge");
+          const badgeNodes = [visBadge, countBadge];
+          if (tag.archived_at) {
+            badgeNodes.push(element("span", "archived", "badge"));
+          }
+          badges.replaceChildren(...badgeNodes);
+          head.replaceChildren(title, badges);
+          const children = [head];
+          const detailParts = [];
+          if (tag.display_name && tag.display_name !== tag.slug) detailParts.push(String(tag.display_name));
+          if (tag.description) detailParts.push(String(tag.description));
+          if (detailParts.length) {
+            children.push(element("p", detailParts.join(" — "), "card-meta"));
+          }
+          const actions = element("div", "", "toolbar");
+          actions.style.gap = "6px";
+          actions.style.flexWrap = "wrap";
+          const actionNodes = [];
+
+          const filterBtn = element("button", "Filter", "ghost");
+          filterBtn.type = "button";
+          filterBtn.addEventListener("click", () => {
+            const slug = String(tag.slug || "").toLowerCase();
+            memoryActiveTag = memoryActiveTag === slug ? "" : slug;
+            renderMemoriesView();
+          });
+          actionNodes.push(filterBtn);
+
+          const archiveBtn = element("button", tag.archived_at ? "Unarchive" : "Archive", "secondary");
+          archiveBtn.type = "button";
+          archiveBtn.addEventListener("click", async () => {
+            try {
+              await request(`/local/memory/tags/${encodeURIComponent(String(tag.tag_id || ""))}`, {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ archived: !tag.archived_at })
+              });
+              await loadMemoryTags();
+            } catch (error) {
+              showMessage(error.message, true);
+            }
+          });
+          actionNodes.push(archiveBtn);
+
+          const mergeTargets = activeTags.filter((other) => other.tag_id !== tag.tag_id);
+          if (mergeTargets.length > 0) {
+            const targetSelect = document.createElement("select");
+            targetSelect.title = `Merge target for ${String(tag.slug || "")}`;
+            targetSelect.style.width = "auto";
+            targetSelect.style.margin = "0";
+            const opts = mergeTargets.map((other) => {
+              const opt = document.createElement("option");
+              opt.value = String(other.tag_id || "");
+              opt.textContent = `#${String(other.slug || "")}`;
+              return opt;
+            });
+            targetSelect.replaceChildren(...opts);
+            targetSelect.value = String(mergeTargets[0].tag_id || "");
+            const mergeBtn = element("button", "Merge", "secondary");
+            mergeBtn.type = "button";
+            mergeBtn.addEventListener("click", async () => {
+              const targetTagId = String(targetSelect.value || "").trim();
+              if (!targetTagId) return;
+              try {
+                await request(`/local/memory/tags/${encodeURIComponent(String(tag.tag_id || ""))}/merge`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ target_tag_id: targetTagId })
+                });
+                await loadMemoryTags();
+              } catch (error) {
+                showMessage(error.message, true);
+              }
+            });
+            actionNodes.push(targetSelect, mergeBtn);
+          }
+
+          const deleteBtn = element("button", "Delete", "secondary");
+          deleteBtn.type = "button";
+          deleteBtn.addEventListener("click", async () => {
+            try {
+              await request(`/local/memory/tags/${encodeURIComponent(String(tag.tag_id || ""))}`, {
+                method: "DELETE"
+              });
+              await loadMemoryTags();
+            } catch (error) {
+              showMessage(error.message, true);
+            }
+          });
+          actionNodes.push(deleteBtn);
+
+          actions.replaceChildren(...actionNodes);
+          children.push(actions);
+          card.replaceChildren(...children);
+          return card;
+        });
+        list.replaceChildren(...rows);
+      };
+
+      const loadMemoryTags = async () => {
+        try {
+          const data = await request("/local/memory/tags?include_archived=true");
+          renderMemoryTags(data?.tags || []);
+        } catch (error) {
+          const meta = document.getElementById("memory-tags-meta");
+          if (meta) meta.textContent = "Unavailable";
+        }
+      };
+
+      document.getElementById("memory-tag-create-form")?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const slugEl = document.getElementById("memory-tag-slug");
+        const nameEl = document.getElementById("memory-tag-display-name");
+        const descEl = document.getElementById("memory-tag-description");
+        const visEl = document.getElementById("memory-tag-visibility");
+        const slug = String(slugEl?.value || "").trim().toLowerCase();
+        if (!slug) {
+          showMessage("Tag slug is required.", true);
+          return;
+        }
+        try {
+          await request("/local/memory/tags", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              slug,
+              display_name: String(nameEl?.value || "").trim(),
+              description: String(descEl?.value || "").trim(),
+              visibility: String(visEl?.value || "shared").trim()
+            })
+          });
+          if (slugEl) slugEl.value = "";
+          if (nameEl) nameEl.value = "";
+          if (descEl) descEl.value = "";
+          if (visEl) visEl.value = "shared";
+          await loadMemoryTags();
+        } catch (error) {
+          showMessage(error.message, true);
+        }
       });
 
       const showMessage = (message, isError = false) => {
@@ -8087,6 +8276,10 @@
         settingsSetCheck("cfg-diary-local-only", eff.diary_local_only);
         settingsSetCheck("cfg-ops-logs-enabled", eff.ops_logs_enabled !== false);
         settingsSetCheck("cfg-ops-logs-local-only", eff.ops_logs_local_only);
+        settingsSetCheck("cfg-mem-auto-tag", eff.memory_tags?.assistant_auto_tag !== false);
+        settingsSetVal("cfg-mem-decay-halflife", eff.memory_retrieval?.decay_half_life_days ?? 45);
+        settingsSetVal("cfg-mem-decay-floor", eff.memory_retrieval?.decay_floor ?? 0.35);
+        settingsSetVal("cfg-mem-max-tags", eff.memory_tags?.max_active_tags ?? 200);
         settingsSetVal("cfg-log-level", eff.log_level || "info");
         settingsSetVal("cfg-poll-ms", eff.poll_interval_ms || 500);
         settingsSetVal("cfg-dispatch-ms", eff.dispatch_interval_ms || 500);
@@ -8441,6 +8634,14 @@
             diary_local_only: Boolean(document.getElementById("cfg-diary-local-only")?.checked),
             ops_logs_enabled: Boolean(document.getElementById("cfg-ops-logs-enabled")?.checked),
             ops_logs_local_only: Boolean(document.getElementById("cfg-ops-logs-local-only")?.checked),
+            memory_retrieval: {
+              decay_half_life_days: Number(document.getElementById("cfg-mem-decay-halflife")?.value || 45),
+              decay_floor: Number(document.getElementById("cfg-mem-decay-floor")?.value || 0.35)
+            },
+            memory_tags: {
+              assistant_auto_tag: Boolean(document.getElementById("cfg-mem-auto-tag")?.checked),
+              max_active_tags: settingsNum("cfg-mem-max-tags", 200)
+            },
             log_level: String(document.getElementById("cfg-log-level")?.value || "info").trim(),
             poll_interval_ms: settingsNum("cfg-poll-ms", 500),
             dispatch_interval_ms: settingsNum("cfg-dispatch-ms", 500),
@@ -8974,6 +9175,7 @@
           request("/local/outbox"),
           request("/local/memory-candidates"),
           loadMemoryEmbeddings(),
+          loadMemoryTags(),
           refreshHandoffs(),
           refreshRoutines(),
           refreshA2ARooms(),

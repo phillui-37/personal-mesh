@@ -100,6 +100,14 @@ type SharedMemoryContextConfig struct {
 	Embeddings      *MemoryEmbeddingStore
 	EmbeddingClient EmbeddingClient
 	GroundTruth     dreaming.GroundTruthSource
+	DecayParamsFn   func() (halfLifeDays float64, floor float64)
+}
+
+func (c SharedMemoryContextConfig) decayParams() (float64, float64) {
+	if c.DecayParamsFn != nil {
+		return ClampMemoryDecayParams(c.DecayParamsFn())
+	}
+	return DefaultMemoryDecayHalfLifeDays, DefaultMemoryDecayFloor
 }
 
 func (c SharedMemoryContextConfig) effectiveRoute(ctx context.Context) string {
@@ -194,12 +202,14 @@ func BuildSharedMemoryContextNotesForQuery(ctx context.Context, cfg SharedMemory
 		}
 	}
 	add(resp.Items)
+	decayHalfLife, decayFloor := cfg.decayParams()
 	if meaningful {
 		matched, retrieveErr := cfg.Ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
 			RequestID: nextLane1MemoryRequestID("lane1-query"),
 			OwnerID:   cfg.OwnerID, Actor: "assistant:lane1", DeviceID: "assistant-core",
 			Purpose: cfg.Purpose, ModelRoute: cfg.ModelRoute, Keyword: query,
 			MaxItems: 8, MaxChars: cfg.MaxChars, IncludeUnverified: boolPointer(false),
+			SortMode: MemorySortDecayWeighted, DecayHalfLifeDays: decayHalfLife, DecayFloor: decayFloor,
 		})
 		if retrieveErr != nil {
 			return nil, retrieveErr
@@ -254,6 +264,8 @@ func BuildSharedMemoryContextNotesForQuery(ctx context.Context, cfg SharedMemory
 						}
 						ordered := make([]ranked, 0, len(fused))
 						for _, v := range fused {
+							decay := MemoryDecayWeight(v.item.Pinned, v.item.EventAt, v.item.RecordedAt, now, decayHalfLife, decayFloor)
+							v.score *= decay
 							ordered = append(ordered, v)
 						}
 						sort.Slice(ordered, func(i, j int) bool {
@@ -284,6 +296,7 @@ func BuildSharedMemoryContextNotesForQuery(ctx context.Context, cfg SharedMemory
 				OwnerID:   cfg.OwnerID, Actor: "assistant:lane1", DeviceID: "assistant-core",
 				Purpose: cfg.Purpose, ModelRoute: cfg.ModelRoute,
 				MaxItems: 4 - len(claims), MaxChars: cfg.MaxChars, IncludeUnverified: boolPointer(false),
+				SortMode: MemorySortDecayWeighted, DecayHalfLifeDays: decayHalfLife, DecayFloor: decayFloor,
 			})
 			if recentErr != nil {
 				return nil, recentErr
@@ -297,6 +310,7 @@ func BuildSharedMemoryContextNotesForQuery(ctx context.Context, cfg SharedMemory
 			OwnerID:   cfg.OwnerID, Actor: "assistant:lane1", DeviceID: "assistant-core",
 			Purpose: cfg.Purpose, ModelRoute: cfg.ModelRoute,
 			MaxItems: 4, MaxChars: cfg.MaxChars, IncludeUnverified: boolPointer(false),
+			SortMode: MemorySortDecayWeighted, DecayHalfLifeDays: decayHalfLife, DecayFloor: decayFloor,
 		})
 		if retrieveErr != nil {
 			return nil, retrieveErr
@@ -407,7 +421,7 @@ func (s *MemoryQuerySkill) Spec() CapabilitySpec {
 	return CapabilitySpec{
 		Name:        "memory_query",
 		Kind:        "skill",
-		Description: fmt.Sprintf(`Inspect shared memory ledger counts, scopes, and user snapshot slots, search stored curated memories by keyword/scope/tag, or search sanitized raw conversation transcripts & task events (dual-track ground truth). Input JSON: {"action":"stats"|"search"|"raw","query":"optional keyword","scope":"optional scope","tag":"optional tag","include_raw":false,"limit":1..%d}`, maxMemoryQueryLimit),
+		Description: fmt.Sprintf(`Inspect shared memory ledger counts, scopes, reusable tags, and user snapshot slots, search stored curated memories by keyword/scope/tags (decay-weighted grep by default), or search sanitized raw conversation transcripts & task events (dual-track ground truth). Input JSON: {"action":"stats"|"search"|"raw"|"tags","query":"optional keyword","scope":"optional scope","tag":"optional tag","tags":["t1","t2"],"sort":"decay_weighted"|"relevance"|"newest","include_raw":false,"limit":1..%d}`, maxMemoryQueryLimit),
 	}
 }
 
@@ -420,12 +434,14 @@ func (s *MemoryQuerySkill) Execute(ctx context.Context, input json.RawMessage) (
 		return "", errors.New("memory access is restricted to a private owner conversation")
 	}
 	var req struct {
-		Action     string `json:"action,omitempty"`
-		Query      string `json:"query,omitempty"`
-		Scope      string `json:"scope,omitempty"`
-		Tag        string `json:"tag,omitempty"`
-		IncludeRaw bool   `json:"include_raw,omitempty"`
-		Limit      int    `json:"limit,omitempty"`
+		Action     string   `json:"action,omitempty"`
+		Query      string   `json:"query,omitempty"`
+		Scope      string   `json:"scope,omitempty"`
+		Tag        string   `json:"tag,omitempty"`
+		Tags       []string `json:"tags,omitempty"`
+		Sort       string   `json:"sort,omitempty"`
+		IncludeRaw bool     `json:"include_raw,omitempty"`
+		Limit      int      `json:"limit,omitempty"`
 	}
 	if len(bytes.TrimSpace(input)) > 0 {
 		if err := json.Unmarshal(input, &req); err != nil {
@@ -435,7 +451,21 @@ func (s *MemoryQuerySkill) Execute(ctx context.Context, input json.RawMessage) (
 	query := strings.TrimSpace(req.Query)
 	scope := strings.TrimSpace(req.Scope)
 	tag := strings.TrimSpace(req.Tag)
-	for _, v := range []string{query, scope, tag} {
+	sortMode := strings.ToLower(strings.TrimSpace(req.Sort))
+	if sortMode == "" {
+		sortMode = MemorySortDecayWeighted
+	}
+	switch sortMode {
+	case MemorySortDecayWeighted, MemorySortRelevance, MemorySortNewest:
+	default:
+		return "", fmt.Errorf("unsupported memory_query sort %q (expected decay_weighted, relevance, or newest)", req.Sort)
+	}
+	var allTags []string
+	if tag != "" {
+		allTags = append(allTags, tag)
+	}
+	allTags = append(allTags, req.Tags...)
+	for _, v := range append([]string{query, scope}, allTags...) {
 		if len(v) > maxMemoryQueryBytes {
 			return "", fmt.Errorf("memory_query parameter exceeds %d byte limit", maxMemoryQueryBytes)
 		}
@@ -447,7 +477,7 @@ func (s *MemoryQuerySkill) Execute(ctx context.Context, input json.RawMessage) (
 	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	if action == "" {
-		if query != "" || scope != "" || tag != "" {
+		if query != "" || scope != "" || len(allTags) > 0 {
 			action = "search"
 		} else {
 			action = "stats"
@@ -456,12 +486,14 @@ func (s *MemoryQuerySkill) Execute(ctx context.Context, input json.RawMessage) (
 	switch action {
 	case "stats", "summary", "list":
 		return s.runStats(ctx, scope, req.Limit)
+	case "tags":
+		return s.runListTags(ctx)
 	case "search", "find":
-		return s.runSearch(ctx, query, scope, tag, req.Limit, req.IncludeRaw)
+		return s.runSearchMulti(ctx, query, scope, allTags, sortMode, req.Limit, req.IncludeRaw)
 	case "raw", "transcripts", "ground_truth":
 		return s.runRawSearch(ctx, query, req.Limit)
 	default:
-		return "", fmt.Errorf("unsupported memory_query action %q (expected stats, search, or raw)", req.Action)
+		return "", fmt.Errorf("unsupported memory_query action %q (expected stats, search, raw, or tags)", req.Action)
 	}
 }
 
@@ -485,7 +517,10 @@ func (s *MemoryQuerySkill) FormatOwnerCommand(ctx context.Context, rawArgs strin
 			"- /memory stats [scope] — show counts and breakdown (optionally filtered by scope)\n" +
 			"- /memory search <keyword> — search stored memories by keyword (with raw transcript fallback)\n" +
 			"- /memory raw [keyword] — search sanitized raw conversation turns and task events\n" +
+			"- /memory tags — list reusable memory tags visible on this route\n" +
 			"- /memory scope <name> [keyword] — list or search memories in a specific scope", nil
+	case "tags":
+		return s.runListTags(ctx)
 	case "stats", "summary", "list":
 		scope := ""
 		if len(args) >= 2 {
@@ -601,36 +636,74 @@ func (s *MemoryQuerySkill) runStats(ctx context.Context, scope string, previewLi
 	return truncateSkillUTF8(strings.TrimRight(b.String(), "\n"), maxMemorySkillOutputBytes), nil
 }
 
+func (s *MemoryQuerySkill) runListTags(ctx context.Context) (string, error) {
+	reg, ok := s.cfg.Ledger.(MemoryTagRegistry)
+	if !ok {
+		return "Reusable memory tag registry is not available on this ledger.", nil
+	}
+	route := s.cfg.effectiveRoute(ctx)
+	tags, err := reg.ListTags(ctx, s.cfg.OwnerID, false, route)
+	if err != nil {
+		return "", err
+	}
+	if len(tags) == 0 {
+		return "No reusable memory tags defined yet.", nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Reusable Memory Tags (route=%s, count=%d):\n", route, len(tags))
+	for _, t := range tags {
+		line := fmt.Sprintf("- %s (%d)", t.Slug, t.ClaimCount)
+		if t.DisplayName != "" && !strings.EqualFold(t.DisplayName, t.Slug) {
+			line += " — " + t.DisplayName
+		}
+		if t.Description != "" {
+			line += ": " + historyTextLimit(t.Description, 80)
+		}
+		b.WriteString(line + "\n")
+	}
+	return truncateSkillUTF8(strings.TrimRight(b.String(), "\n"), maxMemorySkillOutputBytes), nil
+}
+
 func (s *MemoryQuerySkill) runSearch(ctx context.Context, query, scope, tag string, limit int, includeRaw bool) (string, error) {
+	var tags []string
+	if tag != "" {
+		tags = []string{tag}
+	}
+	return s.runSearchMulti(ctx, query, scope, tags, MemorySortDecayWeighted, limit, includeRaw)
+}
+
+func (s *MemoryQuerySkill) runSearchMulti(ctx context.Context, query, scope string, tags []string, sortMode string, limit int, includeRaw bool) (string, error) {
 	if limit <= 0 {
 		limit = defaultMemoryQueryLimit
 	}
 	if limit > maxMemoryQueryLimit {
 		limit = maxMemoryQueryLimit
 	}
-	var tags []string
-	if tag != "" {
-		tags = []string{tag}
-	}
+	route := s.cfg.effectiveRoute(ctx)
+	decayHalfLife, decayFloor := s.cfg.decayParams()
+	normTags := contracts.NormalizeMemoryTags(tags)
 	resp, err := s.cfg.Ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
-		RequestID:  nextLane1MemoryRequestID("mem-search"),
-		OwnerID:    s.cfg.OwnerID,
-		Actor:      "assistant:lane1",
-		DeviceID:   "assistant-core",
-		Purpose:    s.cfg.Purpose,
-		ModelRoute: s.cfg.effectiveRoute(ctx),
-		Scope:      scope,
-		Tags:       tags,
-		Keyword:    query,
-		MaxItems:   limit,
-		MaxChars:   maxMemorySkillOutputBytes,
+		RequestID:         nextLane1MemoryRequestID("mem-search"),
+		OwnerID:           s.cfg.OwnerID,
+		Actor:             "assistant:lane1",
+		DeviceID:          "assistant-core",
+		Purpose:           s.cfg.Purpose,
+		ModelRoute:        route,
+		Scope:             scope,
+		Tags:              normTags,
+		Keyword:           query,
+		MaxItems:          limit,
+		MaxChars:          maxMemorySkillOutputBytes,
+		SortMode:          sortMode,
+		DecayHalfLifeDays: decayHalfLife,
+		DecayFloor:        decayFloor,
 	})
 	if err != nil {
 		return "", err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Memory search results (query=%q, scope=%q, tag=%q, matched=%d", query, scope, tag, len(resp.Items))
-	if resp.ExcludedCount > 0 {
+	fmt.Fprintf(&b, "Memory search results (query=%q, scope=%q, tags=%q, sort=%s, matched=%d", query, scope, strings.Join(normTags, ","), sortMode, len(resp.Items))
+	if resp.ExcludedCount > 0 && !(len(normTags) > 0 && !IsLocalModelRoute(route)) {
 		fmt.Fprintf(&b, ", excluded_by_policy_or_cap=%d", resp.ExcludedCount)
 	}
 	b.WriteString("):\n")

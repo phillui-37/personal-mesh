@@ -18,13 +18,14 @@ const (
 )
 
 type MemoryProposalOp struct {
-	Scope      string `json:"scope,omitempty"`
-	RecordType string `json:"record_type,omitempty"`
-	Subject    string `json:"subject"`
-	Statement  string `json:"statement"`
-	Rationale  string `json:"rationale,omitempty"`
-	Durability string `json:"durability,omitempty"`
-	TTLDays    int    `json:"ttl_days,omitempty"`
+	Scope      string   `json:"scope,omitempty"`
+	RecordType string   `json:"record_type,omitempty"`
+	Subject    string   `json:"subject"`
+	Statement  string   `json:"statement"`
+	Rationale  string   `json:"rationale,omitempty"`
+	Durability string   `json:"durability,omitempty"`
+	TTLDays    int      `json:"ttl_days,omitempty"`
+	Tags       []string `json:"tags,omitempty"`
 }
 
 func normalizeProposedRecordType(raw string) contracts.ClaimRecordType {
@@ -86,12 +87,22 @@ func SubmitLane1MemoryProposals(ctx context.Context, ledger SharedMemoryStore, o
 			expiry := time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour)
 			validTo = &expiry
 		}
+		var safeTags []string
+		for _, rawTag := range op.Tags {
+			if len(safeTags) >= MaxTagsPerAssistantOp {
+				break
+			}
+			if sl, terr := ValidateMemoryTagSlug(rawTag); terr == nil {
+				safeTags = append(safeTags, sl)
+			}
+		}
 		candidate := MemoryCandidate{
 			ID: randomSelfEvolveID("candidate"), OwnerID: owner,
 			Scope: normalizeProposedScope(op.Scope), RecordType: string(normalizeProposedRecordType(op.RecordType)),
 			Subject: subject, Statement: statement, Rationale: rationale,
-			Durability: durability, ValidTo: validTo, SourceSignalID: strings.TrimSpace(signalEventID),
-			NormalizedKey: normalizeCandidateText(subject + " " + statement),
+			Durability: durability, ValidTo: validTo, Tags: contracts.NormalizeMemoryTags(safeTags),
+			SourceSignalID: strings.TrimSpace(signalEventID),
+			NormalizedKey:  normalizeCandidateText(subject + " " + statement),
 		}
 		if candidate.NormalizedKey == "" {
 			continue

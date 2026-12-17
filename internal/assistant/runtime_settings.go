@@ -221,6 +221,18 @@ type RuntimeCockpitOverride struct {
 	LogFiles        map[string]string `json:"log_files,omitempty"`
 }
 
+// RuntimeMemoryRetrievalOverride holds Cockpit-editable decay weighting parameters.
+type RuntimeMemoryRetrievalOverride struct {
+	DecayHalfLifeDays *float64 `json:"decay_half_life_days,omitempty"`
+	DecayFloor        *float64 `json:"decay_floor,omitempty"`
+}
+
+// RuntimeMemoryTagsOverride holds Cockpit-editable assistant auto-tagging and cap settings.
+type RuntimeMemoryTagsOverride struct {
+	AssistantAutoTag *bool `json:"assistant_auto_tag,omitempty"`
+	MaxActiveTags    *int  `json:"max_active_tags,omitempty"`
+}
+
 // RuntimeSettingsOverride captures all safely user-tunable runtime configuration overrides
 // across the 5 Cockpit Settings categories, layered over static config.json defaults.
 type RuntimeSettingsOverride struct {
@@ -253,7 +265,9 @@ type RuntimeSettingsOverride struct {
 	Housekeep               *RuntimeHousekeepOverride   `json:"housekeep,omitempty"`
 
 	// Category 5: Cockpit, Workflows & Runtime Tuning
-	Cockpit               *RuntimeCockpitOverride `json:"cockpit,omitempty"`
+	Cockpit               *RuntimeCockpitOverride         `json:"cockpit,omitempty"`
+	MemoryRetrieval       *RuntimeMemoryRetrievalOverride `json:"memory_retrieval,omitempty"`
+	MemoryTags            *RuntimeMemoryTagsOverride      `json:"memory_tags,omitempty"`
 	HandoffRoutes         *[]RoutePolicy          `json:"handoff_routes,omitempty"`
 	RouteProbeURLs        map[string]string       `json:"route_probe_urls,omitempty"`
 	MemoryDisabled        *bool                   `json:"memory_disabled,omitempty"`
@@ -388,6 +402,14 @@ type RuntimeSettingsEffective struct {
 		MonitorURL      string            `json:"monitor_url"`
 		LogFiles        map[string]string `json:"log_files"`
 	} `json:"cockpit"`
+	MemoryRetrieval struct {
+		DecayHalfLifeDays float64 `json:"decay_half_life_days"`
+		DecayFloor        float64 `json:"decay_floor"`
+	} `json:"memory_retrieval"`
+	MemoryTags struct {
+		AssistantAutoTag bool `json:"assistant_auto_tag"`
+		MaxActiveTags    int  `json:"max_active_tags"`
+	} `json:"memory_tags"`
 	HandoffRoutes         []RoutePolicy     `json:"handoff_routes"`
 	RouteProbeURLs        map[string]string `json:"route_probe_urls"`
 	MemoryDisabled        bool              `json:"memory_disabled"`
@@ -946,6 +968,38 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 			out.Cockpit.LogFiles = cloneStringMap(patch.Cockpit.LogFiles)
 		}
 	}
+	if patch.MemoryRetrieval != nil {
+		if out.MemoryRetrieval == nil {
+			out.MemoryRetrieval = &RuntimeMemoryRetrievalOverride{}
+		} else {
+			cp := *out.MemoryRetrieval
+			out.MemoryRetrieval = &cp
+		}
+		if patch.MemoryRetrieval.DecayHalfLifeDays != nil {
+			v := *patch.MemoryRetrieval.DecayHalfLifeDays
+			out.MemoryRetrieval.DecayHalfLifeDays = &v
+		}
+		if patch.MemoryRetrieval.DecayFloor != nil {
+			v := *patch.MemoryRetrieval.DecayFloor
+			out.MemoryRetrieval.DecayFloor = &v
+		}
+	}
+	if patch.MemoryTags != nil {
+		if out.MemoryTags == nil {
+			out.MemoryTags = &RuntimeMemoryTagsOverride{}
+		} else {
+			cp := *out.MemoryTags
+			out.MemoryTags = &cp
+		}
+		if patch.MemoryTags.AssistantAutoTag != nil {
+			v := *patch.MemoryTags.AssistantAutoTag
+			out.MemoryTags.AssistantAutoTag = &v
+		}
+		if patch.MemoryTags.MaxActiveTags != nil {
+			v := *patch.MemoryTags.MaxActiveTags
+			out.MemoryTags.MaxActiveTags = &v
+		}
+	}
 	if patch.HandoffRoutes != nil {
 		cp := append([]RoutePolicy(nil), (*patch.HandoffRoutes)...)
 		out.HandoffRoutes = &cp
@@ -1316,6 +1370,23 @@ func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
 			cfg.Cockpit.LogFiles = cloneStringMap(ov.Cockpit.LogFiles)
 		}
 	}
+	if ov.MemoryRetrieval != nil {
+		if ov.MemoryRetrieval.DecayHalfLifeDays != nil {
+			cfg.MemoryRetrieval.DecayHalfLifeDays = *ov.MemoryRetrieval.DecayHalfLifeDays
+		}
+		if ov.MemoryRetrieval.DecayFloor != nil {
+			cfg.MemoryRetrieval.DecayFloor = *ov.MemoryRetrieval.DecayFloor
+		}
+	}
+	if ov.MemoryTags != nil {
+		if ov.MemoryTags.AssistantAutoTag != nil {
+			v := *ov.MemoryTags.AssistantAutoTag
+			cfg.MemoryTags.AssistantAutoTag = &v
+		}
+		if ov.MemoryTags.MaxActiveTags != nil {
+			cfg.MemoryTags.MaxActiveTags = *ov.MemoryTags.MaxActiveTags
+		}
+	}
 	if ov.HandoffRoutes != nil {
 		cfg.HandoffRoutes = append([]RoutePolicy(nil), (*ov.HandoffRoutes)...)
 	}
@@ -1561,7 +1632,20 @@ func ValidateRuntimeSettingsOverride(base Config, ov RuntimeSettingsOverride, ha
 		}
 	}
 
-	// Category 5: Cockpit, HandoffRoutes, RouteProbeURLs, tuning bounds.
+	// Category 5: Cockpit, HandoffRoutes, RouteProbeURLs, Memory Retrieval/Tags, tuning bounds.
+	if ov.MemoryRetrieval != nil {
+		if ov.MemoryRetrieval.DecayHalfLifeDays != nil && (*ov.MemoryRetrieval.DecayHalfLifeDays < MinMemoryDecayHalfLifeDays || *ov.MemoryRetrieval.DecayHalfLifeDays > MaxMemoryDecayHalfLifeDays) {
+			return Config{}, fmt.Errorf("%w: memory_retrieval.decay_half_life_days must be between 7 and 365", ErrRuntimeSettingsInvalid)
+		}
+		if ov.MemoryRetrieval.DecayFloor != nil && (*ov.MemoryRetrieval.DecayFloor < MinMemoryDecayFloor || *ov.MemoryRetrieval.DecayFloor > MaxMemoryDecayFloor) {
+			return Config{}, fmt.Errorf("%w: memory_retrieval.decay_floor must be between 0.1 and 1.0", ErrRuntimeSettingsInvalid)
+		}
+	}
+	if ov.MemoryTags != nil {
+		if ov.MemoryTags.MaxActiveTags != nil && (*ov.MemoryTags.MaxActiveTags < 20 || *ov.MemoryTags.MaxActiveTags > 1000) {
+			return Config{}, fmt.Errorf("%w: memory_tags.max_active_tags must be between 20 and 1000", ErrRuntimeSettingsInvalid)
+		}
+	}
 	if err := validateCockpitURL("cockpit.monitor_url", eff.Cockpit.MonitorURL, false); err != nil {
 		return Config{}, err
 	}
@@ -1840,6 +1924,10 @@ func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 	if out.Cockpit.LogFiles == nil {
 		out.Cockpit.LogFiles = map[string]string{}
 	}
+	out.MemoryRetrieval.DecayHalfLifeDays = cfg.MemoryRetrieval.DecayHalfLifeDays
+	out.MemoryRetrieval.DecayFloor = cfg.MemoryRetrieval.DecayFloor
+	out.MemoryTags.AssistantAutoTag = cfg.MemoryTags.IsAssistantAutoTag()
+	out.MemoryTags.MaxActiveTags = cfg.MemoryTags.MaxActiveTags
 
 	if cfg.HandoffRoutes != nil {
 		out.HandoffRoutes = append([]RoutePolicy(nil), cfg.HandoffRoutes...)
