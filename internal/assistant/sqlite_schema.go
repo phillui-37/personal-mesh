@@ -33,9 +33,10 @@ func EnsureSQLiteSchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if legacyProposals {
-		var hasNotified, hasClaimInst bool
+		var hasNotified, hasClaimInst, hasWorldTags bool
 		_ = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('self_evolve_proposals') WHERE name = 'notified_at')`).Scan(&hasNotified)
 		_ = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('self_evolve_proposals') WHERE name = 'claim_instance_id')`).Scan(&hasClaimInst)
+		_ = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('self_evolve_proposals') WHERE name = 'world_tags')`).Scan(&hasWorldTags)
 		notifiedExpr := "NULL"
 		if hasNotified {
 			notifiedExpr = "notified_at"
@@ -44,12 +45,35 @@ func EnsureSQLiteSchema(ctx context.Context, db *sql.DB) error {
 		if hasClaimInst {
 			claimInstExpr = "claim_instance_id"
 		}
+		worldTagsExpr := "'[]'"
+		if hasWorldTags {
+			worldTagsExpr = "world_tags"
+		}
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE self_evolve_proposals RENAME TO self_evolve_proposals_legacy;
  DROP INDEX IF EXISTS idx_self_evolve_proposals_owner;`+sqliteSelfEvolveProposalsSchema+
-			`INSERT INTO self_evolve_proposals (id,owner_id,persona_id,target_layer,status,base_version,proposed_diary_summary,proposed_observations,world_scope,world_subject,world_statement,rationale,source_diary_ids,applied_version,created_at,decided_at,notified_at,claim_instance_id)
-			 SELECT id,owner_id,persona_id,target_layer,status,base_version,proposed_diary_summary,proposed_observations,world_scope,world_subject,world_statement,rationale,source_diary_ids,applied_version,created_at,decided_at,`+notifiedExpr+`,`+claimInstExpr+` FROM self_evolve_proposals_legacy;
+			`INSERT INTO self_evolve_proposals (id,owner_id,persona_id,target_layer,status,base_version,proposed_diary_summary,proposed_observations,world_scope,world_subject,world_statement,rationale,source_diary_ids,applied_version,created_at,decided_at,notified_at,claim_instance_id,world_tags)
+			 SELECT id,owner_id,persona_id,target_layer,status,base_version,proposed_diary_summary,proposed_observations,world_scope,world_subject,world_statement,rationale,source_diary_ids,applied_version,created_at,decided_at,`+notifiedExpr+`,`+claimInstExpr+`,`+worldTagsExpr+` FROM self_evolve_proposals_legacy;
  DROP TABLE self_evolve_proposals_legacy;`); err != nil {
 			return err
+		}
+	}
+	for _, col := range []struct {
+		table string
+		name  string
+		ddl   string
+	}{
+		{"self_evolve_proposals", "world_tags", `ALTER TABLE self_evolve_proposals ADD COLUMN world_tags TEXT NOT NULL DEFAULT '[]'`},
+		{"memory_candidates", "tags", `ALTER TABLE memory_candidates ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'`},
+		{"memory_candidates", "claim_instance_id", `ALTER TABLE memory_candidates ADD COLUMN claim_instance_id TEXT NOT NULL DEFAULT ''`},
+	} {
+		var present bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('`+col.table+`') WHERE name = ?)`, col.name).Scan(&present); err != nil {
+			return err
+		}
+		if !present {
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return err
+			}
 		}
 	}
 	// Backfill 005 priority queue and aggregator columns for existing SQLite databases.
@@ -228,7 +252,8 @@ const sqliteSelfEvolveProposalsSchema = `CREATE TABLE IF NOT EXISTS self_evolve_
     created_at             TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     decided_at             TIMESTAMP,
     notified_at            TIMESTAMP,
-    claim_instance_id      TEXT NOT NULL DEFAULT ''
+    claim_instance_id      TEXT NOT NULL DEFAULT '',
+    world_tags             TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_self_evolve_proposals_owner
@@ -396,7 +421,8 @@ CREATE TABLE IF NOT EXISTS memory_candidates (
     valid_to TIMESTAMP, status TEXT NOT NULL DEFAULT 'pending', evidence_count INTEGER NOT NULL DEFAULT 1,
     normalized_key TEXT NOT NULL, source_signal_id TEXT NOT NULL DEFAULT '',
     approved_memory_id TEXT NOT NULL DEFAULT '', created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, decided_at TIMESTAMP
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, decided_at TIMESTAMP,
+    tags TEXT NOT NULL DEFAULT '[]', claim_instance_id TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_memory_candidates_owner_status_updated
     ON memory_candidates (owner_id, status, updated_at DESC);
@@ -898,7 +924,8 @@ CREATE TABLE IF NOT EXISTS self_evolve_proposals (
     created_at             TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     decided_at             TIMESTAMP,
     notified_at            TIMESTAMP,
-    claim_instance_id      TEXT NOT NULL DEFAULT ''
+    claim_instance_id      TEXT NOT NULL DEFAULT '',
+    world_tags             TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_self_evolve_proposals_owner
@@ -1145,4 +1172,32 @@ CREATE INDEX IF NOT EXISTS idx_tg_msg_refs_ref
 
 CREATE INDEX IF NOT EXISTS idx_tg_msg_refs_created
     ON telegram_message_refs (created_at);
+
+CREATE TABLE IF NOT EXISTS memory_tags (
+    tag_id       TEXT PRIMARY KEY,
+    owner_id     TEXT NOT NULL,
+    slug         TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    description  TEXT NOT NULL DEFAULT '',
+    visibility   TEXT NOT NULL DEFAULT 'shared' CHECK (visibility IN ('shared', 'local_only')),
+    source       TEXT NOT NULL DEFAULT 'owner' CHECK (source IN ('owner', 'assistant', 'dreaming', 'backfill')),
+    archived_at  TIMESTAMP,
+    created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (owner_id, slug)
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_tags_owner_active
+    ON memory_tags (owner_id, slug) WHERE archived_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS memory_claim_tags (
+    memory_id   TEXT NOT NULL REFERENCES memory_claims(memory_id) ON DELETE CASCADE,
+    tag_id      TEXT NOT NULL REFERENCES memory_tags(tag_id) ON DELETE CASCADE,
+    assigned_by TEXT NOT NULL DEFAULT 'owner' CHECK (assigned_by IN ('owner', 'assistant', 'dreaming', 'backfill')),
+    created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (memory_id, tag_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_claim_tags_tag
+    ON memory_claim_tags (tag_id, memory_id);
 `

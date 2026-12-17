@@ -234,7 +234,7 @@ func retrieveItemFromClaim(c contracts.SharedMemoryClaim) contracts.MemoryRetrie
 		ContentBody: c.ContentBody, ContentJSON: c.ContentJSON, ArtifactRefs: c.ArtifactRefs,
 		SourceType: c.SourceType, SourceDeviceID: c.SourceDeviceID, SourceSentAt: c.SourceSentAt,
 		SourceTimezone: c.SourceTimezone, EventAt: c.EventAt, DueAt: c.DueAt,
-		CompletedAt: c.CompletedAt,
+		CompletedAt: c.CompletedAt, RecordedAt: c.RecordedAt,
 		Provenance: contracts.SuppliedRevisionRef{
 			MemoryID: c.MemoryID, ServerRevision: c.CurrentRevision, DataClass: c.DataClass,
 		},

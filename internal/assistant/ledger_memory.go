@@ -74,7 +74,10 @@ type MemoryLedger struct {
 	routeResolver RouteEnvelopeResolver
 	statePath     string
 	persistErr    error
-	candidates    *MemoryCandidateStore
+	candidates      *MemoryCandidateStore
+	tags            map[string]*MemoryTag
+	claimTags       map[string]map[string]struct{}
+	maxActiveTagsFn func() int
 }
 
 // NewMemoryLedger creates an initialized in-memory SharedMemoryStore.
@@ -94,6 +97,8 @@ func NewMemoryLedger() *MemoryLedger {
 		outboxByID:  make(map[string]int64),
 		outboxAcks:  make(map[int64]map[string]time.Time),
 		candidates:  NewMemoryCandidateStore(nil),
+		tags:        make(map[string]*MemoryTag),
+		claimTags:   make(map[string]map[string]struct{}),
 	}
 }
 
@@ -275,7 +280,11 @@ func (m *MemoryLedger) ApplyMutation(ctx context.Context, rawReq contracts.Memor
 		m.nextRev++
 		revNum := m.nextRev
 		claim := claimFromMutation(req, revNum, now)
+		activeSlugs, sharedSlugs := m.syncClaimTagsLocked(req.OwnerID, req.MemoryID, req.Tags, req.DataClass, req.PermittedRoutes, MemoryTagSourceOwner, false, m.effectiveMaxActiveTagsLocked(), now)
+		claim.Tags = activeSlugs
+		claim.SearchTokens = FormatSearchTokens(claim.Scope, claim.Subject, claim.ContentBody, sharedSlugs)
 		rev := revisionFromMutation(req, revNum, nil, payloadHash, now)
+		rev.Tags = append([]string(nil), activeSlugs...)
 		m.claims[req.MemoryID] = &claim
 		m.revisions = append(m.revisions, rev)
 
@@ -368,7 +377,16 @@ func (m *MemoryLedger) ApplyMutation(ctx context.Context, rawReq contracts.Memor
 		m.nextRev++
 		revNum := m.nextRev
 		claim := claimFromMutation(req, revNum, now)
+		var activeSlugs, sharedSlugs []string
+		if claim.ClaimStatus == contracts.ClaimSuperseded {
+			m.clearClaimTagsLocked(req.MemoryID)
+		} else {
+			activeSlugs, sharedSlugs = m.syncClaimTagsLocked(req.OwnerID, req.MemoryID, req.Tags, req.DataClass, req.PermittedRoutes, MemoryTagSourceOwner, false, m.effectiveMaxActiveTagsLocked(), now)
+		}
+		claim.Tags = activeSlugs
+		claim.SearchTokens = FormatSearchTokens(claim.Scope, claim.Subject, claim.ContentBody, sharedSlugs)
 		rev := revisionFromMutation(req, revNum, &prior, payloadHash, now)
+		rev.Tags = append([]string(nil), activeSlugs...)
 		m.claims[req.MemoryID] = &claim
 		m.revisions = append(m.revisions, rev)
 		m.invalidateSnapshotSourcesLocked(req.OwnerID, req.MemoryID, prior)
@@ -425,7 +443,16 @@ func (m *MemoryLedger) ApplyMutation(ctx context.Context, rawReq contracts.Memor
 		m.nextRev++
 		revNum := m.nextRev
 		claim := claimFromMutation(req, revNum, now)
+		var activeSlugs, sharedSlugs []string
+		if claim.ClaimStatus == contracts.ClaimSuperseded {
+			m.clearClaimTagsLocked(req.MemoryID)
+		} else {
+			activeSlugs, sharedSlugs = m.syncClaimTagsLocked(req.OwnerID, req.MemoryID, req.Tags, req.DataClass, req.PermittedRoutes, MemoryTagSourceOwner, false, m.effectiveMaxActiveTagsLocked(), now)
+		}
+		claim.Tags = activeSlugs
+		claim.SearchTokens = FormatSearchTokens(claim.Scope, claim.Subject, claim.ContentBody, sharedSlugs)
 		rev := revisionFromMutation(req, revNum, &prior, payloadHash, now)
+		rev.Tags = append([]string(nil), activeSlugs...)
 		m.claims[req.MemoryID] = &claim
 		m.revisions = append(m.revisions, rev)
 		m.invalidateSnapshotSourcesLocked(req.OwnerID, req.MemoryID, prior)
@@ -514,6 +541,7 @@ func (m *MemoryLedger) ApplyMutation(ctx context.Context, rawReq contracts.Memor
 		existing.CorrectionReason = ""
 		existing.Pinned = false
 		existing.ForgottenAt = &now
+		m.clearClaimTagsLocked(req.MemoryID)
 
 		forgetRev := contracts.SharedMemoryRevision{
 			ServerRevision:    revNum,
@@ -740,14 +768,26 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 	}
 	kw := strings.ToLower(strings.TrimSpace(req.Keyword))
 	queryTokens := TokenizeBilingual(req.Keyword)
-	termRank := func(c contracts.SharedMemoryClaim) int {
-		haystack := strings.ToLower(c.Scope + " " + c.Subject + " " + c.ContentBody + " " + strings.Join(c.Tags, " "))
+	reqTags := contracts.NormalizeMemoryTags(req.Tags)
+	isLocalRoute := IsLocalModelRoute(req.ModelRoute)
+	const maxEligibleCandidates = 500
+	var allowedSharedSlugs map[string]bool
+	if !isLocalRoute {
+		allowedSharedSlugs = m.activeSharedSlugsLocked(req.OwnerID)
+	}
+	termRank := func(c contracts.SharedMemoryClaim, visibleTags []string) int {
+		var haystack string
+		if isLocalRoute {
+			haystack = strings.ToLower(c.Scope + " " + c.Subject + " " + c.ContentBody + " " + strings.Join(visibleTags, " "))
+		} else {
+			haystack = strings.ToLower(c.Scope + " " + c.Subject + " " + c.ContentBody)
+		}
 		if kw != "" && strings.Contains(haystack, kw) {
 			return 2
 		}
 		docTokens := c.SearchTokens
 		if docTokens == "" {
-			docTokens = FormatSearchTokens(c.Scope, c.Subject, c.ContentBody, c.Tags)
+			docTokens = FormatSearchTokens(c.Scope, c.Subject, c.ContentBody, visibleTags)
 		}
 		docSet := make(map[string]struct{})
 		for _, token := range strings.Fields(docTokens) {
@@ -761,12 +801,38 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 		return 0
 	}
 
-	candidates := make([]contracts.SharedMemoryClaim, 0)
-	excluded := 0
-
+	// Scan claims in deterministic SQL-equivalent order before applying the 500-eligible-candidate cap.
+	orderedClaims := make([]*contracts.SharedMemoryClaim, 0, len(m.claims))
 	for _, c := range m.claims {
 		if c.OwnerID != req.OwnerID || c.ForgottenAt != nil || c.ClaimStatus == contracts.ClaimForgotten || c.ClaimStatus == contracts.ClaimSuperseded {
 			continue
+		}
+		orderedClaims = append(orderedClaims, c)
+	}
+	sort.Slice(orderedClaims, func(i, j int) bool {
+		a, b := orderedClaims[i], orderedClaims[j]
+		if a.Pinned != b.Pinned {
+			return a.Pinned
+		}
+		if kw == "" && verificationRank(a.VerificationState) != verificationRank(b.VerificationState) {
+			return verificationRank(a.VerificationState) > verificationRank(b.VerificationState)
+		}
+		if !a.RecordedAt.Equal(b.RecordedAt) {
+			return a.RecordedAt.After(b.RecordedAt)
+		}
+		if a.CurrentRevision != b.CurrentRevision {
+			return a.CurrentRevision > b.CurrentRevision
+		}
+		return a.MemoryID < b.MemoryID
+	})
+
+	candidates := make([]rankedMemoryClaim, 0)
+	excluded := 0
+	suppressPolicyExcluded := len(reqTags) > 0 || (kw != "" && !isLocalRoute)
+
+	for _, c := range orderedClaims {
+		if len(candidates) >= maxEligibleCandidates {
+			break
 		}
 		if c.ValidFrom != nil && atTime.Before(*c.ValidFrom) {
 			continue
@@ -789,85 +855,41 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 			excluded++
 			continue
 		}
-		if len(req.Tags) > 0 && !contracts.ClaimHasAllTags(c.Tags, req.Tags) {
+		cl := cloneSharedClaim(*c)
+		if !isLocalRoute {
+			cl.Tags = filterTagsAllowlist(cl.Tags, allowedSharedSlugs)
+		}
+		if len(reqTags) > 0 && !contracts.ClaimHasAllTags(cl.Tags, reqTags) {
 			continue
 		}
+		match := 0
 		if kw != "" {
-			if termRank(*c) == 0 {
+			match = termRank(cl, cl.Tags)
+			if match == 0 {
 				continue
 			}
 		}
-		if !contracts.PurposePermitted(req.Purpose, c.AllowedPurposes) ||
-			!contracts.RoutePermitsClaim(req.ModelRoute, c.PermittedRoutes, c.DataClass) {
-			excluded++
+		if !contracts.PurposePermitted(req.Purpose, cl.AllowedPurposes) ||
+			!contracts.RoutePermitsClaim(req.ModelRoute, cl.PermittedRoutes, cl.DataClass) {
+			if !suppressPolicyExcluded {
+				excluded++
+			}
 			continue
 		}
-		candidates = append(candidates, cloneSharedClaim(*c))
+		if cl.SearchTokens == "" {
+			cl.SearchTokens = FormatSearchTokens(cl.Scope, cl.Subject, cl.ContentBody, cl.Tags)
+		}
+		candidates = append(candidates, rankedMemoryClaim{claim: cl, match: match})
 	}
 
-	docFreq := make(map[string]int)
-	totalDocLen := 0
-	totalDocs := 0
-	for _, claim := range m.claims {
-		if claim.OwnerID != req.OwnerID || claim.ForgottenAt != nil || claim.ClaimStatus == contracts.ClaimForgotten || claim.ClaimStatus == contracts.ClaimSuperseded {
-			continue
-		}
-		c := *claim
-		totalDocs++
-		tokens := strings.Fields(c.SearchTokens)
-		if len(tokens) == 0 {
-			tokens = TokenizeBilingual(c.Scope + " " + c.Subject + " " + c.ContentBody + " " + strings.Join(c.Tags, " "))
-		}
-		totalDocLen += len(tokens)
-		seen := make(map[string]struct{}, len(tokens))
-		for _, token := range tokens {
-			seen[token] = struct{}{}
-		}
-		for token := range seen {
-			docFreq[token]++
-		}
-	}
-	avgDocLen := 0.0
-	if totalDocs > 0 {
-		avgDocLen = float64(totalDocLen) / float64(totalDocs)
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].Pinned != candidates[j].Pinned {
-			return candidates[i].Pinned
-		}
-		if kw != "" {
-			tokensI, tokensJ := strings.Fields(candidates[i].SearchTokens), strings.Fields(candidates[j].SearchTokens)
-			if len(tokensI) == 0 {
-				tokensI = TokenizeBilingual(candidates[i].Scope + " " + candidates[i].Subject + " " + candidates[i].ContentBody + " " + strings.Join(candidates[i].Tags, " "))
-			}
-			if len(tokensJ) == 0 {
-				tokensJ = TokenizeBilingual(candidates[j].Scope + " " + candidates[j].Subject + " " + candidates[j].ContentBody + " " + strings.Join(candidates[j].Tags, " "))
-			}
-			scoreI := ScoreBilingualBM25(queryTokens, tokensI, docFreq, totalDocs, avgDocLen)
-			scoreJ := ScoreBilingualBM25(queryTokens, tokensJ, docFreq, totalDocs, avgDocLen)
-			if scoreI != scoreJ {
-				return scoreI > scoreJ
-			}
-		}
-		vi := verificationRank(candidates[i].VerificationState)
-		vj := verificationRank(candidates[j].VerificationState)
-		if vi != vj {
-			return vi > vj
-		}
-		if !candidates[i].RecordedAt.Equal(candidates[j].RecordedAt) {
-			return candidates[i].RecordedAt.After(candidates[j].RecordedAt)
-		}
-		if candidates[i].CurrentRevision != candidates[j].CurrentRevision {
-			return candidates[i].CurrentRevision > candidates[j].CurrentRevision
-		}
-		return candidates[i].MemoryID < candidates[j].MemoryID
-	})
+	rankEligibleMemoryClaims(candidates, queryTokens, req.SortMode, atTime, req.DecayHalfLifeDays, req.DecayFloor)
 
 	items := make([]contracts.MemoryRetrieveItem, 0, min(len(candidates), maxItems))
 	supplied := make([]contracts.SuppliedRevisionRef, 0, min(len(candidates), maxItems))
 	usedChars := 0
 
-	for _, c := range candidates {
+	for _, candidate := range candidates {
+		c := candidate.claim
 		if len(items) >= maxItems {
 			excluded++
 			continue

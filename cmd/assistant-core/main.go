@@ -300,6 +300,20 @@ func runContext(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		if bf, ok := ledger.(interface{ BackfillMemoryTags(context.Context) error }); ok {
+			if berr := bf.BackfillMemoryTags(ctx); berr != nil {
+				return fmt.Errorf("backfill memory tags: %w", berr)
+			}
+		}
+		if cs, ok := ledger.(interface {
+			MemoryCandidateStore() *assistant.MemoryCandidateStore
+		}); ok && cs.MemoryCandidateStore() != nil {
+			if recN, rerr := cs.MemoryCandidateStore().RecoverInterruptedCandidates(ctx); rerr != nil {
+				logger.Warn("memory candidate interrupted recovery failed", "error", rerr.Error())
+			} else if recN > 0 {
+				logger.Info("recovered interrupted memory candidates on startup", "count", recN)
+			}
+		}
 	} else {
 		store = assistant.NewMemoryStore()
 		ledger = assistant.NewMemoryLedger()
@@ -494,6 +508,24 @@ func runContext(ctx context.Context, args []string) error {
 	notificationsCfg := cloneNotificationsConfig(cfg.Notifications)
 	var proactiveMu sync.RWMutex
 	proactiveCfg := cloneProactiveConfig(cfg.Proactive)
+	var memoryRetrievalMu sync.RWMutex
+	memoryRetrievalCfg := cfg.MemoryRetrieval
+	var memoryTagsMu sync.RWMutex
+	memoryTagsCfg := cloneMemoryTagsConfig(cfg.MemoryTags)
+	maxActiveTagsFn := func() int {
+		memoryTagsMu.RLock()
+		defer memoryTagsMu.RUnlock()
+		return memoryTagsCfg.EffectiveMaxActiveTags()
+	}
+	apiServer.SetMemoryTagSettings(maxActiveTagsFn)
+	if capSetter, ok := ledger.(interface{ SetMaxActiveTagsFn(func() int) }); ok {
+		capSetter.SetMaxActiveTagsFn(maxActiveTagsFn)
+	}
+	decayParamsFn := func() (float64, float64) {
+		memoryRetrievalMu.RLock()
+		defer memoryRetrievalMu.RUnlock()
+		return memoryRetrievalCfg.EffectiveDecayHalfLifeDays(), memoryRetrievalCfg.EffectiveDecayFloor()
+	}
 	var quietHoursMu sync.RWMutex
 	quietHoursCfg := reply.QuietHours{
 		Start:    cfg.Consumers.QuietHoursStart,
@@ -766,6 +798,7 @@ func runContext(ctx context.Context, args []string) error {
 				Embeddings:      embeddingStore,
 				EmbeddingClient: embeddingClient,
 				GroundTruth:     assistant.NewStoreGroundTruthSource(store),
+				DecayParamsFn:   decayParamsFn,
 			})
 		}
 		var selfEvolveEngine *assistant.SelfEvolveEngine
@@ -784,11 +817,21 @@ func runContext(ctx context.Context, args []string) error {
 					if sleepModel == "" || sleepModel == "rules" {
 						sleepModel = triageClient.CurrentModel()
 					}
-					sleepConsolidator = assistant.NewLLMSleepConsolidator(cfg.ModelHubURL, hubToken, func() string { return sleepModel }, func() bool {
+					llmSleep := assistant.NewLLMSleepConsolidator(cfg.ModelHubURL, hubToken, func() string { return sleepModel }, func() bool {
 						diaryLocalOnlyMu.RLock()
 						defer diaryLocalOnlyMu.RUnlock()
 						return diaryLocalOnly
 					}, nil)
+					if reg, ok := ledger.(assistant.MemoryTagRegistry); ok {
+						llmSleep.TagVocabFn = func(tctx context.Context, ownerID, route string) string {
+							tags, err := reg.ListTags(tctx, ownerID, false, route)
+							if err != nil {
+								return ""
+							}
+							return assistant.FormatTagVocabularyPrompt(tags, 40)
+						}
+					}
+					sleepConsolidator = llmSleep
 				}
 				selfEvolveEngine = assistant.NewSelfEvolveEngine(seStore, sleepConsolidator, func(ictx context.Context, cooldown time.Duration) (bool, error) {
 					activeTasks, lerr := store.ListTasks(ictx, assistant.TaskFilter{ExcludeTerminal: true, Limit: 25})
@@ -1280,7 +1323,8 @@ func runContext(ctx context.Context, args []string) error {
 						defer diaryLocalOnlyMu.RUnlock()
 						return diaryLocalOnly
 					},
-					Logger: logger,
+					DecayParamsFn: decayParamsFn,
+					Logger:        logger,
 				})
 				pDeps.chatEngine = chatEngine
 				extraLoops = append(extraLoops, func(lctx context.Context) {
@@ -1373,6 +1417,16 @@ func runContext(ctx context.Context, args []string) error {
 				},
 				ApprovalMarkupCleaner: proactiveDeps.cleanApprovalMarkup,
 				ProactiveStore:        proactiveStore,
+				MemoryAutoTagEnabled: func() bool {
+					memoryTagsMu.RLock()
+					defer memoryTagsMu.RUnlock()
+					return memoryTagsCfg.IsAssistantAutoTag()
+				},
+				MemoryMaxActiveTags: func() int {
+					memoryTagsMu.RLock()
+					defer memoryTagsMu.RUnlock()
+					return memoryTagsCfg.EffectiveMaxActiveTags()
+				},
 			}),
 			assistant.RuleFirstClassifier{},
 			pools,
@@ -1410,6 +1464,10 @@ func runContext(ctx context.Context, args []string) error {
 		notificationsCfg:      &notificationsCfg,
 		proactiveMu:           &proactiveMu,
 		proactiveCfg:          &proactiveCfg,
+		memoryRetrievalMu:     &memoryRetrievalMu,
+		memoryRetrievalCfg:    &memoryRetrievalCfg,
+		memoryTagsMu:          &memoryTagsMu,
+		memoryTagsCfg:         &memoryTagsCfg,
 		quietHoursMu:          &quietHoursMu,
 		quietHoursCfg:         &quietHoursCfg,
 		replyConsumers:        replyConsumers.all,

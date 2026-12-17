@@ -125,6 +125,7 @@ type SelfEvolveProposal struct {
 	WorldScope           string     `json:"world_scope,omitempty"`
 	WorldSubject         string     `json:"world_subject,omitempty"`
 	WorldStatement       string     `json:"world_statement,omitempty"`
+	WorldTags            []string   `json:"world_tags,omitempty"`
 	Rationale            string     `json:"rationale,omitempty"`
 	SourceDiaryIDs       []string   `json:"source_diary_ids,omitempty"`
 	AppliedVersion       int        `json:"applied_version,omitempty"`
@@ -167,6 +168,7 @@ type SleepCandidateProposal struct {
 	WorldScope           string
 	WorldSubject         string
 	WorldStatement       string
+	WorldTags            []string
 	Rationale            string
 	SourceDiaryIDs       []string
 }
@@ -346,19 +348,19 @@ func (s *SelfEvolveStore) GetProposal(ctx context.Context, ownerID, proposalID s
 		return SelfEvolveProposal{}, fmt.Errorf("%w: owner_id and proposal_id are required", ErrSelfEvolveInvalid)
 	}
 	var p SelfEvolveProposal
-	var rawIDs string
+	var rawIDs, rawWorldTags string
 	var decided sql.NullTime
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, owner_id, persona_id, target_layer, status, base_version,
 		        proposed_diary_summary, proposed_observations, world_scope, world_subject,
-		        world_statement, rationale, source_diary_ids, applied_version, created_at, decided_at
+		        world_statement, world_tags, rationale, source_diary_ids, applied_version, created_at, decided_at
 		 FROM self_evolve_proposals
 		 WHERE id = $1 AND owner_id = $2`,
 		pid, owner,
 	).Scan(
 		&p.ID, &p.OwnerID, &p.PersonaID, &p.TargetLayer, &p.Status, &p.BaseVersion,
 		&p.ProposedDiarySummary, &p.ProposedObservations, &p.WorldScope, &p.WorldSubject,
-		&p.WorldStatement, &p.Rationale, &rawIDs, &p.AppliedVersion, &p.CreatedAt, &decided,
+		&p.WorldStatement, &rawWorldTags, &p.Rationale, &rawIDs, &p.AppliedVersion, &p.CreatedAt, &decided,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SelfEvolveProposal{}, ErrSelfEvolveNotFound
@@ -367,6 +369,7 @@ func (s *SelfEvolveStore) GetProposal(ctx context.Context, ownerID, proposalID s
 		return SelfEvolveProposal{}, err
 	}
 	_ = json.Unmarshal([]byte(rawIDs), &p.SourceDiaryIDs)
+	_ = json.Unmarshal([]byte(rawWorldTags), &p.WorldTags)
 	if decided.Valid {
 		t := decided.Time.UTC()
 		p.DecidedAt = &t
@@ -397,7 +400,7 @@ func (s *SelfEvolveStore) ListUnnotifiedPendingProposals(ctx context.Context, ow
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, owner_id, persona_id, target_layer, status, base_version,
 		        proposed_diary_summary, proposed_observations, world_scope, world_subject,
-		        world_statement, rationale, source_diary_ids, applied_version, created_at, decided_at
+		        world_statement, world_tags, rationale, source_diary_ids, applied_version, created_at, decided_at
 		 FROM self_evolve_proposals
 		 WHERE owner_id = $1 AND status = 'pending' AND notified_at IS NULL
 		 ORDER BY created_at ASC, id ASC
@@ -411,16 +414,17 @@ func (s *SelfEvolveStore) ListUnnotifiedPendingProposals(ctx context.Context, ow
 	out := make([]SelfEvolveProposal, 0, min(total, limit))
 	for rows.Next() {
 		var p SelfEvolveProposal
-		var rawIDs string
+		var rawIDs, rawWorldTags string
 		var decided sql.NullTime
 		if err := rows.Scan(
 			&p.ID, &p.OwnerID, &p.PersonaID, &p.TargetLayer, &p.Status, &p.BaseVersion,
 			&p.ProposedDiarySummary, &p.ProposedObservations, &p.WorldScope, &p.WorldSubject,
-			&p.WorldStatement, &p.Rationale, &rawIDs, &p.AppliedVersion, &p.CreatedAt, &decided,
+			&p.WorldStatement, &rawWorldTags, &p.Rationale, &rawIDs, &p.AppliedVersion, &p.CreatedAt, &decided,
 		); err != nil {
 			return nil, 0, err
 		}
 		_ = json.Unmarshal([]byte(rawIDs), &p.SourceDiaryIDs)
+		_ = json.Unmarshal([]byte(rawWorldTags), &p.WorldTags)
 		if decided.Valid {
 			t := decided.Time.UTC()
 			p.DecidedAt = &t
@@ -830,7 +834,7 @@ func (s *SelfEvolveStore) ListProposals(ctx context.Context, ownerID, personaID 
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, owner_id, persona_id, target_layer, status, base_version,
 		        proposed_diary_summary, proposed_observations, world_scope, world_subject,
-		        world_statement, rationale, source_diary_ids, applied_version, created_at, decided_at
+		        world_statement, world_tags, rationale, source_diary_ids, applied_version, created_at, decided_at
 		 FROM self_evolve_proposals
 		 WHERE owner_id = $1 AND persona_id = $2
 		 ORDER BY created_at DESC LIMIT $3`,
@@ -843,16 +847,17 @@ func (s *SelfEvolveStore) ListProposals(ctx context.Context, ownerID, personaID 
 	out := make([]SelfEvolveProposal, 0)
 	for rows.Next() {
 		var p SelfEvolveProposal
-		var rawIDs string
+		var rawIDs, rawWorldTags string
 		var decided sql.NullTime
 		if err := rows.Scan(
 			&p.ID, &p.OwnerID, &p.PersonaID, &p.TargetLayer, &p.Status, &p.BaseVersion,
 			&p.ProposedDiarySummary, &p.ProposedObservations, &p.WorldScope, &p.WorldSubject,
-			&p.WorldStatement, &p.Rationale, &rawIDs, &p.AppliedVersion, &p.CreatedAt, &decided,
+			&p.WorldStatement, &rawWorldTags, &p.Rationale, &rawIDs, &p.AppliedVersion, &p.CreatedAt, &decided,
 		); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(rawIDs), &p.SourceDiaryIDs)
+		_ = json.Unmarshal([]byte(rawWorldTags), &p.WorldTags)
 		if decided.Valid {
 			t := decided.Time.UTC()
 			p.DecidedAt = &t
@@ -879,18 +884,18 @@ func (s *SelfEvolveStore) ApproveProposal(ctx context.Context, ownerID, proposal
 	defer tx.Rollback()
 
 	var p SelfEvolveProposal
-	var rawIDs string
+	var rawIDs, rawWorldTags string
 	var decided sql.NullTime
 	err = tx.QueryRowContext(ctx,
 		`SELECT id, owner_id, persona_id, target_layer, status, base_version,
 		        proposed_diary_summary, proposed_observations, world_scope, world_subject,
-		        world_statement, rationale, source_diary_ids, applied_version, created_at, decided_at
+		        world_statement, world_tags, rationale, source_diary_ids, applied_version, created_at, decided_at
 		 FROM self_evolve_proposals WHERE id = $1 AND owner_id = $2`,
 		pid, owner,
 	).Scan(
 		&p.ID, &p.OwnerID, &p.PersonaID, &p.TargetLayer, &p.Status, &p.BaseVersion,
 		&p.ProposedDiarySummary, &p.ProposedObservations, &p.WorldScope, &p.WorldSubject,
-		&p.WorldStatement, &p.Rationale, &rawIDs, &p.AppliedVersion, &p.CreatedAt, &decided,
+		&p.WorldStatement, &rawWorldTags, &p.Rationale, &rawIDs, &p.AppliedVersion, &p.CreatedAt, &decided,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, ErrSelfEvolveNotFound
@@ -899,6 +904,7 @@ func (s *SelfEvolveStore) ApproveProposal(ctx context.Context, ownerID, proposal
 		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
 	}
 	_ = json.Unmarshal([]byte(rawIDs), &p.SourceDiaryIDs)
+	_ = json.Unmarshal([]byte(rawWorldTags), &p.WorldTags)
 	if p.Status != "pending" {
 		return SelfEvolveProposal{}, SelfEvolvePersonaState{}, fmt.Errorf("%w: proposal is already %s", ErrSelfEvolveInvalid, p.Status)
 	}
@@ -974,6 +980,7 @@ func (s *SelfEvolveStore) ApproveProposal(ctx context.Context, ownerID, proposal
 		if err := tx.Commit(); err != nil {
 			return SelfEvolveProposal{}, SelfEvolvePersonaState{}, err
 		}
+		mergedWorldTags := contracts.NormalizeMemoryTags(append([]string{"self-evolve"}, p.WorldTags...))
 		if _, err := s.ledger.ApplyMutation(ctx, contracts.MemoryMutationRequest{
 			OwnerID:           owner,
 			DeviceID:          "assistant-core",
@@ -989,7 +996,7 @@ func (s *SelfEvolveStore) ApproveProposal(ctx context.Context, ownerID, proposal
 			ContentBody:       p.WorldStatement,
 			SourceType:        "self_evolve_approved",
 			SourceID:          p.ID,
-			Tags:              []string{"self-evolve"},
+			Tags:              mergedWorldTags,
 		}); err != nil {
 			_, _ = s.db.ExecContext(context.Background(),
 				`UPDATE self_evolve_proposals SET status = 'pending', claim_instance_id = '' WHERE id = $1 AND owner_id = $2 AND status = 'approving' AND claim_instance_id = $3`,
@@ -1498,6 +1505,15 @@ func (e *SelfEvolveEngine) RunSleep(ctx context.Context, opts RunSleepOptions) (
 		if len(ids) == 0 {
 			continue
 		}
+		var safeWorldTags []string
+		for _, rt := range cand.WorldTags {
+			if len(safeWorldTags) >= MaxTagsPerAssistantOp {
+				break
+			}
+			if sl, terr := ValidateMemoryTagSlug(rt); terr == nil {
+				safeWorldTags = append(safeWorldTags, sl)
+			}
+		}
 		p := SelfEvolveProposal{
 			ID:                   randomSelfEvolveID("seprop"),
 			OwnerID:              owner,
@@ -1510,6 +1526,7 @@ func (e *SelfEvolveEngine) RunSleep(ctx context.Context, opts RunSleepOptions) (
 			WorldScope:           strings.TrimSpace(cand.WorldScope),
 			WorldSubject:         strings.TrimSpace(cand.WorldSubject),
 			WorldStatement:       worldStmt,
+			WorldTags:            contracts.NormalizeMemoryTags(safeWorldTags),
 			Rationale:            rationale,
 			SourceDiaryIDs:       ids,
 			CreatedAt:            now,
@@ -1559,13 +1576,14 @@ func (e *SelfEvolveEngine) RunSleep(ctx context.Context, opts RunSleepOptions) (
 			}
 			res.AutoApplied++
 		}
+		rawWorldTags := mustJSONOrEmptyArray(p.WorldTags)
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO self_evolve_proposals
 			 (id, owner_id, persona_id, target_layer, status, base_version, proposed_diary_summary, proposed_observations,
-			  world_scope, world_subject, world_statement, rationale, source_diary_ids, applied_version, created_at, decided_at)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+			  world_scope, world_subject, world_statement, world_tags, rationale, source_diary_ids, applied_version, created_at, decided_at)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
 			p.ID, p.OwnerID, p.PersonaID, p.TargetLayer, status, p.BaseVersion, created[i].ProposedDiarySummary, created[i].ProposedObservations,
-			p.WorldScope, p.WorldSubject, p.WorldStatement, p.Rationale, string(rawIDs), appliedVersion, p.CreatedAt, decidedAt,
+			p.WorldScope, p.WorldSubject, p.WorldStatement, rawWorldTags, p.Rationale, string(rawIDs), appliedVersion, p.CreatedAt, decidedAt,
 		); err != nil {
 			return res, err
 		}

@@ -72,6 +72,7 @@ type Server struct {
 	a2aRoomOwnerID       string
 	runtimeSettings      *RuntimeSettingsController
 	proactiveCtrl        *ProactiveController
+	memoryMaxTagsFn      func() int
 }
 
 // NewServer constructs an HTTP API handler backed by an embedded MemoryLedger for shared memory.
@@ -189,6 +190,11 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("GET /v1/memory/conflicts", s.requireAuth(s.requireUserRole(s.handleListMemoryConflicts)))
 	s.mux.HandleFunc("POST /v1/memory/retrieve", s.requireAuth(s.requireUserRole(s.handleRetrieveMemory)))
 	s.mux.HandleFunc("GET /v1/memory/audits", s.requireAuth(s.requireUserRole(s.handleListMemoryAudits)))
+	s.mux.HandleFunc("GET /v1/memory/tags", s.requireAuth(s.requireUserRole(s.handleListMemoryTags)))
+	s.mux.HandleFunc("POST /v1/memory/tags", s.requireAuth(s.requireUserRole(s.handleCreateMemoryTag)))
+	s.mux.HandleFunc("PUT /v1/memory/tags/{tag_id}", s.requireAuth(s.requireUserRole(s.handleUpdateMemoryTag)))
+	s.mux.HandleFunc("POST /v1/memory/tags/{tag_id}/merge", s.requireAuth(s.requireUserRole(s.handleMergeMemoryTag)))
+	s.mux.HandleFunc("DELETE /v1/memory/tags/{tag_id}", s.requireAuth(s.requireUserRole(s.handleDeleteMemoryTag)))
 	s.mux.HandleFunc("GET /v1/devices/{device_id}/outbox", s.requireAuth(s.handlePullDeviceOutbox))
 	s.mux.HandleFunc("POST /v1/devices/{device_id}/outbox/{seq}/ack", s.requireAuth(s.handleAckDeviceOutbox))
 	s.mux.HandleFunc("GET /v1/snapshot", s.requireAuth(s.handleSnapshotRead))

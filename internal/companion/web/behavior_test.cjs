@@ -43,7 +43,7 @@ class Element {
 
   set innerHTML(value) {
     assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "a2a-rooms-list", "a2a-room-meta", "a2a-room-messages", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "stickers-meta", "stickers-feedback", "stickers-list", "github-issue-templates-list", "github-issue-templates-status", "status-summary-text", "inbox-approvals-summary", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-models-picker", "settings-models-count", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "context-freeze-summary", "freeze-memory-badge", "freeze-persona-badge", "freeze-diary-badge", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
+    assert.ok(!["handoffs", "handoff-detail", "routines", "a2a-rooms-list", "a2a-room-meta", "a2a-room-messages", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "stickers-meta", "stickers-feedback", "stickers-list", "github-issue-templates-list", "github-issue-templates-status", "status-summary-text", "inbox-approvals-summary", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-models-picker", "settings-models-count", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "context-freeze-summary", "freeze-memory-badge", "freeze-persona-badge", "freeze-diary-badge", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "memory-tags-list", "memory-tags-meta", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
     assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
     this.textContent = "";
   }
@@ -128,6 +128,7 @@ const defaults = new Map([
     rationale: "Repeated direct requests", durability: "temporary", evidence_count: 3
   }] }],
   ["/local/memory/embeddings", {settings:{enabled:false,model:"custom/embed",min_similarity:0.35},indexed_count:0,active_model_indexed_count:0}],
+  ["/local/memory/tags?include_archived=true", { tags: [] }],
   ["/local/conflicts", {}],
   ["/local/outbox", {}],
   ["/local/handoffs", { handoffs: [] }],
@@ -2031,6 +2032,101 @@ const run = async () => {
   }));
   await get("proactive-chat-trigger-btn").dispatch("click");
   assert.ok(get("proactive-chat-preview").textContent.includes("Queued proactive chat"));
+
+  // Phase 3: Reusable Tag Registry UI & Memory Decay/Auto-Tagging settings
+  get("memory-tag-slug").value = "infra-gpu";
+  get("memory-tag-display-name").value = "Infra GPU";
+  get("memory-tag-description").value = "Nodes " + hostile;
+  get("memory-tag-visibility").value = "local_only";
+  enqueue("POST", "/local/memory/tags", response(201, {
+    tag: { tag_id: "mtag-1", slug: "infra-gpu", display_name: "Infra GPU", description: "Nodes " + hostile, visibility: "local_only", claim_count: 2 }
+  }));
+  enqueue("GET", "/local/memory/tags?include_archived=true", response(200, {
+    tags: [
+      { tag_id: "mtag-1", slug: "infra-gpu", display_name: "Infra GPU", description: "Nodes " + hostile, visibility: "local_only", claim_count: 2 },
+      { tag_id: "mtag-2", slug: "infra", display_name: "Infra", description: "Core infra", visibility: "shared", claim_count: 5 }
+    ]
+  }));
+  await get("memory-tag-create-form").dispatch("submit");
+  const createTagCall = calls.findLast((c) => c.method === "POST" && c.url === "/local/memory/tags");
+  assert.deepEqual(JSON.parse(createTagCall.body), {
+    slug: "infra-gpu",
+    display_name: "Infra GPU",
+    description: "Nodes " + hostile,
+    visibility: "local_only"
+  });
+  assert.ok(get("memory-tags-meta").textContent.includes("2 active"));
+  assert.ok(get("memory-tags-list").textContent.includes(hostile));
+  assert.equal(get("memory-tag-slug").value, "");
+
+  // Search filter + inline Edit/Rename flow on Tag Registry
+  get("memory-tags-search").value = "gpu";
+  await get("memory-tags-search").dispatch("input");
+  assert.equal(get("memory-tags-list").children.length, 1);
+  get("memory-tags-search").value = "";
+  await get("memory-tags-search").dispatch("input");
+  assert.equal(get("memory-tags-list").children.length, 2);
+
+  await findSEButtons(get("memory-tags-list"), "Edit")[0].dispatch("click");
+  enqueue("PUT", "/local/memory/tags/mtag-1", response(200, {
+    tag_id: "mtag-1", slug: "infra-gpu", display_name: "Infra GPU", description: "Nodes " + hostile, visibility: "local_only", claim_count: 2
+  }));
+  enqueue("GET", "/local/memory/tags?include_archived=true", response(200, {
+    tags: [
+      { tag_id: "mtag-1", slug: "infra-gpu", display_name: "Infra GPU", description: "Nodes " + hostile, visibility: "local_only", claim_count: 2 },
+      { tag_id: "mtag-2", slug: "infra", display_name: "Infra", description: "Core infra", visibility: "shared", claim_count: 5 }
+    ]
+  }));
+  await findSEButtons(get("memory-tags-list"), "Save Tag")[0].dispatch("click");
+  assert.ok(calls.some((c) => c.method === "PUT" && c.url === "/local/memory/tags/mtag-1"));
+
+  enqueue("PUT", "/local/memory/tags/mtag-1", response(200, {
+    tag: { tag_id: "mtag-1", slug: "infra-gpu", visibility: "local_only", archived_at: "2026-12-17T02:00:00Z", claim_count: 2 }
+  }));
+  enqueue("GET", "/local/memory/tags?include_archived=true", response(200, {
+    tags: [
+      { tag_id: "mtag-1", slug: "infra-gpu", display_name: "Infra GPU", visibility: "local_only", archived_at: "2026-12-17T02:00:00Z", claim_count: 2 },
+      { tag_id: "mtag-2", slug: "infra", display_name: "Infra", visibility: "shared", claim_count: 5 }
+    ]
+  }));
+  await findSEButtons(get("memory-tags-list"), "Archive")[0].dispatch("click");
+  const archiveTagCall = calls.findLast((c) => c.method === "PUT" && c.url === "/local/memory/tags/mtag-1");
+  assert.deepEqual(JSON.parse(archiveTagCall.body), { archived: true });
+  assert.ok(get("memory-tags-meta").textContent.includes("1 active · 2 total"));
+
+  enqueue("POST", "/local/memory/tags/mtag-1/merge", response(200, {
+    target_tag: { tag_id: "mtag-2", slug: "infra", visibility: "shared", claim_count: 7 },
+    affected_claims: 2
+  }));
+  enqueue("GET", "/local/memory/tags?include_archived=true", response(200, {
+    tags: [
+      { tag_id: "mtag-2", slug: "infra", display_name: "Infra", visibility: "shared", claim_count: 7 }
+    ]
+  }));
+  await findSEButtons(get("memory-tags-list"), "Merge")[0].dispatch("click");
+  const mergeTagCall = calls.findLast((c) => c.method === "POST" && c.url === "/local/memory/tags/mtag-1/merge");
+  assert.deepEqual(JSON.parse(mergeTagCall.body), { target_tag_id: "mtag-2" });
+
+  enqueue("DELETE", "/local/memory/tags/mtag-2", response(200, { deleted: true, affected_claims: 7 }));
+  enqueue("GET", "/local/memory/tags?include_archived=true", response(200, { tags: [] }));
+  await findSEButtons(get("memory-tags-list"), "Delete")[0].dispatch("click");
+  assert.ok(calls.some((c) => c.method === "DELETE" && c.url === "/local/memory/tags/mtag-2"));
+
+  get("cfg-mem-decay-halflife").value = "30";
+  get("cfg-mem-decay-floor").value = "0.25";
+  get("cfg-mem-auto-tag").checked = false;
+  get("cfg-mem-max-tags").value = "150";
+  enqueue("PUT", "/local/settings", response(200, settingsFixture(9, "info", ["memory_retrieval", "memory_tags"], {
+    memory_retrieval: { decay_half_life_days: 30, decay_floor: 0.25 },
+    memory_tags: { assistant_auto_tag: false, max_active_tags: 150 }
+  })));
+  await get("settings-cockpit-form").dispatch("submit");
+  const memSettingsBody = JSON.parse(calls.findLast((c) => c.method === "PUT" && c.url === "/local/settings").body);
+  assert.deepEqual(memSettingsBody.memory_retrieval, { decay_half_life_days: 30, decay_floor: 0.25 });
+  assert.deepEqual(memSettingsBody.memory_tags, { assistant_auto_tag: false, max_active_tags: 150 });
+  assert.equal(get("cfg-mem-auto-tag").checked, false);
+  assert.equal(get("cfg-mem-decay-halflife").value, "30");
+  assert.equal(get("cfg-mem-max-tags").value, "150");
 
   assert.deepEqual(planned, []);
   console.log("Companion Web UI behavior checks passed");
