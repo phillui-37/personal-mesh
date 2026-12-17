@@ -95,7 +95,8 @@ func (s *StoreGroundTruthSource) SearchTranscriptsForRoute(ctx context.Context, 
 	if s.sqlStore == nil || s.sqlStore.db == nil || owner == "" {
 		return base, nil
 	}
-	isLocal := strings.TrimSpace(modelRoute) == "" || IsLocalModelRoute(modelRoute)
+	// Fail closed: empty or unknown routes are never treated as local for local_only proactive turns.
+	isLocal := IsLocalModelRoute(modelRoute)
 	proactiveRecs, perr := s.searchProactiveTurnsSQL(ctx, owner, isLocal, query, since, lim)
 	if perr != nil {
 		// Fail closed if table is missing on legacy fixtures; otherwise propagate error.

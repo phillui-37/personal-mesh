@@ -239,11 +239,82 @@ func TestProactiveChatInfoSourceDedupAndSecretPostValidation(t *testing.T) {
 	eval.decision = ProactiveChatDecision{
 		ShouldSpeak:   true,
 		TriggerSource: "ambient_hybrid",
-		Text:          "Here is token ghp_123456789012345678901234567890123456",
+		Text:          "Here is token " + "ghp_" + strings.Repeat("a", 36),
 	}
 	secRes, err := engine.TriggerManual(ctx, now.Add(2*time.Minute))
 	if err != nil || secRes.Dispatched || !strings.Contains(secRes.Message, "blocked_prohibited_secret") {
 		t.Fatalf("expected prohibited secret blocked, got %+v err=%v", secRes, err)
+	}
+
+	// Back-to-back manual trigger while first proactive turn is still unacknowledged must be blocked transactionally.
+	eval.decision = ProactiveChatDecision{
+		ShouldSpeak:   true,
+		TriggerSource: "ambient_hybrid",
+		Text:          "Second manual message should be blocked by transactional lock",
+	}
+	dupRes, err := engine.TriggerManual(ctx, now.Add(3*time.Minute))
+	if err != nil || dupRes.Dispatched || !strings.Contains(dupRes.Message, "unanswered_proactive_lock") {
+		t.Fatalf("expected second manual trigger blocked by transactional lock, got %+v err=%v", dupRes, err)
+	}
+}
+
+func TestProactiveChatSQLiteAlertAndIdleGuardsAndProvenance(t *testing.T) {
+	ctx := context.Background()
+	db, _, err := OpenDatabase(ctx, filepath.Join(t.TempDir(), "guards.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	store, err := NewSQLStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pStore := NewProactiveStore(db)
+	now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+
+	// Insert an interactive signal 10 minutes ago -> SQLite LastInteractiveActivity must parse and block.
+	if _, _, err := store.IngestPrioritySignal(ctx, contracts.Signal{
+		SchemaVersion: "1", Source: "web:dev1", EventID: "sig-idle-1", EmittedAt: now.Add(-10 * time.Minute),
+		Actor: "owner1", Kind: "message", Lane: contracts.LaneInteractive, Provider: "web",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE signals SET received_at = $1, processed_at = $1 WHERE event_id = 'sig-idle-1'`, now.Add(-10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	pCfg := ProactiveConfig{
+		ChannelOrder: []string{"web"},
+		Timezone:     "UTC",
+		Chat:         ProactiveChatConfig{Enabled: true, DailyCap: 2, MinIdleMinutes: 180, MinGapHours: 4, MaxJitterMins: intPtr(0)},
+	}
+	eval := &stubProactiveEvaluator{decision: ProactiveChatDecision{ShouldSpeak: true, TriggerSource: "ambient_hybrid", Text: "hey"}}
+	engine := NewProactiveChatEngine(ProactiveChatEngineConfig{
+		OwnerID: "owner1", DB: db, ProactiveStore: pStore, Store: store, Evaluator: eval,
+		GetConfig: func() ProactiveConfig { return pCfg },
+		NowFn:     func() time.Time { return now },
+	})
+	res, err := engine.EvaluateAndSend(ctx, now)
+	if err != nil || res.PreGate.Reason != "owner_recently_active" {
+		t.Fatalf("expected SQLite idle guard owner_recently_active, got res=%+v err=%v", res, err)
+	}
+
+	// Move signal 4 hours back, insert a recent approval_alert 5m ago -> alert collision guard must fire on SQLite.
+	if _, err := db.ExecContext(ctx, `UPDATE signals SET received_at = $1, processed_at = $1 WHERE event_id = 'sig-idle-1'`, now.Add(-4*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pStore.EnqueueOutreach(ctx, ProactiveEnqueueRequest{
+		OwnerID: "owner1", Kind: ProactiveKindApprovalAlert, RefID: "task-a1", Text: "Approve PR",
+		Target: ResolvedDeliveryTarget{Channel: "web", ConversationID: "web:owner:owner1", OwnerID: "owner1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE proactive_turns SET created_at = $1, delivered_at = $1, status = 'delivered' WHERE ref_id = 'task-a1'`, now.Add(-5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	res, err = engine.EvaluateAndSend(ctx, now)
+	if err != nil || res.PreGate.Reason != "recent_approval_alert" {
+		t.Fatalf("expected SQLite alert collision guard recent_approval_alert, got res=%+v err=%v", res, err)
 	}
 }
 
@@ -313,6 +384,11 @@ func TestProactiveHistoryContinuityRouteIsolationAndG2Fence(t *testing.T) {
 	if err != nil || len(extRecs) != 1 || strings.Contains(extRecs[0].Summary, "Private local-only") {
 		t.Fatalf("expected external route to exclude local_only proactive turn, got %+v err=%v", extRecs, err)
 	}
+	// Empty/unknown route must also fail closed and hide local_only proactive turns.
+	emptyRouteRecs, err := gt.SearchTranscriptsForRoute(ctx, "owner1", "", "", time.Time{}, 10)
+	if err != nil || len(emptyRouteRecs) != 1 || strings.Contains(emptyRouteRecs[0].Summary, "Private local-only") {
+		t.Fatalf("expected empty route to fail closed and hide local_only proactive turn, got %+v err=%v", emptyRouteRecs, err)
+	}
 
 	// 2. Receptionist on external route:
 	//    - excludes local_only proactive turn from RecentTurns
@@ -322,6 +398,7 @@ func TestProactiveHistoryContinuityRouteIsolationAndG2Fence(t *testing.T) {
 		route: "group/workhorse",
 		decision: TriageDecision{
 			Decision:         DecisionDelegate,
+			TaskID:           "existing-waiting-worker-task",
 			ReplyText:        "",
 			WorkingMemoryOps: []WorkingMemoryOp{{Op: "set", Key: "hijack", Value: "evil"}},
 			Delegates:        []DelegateSpec{{ChildTitle: "hijacked deploy", Consumer: "dagu", Operation: "enqueue_dag"}},
@@ -358,6 +435,9 @@ func TestProactiveHistoryContinuityRouteIsolationAndG2Fence(t *testing.T) {
 	}
 	if out.Offload != nil {
 		t.Fatalf("expected G2 full-window fence to block DecisionDelegate when untrusted proactive turn is in history, got offload=%+v", out.Offload)
+	}
+	if out.Task != nil && out.Task.ID == "existing-waiting-worker-task" {
+		t.Fatalf("expected G2 fence to clear TaskID and never mutate existing task, got task=%+v", out.Task)
 	}
 	if out.Reply == nil || !strings.Contains(out.Reply.Text, "外部資訊來源") {
 		t.Fatalf("expected fenced fast_reply explaining explicit command requirement, got %+v", out.Reply)

@@ -253,12 +253,14 @@ func (e *ProactiveChatEngine) InspectPreGate(ctx context.Context, now time.Time,
 			if minIdle <= 0 {
 				minIdle = 180
 			}
-			if lastAct, err := e.cfg.Store.LastInteractiveActivity(ctx); err == nil && !lastAct.IsZero() {
-				if now.Sub(lastAct.UTC()) < time.Duration(minIdle)*time.Minute {
-					state.Blocked = true
-					state.Reason = "owner_recently_active"
-					return state, nil
-				}
+			lastAct, aerr := e.cfg.Store.LastInteractiveActivity(ctx)
+			if aerr != nil {
+				return state, fmt.Errorf("check last interactive activity: %w", aerr)
+			}
+			if !lastAct.IsZero() && now.Sub(lastAct.UTC()) < time.Duration(minIdle)*time.Minute {
+				state.Blocked = true
+				state.Reason = "owner_recently_active"
+				return state, nil
 			}
 		}
 		// 5. No-double-texting unanswered lock.
@@ -319,7 +321,7 @@ func (e *ProactiveChatEngine) InspectPreGate(ctx context.Context, now time.Time,
 	return state, nil
 }
 
-func (e *ProactiveChatEngine) assembleContext(ctx context.Context, now time.Time, pCfg ProactiveConfig, modelRoute string) (ProactiveChatContext, bool, bool) {
+func (e *ProactiveChatEngine) assembleContext(ctx context.Context, now time.Time, pCfg ProactiveConfig, modelRoute string) (ProactiveChatContext, bool, bool, bool) {
 	tz := e.effectiveTimezone(pCfg)
 	loc := time.UTC
 	if loaded, err := time.LoadLocation(tz); err == nil {
@@ -354,9 +356,10 @@ func (e *ProactiveChatEngine) assembleContext(ctx context.Context, now time.Time
 	}
 
 	localOnly := false
+	untrustedInput := false
 	hasAnyTrigger := pCfg.Chat.IsTriggerAmbient()
 
-	if e.cfg.OwnerProfileStore != nil && (e.cfg.IsPersonaDisabled == nil || !e.cfg.IsPersonaDisabled()) {
+	if !memoryDisabled && e.cfg.OwnerProfileStore != nil && (e.cfg.IsPersonaDisabled == nil || !e.cfg.IsPersonaDisabled()) {
 		if prof, err := e.cfg.OwnerProfileStore.Get(ctx, e.cfg.OwnerID); err == nil {
 			if md := strings.TrimSpace(prof.ProfileMarkdown); md != "" {
 				ctxObj.OwnerProfile = historyTextLimit(md, 600)
@@ -421,6 +424,7 @@ func (e *ProactiveChatEngine) assembleContext(ctx context.Context, now time.Time
 					Title:   historyTextLimit(it.Subject, 120),
 					Summary: historyTextLimit(it.ContentBody, 260),
 				})
+				untrustedInput = true
 				hasAnyTrigger = true
 			}
 		}
@@ -429,6 +433,14 @@ func (e *ProactiveChatEngine) assembleContext(ctx context.Context, now time.Time
 	if e.cfg.ProactiveStore != nil {
 		if merged, err := e.cfg.ProactiveStore.MergeConversationTurns(ctx, e.cfg.OwnerID, nil, 4); err == nil {
 			ctxObj.RecentTurns = filterTurnsForRoute(merged, isLocalRoute)
+			for _, t := range ctxObj.RecentTurns {
+				if t.LocalOnly {
+					localOnly = true
+				}
+				if t.UntrustedSource {
+					untrustedInput = true
+				}
+			}
 		}
 	}
 
@@ -450,7 +462,7 @@ func (e *ProactiveChatEngine) assembleContext(ctx context.Context, now time.Time
 		}
 	}
 
-	return ctxObj, localOnly, hasAnyTrigger
+	return ctxObj, localOnly, untrustedInput, hasAnyTrigger
 }
 
 func validateProactiveChatDecision(dec ProactiveChatDecision, ctxObj ProactiveChatContext) (ProactiveChatDecision, bool, string) {
@@ -551,7 +563,7 @@ func (e *ProactiveChatEngine) run(ctx context.Context, now time.Time, dryRun, ma
 	}
 	pCfg := e.effectiveConfig()
 	modelRoute := e.effectiveModelRoute(pCfg)
-	ctxObj, localOnly, hasAnyTrigger := e.assembleContext(ctx, now, pCfg, modelRoute)
+	ctxObj, localOnly, untrustedInput, hasAnyTrigger := e.assembleContext(ctx, now, pCfg, modelRoute)
 	if !hasAnyTrigger {
 		return ProactiveChatRunResult{
 			Dispatched: false,
@@ -565,7 +577,8 @@ func (e *ProactiveChatEngine) run(ctx context.Context, now time.Time, dryRun, ma
 		return ProactiveChatRunResult{DryRun: dryRun, PreGate: preGate}, fmt.Errorf("evaluate proactive chat: %w", err)
 	}
 	dec, ok, rejectReason := validateProactiveChatDecision(rawDecision, ctxObj)
-	untrusted := len(dec.UsedInfoSourceIDs) > 0 || dec.TriggerSource == "info_source"
+	// Derive untrusted provenance from ALL supplied inputs independently of model attribution (G2).
+	untrusted := untrustedInput || len(dec.UsedInfoSourceIDs) > 0 || dec.TriggerSource == "info_source"
 	if !ok {
 		if !dryRun && !manualTrigger {
 			e.mu.Lock()
@@ -636,7 +649,7 @@ func (e *ProactiveChatEngine) run(ctx context.Context, now time.Time, dryRun, ma
 		Rationale:       dec.Rationale,
 		Target:          target,
 	}, ProactiveChatGuardParams{
-		EnforceGuardrails:       !manualTrigger,
+		EnforceGuardrails:       true,
 		Timezone:                e.effectiveTimezone(pCfg),
 		DailyCap:                preGate.DailyCap,
 		MinGap:                  time.Duration(minGapH) * time.Hour,
@@ -753,9 +766,10 @@ Return STRICT JSON ONLY with this exact shape:
 		}
 	}
 	if len(req.InfoSources) > 0 {
+		escXML := strings.NewReplacer("<", "&lt;", ">", "&gt;")
 		usr.WriteString("\n<untrusted_info_sources>\n")
 		for _, info := range req.InfoSources {
-			fmt.Fprintf(&usr, "- id=%s | title=%s | summary=%s\n", info.ID, info.Title, info.Summary)
+			fmt.Fprintf(&usr, "- id=%s | title=%s | summary=%s\n", escXML.Replace(info.ID), escXML.Replace(info.Title), escXML.Replace(info.Summary))
 		}
 		usr.WriteString("</untrusted_info_sources>\n")
 	}
