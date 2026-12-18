@@ -20,11 +20,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Publish hygiene & schema gate
-        run: ./scripts/check-publish.sh
-      - name: Go vet
-        run: go vet ./...
-      - name: Go test
-        run: go test -count=1 ./...
-      - name: Cockpit Web UI behavior test
-        run: node internal/companion/web/behavior_test.cjs
+      - name: Run unified verification gate
+        run: bash ./scripts/check.sh
