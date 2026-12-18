@@ -1,0 +1,9 @@
+# Protect verification gates, security boundaries, and schemas.
+/.github/                              @phillui-37
+/REVIEW.md                             @phillui-37
+/scripts/check.sh                      @phillui-37
+/scripts/check-publish.sh              @phillui-37
+/spec/                                 @phillui-37
+/migrations/                           @phillui-37
+/internal/assistant/sqlite_schema.go   @phillui-37
+/internal/companion/web/behavior_test.cjs @phillui-37
