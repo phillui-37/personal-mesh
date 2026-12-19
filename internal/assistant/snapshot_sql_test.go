@@ -159,6 +159,15 @@ func(c *snapshotFakeConn)query(q string,args []driver.NamedValue)(*snapshotFakeR
 		if len(args)!=2{return nil,fmt.Errorf("claim status args=%d",len(args))}
 		if row:=s.claimByID[fmt.Sprint(args[1].Value)];row!=nil{return snapshotRows([]string{"forgotten","claim_status"},row[:2]),nil}
 		return snapshotRows([]string{"forgotten","claim_status"},[]driver.Value{false,"supported"}),nil
+	case strings.Contains(q,"SELECT forgotten_at IS NOT NULL, claim_status, current_revision, scope"):
+		row := s.claimByID[fmt.Sprint(args[1].Value)]
+		if row == nil && len(s.claims) > 0 { row = s.claims[0] }
+		if row == nil { row = []driver.Value{true, "forgotten", int64(1)} }
+		return snapshotRows([]string{"forgotten", "claim_status", "current_revision", "scope"}, append(row[:3:3], "work")), nil
+	case strings.Contains(q,"SELECT forgotten_at IS NOT NULL, claim_status, data_class, allowed_purposes, permitted_routes, scope"):
+		row := s.claimByID[fmt.Sprint(args[1].Value)]
+		if len(row) < 5 { row = []driver.Value{false, "supported", "personal", []byte(`["chat"]`), []byte(`["route"]`)} }
+		return snapshotRows([]string{"forgotten", "claim_status", "data_class", "allowed_purposes", "permitted_routes", "scope"}, append(row[:5:5], "work")), nil
 	case strings.Contains(q,"SELECT forgotten_at IS NOT NULL, claim_status, data_class"):
 		if row:=s.claimByID[fmt.Sprint(args[1].Value)];row!=nil && len(row)>=5 { return snapshotRows([]string{"forgotten","claim_status","data_class","allowed_purposes","permitted_routes"},row),nil }
 		return snapshotRows([]string{"forgotten","claim_status","data_class","allowed_purposes","permitted_routes"},

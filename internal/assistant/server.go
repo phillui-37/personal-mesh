@@ -148,6 +148,8 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("DELETE /v1/cockpit/github/issue-templates/{id}", s.requireAuth(s.requireUserRole(s.handleDeleteIssueTemplate)))
 	s.mux.HandleFunc("POST /v1/cockpit/github/issue-templates/reset-defaults", s.requireAuth(s.requireUserRole(s.handleResetIssueTemplateDefaults)))
 	s.mux.HandleFunc("GET /v1/cockpit/overview", s.requireAuth(s.requireUserRole(s.handleCockpitOverview)))
+	s.mux.HandleFunc("GET /v1/control-tower/overview", s.requireAuth(s.requireUserRole(s.handleControlTower)))
+	s.mux.HandleFunc("PUT /v1/control-tower/privileges", s.requireAuth(s.requireUserRole(s.handleControlTower)))
 	s.mux.HandleFunc("GET /v1/cockpit/logs", s.requireAuth(s.requireUserRole(s.handleCockpitLogs)))
 	s.mux.HandleFunc("GET /v1/settings", s.requireAuth(s.requireUserRole(s.handleGetRuntimeSettings)))
 	s.mux.HandleFunc("PUT /v1/settings", s.requireAuth(s.requireUserRole(s.handlePutRuntimeSettings)))
@@ -207,7 +209,7 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("GET /v1/snapshot/digests", s.requireAuth(s.handleSnapshotDigests))
 	s.mux.HandleFunc("POST /v1/snapshot/digests/publish", s.requireAuth(s.handleSnapshotPublishDigest))
 	s.mux.HandleFunc("POST /v1/turns/{id}/manifest", s.requireAuth(s.handleSnapshotManifest))
-	s.mux.HandleFunc("GET /v1/turns/{id}/trace", s.requireAuth(s.handleSnapshotTrace))
+	s.mux.HandleFunc("GET /v1/turns/{id}/trace", s.requireAuth(s.requireUserRole(s.handleSnapshotTrace)))
 	s.registerHandoffRoutes()
 	s.registerA2ARoomRoutes()
 	return s
@@ -800,7 +802,11 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 				identity.Role = "user"
 			}
 			s.deviceTracker.RecordSeen(identity.DeviceID, s.clock())
-			r = r.WithContext(context.WithValue(r.Context(), authIdentityKey{}, identity))
+			ctx := context.WithValue(r.Context(), authIdentityKey{}, identity)
+			if identity.Role != "user" {
+				ctx = WithDomain(ctx, contracts.DomainOps)
+			}
+			r = r.WithContext(ctx)
 		}
 		next(w, r)
 	}

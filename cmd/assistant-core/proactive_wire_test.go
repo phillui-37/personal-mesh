@@ -92,4 +92,22 @@ func TestProactiveBindingRevalidatorEnforcesPolicyAndAccount(t *testing.T) {
 	if err := revalidator(ctx, action, intent, now); err == nil || !strings.Contains(err.Error(), "unavailable") {
 		t.Fatalf("expected empty active account to fail closed, got %v", err)
 	}
+
+	activeAccount = acctA
+	if _, err := store.SetPrivilege(ctx, acctA, binding.Action, contracts.DomainOps, contracts.PrivilegeL0, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := revalidator(ctx, action, intent, now); err == nil {
+		t.Fatal("disabled dispatch passed revalidation")
+	}
+	grant, err := store.SetPrivilege(ctx, acctA, binding.Action, contracts.DomainOps, contracts.PrivilegeL2, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := revalidator(ctx, action, intent, now); err == nil || !strings.Contains(err.Error(), "policy_revision") {
+		t.Fatalf("old approval survived re-enabling: %v", err)
+	}
+	if rev, err := githubApprovalRevision(ctx, store, acctA, binding.Action); err != nil || rev != grant.PolicyRevision {
+		t.Fatalf("new approval revision = %q, %v", rev, err)
+	}
 }

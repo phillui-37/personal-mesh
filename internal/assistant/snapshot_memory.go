@@ -68,14 +68,14 @@ func cloneSnapshot(s contracts.UserSnapshot) contracts.UserSnapshot {
 	return s
 }
 
-func (m *MemoryLedger) redactInvalidSlotsLocked(owner string, snapshot contracts.UserSnapshot) contracts.UserSnapshot {
+func (m *MemoryLedger) redactInvalidSlotsLocked(ctx context.Context, snapshot contracts.UserSnapshot) contracts.UserSnapshot {
 	snapshot = cloneSnapshot(snapshot)
 	slots := snapshot.Slots[:0]
 	for _, slot := range snapshot.Slots {
-		live := len(slot.Sources) > 0
+		live := len(slot.Sources) > 0 && memoryScopeAllowed(ctx, slot.Scope)
 		for _, source := range slot.Sources {
-			claim, revision := m.liveSourceLocked(owner, source)
-			if claim == nil || revision == nil {
+			claim, revision := m.liveSourceLocked(snapshot.OwnerID, source)
+			if claim == nil || revision == nil || !memoryScopeAllowed(ctx, claim.Scope) {
 				live = false
 				break
 			}
@@ -190,7 +190,7 @@ func (m *MemoryLedger) ReadSnapshot(ctx context.Context, query contracts.Snapsho
 	now := m.nowFn().UTC()
 	visible := make([]contracts.SnapshotSlot, 0, len(snapshot.Slots))
 	for _, slot := range snapshot.Slots {
-		if slot.State != contracts.StateActive || !isLiveAt(slot.ExpiresAt, now) ||
+		if slot.State != contracts.StateActive || !isLiveAt(slot.ExpiresAt, now) || !memoryScopeAllowed(ctx, slot.Scope) ||
 			(slot.Aspect != contracts.AspectCore && slot.Aspect != selected) || state.rejected[key][slot.SlotID] {
 			continue
 		}
@@ -199,7 +199,7 @@ func (m *MemoryLedger) ReadSnapshot(ctx context.Context, query contracts.Snapsho
 		effectiveClass := contracts.DataClassPublic
 		for _, source := range slot.Sources {
 			claim, _ := m.liveSourceLocked(query.Identity.OwnerID, source)
-			if claim == nil {
+			if claim == nil || !memoryScopeAllowed(ctx, claim.Scope) {
 				live = false
 				break
 			}
@@ -263,7 +263,7 @@ func (m *MemoryLedger) Compile(ctx context.Context, request contracts.CompileReq
 		if previous.hash != hash {
 			return contracts.UserSnapshot{}, ErrIdempotencyMismatch
 		}
-		return m.redactInvalidSlotsLocked(request.OwnerID, previous.result), nil
+		return m.redactInvalidSlotsLocked(ctx, previous.result), nil
 	}
 	parent := m.currentSnapshotLocked(request.OwnerID)
 	if request.ParentVersion != parent.SnapshotVersion {
@@ -413,7 +413,7 @@ func (m *MemoryLedger) Compile(ctx context.Context, request contracts.CompileReq
 		m.restoreStateLocked(before)
 		return contracts.UserSnapshot{}, err
 	}
-	return m.redactInvalidSlotsLocked(request.OwnerID, next), nil
+	return m.redactInvalidSlotsLocked(ctx, next), nil
 }
 
 func sessionsForSlot(m *MemoryLedger, owner string, slot contracts.SnapshotSlot) map[string]bool {
@@ -475,12 +475,12 @@ func validateWrite(write contracts.Write) error {
 	return nil
 }
 
-func (m *MemoryLedger) commandReplayLocked(owner, key, commandID, hash string) (contracts.UserSnapshot, bool, error) {
+func (m *MemoryLedger) commandReplayLocked(ctx context.Context, key, commandID, hash string) (contracts.UserSnapshot, bool, error) {
 	if previous, ok := m.snapshotStateLocked().commands[key+"\x00"+commandID]; ok {
 		if previous.hash != hash {
 			return contracts.UserSnapshot{}, true, ErrIdempotencyMismatch
 		}
-		return m.redactInvalidSlotsLocked(owner, previous.result), true, nil
+		return m.redactInvalidSlotsLocked(ctx, previous.result), true, nil
 	}
 	return contracts.UserSnapshot{}, false, nil
 }
@@ -501,7 +501,7 @@ func (m *MemoryLedger) DecideAspect(ctx context.Context, request contracts.Aspec
 	}
 	hash := commandHash(request)
 	key := snapKey(request.Write.Identity.OwnerID, m.ledgerEpoch)
-	if replay, ok, err := m.commandReplayLocked(request.Write.Identity.OwnerID, key, request.Write.CommandID, hash); err != nil || ok {
+	if replay, ok, err := m.commandReplayLocked(ctx, key, request.Write.CommandID, hash); err != nil || ok {
 		return replay, err
 	}
 	parent := m.currentSnapshotLocked(request.Write.Identity.OwnerID)
@@ -530,7 +530,7 @@ func (m *MemoryLedger) DecideAspect(ctx context.Context, request contracts.Aspec
 		m.restoreStateLocked(before)
 		return contracts.UserSnapshot{}, err
 	}
-	return m.redactInvalidSlotsLocked(request.Write.Identity.OwnerID, next), nil
+	return m.redactInvalidSlotsLocked(ctx, next), nil
 }
 
 func (m *MemoryLedger) DecideSlot(ctx context.Context, request contracts.SlotDecision) (contracts.UserSnapshot, error) {
@@ -549,7 +549,7 @@ func (m *MemoryLedger) DecideSlot(ctx context.Context, request contracts.SlotDec
 	}
 	hash := commandHash(request)
 	key := snapKey(request.Write.Identity.OwnerID, m.ledgerEpoch)
-	if replay, ok, err := m.commandReplayLocked(request.Write.Identity.OwnerID, key, request.Write.CommandID, hash); err != nil || ok {
+	if replay, ok, err := m.commandReplayLocked(ctx, key, request.Write.CommandID, hash); err != nil || ok {
 		return replay, err
 	}
 	parent := m.currentSnapshotLocked(request.Write.Identity.OwnerID)
@@ -650,7 +650,7 @@ func (m *MemoryLedger) DecideSlot(ctx context.Context, request contracts.SlotDec
 		m.restoreStateLocked(before)
 		return contracts.UserSnapshot{}, err
 	}
-	return m.redactInvalidSlotsLocked(request.Write.Identity.OwnerID, next), nil
+	return m.redactInvalidSlotsLocked(ctx, next), nil
 }
 
 func (m *MemoryLedger) Rollback(ctx context.Context, request contracts.RollbackRequest) (contracts.UserSnapshot, error) {
@@ -668,7 +668,7 @@ func (m *MemoryLedger) Rollback(ctx context.Context, request contracts.RollbackR
 	}
 	hash := commandHash(request)
 	key := snapKey(request.Write.Identity.OwnerID, m.ledgerEpoch)
-	if replay, ok, err := m.commandReplayLocked(request.Write.Identity.OwnerID, key, request.Write.CommandID, hash); err != nil || ok {
+	if replay, ok, err := m.commandReplayLocked(ctx, key, request.Write.CommandID, hash); err != nil || ok {
 		return replay, err
 	}
 	parent := m.currentSnapshotLocked(request.Write.Identity.OwnerID)
@@ -720,7 +720,7 @@ func (m *MemoryLedger) Rollback(ctx context.Context, request contracts.RollbackR
 		m.restoreStateLocked(before)
 		return contracts.UserSnapshot{}, err
 	}
-	return m.redactInvalidSlotsLocked(request.Write.Identity.OwnerID, next), nil
+	return m.redactInvalidSlotsLocked(ctx, next), nil
 }
 
 var lowerSHA256 = regexp.MustCompile(`^[0-9a-f]{64}$`)

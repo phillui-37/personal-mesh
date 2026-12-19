@@ -772,6 +772,10 @@ func (s *MemoryQuerySkill) runRawSearch(ctx context.Context, query string, limit
 }
 
 func (s *MemoryQuerySkill) formatRawGroundTruthSection(ctx context.Context, query string, limit int) string {
+	// Owner transcripts and task events have no per-claim scope to filter.
+	if DomainFromContext(ctx) == contracts.DomainOps {
+		return ""
+	}
 	var turns []dreaming.GroundTruthRecord
 	if routeAware, ok := s.cfg.GroundTruth.(interface {
 		SearchTranscriptsForRoute(ctx context.Context, ownerID, modelRoute, query string, since time.Time, limit int) ([]dreaming.GroundTruthRecord, error)

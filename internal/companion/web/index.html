@@ -647,6 +647,10 @@
         align-items: start;
       }
 
+      #panel-operate-tower {
+        overflow-wrap: anywhere;
+      }
+
       .columns {
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -1834,6 +1838,7 @@
                 <span id="subtab-inbox-badge" class="nav-count" hidden>0</span>
               </button>
               <button id="subtab-operate-workflows" class="subtab-btn" type="button" role="tab" aria-selected="false">Workflows</button>
+              <button id="subtab-operate-tower" class="subtab-btn" type="button" role="tab" aria-selected="false">Control Tower</button>
             </div>
 
             <div id="panel-operate-desk" class="subview-panel">
@@ -2152,6 +2157,48 @@
                       </div>
                     </form>
                   </details>
+                </section>
+              </div>
+            </div>
+
+            <div id="panel-operate-tower" class="subview-panel" hidden>
+              <div class="view-stack">
+                <div class="card-header">
+                  <strong>Control Tower</strong>
+                  <span id="tower-status" role="status"></span>
+                  <button id="tower-refresh" type="button" class="secondary">Refresh</button>
+                </div>
+                <div class="two-col-grid">
+                  <section>
+                    <h2>Ops</h2>
+                    <div id="tower-ops"></div>
+                  </section>
+                  <section>
+                    <h2>Personal</h2>
+                    <div id="tower-personal"></div>
+                  </section>
+                </div>
+                <section>
+                  <h2>Owner permissions</h2>
+                  <p>Saving a level only updates the policy. No calendar service is connected.</p>
+                  <div class="form-grid">
+                    <div class="form-field">
+                      <label for="tower-capability">Capability</label>
+                      <select id="tower-capability" disabled="disabled"></select>
+                    </div>
+                    <div class="form-field">
+                      <label for="tower-level">Permission level</label>
+                      <select id="tower-level" disabled="disabled">
+                        <option value="L0">L0 · Disabled</option>
+                        <option value="L1">L1 · Read-only</option>
+                        <option value="L2">L2 · Approval required</option>
+                        <option value="L3">L3 · Bounded automation</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="toolbar">
+                    <button id="tower-save" type="button" disabled="disabled">Save level</button>
+                  </div>
                 </section>
               </div>
             </div>
@@ -3345,6 +3392,38 @@
         "Desk": ["デスク", "工作台", "工作台"],
         "Unified Inbox": ["統合受信箱", "统一收件箱", "整合收件匣"],
         "Workflows": ["ワークフロー", "工作流", "工作流程"],
+        "Control Tower": ["コントロールタワー", "控制塔", "控制塔"],
+        "Ops": ["運用", "运维", "維運"],
+        "Personal": ["個人", "个人", "個人"],
+        "Workers online": ["オンラインのワーカー", "在线工作节点", "上線工作節點"],
+        "Active tasks": ["進行中のタスク", "进行中的任务", "進行中任務"],
+        "Pending approvals": ["承認待ち", "待审批", "待審核"],
+        "Recent tasks": ["最近のタスク", "最近任务", "最近任務"],
+        "Capabilities": ["機能", "能力", "能力"],
+        "No capabilities": ["機能なし", "暂无能力", "暫無能力"],
+        "Breaker tripped": ["遮断中", "已熔断", "已熔斷"],
+        "Breaker normal": ["遮断なし", "熔断器正常", "熔斷器正常"],
+        "Polls": ["ポーリング", "轮询次数", "輪詢次數"],
+        "Owner actions": ["所有者の操作", "所有者操作次数", "擁有者操作次數"],
+        "Policy revision": ["ポリシーの版", "策略版本", "政策版本"],
+        "Recommendations (read-only)": ["提案（読み取り専用）", "建议（只读）", "建議（唯讀）"],
+        "No recommendations": ["提案なし", "暂无建议", "暫無建議"],
+        "Review polling with no owner actions.": ["所有者の操作がないポーリングを確認してください。", "请检查只有轮询而无所有者操作的情况。", "請檢查只有輪詢而無擁有者操作的情況。"],
+        "Review frequent rejections.": ["却下が多い理由を確認してください。", "请检查频繁被拒绝的原因。", "請檢查頻繁遭拒的原因。"],
+        "Review failed or unconfirmed actions.": ["失敗した操作や結果が不明な操作を確認してください。", "请检查失败或结果未知的操作。", "請檢查失敗或結果未知的操作。"],
+        "Review this capability after 30 days disabled.": ["無効になってから30日を過ぎた機能を確認してください。", "请检查这项已停用超过 30 天的能力。", "請檢查這項已停用超過 30 天的能力。"],
+        "Owner permissions": ["所有者による権限設定", "所有者权限设置", "擁有者權限設定"],
+        "Saving a level only updates the policy. No calendar service is connected.": ["保存するとポリシーのみが更新されます。カレンダー機能は未接続です。", "保存等级只会更新策略。日历功能尚未连接任何服务。", "儲存等級只會更新政策。行事曆功能尚未連接任何服務。"],
+        "Capability": ["機能", "能力", "能力"],
+        "Permission level": ["権限レベル", "权限等级", "權限等級"],
+        "L0 · Disabled": ["L0 · 無効", "L0 · 禁用", "L0 · 停用"],
+        "L1 · Read-only": ["L1 · 読み取り専用", "L1 · 只读", "L1 · 唯讀"],
+        "L2 · Approval required": ["L2 · 要承認", "L2 · 需要审批", "L2 · 需要審核"],
+        "L3 · Bounded automation": ["L3 · 制限付き自動化", "L3 · 有限自动化", "L3 · 有限自動化"],
+        "Save level": ["レベルを保存", "保存等级", "儲存等級"],
+        "Level saved": ["レベルを保存しました", "等级已保存", "等級已儲存"],
+        "Could not save level": ["レベルを保存できませんでした", "无法保存等级", "無法儲存等級"],
+        "Control Tower unavailable": ["コントロールタワーを利用できません", "控制塔不可用", "控制塔無法使用"],
         "Assistant Chat": ["アシスタントチャット", "助手对话", "助理對話"],
         "Tasks & Approvals": ["タスクと承認", "任务与审批", "任務與審核"],
         "Jump to Tasks & Approvals": ["タスクと承認へ移動", "跳转到任务与审批", "跳至任務與審核"],
@@ -4064,7 +4143,8 @@
           subtabs: {
             desk: { btn: document.getElementById("subtab-operate-desk"), panel: document.getElementById("panel-operate-desk") },
             inbox: { btn: document.getElementById("subtab-operate-inbox"), panel: document.getElementById("panel-operate-inbox") },
-            workflows: { btn: document.getElementById("subtab-operate-workflows"), panel: document.getElementById("panel-operate-workflows") }
+            workflows: { btn: document.getElementById("subtab-operate-workflows"), panel: document.getElementById("panel-operate-workflows") },
+            tower: { btn: document.getElementById("subtab-operate-tower"), panel: document.getElementById("panel-operate-tower"), onOpen: () => loadControlTower() }
           }
         },
         companion: {
@@ -4111,6 +4191,7 @@
           const active = sk === targetKey;
           if (st.panel) st.panel.hidden = !active;
           if (st.btn) setAttr(st.btn, "aria-selected", String(active));
+          if (active) st.onOpen?.();
         });
       };
       const switchView = (name, subName) => {
@@ -4251,6 +4332,7 @@
         { section: "Operate", label: "Desk", detail: "Chat & Approvals", run: () => switchView("operate", "desk") },
         { section: "Operate", label: "Unified Inbox", run: () => switchView("operate", "inbox") },
         { section: "Operate", label: "Workflows", detail: "Handoffs & Routines", run: () => switchView("operate", "workflows") },
+        { section: "Operate", label: "Control Tower", run: () => switchView("operate", "tower") },
         { section: "Companion", label: "Overview", run: () => switchView("companion", "overview") },
         { section: "Companion", label: "Persona & Profile", run: () => switchView("companion", "persona") },
         { section: "Companion", label: "Evolution & Dreaming", run: () => switchView("companion", "evolve") },
@@ -9173,6 +9255,135 @@
         const token = input.value;
         input.value = "";
         return refreshGitHub("PUT", token);
+      });
+
+      const towerOps = document.getElementById("tower-ops");
+      const towerPersonal = document.getElementById("tower-personal");
+      const towerStatus = document.getElementById("tower-status");
+      const towerRefresh = document.getElementById("tower-refresh");
+      const towerTarget = document.getElementById("tower-capability");
+      const towerLevel = document.getElementById("tower-level");
+      const towerSave = document.getElementById("tower-save");
+      const towerCapabilities = new Map();
+      const towerRecommendations = new Map([
+        ["polling_without_actions", "Review polling with no owner actions."],
+        ["high_rejections", "Review frequent rejections."],
+        ["high_failures", "Review failed or unconfirmed actions."],
+        ["disabled_over_30_days", "Review this capability after 30 days disabled."]
+      ]);
+
+      const renderTowerDomain = (panel, domain) => {
+        panel.replaceChildren();
+        if (panel === towerOps) {
+          const counts = element("div", "", "card-header");
+          counts.replaceChildren(
+            localizedElement("span", "Workers online", "badge", " " + domain.workers.online + " / " + domain.workers.total),
+            localizedElement("span", "Active tasks", "badge", " " + domain.active_task_count)
+          );
+          panel.appendChild(counts);
+          panel.appendChild(localizedElement("h3", "Pending approvals", "", " " + domain.pending_approval_count));
+          for (const item of domain.pending_approvals || []) {
+            panel.appendChild(element("div", item.title || item.id, "card approval-card"));
+          }
+          if (domain.recent_tasks?.length) {
+            panel.appendChild(localizedElement("h3", "Recent tasks"));
+            for (const task of domain.recent_tasks) {
+              const row = element("div", "", "card-header");
+              row.replaceChildren(element("span", task.title || task.id), element("span", task.status, "badge"));
+              panel.appendChild(row);
+            }
+          }
+        }
+        panel.appendChild(localizedElement("h3", "Capabilities"));
+        if (!domain.capabilities?.length) panel.appendChild(emptyBox("No capabilities"));
+        for (const cap of domain.capabilities || []) {
+          const card = element("div", "", "card");
+          const header = element("div", "", "card-header");
+          header.replaceChildren(
+            element("strong", cap.account + " · " + cap.action),
+            element("span", cap.level, "badge"),
+            cap.breaker_tripped ? localizedElement("span", "Breaker tripped", "badge badge-down")
+              : localizedElement("span", "Breaker normal", "badge badge-ok")
+          );
+          const stats = element("div", "", "toolbar");
+          stats.replaceChildren(
+            localizedElement("span", "Polls", "card-meta", " " + cap.telemetry.poll_count),
+            localizedElement("span", "Owner actions", "card-meta", " " + cap.telemetry.owner_actions),
+            localizedElement("span", "Policy revision", "card-meta", " " + cap.policy_revision)
+          );
+          card.replaceChildren(header, stats);
+          panel.appendChild(card);
+        }
+        panel.appendChild(localizedElement("h3", "Recommendations (read-only)"));
+        if (!domain.recommendations?.length) panel.appendChild(emptyBox("No recommendations"));
+        for (const rec of domain.recommendations || []) {
+          const row = element("div", "", "card");
+          const label = towerRecommendations.get(rec.reason);
+          row.replaceChildren(
+            element("strong", rec.account + " · " + rec.action),
+            label ? localizedElement("div", label) : element("div", rec.reason)
+          );
+          panel.appendChild(row);
+        }
+      };
+
+      const syncTowerLevel = () => {
+        const cap = towerCapabilities.get(towerTarget.value);
+        towerLevel.value = cap?.level || "";
+        towerTarget.disabled = towerLevel.disabled = !cap;
+        towerSave.disabled = true;
+      };
+      const loadControlTower = async () => {
+        if (towerRefresh.disabled) return;
+        towerRefresh.disabled = towerTarget.disabled = towerLevel.disabled = towerSave.disabled = true;
+        setLocalizedText(towerStatus, "Loading…");
+        const selected = towerTarget.value;
+        try {
+          const { ops, personal } = await request("/local/control-tower/overview");
+          renderTowerDomain(towerOps, ops);
+          renderTowerDomain(towerPersonal, personal);
+          towerCapabilities.clear();
+          towerTarget.replaceChildren();
+          for (const cap of [...(ops.capabilities || []), ...(personal.capabilities || [])]) {
+            const option = localizedElement("option", cap.domain === "ops" ? "Ops" : "Personal", "", " · " + cap.account + " · " + cap.action);
+            option.value = [cap.domain, cap.account, cap.action].join("/");
+            towerCapabilities.set(option.value, cap);
+            towerTarget.appendChild(option);
+          }
+          towerTarget.value = towerCapabilities.has(selected) ? selected : towerCapabilities.keys().next().value || "";
+          setLocalizedText(towerStatus, "");
+          return true;
+        } catch {
+          towerOps.replaceChildren();
+          towerPersonal.replaceChildren();
+          towerCapabilities.clear();
+          towerTarget.replaceChildren();
+          setLocalizedText(towerStatus, "Control Tower unavailable");
+        } finally {
+          towerRefresh.disabled = false;
+          syncTowerLevel();
+        }
+      };
+      towerRefresh.addEventListener("click", loadControlTower);
+      towerTarget.addEventListener("change", syncTowerLevel);
+      towerLevel.addEventListener("change", () => {
+        towerSave.disabled = towerLevel.value === towerCapabilities.get(towerTarget.value).level;
+      });
+      towerSave.addEventListener("click", async () => {
+        const { account, action, domain } = towerCapabilities.get(towerTarget.value);
+        towerRefresh.disabled = towerTarget.disabled = towerLevel.disabled = towerSave.disabled = true;
+        try {
+          await request("/local/control-tower/privileges", {
+            method: "PUT", body: JSON.stringify({ account, action, domain, level: towerLevel.value })
+          });
+        } catch {
+          setLocalizedText(towerStatus, "Could not save level");
+          syncTowerLevel();
+          return;
+        } finally {
+          towerRefresh.disabled = false;
+        }
+        if (await loadControlTower()) setLocalizedText(towerStatus, "Level saved");
       });
 
       const loadCockpitOverview = async () => {

@@ -124,6 +124,9 @@ func (m *MemoryLedger) SetLedgerEpoch(epoch string) {
 func (m *MemoryLedger) RotateLedgerEpoch(epoch string) { m.SetLedgerEpoch(epoch) }
 
 func (m *MemoryLedger) ExportLedger(ctx context.Context, ownerID string) (contracts.LedgerBundle, error) {
+	if DomainFromContext(ctx) == contracts.DomainOps {
+		return contracts.LedgerBundle{}, ErrForbidden
+	}
 	if err := ctx.Err(); err != nil {
 		return contracts.LedgerBundle{}, err
 	}
@@ -608,23 +611,23 @@ func (m *MemoryLedger) ApplyMutation(ctx context.Context, rawReq contracts.Memor
 	return contracts.MemoryMutationReceipt{}, ErrInvalidMutation
 }
 
-func (m *MemoryLedger) GetClaim(_ context.Context, ownerID, memoryID string) (*contracts.SharedMemoryClaim, error) {
+func (m *MemoryLedger) GetClaim(ctx context.Context, ownerID, memoryID string) (*contracts.SharedMemoryClaim, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c, ok := m.claims[memoryID]
-	if !ok || c.OwnerID != ownerID {
+	if !ok || c.OwnerID != ownerID || !memoryScopeAllowed(ctx, c.Scope) {
 		return nil, ErrNotFound
 	}
 	cp := cloneSharedClaim(*c)
 	return &cp, nil
 }
 
-func (m *MemoryLedger) ListRevisions(_ context.Context, ownerID, memoryID string) ([]contracts.SharedMemoryRevision, error) {
+func (m *MemoryLedger) ListRevisions(ctx context.Context, ownerID, memoryID string) ([]contracts.SharedMemoryRevision, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]contracts.SharedMemoryRevision, 0)
 	for _, r := range m.revisions {
-		if r.OwnerID == ownerID && r.MemoryID == memoryID {
+		if r.OwnerID == ownerID && r.MemoryID == memoryID && memoryScopeAllowed(ctx, r.Scope) {
 			out = append(out, cloneSharedRevision(r))
 		}
 	}
@@ -634,7 +637,10 @@ func (m *MemoryLedger) ListRevisions(_ context.Context, ownerID, memoryID string
 	return out, nil
 }
 
-func (m *MemoryLedger) SyncSince(_ context.Context, ownerID, deviceID string, sinceRevision int64, limit int, advanceCursor bool) (contracts.MemorySyncResponse, error) {
+func (m *MemoryLedger) SyncSince(ctx context.Context, ownerID, deviceID string, sinceRevision int64, limit int, advanceCursor bool) (contracts.MemorySyncResponse, error) {
+	if DomainFromContext(ctx) == contracts.DomainOps {
+		return contracts.MemorySyncResponse{}, ErrForbidden
+	}
 	if strings.TrimSpace(ownerID) == "" || strings.TrimSpace(deviceID) == "" {
 		return contracts.MemorySyncResponse{}, fmt.Errorf("%w: owner_id and device_id are required", ErrInvalidMutation)
 	}
@@ -710,7 +716,10 @@ func (m *MemoryLedger) GetDeviceCursor(_ context.Context, ownerID, deviceID stri
 	return m.cursors[deviceOwnerKey{deviceID: deviceID, ownerID: ownerID}], nil
 }
 
-func (m *MemoryLedger) ListConflicts(_ context.Context, ownerID, status string) ([]contracts.MemoryConflict, error) {
+func (m *MemoryLedger) ListConflicts(ctx context.Context, ownerID, status string) ([]contracts.MemoryConflict, error) {
+	if DomainFromContext(ctx) == contracts.DomainOps {
+		return nil, ErrForbidden
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]contracts.MemoryConflict, 0)
@@ -804,7 +813,8 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 	// Scan claims in deterministic SQL-equivalent order before applying the 500-eligible-candidate cap.
 	orderedClaims := make([]*contracts.SharedMemoryClaim, 0, len(m.claims))
 	for _, c := range m.claims {
-		if c.OwnerID != req.OwnerID || c.ForgottenAt != nil || c.ClaimStatus == contracts.ClaimForgotten || c.ClaimStatus == contracts.ClaimSuperseded {
+		if c.OwnerID != req.OwnerID || c.ForgottenAt != nil || c.ClaimStatus == contracts.ClaimForgotten || c.ClaimStatus == contracts.ClaimSuperseded ||
+			!memoryScopeAllowed(ctx, c.Scope) {
 			continue
 		}
 		orderedClaims = append(orderedClaims, c)
@@ -943,7 +953,10 @@ func (m *MemoryLedger) Retrieve(ctx context.Context, req contracts.MemoryRetriev
 	}, nil
 }
 
-func (m *MemoryLedger) ListRetrievalAudits(_ context.Context, ownerID string, limit int) ([]contracts.MemoryRetrievalAudit, error) {
+func (m *MemoryLedger) ListRetrievalAudits(ctx context.Context, ownerID string, limit int) ([]contracts.MemoryRetrievalAudit, error) {
+	if DomainFromContext(ctx) == contracts.DomainOps {
+		return nil, ErrForbidden
+	}
 	if limit <= 0 {
 		limit = 50
 	}

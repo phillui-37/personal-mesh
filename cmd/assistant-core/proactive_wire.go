@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/phillui-37/personal-mesh/adapters/consumers/dagu"
+	ghpub "github.com/phillui-37/personal-mesh/adapters/consumers/github"
 	"github.com/phillui-37/personal-mesh/adapters/consumers/reply"
 	"github.com/phillui-37/personal-mesh/internal/assistant"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
@@ -122,17 +124,49 @@ type bindingRevalidatorPolicy struct {
 	currentAccount  func() string
 }
 
+// Keep the bootstrap revision only until this GitHub account/action has an
+// owner policy. A new preview must be bound to the same policy we execute under.
+func githubApprovalRevision(ctx context.Context, store assistant.Store, account, action string) (string, error) {
+	if account == "" {
+		return "v1", nil
+	}
+	registry, ok := store.(assistant.PrivilegeStore)
+	if !ok {
+		return "", errors.New("GitHub privilege store unavailable")
+	}
+	p, err := registry.GetPrivilege(ctx, account, action)
+	if err != nil {
+		return "", err
+	}
+	if p.PolicyRevision == "0" {
+		return "v1", nil
+	}
+	if p.Domain != contracts.DomainOps || (p.Level != contracts.PrivilegeL2 && p.Level != contracts.PrivilegeL3) {
+		return "", errors.New("current policy does not permit this GitHub write")
+	}
+	return p.PolicyRevision, nil
+}
+
 func buildProactiveBindingRevalidator(store assistant.Store, policy bindingRevalidatorPolicy) func(ctx context.Context, action contracts.OutboxAction, intent contracts.WorkIntent, now time.Time) error {
 	return func(ctx context.Context, action contracts.OutboxAction, intent contracts.WorkIntent, now time.Time) error {
 		if now.IsZero() {
 			now = time.Now().UTC()
 		}
-		if intent.ApprovalBinding == nil {
+		if intent.ApprovalBinding == nil || (action.Consumer != ghpub.ConsumerName && action.Consumer != dagu.ConsumerName) {
 			return nil
 		}
 		binding := intent.ApprovalBinding
 		if err := assistant.ValidateApprovalBindingAt(binding, binding.TaskRevision, now); err != nil {
 			return fmt.Errorf("approval binding invalid at dispatch: %w", err)
+		}
+		if action.Consumer == ghpub.ConsumerName {
+			// This consumer executes the nested input binding. Validate what
+			// will actually be sent, not just the outbox envelope.
+			var input contracts.ApprovalBinding
+			if json.Unmarshal(intent.Input, &input) != nil || input.Action != action.Operation ||
+				assistant.VerifyApprovalBindingMatchAt(binding, &input, binding.TaskRevision, now) != nil {
+				return errors.New("GitHub work input differs from approval")
+			}
 		}
 		if store != nil && strings.TrimSpace(action.TaskID) != "" {
 			task, err := store.GetTask(ctx, action.TaskID)
@@ -170,6 +204,13 @@ func buildProactiveBindingRevalidator(store assistant.Store, policy bindingReval
 			}
 			if !strings.EqualFold(wantAcct, activeAcct) {
 				return fmt.Errorf("approval_binding.account mismatch: approved %q, active %q", wantAcct, activeAcct)
+			}
+			revision, err := githubApprovalRevision(ctx, store, activeAcct, binding.Action)
+			if err != nil {
+				return err
+			}
+			if binding.PolicyRevision != revision {
+				return errors.New("approval_binding.policy_revision changed since approval")
 			}
 		}
 		return nil

@@ -23,6 +23,21 @@ type Consumer interface {
 	Dispatch(ctx context.Context, action contracts.OutboxAction) (*contracts.ConsumerResult, error)
 }
 
+// ConsumerPolicy is supplied by trusted registration code, never by a queued
+// payload. Setting Domain and Account opts every operation into the registry.
+type ConsumerPolicy struct {
+	Domain          contracts.Domain
+	Account         string
+	ReadOnly        bool
+	RequireApproval bool
+	NonIdempotent   bool // reserve before sending, reconcile ambiguous delivery manually
+}
+
+type registeredConsumer struct {
+	Consumer
+	policy ConsumerPolicy
+}
+
 // Dispatcher delivers committed outbox_actions to registered Consumers using stable action_id.
 type Dispatcher struct {
 	store       Store
@@ -31,7 +46,7 @@ type Dispatcher struct {
 	nowFn       func() time.Time
 
 	mu        sync.RWMutex
-	consumers map[string]Consumer
+	consumers map[string]registeredConsumer
 
 	// BeforeAckHook is an optional seam (used in crash-recovery tests) invoked after
 	// Consumer.Dispatch succeeds but before the outbox acknowledgement is committed.
@@ -59,18 +74,22 @@ func NewDispatcher(store Store, maxAttempts int, logger *slog.Logger) *Dispatche
 		logger:      logger,
 		maxAttempts: maxAttempts,
 		nowFn:       func() time.Time { return time.Now().UTC() },
-		consumers:   make(map[string]Consumer),
+		consumers:   make(map[string]registeredConsumer),
 	}
 }
 
 // Register binds a Consumer implementation by its Name().
 func (d *Dispatcher) Register(c Consumer) {
+	d.RegisterWithPolicy(c, ConsumerPolicy{})
+}
+
+func (d *Dispatcher) RegisterWithPolicy(c Consumer, policy ConsumerPolicy) {
 	if c == nil || c.Name() == "" {
 		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.consumers[c.Name()] = c
+	d.consumers[c.Name()] = registeredConsumer{c, policy}
 }
 
 // DispatchBatch claims pending outbox actions and delivers each to its registered consumer.
@@ -101,11 +120,12 @@ func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) 
 		}
 
 		var reservation UncertainOutboxStore
-		if strings.HasPrefix(action.Consumer, "reply.") {
+		reply := strings.HasPrefix(action.Consumer, "reply.")
+		if reply || consumer.policy.NonIdempotent {
 			var supported bool
 			reservation, supported = d.store.(UncertainOutboxStore)
 			if !supported {
-				return delivered, fmt.Errorf("store cannot reserve reply %q", action.ActionID)
+				return delivered, fmt.Errorf("store cannot reserve outbox action %q", action.ActionID)
 			}
 			marked, err := reservation.MarkOutboxUncertain(ctx, action.ActionID, d.nowFn())
 			if err != nil {
@@ -114,42 +134,41 @@ func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) 
 			if !marked {
 				continue
 			}
-		} else {
-			var intent contracts.WorkIntent
-			if uerr := json.Unmarshal(action.Payload, &intent); uerr == nil {
-				now := d.nowFn().UTC()
-				if intent.Constraints.DeadlineAt != nil && !intent.Constraints.DeadlineAt.IsZero() && now.After(*intent.Constraints.DeadlineAt) {
-					msg := "work intent deadline expired before dispatch"
-					if ferr := d.store.FailOutbox(ctx, action.ActionID, msg, 1); ferr != nil {
-						return delivered, ferr
-					}
-					d.logger.Warn("outbox dispatch rejected: deadline expired", "action_id", action.ActionID, "consumer", action.Consumer)
-					continue
-				}
-				if intent.ApprovalBinding != nil {
-					if intent.ApprovalBinding.ExpiresAt != nil && !intent.ApprovalBinding.ExpiresAt.IsZero() && now.After(*intent.ApprovalBinding.ExpiresAt) {
-						msg := "approval binding expired before dispatch"
-						if ferr := d.store.FailOutbox(ctx, action.ActionID, msg, 1); ferr != nil {
-							return delivered, ferr
-						}
-						d.logger.Warn("outbox dispatch rejected: approval expired", "action_id", action.ActionID, "consumer", action.Consumer)
-						continue
-					}
-					if d.BindingRevalidator != nil {
-						if rerr := d.BindingRevalidator(ctx, action, intent, now); rerr != nil {
-							if ferr := d.store.FailOutbox(ctx, action.ActionID, "approval revalidation failed: "+rerr.Error(), 1); ferr != nil {
-								return delivered, ferr
-							}
-							d.logger.Warn("outbox dispatch rejected: approval revalidation failed", "action_id", action.ActionID, "consumer", action.Consumer, "error", rerr.Error())
-							continue
-						}
-					}
-				}
-			}
 		}
 
-		res, err := consumer.Dispatch(ctx, action)
+		domain := consumer.policy.Domain
+		if domain == "" {
+			domain = contracts.DomainOps
+		}
+		dispatchCtx := WithDomain(ctx, domain)
+		privilege, err := d.validateDispatch(dispatchCtx, action, consumer.policy)
 		if err != nil {
+			if ferr := d.store.FailOutbox(ctx, action.ActionID, err.Error(), 1); ferr != nil {
+				return delivered, ferr
+			}
+			d.logger.Warn("outbox dispatch rejected", "action_id", action.ActionID, "consumer", action.Consumer, "reason", err)
+			continue
+		}
+		res, err := consumer.Dispatch(dispatchCtx, action)
+		if privilege != nil {
+			outcome := OutcomeSuccess
+			switch {
+			case err != nil && reservation != nil:
+				outcome = OutcomeUnknown
+			case err != nil || (res != nil && res.Status == "failed"):
+				outcome = OutcomeFailure
+			}
+			if recErr := d.store.(PrivilegeStore).RecordOutcome(ctx, privilege.Account, privilege.Action, outcome); recErr != nil {
+				return delivered, recErr
+			}
+		}
+		if err != nil {
+			if consumer.policy.NonIdempotent {
+				// A missing response, including EOF or a timeout without a url.Error,
+				// is not proof that a remote mutation failed. Keep the reservation.
+				d.logger.Warn("write delivery uncertain", "action_id", action.ActionID, "consumer", action.Consumer)
+				continue
+			}
 			// A lost HTTP response leaves delivery unknown even when the process survives.
 			var transportErr *url.Error
 			if reservation != nil && errors.As(err, &transportErr) {
@@ -159,20 +178,24 @@ func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) 
 				)
 				continue
 			}
-			if ferr := d.store.FailOutbox(ctx, action.ActionID, err.Error(), d.maxAttempts); ferr != nil {
+			message := err.Error()
+			if domain == contracts.DomainPersonal {
+				message = "personal capability failed"
+			}
+			if ferr := d.store.FailOutbox(ctx, action.ActionID, message, d.maxAttempts); ferr != nil {
 				return delivered, ferr
 			}
 			d.logger.Warn("outbox dispatch failed",
 				"action_id", action.ActionID,
 				"consumer", action.Consumer,
 				"attempt", action.Attempts+1,
-				"error", err.Error(),
+				"error", message,
 			)
 			continue
 		}
 
 		// Reply consumers deferred by quiet hours stay pending for later delivery.
-		if res != nil && res.Status == "deferred" && reservation != nil {
+		if res != nil && res.Status == "deferred" && reply {
 			if err := reservation.RevertOutboxPending(ctx, action.ActionID); err != nil {
 				return delivered, err
 			}
@@ -219,7 +242,7 @@ func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) 
 		var resultSignal *contracts.Signal
 
 		// Feed non-reply consumer results back into the signal inbox so the single decision loop wakes parent tasks.
-		if res != nil && !strings.HasPrefix(action.Consumer, "reply.") {
+		if res != nil && !reply && domain == contracts.DomainOps {
 			result := *res
 			if result.ActionID == "" {
 				result.ActionID = action.ActionID

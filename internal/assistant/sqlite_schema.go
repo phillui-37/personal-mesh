@@ -1200,4 +1200,34 @@ CREATE TABLE IF NOT EXISTS memory_claim_tags (
 
 CREATE INDEX IF NOT EXISTS idx_memory_claim_tags_tag
     ON memory_claim_tags (tag_id, memory_id);
+
+CREATE TABLE IF NOT EXISTS capability_privileges (
+    account              TEXT NOT NULL,
+    action               TEXT NOT NULL,
+    domain               TEXT NOT NULL DEFAULT 'ops' CHECK (domain IN ('ops', 'personal')),
+    level                TEXT NOT NULL DEFAULT 'L0' CHECK (level IN ('L0', 'L1', 'L2', 'L3')),
+    policy_revision      INTEGER NOT NULL DEFAULT 0 CHECK (policy_revision >= 0),
+    breaker_tripped      BOOLEAN NOT NULL DEFAULT FALSE,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+    last_error           TEXT NOT NULL DEFAULT '' CHECK (last_error IN ('', 'failure', 'unknown', 'owner_undo')),
+    updated_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_by           TEXT NOT NULL DEFAULT 'system' CHECK (updated_by IN ('system', 'owner', 'breaker')),
+    PRIMARY KEY (account, action),
+    CHECK (NOT breaker_tripped OR level = 'L2'),
+    CHECK (policy_revision > 0 OR level = 'L0')
+);
+
+CREATE TABLE IF NOT EXISTS capability_telemetry (
+    account          TEXT NOT NULL,
+    action           TEXT NOT NULL,
+    poll_count       INTEGER NOT NULL DEFAULT 0 CHECK (poll_count >= 0),
+    owner_actions    INTEGER NOT NULL DEFAULT 0 CHECK (owner_actions >= 0),
+    approvals        INTEGER NOT NULL DEFAULT 0 CHECK (approvals >= 0),
+    rejections       INTEGER NOT NULL DEFAULT 0 CHECK (rejections >= 0),
+    failures         INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0),
+    unknown_outcomes INTEGER NOT NULL DEFAULT 0 CHECK (unknown_outcomes >= 0),
+    updated_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (account, action),
+    FOREIGN KEY (account, action) REFERENCES capability_privileges (account, action) ON DELETE CASCADE
+);
 `

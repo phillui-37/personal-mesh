@@ -81,21 +81,21 @@ type IssueDraftContext struct {
 
 type Task struct {
 	IssueDraft        *IssueDraftContext `json:"-"`
-	ParentTaskID      string           `json:"parent_task_id,omitempty"`
-	ID                string           `json:"id"`
-	Title             string           `json:"title"`
-	Status            TaskStatus       `json:"status"`
-	OriginChannel     *ReplyTarget     `json:"origin_channel,omitempty"`
-	Summary           string           `json:"summary,omitempty"`
-	ConversationID    string           `json:"conversation_id,omitempty"`
-	TurnID            int64            `json:"turn_id,omitempty"`
-	Revision          int              `json:"revision,omitempty"`
-	SupersededBy      string           `json:"superseded_by,omitempty"`
-	CancelRequestedAt *time.Time       `json:"cancel_requested_at,omitempty"`
-	Pool              string           `json:"pool,omitempty"`
-	ApprovalBinding   *ApprovalBinding `json:"approval_binding,omitempty"`
-	CreatedAt         time.Time        `json:"created_at"`
-	UpdatedAt         time.Time        `json:"updated_at"`
+	ParentTaskID      string             `json:"parent_task_id,omitempty"`
+	ID                string             `json:"id"`
+	Title             string             `json:"title"`
+	Status            TaskStatus         `json:"status"`
+	OriginChannel     *ReplyTarget       `json:"origin_channel,omitempty"`
+	Summary           string             `json:"summary,omitempty"`
+	ConversationID    string             `json:"conversation_id,omitempty"`
+	TurnID            int64              `json:"turn_id,omitempty"`
+	Revision          int                `json:"revision,omitempty"`
+	SupersededBy      string             `json:"superseded_by,omitempty"`
+	CancelRequestedAt *time.Time         `json:"cancel_requested_at,omitempty"`
+	Pool              string             `json:"pool,omitempty"`
+	ApprovalBinding   *ApprovalBinding   `json:"approval_binding,omitempty"`
+	CreatedAt         time.Time          `json:"created_at"`
+	UpdatedAt         time.Time          `json:"updated_at"`
 }
 
 type TaskEvent struct {
@@ -140,12 +140,32 @@ type ConsumerConstraints struct {
 	AllowedDestinations []string          `json:"allowed_destinations,omitempty"`
 }
 
+// Domain describes data access, independently of the lane scheduling the work.
+type Domain string
+
+const (
+	DomainOps      Domain = "ops"
+	DomainPersonal Domain = "personal"
+)
+
+type PrivilegeLevel string
+
+const (
+	PrivilegeL0 PrivilegeLevel = "L0" // disabled
+	PrivilegeL1 PrivilegeLevel = "L1" // read only
+	PrivilegeL2 PrivilegeLevel = "L2" // approved writes
+	PrivilegeL3 PrivilegeLevel = "L3" // bounded automation
+)
+
 type WorkIntent struct {
 	SchemaVersion           string                `json:"schema_version"`
 	ActionID                string                `json:"action_id"`
 	TaskID                  string                `json:"task_id"`
 	Consumer                string                `json:"consumer"`
 	Operation               string                `json:"operation"`
+	Domain                  Domain                `json:"domain,omitempty"`
+	Account                 string                `json:"account,omitempty"`
+	PolicyRevision          string                `json:"policy_revision,omitempty"`
 	Constraints             ConsumerConstraints   `json:"constraints"`
 	ApprovalBinding         *ApprovalBinding      `json:"approval_binding,omitempty"`
 	Input                   json.RawMessage       `json:"input"`

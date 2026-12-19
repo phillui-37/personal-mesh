@@ -1713,7 +1713,7 @@ func (s *A2ARoomStore) SearchRoomMemory(ctx context.Context, ledger SharedMemory
 		if len(resp.Items) >= maxItems || usedChars >= maxChars {
 			break
 		}
-		ret, err := ledger.Retrieve(ctx, contracts.MemoryRetrieveRequest{
+		ret, err := ledger.Retrieve(WithDomain(ctx, contracts.DomainOps), contracts.MemoryRetrieveRequest{
 			RequestID:         nextLane1MemoryRequestID("a2a-room-mem"),
 			OwnerID:           owner,
 			Actor:             agentActor,

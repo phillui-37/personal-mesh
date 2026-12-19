@@ -408,7 +408,8 @@ func runContext(ctx context.Context, args []string) error {
 				for _, actor := range cfg.TelegramPoller.AllowedUserIDs {
 					allowedActors = append(allowedActors, strconv.FormatInt(actor, 10))
 				}
-				if !assistant.CanReadOwnerMemory(sig, assistant.ReceptionistOptions{AuthorizedOwnerID: singleOwnerID(deviceTokens), AllowedTelegramActors: allowedActors}) {
+				if assistant.DomainFromContext(ctx) == contracts.DomainOps ||
+					!assistant.CanReadOwnerMemory(sig, assistant.ReceptionistOptions{AuthorizedOwnerID: singleOwnerID(deviceTokens), AllowedTelegramActors: allowedActors}) {
 					return nil, nil
 				}
 				if _, err := curated.SyncFromMarkdown(ctx); err != nil {
@@ -704,7 +705,7 @@ func runContext(ctx context.Context, args []string) error {
 		if err != nil {
 			return fmt.Errorf("init github publisher: %w", err)
 		}
-		dispatcher.Register(ghPublisher)
+		dispatcher.RegisterWithPolicy(ghPublisher, assistant.ConsumerPolicy{NonIdempotent: true, RequireApproval: true})
 	}
 	if cfg.GitHubWebhook.Enabled {
 		agg, aerr := assistant.NewMessageAggregator(store)
@@ -2720,6 +2721,7 @@ func handleLane2StickerGen(
 
 func handleLane2DraftGitHubIssue(
 	ctx context.Context,
+	store assistant.Store,
 	sig contracts.Signal,
 	parent *contracts.Task,
 	ownerID, rawText, repoHint, templateHint string,
@@ -2842,8 +2844,13 @@ func handleLane2DraftGitHubIssue(
 				replyText = draftOut.ReplyText
 				draftTemplateSlug = draftOut.TemplateSlug
 				draftExpiresAt := now.Add(time.Duration(effectiveApprovalTTLHours(opts)) * time.Hour).UTC()
+				account := effectiveGitHubAccount(opts)
+				revision, err := githubApprovalRevision(ctx, store, account, "create_issue")
+				if err != nil {
+					return assistant.BackendOutcome{}, err
+				}
 				binding = &contracts.ApprovalBinding{
-					Account:        effectiveGitHubAccount(opts),
+					Account:        account,
 					Repo:           draftOut.Repo,
 					Target:         draftOut.Repo,
 					Action:         "create_issue",
@@ -2851,7 +2858,7 @@ func handleLane2DraftGitHubIssue(
 					PayloadSHA256:  draftOut.PayloadSHA256,
 					TaskRevision:   nextRevision,
 					ExpiresAt:      &draftExpiresAt,
-					PolicyRevision: "v1",
+					PolicyRevision: revision,
 				}
 				if len(draftOuts) > 1 {
 					extraDrafts = draftOuts[1:]
@@ -2970,7 +2977,7 @@ func handleLane2DraftGitHubIssue(
 			childID, childRev := itemTaskMeta(idx + 1)
 			childExpiresAt := now.Add(time.Duration(effectiveApprovalTTLHours(opts)) * time.Hour).UTC()
 			childBinding := &contracts.ApprovalBinding{
-				Account:        effectiveGitHubAccount(opts),
+				Account:        binding.Account,
 				Repo:           extra.Repo,
 				Target:         extra.Repo,
 				Action:         "create_issue",
@@ -2978,7 +2985,7 @@ func handleLane2DraftGitHubIssue(
 				PayloadSHA256:  extra.PayloadSHA256,
 				TaskRevision:   childRev,
 				ExpiresAt:      &childExpiresAt,
-				PolicyRevision: "v1",
+				PolicyRevision: binding.PolicyRevision,
 			}
 			childTask := contracts.Task{
 				ID:              childID,
@@ -3049,6 +3056,9 @@ func buildBackendPoolHandlerWithOptions(
 ) assistant.PoolHandler {
 	return func(ctx context.Context, stored assistant.StoredSignal, cls assistant.ClassificationResult) (assistant.BackendOutcome, error) {
 		sig := stored.Signal
+		if sig.EventKind == contracts.EventWebhook || cls.Pool == contracts.PoolCodingStandard || cls.Pool == contracts.PoolDeepPlanner {
+			ctx = assistant.WithDomain(ctx, contracts.DomainOps)
+		}
 		now := time.Now().UTC()
 
 		// Nightly consolidation and persona evolution use the same scheduled signal.
@@ -3193,7 +3203,7 @@ func buildBackendPoolHandlerWithOptions(
 					draftModel = dm
 				}
 			}
-			return handleLane2DraftGitHubIssue(ctx, sig, parent, owner, trustedPayload.Text, trustedPayload.Repo, trustedPayload.Template, publisher, draftModel, opts, now)
+			return handleLane2DraftGitHubIssue(ctx, store, sig, parent, owner, trustedPayload.Text, trustedPayload.Repo, trustedPayload.Template, publisher, draftModel, opts, now)
 		}
 
 		if model == nil {
@@ -3768,6 +3778,11 @@ func buildBackendPoolHandlerWithOptions(
 						)
 					}
 					expiresAt := now.Add(time.Duration(ttlHours) * time.Hour).UTC()
+					account := effectiveGitHubAccount(opts)
+					revision, err := githubApprovalRevision(ctx, store, account, "dispatch_github_issue")
+					if err != nil {
+						return assistant.BackendOutcome{}, err
+					}
 					task := &contracts.Task{
 						ID:             taskID,
 						Title:          title,
@@ -3778,7 +3793,7 @@ func buildBackendPoolHandlerWithOptions(
 						Pool:           cls.Pool,
 						Revision:       1,
 						ApprovalBinding: &contracts.ApprovalBinding{
-							Account:        effectiveGitHubAccount(opts),
+							Account:        account,
 							Repo:           ghMeta.Repo,
 							Target:         fmt.Sprintf("%s#%d", ghMeta.Repo, ghMeta.Number),
 							HeadSHA:        contentDigest,
@@ -3787,7 +3802,7 @@ func buildBackendPoolHandlerWithOptions(
 							PayloadSHA256:  hex.EncodeToString(sum[:]),
 							TaskRevision:   1,
 							ExpiresAt:      &expiresAt,
-							PolicyRevision: "v1",
+							PolicyRevision: revision,
 						},
 						CreatedAt: now,
 						UpdatedAt: now,

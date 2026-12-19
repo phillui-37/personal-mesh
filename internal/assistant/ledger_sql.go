@@ -28,6 +28,9 @@ type SQLLedger struct {
 }
 
 func (s *SQLLedger) ExportLedger(ctx context.Context, ownerID string) (contracts.LedgerBundle, error) {
+	if DomainFromContext(ctx) == contracts.DomainOps {
+		return contracts.LedgerBundle{}, ErrForbidden
+	}
 	if ownerID == "" {
 		return contracts.LedgerBundle{}, fmt.Errorf("%w: owner_id is required", ErrInvalidMutation)
 	}
@@ -956,6 +959,9 @@ WHERE memory_id = $1 AND owner_id = $2`
 	if err != nil {
 		return nil, fmt.Errorf("get claim %q: %w", memoryID, err)
 	}
+	if !memoryScopeAllowed(ctx, claim.Scope) {
+		return nil, ErrNotFound
+	}
 	return &claim, nil
 }
 
@@ -983,6 +989,9 @@ ORDER BY server_revision ASC`
 		if err != nil {
 			return nil, err
 		}
+		if !memoryScopeAllowed(ctx, rev.Scope) {
+			continue
+		}
 		out = append(out, rev)
 	}
 	if err := rows.Err(); err != nil {
@@ -997,6 +1006,9 @@ ORDER BY server_revision ASC`
 const maxLedgerLimit = 1000
 
 func (s *SQLLedger) SyncSince(ctx context.Context, ownerID, deviceID string, sinceRevision int64, limit int, advanceCursor bool) (contracts.MemorySyncResponse, error) {
+	if DomainFromContext(ctx) == contracts.DomainOps {
+		return contracts.MemorySyncResponse{}, ErrForbidden
+	}
 	if strings.TrimSpace(ownerID) == "" || strings.TrimSpace(deviceID) == "" {
 		return contracts.MemorySyncResponse{}, fmt.Errorf("%w: owner_id and device_id are required", ErrInvalidMutation)
 	}
@@ -1135,6 +1147,9 @@ func (s *SQLLedger) GetDeviceCursor(ctx context.Context, ownerID, deviceID strin
 }
 
 func (s *SQLLedger) ListConflicts(ctx context.Context, ownerID, status string) ([]contracts.MemoryConflict, error) {
+	if DomainFromContext(ctx) == contracts.DomainOps {
+		return nil, ErrForbidden
+	}
 	var (
 		rows *sql.Rows
 		err  error
@@ -1350,6 +1365,9 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 			_ = rows.Close()
 			return contracts.MemoryRetrieveResponse{}, err
 		}
+		if !memoryScopeAllowed(ctx, c.Scope) {
+			continue
+		}
 		if !isLocalRoute && hasTagRegistryTable {
 			c.Tags = filterTagsAllowlist(c.Tags, allowedSharedSlugs)
 		}
@@ -1460,6 +1478,9 @@ func (s *SQLLedger) Retrieve(ctx context.Context, req contracts.MemoryRetrieveRe
 }
 
 func (s *SQLLedger) ListRetrievalAudits(ctx context.Context, ownerID string, limit int) ([]contracts.MemoryRetrievalAudit, error) {
+	if DomainFromContext(ctx) == contracts.DomainOps {
+		return nil, ErrForbidden
+	}
 	if limit <= 0 {
 		limit = 50
 	}
