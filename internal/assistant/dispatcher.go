@@ -31,6 +31,9 @@ type ConsumerPolicy struct {
 	ReadOnly        bool
 	RequireApproval bool
 	NonIdempotent   bool // reserve before sending, reconcile ambiguous delivery manually
+	// ResolvePolicy optionally maps a multi-purpose consumer action (such as Dagu running
+	// a GitHub issue workflow) to its trusted (account, operation) capability key.
+	ResolvePolicy func(ctx context.Context, action contracts.OutboxAction, intent contracts.WorkIntent) (account, operation string, allowLegacy bool, ok bool)
 }
 
 type registeredConsumer struct {
@@ -92,6 +95,19 @@ func (d *Dispatcher) RegisterWithPolicy(c Consumer, policy ConsumerPolicy) {
 	d.consumers[c.Name()] = registeredConsumer{c, policy}
 }
 
+// SetConsumerPolicy updates the trusted registration policy for an already-registered consumer.
+func (d *Dispatcher) SetConsumerPolicy(name string, policy ConsumerPolicy) {
+	if name == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if reg, ok := d.consumers[name]; ok {
+		reg.policy = policy
+		d.consumers[name] = reg
+	}
+}
+
 // DispatchBatch claims pending outbox actions and delivers each to its registered consumer.
 // Returns the count of actions acknowledged as delivered.
 func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) {
@@ -150,20 +166,28 @@ func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) 
 			continue
 		}
 		res, err := consumer.Dispatch(dispatchCtx, action)
+		var preWriteErr *contracts.PreWriteError
+		isPreWrite := err != nil && errors.As(err, &preWriteErr)
 		if privilege != nil {
-			outcome := OutcomeSuccess
+			var outcome CapabilityOutcome
 			switch {
-			case err != nil && reservation != nil:
+			case err != nil && reservation != nil && !isPreWrite:
 				outcome = OutcomeUnknown
 			case err != nil || (res != nil && res.Status == "failed"):
 				outcome = OutcomeFailure
+			case res == nil || res.Status == "succeeded":
+				outcome = OutcomeSuccess
 			}
-			if recErr := d.store.(PrivilegeStore).RecordOutcome(ctx, privilege.Account, privilege.Action, outcome); recErr != nil {
-				return delivered, recErr
+			// Never record an outcome for non-terminal deferred/dropped/cancelled responses;
+			// deferred runs record their terminal outcome once upon reconciliation.
+			if outcome != "" {
+				if recErr := d.store.(PrivilegeStore).RecordOutcome(ctx, privilege.Account, privilege.Action, outcome); recErr != nil {
+					return delivered, recErr
+				}
 			}
 		}
 		if err != nil {
-			if consumer.policy.NonIdempotent {
+			if consumer.policy.NonIdempotent && !isPreWrite {
 				// A missing response, including EOF or a timeout without a url.Error,
 				// is not proof that a remote mutation failed. Keep the reservation.
 				d.logger.Warn("write delivery uncertain", "action_id", action.ActionID, "consumer", action.Consumer)
@@ -171,7 +195,7 @@ func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) 
 			}
 			// A lost HTTP response leaves delivery unknown even when the process survives.
 			var transportErr *url.Error
-			if reservation != nil && errors.As(err, &transportErr) {
+			if reservation != nil && !isPreWrite && errors.As(err, &transportErr) {
 				d.logger.Warn("reply delivery uncertain",
 					"action_id", action.ActionID,
 					"error", telegramBotPathRe.ReplaceAllString(err.Error(), "/bot[redacted]/"),
@@ -265,7 +289,16 @@ func (d *Dispatcher) DispatchBatch(ctx context.Context, limit int) (int, error) 
 				Payload:       payload,
 			}
 		}
-		acked, err := d.store.AckOutboxWithResult(ctx, action.ActionID, now, resultSignal)
+		var acked bool
+		if res != nil && !reply && domain == contracts.DomainPersonal {
+			if personalStore, ok := d.store.(PersonalOutboxStore); ok {
+				acked, err = personalStore.AckPersonalOutbox(ctx, action.ActionID, action.TaskID, res.Status, now)
+			} else {
+				acked, err = d.store.AckOutboxWithResult(ctx, action.ActionID, now, nil)
+			}
+		} else {
+			acked, err = d.store.AckOutboxWithResult(ctx, action.ActionID, now, resultSignal)
+		}
 		if err != nil {
 			return delivered, fmt.Errorf("ack outbox %q: %w", action.ActionID, err)
 		}

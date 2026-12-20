@@ -149,6 +149,26 @@ type Store interface {
 	FailOutbox(ctx context.Context, actionID string, errMsg string, maxAttempts int) error
 }
 
+// PersonalOutboxStore atomically acknowledges a Personal-domain outbox action and persists
+// its terminal task status without emitting any signal into the Ops signal inbox or copying
+// private consumer output into Ops-visible fields.
+type PersonalOutboxStore interface {
+	AckPersonalOutbox(ctx context.Context, actionID, taskID, resultStatus string, deliveredAt time.Time) (acked bool, err error)
+}
+
+func personalTerminalTaskStatus(resultStatus string) (contracts.TaskStatus, string) {
+	switch resultStatus {
+	case "succeeded":
+		return contracts.TaskCompleted, "personal capability completed"
+	case "failed":
+		return contracts.TaskFailed, "personal capability failed"
+	case "cancelled":
+		return contracts.TaskCancelled, "personal capability cancelled"
+	default:
+		return "", ""
+	}
+}
+
 func normalizeSignal(sig *contracts.Signal) error {
 	if sig.Source == "" || sig.EventID == "" {
 		return errors.New("signal source and event_id are required")

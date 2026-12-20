@@ -68,6 +68,7 @@ func EnsureSQLiteSchema(ctx context.Context, db *sql.DB) error {
 		{"self_evolve_proposals", "world_tags", `ALTER TABLE self_evolve_proposals ADD COLUMN world_tags TEXT NOT NULL DEFAULT '[]'`},
 		{"memory_candidates", "tags", `ALTER TABLE memory_candidates ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'`},
 		{"memory_candidates", "claim_instance_id", `ALTER TABLE memory_candidates ADD COLUMN claim_instance_id TEXT NOT NULL DEFAULT ''`},
+		{"tasks", "domain", `ALTER TABLE tasks ADD COLUMN domain TEXT NOT NULL DEFAULT ''`},
 	} {
 		var present bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('`+col.table+`') WHERE name = ?)`, col.name).Scan(&present); err != nil {
@@ -364,6 +365,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     superseded_by       TEXT NOT NULL DEFAULT '',
     cancel_requested_at TIMESTAMP,
     pool                TEXT NOT NULL DEFAULT '',
+    domain              TEXT NOT NULL DEFAULT '',
     approval_binding    TEXT,
     issue_draft TEXT,
     created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,

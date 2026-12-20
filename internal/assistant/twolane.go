@@ -54,6 +54,7 @@ type BackendOutcome struct {
 	Events          []contracts.TaskEvent
 	Outbox          []contracts.OutboxAction
 	FollowUp        *contracts.Signal
+	AfterCommit     func() // Optional volatile/telemetry side effects gated on signal commit.
 }
 
 // PoolHandler executes a classified Lane 2 job inside its specialist pool.
@@ -459,7 +460,10 @@ func (o *TwoLaneOrchestrator) executeBackend(ctx context.Context, workerID strin
 		OutboxActions:   outcome.Outbox,
 		CommittedAt:     o.nowFn(),
 	}
-	_, err = o.store.CompleteLeasedSignal(ctx, stored.Seq, workerID, commit, outcome.FollowUp)
+	committed, err := o.store.CompleteLeasedSignal(ctx, stored.Seq, workerID, commit, outcome.FollowUp)
+	if err == nil && committed && outcome.AfterCommit != nil {
+		outcome.AfterCommit()
+	}
 	return err
 }
 

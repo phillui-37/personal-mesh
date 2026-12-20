@@ -27,3 +27,5 @@ CREATE TABLE IF NOT EXISTS capability_telemetry (
     PRIMARY KEY (account, action),
     FOREIGN KEY (account, action) REFERENCES capability_privileges (account, action) ON DELETE CASCADE
 );
+
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS domain TEXT NOT NULL DEFAULT '';

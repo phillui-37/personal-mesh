@@ -608,6 +608,7 @@ func (e *Engine) handleTriageSignal(ctx context.Context, sig contracts.Signal) (
 	if err != nil {
 		return false, fmt.Errorf("load active tasks: %w", err)
 	}
+	activeTasks = FilterTasksForDomain(ctx, e.store, activeTasks)
 	memoryDisabled := e.isMemoryDisabled()
 	var notes []string
 	if !memoryDisabled && e.contextNotes != nil {

@@ -17,9 +17,10 @@ func legacyGitHubPolicy(b *contracts.ApprovalBinding, p CapabilityPrivilege) boo
 	return b.Repo != "" && b.PolicyRevision == "v1" && p.PolicyRevision == "0" && p.Domain == contracts.DomainOps
 }
 
-// PostgreSQL JSONB rewrites object ordering and whitespace. Verify the digest
-// against the immutable preview, then compare JSON values without rounding IDs.
-func approvedInputMatches(b contracts.ApprovalBinding, input json.RawMessage) bool {
+// ApprovedInputMatches verifies the approval digest against the immutable preview,
+// then compares JSON values without rounding large integer IDs so PostgreSQL JSONB
+// key-order and whitespace rewrites still pass while any semantic change is rejected.
+func ApprovedInputMatches(b contracts.ApprovalBinding, input json.RawMessage) bool {
 	if b.PayloadBase64 == "" {
 		return VerifyApprovalBinding(b, b.Repo, b.HeadSHA, b.Action, input) == nil
 	}
@@ -73,7 +74,7 @@ func (d *Dispatcher) validateDispatch(ctx context.Context, action contracts.Outb
 			task, err := d.store.GetTask(ctx, action.TaskID)
 			if err != nil || task.Status != contracts.TaskWaitingConsumer ||
 				VerifyApprovalBindingMatchAt(task.ApprovalBinding, b, b.TaskRevision, now) != nil ||
-				!approvedInputMatches(*b, intent.Input) {
+				!ApprovedInputMatches(*b, intent.Input) {
 				return nil, errors.New("approved task or payload no longer matches")
 			}
 		}
@@ -83,6 +84,30 @@ func (d *Dispatcher) validateDispatch(ctx context.Context, action contracts.Outb
 		}
 		if b != nil {
 			account, operation, revision = b.Account, b.Action, b.PolicyRevision
+		}
+	}
+	resolvedLegacy := false
+	resolvedByPolicy := false
+	if !managed && policy.ResolvePolicy != nil {
+		if rAcct, rOp, allowLegacy, ok := policy.ResolvePolicy(ctx, action, intent); ok {
+			resolvedByPolicy = true
+			resolvedLegacy = allowLegacy
+			if b != nil {
+				if b.Account != "" && rAcct != "" && b.Account != rAcct {
+					return nil, errors.New("approval account does not match active policy account")
+				}
+				if b.Action != "" && rOp != "" && b.Action != rOp {
+					return nil, errors.New("approval action does not match resolved policy operation")
+				}
+				if account == "" {
+					account = rAcct
+				}
+				if operation == "" {
+					operation = rOp
+				}
+			} else {
+				account, operation = rAcct, rOp
+			}
 		}
 	}
 	if b != nil && d.BindingRevalidator != nil {
@@ -105,13 +130,16 @@ func (d *Dispatcher) validateDispatch(ctx context.Context, action contracts.Outb
 	if err != nil {
 		return nil, errors.New("cannot verify current privilege")
 	}
-	if !managed && legacyGitHubPolicy(b, p) {
+	if !managed && b != nil && legacyGitHubPolicy(b, p) {
+		return nil, nil
+	}
+	if resolvedByPolicy && resolvedLegacy && p.PolicyRevision == "0" && p.Domain == contracts.DomainOps && (b == nil || b.PolicyRevision == "v1") {
 		return nil, nil
 	}
 	if p.Domain != DomainFromContext(ctx) || p.Level == contracts.PrivilegeL0 {
 		return nil, errors.New("capability disabled or outside consumer domain")
 	}
-	if p.PolicyRevision != revision {
+	if (!resolvedByPolicy || b != nil || revision != "") && p.PolicyRevision != revision {
 		return nil, errors.New("stale capability policy revision")
 	}
 	if policy.ReadOnly {

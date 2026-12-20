@@ -33,7 +33,7 @@ func towerEnqueue(t *testing.T, store Store, wi contracts.WorkIntent) {
 		t.Fatalf("ingest = %v, %v", inserted, err)
 	}
 	task := &contracts.Task{
-		ID: wi.TaskID, Title: "Queued task", Status: contracts.TaskWaitingConsumer, CreatedAt: now, UpdatedAt: now,
+		ID: wi.TaskID, Title: "Queued task", Status: contracts.TaskWaitingConsumer, Domain: wi.Domain, CreatedAt: now, UpdatedAt: now,
 		Revision: 2, ApprovalBinding: wi.ApprovalBinding,
 	}
 	ok, err := store.CommitDecision(ctx, DecisionCommit{
@@ -159,10 +159,131 @@ func TestControlTowerDispatchBoundaries(t *testing.T) {
 		run(WithDomain(ctx, contracts.DomainOps), "ops-worker", 0)
 		towerEnqueue(t, store, towerIntent("personal", p, nil))
 		run(ctx, "personal", 1)
+		// Personal tasks must reach terminal status without leaking output or emitting Ops signals.
+		personalTask, err := store.GetTask(ctx, "task-personal")
+		if err != nil || personalTask.Status != contracts.TaskCompleted || personalTask.Domain != contracts.DomainPersonal {
+			t.Fatalf("personal task not persisted terminal: %+v, %v", personalTask, err)
+		}
 		// A personal result must never be fed into the Ops signal inbox.
 		signals, err := store.ListUnprocessedSignals(ctx, 10)
 		if err != nil || len(signals) != 2 || signals[0].Signal.EventID != "jsonb:succeeded" || signals[1].Signal.EventID != "approved:succeeded" {
 			t.Fatalf("unexpected result signals = %+v, %v", signals, err)
+		}
+	})
+}
+
+func TestControlTowerPreWriteRetryAndDeferredBreaker(t *testing.T) {
+	testPrivilegeStores(t, func(t *testing.T, registry PrivilegeStore) {
+		store := registry.(towerTestStore)
+		ctx := t.Context()
+		p, err := store.SetPrivilege(ctx, "ghacct:test", "create_issue", contracts.DomainOps, contracts.PrivilegeL3, "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy := ConsumerPolicy{Account: p.Account, Domain: p.Domain, NonIdempotent: true}
+		// Transient pre-write dedup GET failure must NOT stay permanently uncertain.
+		c := &stubResultConsumer{name: "consumer.test", err: &contracts.PreWriteError{Err: errors.New("dedup GET 503")}}
+		d := NewDispatcher(store, 3, nil)
+		d.RegisterWithPolicy(c, policy)
+		towerEnqueue(t, store, towerIntent("prewrite-retry", p, nil))
+		if n, err := d.DispatchBatch(ctx, 10); err != nil || n != 0 {
+			t.Fatalf("first attempt: %d, %v", n, err)
+		}
+		towerCheckOutbox(t, store, "prewrite-retry", contracts.OutboxPending)
+		rows, err := store.ListCapabilities(ctx)
+		if err != nil || len(rows) != 1 || rows[0].Telemetry.Failures != 1 || rows[0].Telemetry.UnknownOutcomes != 0 {
+			t.Fatalf("pre-write telemetry = %+v, %v", rows, err)
+		}
+		// Second attempt succeeds after transient GET error clears.
+		c.err = nil
+		if n, err := d.DispatchBatch(ctx, 10); err != nil || n != 1 || c.called != 2 {
+			t.Fatalf("retry attempt: %d, calls=%d, %v", n, c.called, err)
+		}
+		towerCheckOutbox(t, store, "prewrite-retry", contracts.OutboxDelivered)
+
+		// Deferred consumer results must NOT reset consecutive failures before terminal reconciliation.
+		p2, err := store.SetPrivilege(ctx, "ghacct:test", "dispatch_github_issue", contracts.DomainOps, contracts.PrivilegeL3, "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordOutcome(ctx, p2.Account, p2.Action, OutcomeFailure); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordOutcome(ctx, p2.Account, p2.Action, OutcomeFailure); err != nil {
+			t.Fatal(err)
+		}
+		deferredConsumer := &stubResultConsumer{
+			name: "consumer.test",
+			res:  &contracts.ConsumerResult{Status: "deferred", Summary: "enqueued"},
+		}
+		d.RegisterWithPolicy(deferredConsumer, ConsumerPolicy{Account: p2.Account, Domain: p2.Domain})
+		towerEnqueue(t, store, towerIntent("deferred-run", p2, nil))
+		if n, err := d.DispatchBatch(ctx, 10); err != nil || n != 1 {
+			t.Fatalf("deferred dispatch: %d, %v", n, err)
+		}
+		got, err := store.GetPrivilege(ctx, p2.Account, p2.Action)
+		if err != nil || got.ConsecutiveFailures != 2 {
+			t.Fatalf("deferred run must not reset consecutive failures, got %+v, %v", got, err)
+		}
+	})
+}
+
+func TestControlTowerPersonalTaskWithoutBindingAndConfiguredGitHubCaps(t *testing.T) {
+	testPrivilegeStores(t, func(t *testing.T, registry PrivilegeStore) {
+		store := registry.(towerTestStore)
+		ctx, now := t.Context(), time.Now().UTC()
+		s := NewServerWithOptions(store, NewMemoryLedger(), "operator", nil, nil)
+		s.SetControlTowerCapabilities(func() []CapabilityPrivilege {
+			return []CapabilityPrivilege{
+				{Account: "ghacct:1234", Action: "dispatch_github_issue", Domain: contracts.DomainOps, Level: contracts.PrivilegeL3, PolicyRevision: "0", UpdatedBy: "system"},
+				{Account: "ghacct:1234", Action: "create_issue", Domain: contracts.DomainOps, Level: contracts.PrivilegeL2, PolicyRevision: "0", UpdatedBy: "system"},
+			}
+		})
+		// Personal L1/L3 task without ApprovalBinding must stay hidden from Ops overview & FilterTasksForDomain.
+		if _, err := store.IngestSignal(ctx, contracts.Signal{Source: "test", EventID: "personal-l1", Kind: "test", EmittedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		personalTask := &contracts.Task{
+			ID: "task-personal-l1", Title: "secret-personal-calendar-title", Status: contracts.TaskActive,
+			Domain: contracts.DomainPersonal, CreatedAt: now, UpdatedAt: now,
+		}
+		if ok, err := store.CommitDecision(ctx, DecisionCommit{
+			SignalSource: "test", SignalEventID: "personal-l1", IsNewTask: true, Task: personalTask, CommittedAt: now,
+		}); err != nil || !ok {
+			t.Fatalf("commit personal task: %v, %v", ok, err)
+		}
+		// Ops FilterTasksForDomain must exclude Personal task without ApprovalBinding.
+		listed, err := store.ListTasks(ctx, TaskFilter{ExcludeTerminal: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opsTasks := FilterTasksForDomain(WithDomain(ctx, contracts.DomainOps), store, listed)
+		if len(opsTasks) != 0 {
+			t.Fatalf("personal task leaked to Ops ActiveTasks: %+v", opsTasks)
+		}
+		// Overview exposes configured GitHub capabilities without writing to privilege store, and hides personal task.
+		r := httptest.NewRequest(http.MethodGet, "/v1/control-tower/overview", nil)
+		r.Header.Set("Authorization", "Bearer operator")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("overview status=%d body=%s", w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), "secret-personal-calendar-title") {
+			t.Fatalf("personal task title leaked into Control Tower overview: %s", w.Body.String())
+		}
+		var ov towerOverview
+		if err := json.Unmarshal(w.Body.Bytes(), &ov); err != nil {
+			t.Fatal(err)
+		}
+		if ov.Ops.ActiveTaskCount != 0 || len(ov.Ops.RecentTasks) != 0 {
+			t.Fatalf("personal task counted under Ops: %+v", ov.Ops)
+		}
+		if len(ov.Ops.Capabilities) != 2 || ov.Ops.Capabilities[0].Action != "dispatch_github_issue" || ov.Ops.Capabilities[0].Level != contracts.PrivilegeL3 {
+			t.Fatalf("expected configured GitHub fallback capabilities, got %+v", ov.Ops.Capabilities)
+		}
+		if rows, err := store.ListCapabilities(ctx); err != nil || len(rows) != 0 {
+			t.Fatalf("overview read must not write privilege rows: %+v, %v", rows, err)
 		}
 	})
 }

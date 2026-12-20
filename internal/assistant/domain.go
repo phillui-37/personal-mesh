@@ -28,3 +28,26 @@ func memoryScopeAllowed(ctx context.Context, scope string) bool {
 	return DomainFromContext(ctx) != contracts.DomainOps ||
 		(!IsForbiddenA2AMemoryScope(scope) && !dreaming.IsWorkingMemoryScope(scope))
 }
+
+// FilterTasksForDomain drops Personal tasks before exposing ActiveTasks to an Ops worker
+// or Ops model request. Non-Ops contexts receive the input slice unchanged.
+func FilterTasksForDomain(ctx context.Context, store Store, tasks []contracts.Task) []contracts.Task {
+	if DomainFromContext(ctx) != contracts.DomainOps || len(tasks) == 0 {
+		return tasks
+	}
+	privStore, _ := store.(PrivilegeStore)
+	filtered := make([]contracts.Task, 0, len(tasks))
+	for _, task := range tasks {
+		if task.Domain == contracts.DomainPersonal {
+			continue
+		}
+		if b := task.ApprovalBinding; b != nil && b.Account != "" && b.Action != "" && privStore != nil {
+			p, err := privStore.GetPrivilege(ctx, b.Account, b.Action)
+			if err != nil || p.Domain == contracts.DomainPersonal {
+				continue
+			}
+		}
+		filtered = append(filtered, task)
+	}
+	return filtered
+}

@@ -39,7 +39,7 @@ type towerOverview struct {
 
 func (s *Server) handleControlTower(w http.ResponseWriter, r *http.Request) {
 	s.personaMu.Lock()
-	owner, provider := s.cockpitOwnerID, s.deviceStatusProvider
+	owner, provider, extraCapsFn := s.cockpitOwnerID, s.deviceStatusProvider, s.controlTowerCapsFn
 	if owner == "" {
 		owner = s.deviceStatusOwnerID
 	}
@@ -81,7 +81,7 @@ func (s *Server) handleControlTower(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, p)
 		return
 	}
-	overview, err := s.controlTowerOverview(r.Context(), store, provider, owner)
+	overview, err := s.controlTowerOverview(r.Context(), store, provider, owner, extraCapsFn)
 	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "overview_unavailable", "could not load control tower overview")
 		return
@@ -89,7 +89,7 @@ func (s *Server) handleControlTower(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, overview)
 }
 
-func (s *Server) controlTowerOverview(ctx context.Context, store PrivilegeStore, provider DeviceStatusProvider, owner string) (*towerOverview, error) {
+func (s *Server) controlTowerOverview(ctx context.Context, store PrivilegeStore, provider DeviceStatusProvider, owner string, extraCapsFn func() []CapabilityPrivilege) (*towerOverview, error) {
 	capabilities, err := store.ListCapabilities(ctx)
 	if err != nil {
 		return nil, err
@@ -102,13 +102,43 @@ func (s *Server) controlTowerOverview(ctx context.Context, store PrivilegeStore,
 		section.Recommendations = []HygieneRecommendation{}
 	}
 	sections := make(map[capabilityKey]*towerDomain)
+	capIndex := make(map[capabilityKey]int)
 	for _, c := range capabilities {
 		section := &ops.towerDomain
 		if c.Domain == contracts.DomainPersonal {
 			section = &view.Personal
 		}
-		sections[capabilityKey{c.Account, c.Action}] = section
+		key := capabilityKey{c.Account, c.Action}
+		sections[key] = section
+		capIndex[key] = len(section.Capabilities)
 		section.Capabilities = append(section.Capabilities, c)
+	}
+	if extraCapsFn != nil {
+		for _, desc := range extraCapsFn() {
+			if !validCapabilityKey(desc.Account, desc.Action) {
+				continue
+			}
+			section := &ops.towerDomain
+			if desc.Domain == contracts.DomainPersonal {
+				section = &view.Personal
+			} else {
+				desc.Domain = contracts.DomainOps
+			}
+			key := capabilityKey{desc.Account, desc.Action}
+			if existingSection := sections[key]; existingSection == nil {
+				sections[key] = section
+				capIndex[key] = len(section.Capabilities)
+				section.Capabilities = append(section.Capabilities, CapabilityStatus{
+					CapabilityPrivilege: desc,
+				})
+			} else if idx, ok := capIndex[key]; ok {
+				// Telemetry rows can exist at policy_revision=0 before the owner sets an explicit
+				// policy; expose the active fallback level without mutating stored state.
+				if existingSection.Capabilities[idx].PolicyRevision == "0" && desc.Level != "" && desc.Level != contracts.PrivilegeL0 {
+					existingSection.Capabilities[idx].Level = desc.Level
+				}
+			}
+		}
 	}
 	// A compiled-in, offline descriptor. Reading the dashboard must never enroll
 	// an account, poll a provider, or count as an owner using the adapter.
@@ -146,8 +176,13 @@ func (s *Server) controlTowerOverview(ctx context.Context, store PrivilegeStore,
 		return nil, err
 	}
 	isOps := func(t contracts.Task) bool {
-		b := t.ApprovalBinding
-		return b == nil || sections[capabilityKey{b.Account, b.Action}] != &view.Personal
+		if t.Domain == contracts.DomainPersonal {
+			return false
+		}
+		if b := t.ApprovalBinding; b != nil && sections[capabilityKey{b.Account, b.Action}] == &view.Personal {
+			return false
+		}
+		return true
 	}
 	ops.PendingApprovals = []towerTask{}
 	ops.RecentTasks = []towerTask{}

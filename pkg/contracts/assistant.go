@@ -93,6 +93,7 @@ type Task struct {
 	SupersededBy      string             `json:"superseded_by,omitempty"`
 	CancelRequestedAt *time.Time         `json:"cancel_requested_at,omitempty"`
 	Pool              string             `json:"pool,omitempty"`
+	Domain            Domain             `json:"domain,omitempty"`
 	ApprovalBinding   *ApprovalBinding   `json:"approval_binding,omitempty"`
 	CreatedAt         time.Time          `json:"created_at"`
 	UpdatedAt         time.Time          `json:"updated_at"`
@@ -191,6 +192,28 @@ type ConsumerResult struct {
 	Summary            string        `json:"summary,omitempty"`
 	Artifacts          []ArtifactRef `json:"artifacts,omitempty"`
 	Error              string        `json:"error,omitempty"`
+}
+
+// PreWriteError marks a consumer error confirmed to have occurred before any
+// remote mutation request was sent (such as a read-only deduplication GET).
+// Dispatchers may safely retry these failures instead of leaving non-idempotent
+// outbox actions permanently uncertain.
+type PreWriteError struct {
+	Err error
+}
+
+func (e *PreWriteError) Error() string {
+	if e == nil || e.Err == nil {
+		return "pre-write error"
+	}
+	return e.Err.Error()
+}
+
+func (e *PreWriteError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
 }
 
 // Memory & Dreaming contracts

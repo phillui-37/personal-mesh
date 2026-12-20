@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -618,5 +619,68 @@ func TestExecuteApprovedFailsClosedWhenAccountUnavailable(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "active GitHub account identity is unavailable") {
 		t.Fatalf("expected fail-closed account unavailable error, got %v", err)
+	}
+}
+
+func TestExecuteApprovedWrapsDedupGETAsPreWriteError(t *testing.T) {
+	failGET := true
+	failPOST := false
+	ghAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			if failGET {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		if failPOST {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"number":99,"html_url":"https://github.com/example/app/issues/99"}`))
+	}))
+	defer ghAPI.Close()
+
+	pub, err := ghpub.NewPublisher(ghpub.PublisherConfig{
+		APIBase:      ghAPI.URL,
+		Token:        "ghp-test",
+		AllowedRepos: []string{"example/app"},
+		HTTPClient:   ghAPI.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"title":"Bug","body":"Details"}`)
+	sum := sha256.Sum256(payload)
+	req := ghpub.ApprovedActionRequest{
+		Repo:    "example/app",
+		Action:  "create_issue",
+		TaskID:  "task-prewrite-1",
+		Payload: payload,
+		Binding: contracts.ApprovalBinding{
+			Repo:          "example/app",
+			Action:        "create_issue",
+			PayloadBase64: base64.StdEncoding.EncodeToString(payload),
+			PayloadSHA256: hex.EncodeToString(sum[:]),
+			TaskRevision:  1,
+		},
+	}
+
+	// Dedup GET failure must be wrapped as *contracts.PreWriteError (safe to retry).
+	_, err = pub.ExecuteApproved(context.Background(), req)
+	var preWrite *contracts.PreWriteError
+	if err == nil || !errors.As(err, &preWrite) {
+		t.Fatalf("expected PreWriteError on dedup GET 503, got %v", err)
+	}
+
+	// Actual POST write failure must NOT be wrapped as *contracts.PreWriteError (remains uncertain).
+	failGET = false
+	failPOST = true
+	_, err = pub.ExecuteApproved(context.Background(), req)
+	preWrite = nil
+	if err == nil || errors.As(err, &preWrite) {
+		t.Fatalf("expected non-PreWriteError on POST failure, got %v", err)
 	}
 }

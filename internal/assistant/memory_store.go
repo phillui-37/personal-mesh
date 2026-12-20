@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -179,6 +180,9 @@ func (m *MemoryStore) CommitDecision(_ context.Context, commit DecisionCommit) (
 		}
 		tCopy.UpdatedAt = now
 		previous := m.tasks[tCopy.ID]
+		if previous != nil && tCopy.Domain == "" {
+			tCopy.Domain = previous.Domain
+		}
 		wasCandidate := previous != nil && isAckCandidate(previous.Status)
 		if wasCandidate != isAckCandidate(tCopy.Status) {
 			m.ackCandidateIDs = nil
@@ -374,6 +378,89 @@ func (m *MemoryStore) AckOutboxWithResult(_ context.Context, actionID string, de
 	act.DeliveredAt = &ts
 	if resultSignal != nil {
 		m.insertSignalLocked(sig)
+	}
+	return true, nil
+}
+
+func (m *MemoryStore) AckPersonalOutbox(_ context.Context, actionID, taskID, resultStatus string, deliveredAt time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	act, ok := m.outbox[actionID]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if act.Status != contracts.OutboxPending && act.Status != contracts.OutboxUncertain {
+		return false, nil
+	}
+	if deliveredAt.IsZero() {
+		deliveredAt = time.Now().UTC()
+	}
+	ts := deliveredAt.UTC()
+	if act.Status == contracts.OutboxPending {
+		act.Attempts++
+	}
+	act.Status = contracts.OutboxDelivered
+	act.LastError = ""
+	act.DeliveredAt = &ts
+
+	target, rationale := personalTerminalTaskStatus(resultStatus)
+	if target == "" || taskID == "" {
+		return true, nil
+	}
+	task := m.tasks[taskID]
+	if task == nil || (task.Status != contracts.TaskWaitingConsumer && task.Status != contracts.TaskActive && task.Status != contracts.TaskWaitingWorker) {
+		return true, nil
+	}
+	for _, otherID := range m.outboxByTask[taskID] {
+		if otherID == actionID {
+			continue
+		}
+		other := m.outbox[otherID]
+		if other == nil || strings.HasPrefix(other.Consumer, "reply.") {
+			continue
+		}
+		if other.Status == contracts.OutboxPending || other.Status == contracts.OutboxUncertain {
+			return true, nil
+		}
+	}
+	cur := task.Status
+	if target == contracts.TaskCompleted && cur != contracts.TaskActive {
+		if !contracts.ValidTaskTransition(cur, contracts.TaskActive) {
+			return true, nil
+		}
+		m.taskEvents[taskID] = append(m.taskEvents[taskID], contracts.TaskEvent{
+			ID:            "ev-personal-" + actionID + "-active",
+			TaskID:        taskID,
+			SignalSource:  "personal:dispatcher",
+			SignalEventID: actionID,
+			FromStatus:    cur,
+			ToStatus:      contracts.TaskActive,
+			Rationale:     rationale,
+			CreatedAt:     ts,
+		})
+		cur = contracts.TaskActive
+	}
+	if !contracts.ValidTaskTransition(cur, target) {
+		return true, nil
+	}
+	m.taskEvents[taskID] = append(m.taskEvents[taskID], contracts.TaskEvent{
+		ID:            "ev-personal-" + actionID + "-terminal",
+		TaskID:        taskID,
+		SignalSource:  "personal:dispatcher",
+		SignalEventID: actionID,
+		FromStatus:    cur,
+		ToStatus:      target,
+		Rationale:     rationale,
+		CreatedAt:     ts,
+	})
+	wasCandidate := isAckCandidate(task.Status)
+	task.Status = target
+	task.Domain = contracts.DomainPersonal
+	task.Revision++
+	task.UpdatedAt = ts
+	if wasCandidate != isAckCandidate(task.Status) {
+		m.ackCandidateIDs = nil
 	}
 	return true, nil
 }

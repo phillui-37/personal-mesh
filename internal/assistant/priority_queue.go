@@ -777,10 +777,11 @@ SET conversation_id = $2,
     superseded_by = $5,
     cancel_requested_at = COALESCE($6, cancel_requested_at),
     pool = $7,
+    domain = CASE WHEN $10 <> '' THEN $10 ELSE domain END,
     approval_binding = CASE WHEN CAST($9 AS TEXT) IS NULL THEN COALESCE($8, approval_binding) ELSE $8 END,
     issue_draft = $9
 WHERE id = $1`,
-		task.ID, task.ConversationID, task.TurnID, rev, task.SupersededBy, cancelAt, task.Pool, bindingJSON, draftJSON,
+		task.ID, task.ConversationID, task.TurnID, rev, task.SupersededBy, cancelAt, task.Pool, bindingJSON, draftJSON, string(task.Domain),
 	)
 	if err != nil {
 		return fmt.Errorf("update task metadata %s: %w", task.ID, err)

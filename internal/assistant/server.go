@@ -76,6 +76,7 @@ type Server struct {
 	runtimeSettings      *RuntimeSettingsController
 	proactiveCtrl        *ProactiveController
 	memoryMaxTagsFn      func() int
+	controlTowerCapsFn   func() []CapabilityPrivilege
 }
 
 // NewServer constructs an HTTP API handler backed by an embedded MemoryLedger for shared memory.
@@ -228,6 +229,15 @@ func (s *Server) DeviceTracker() *DeviceActivityTracker {
 }
 
 func (s *Server) SetHandoffReconciler(r DaguReconciler) { s.reconciler = r }
+
+// SetControlTowerCapabilities registers a read-only provider of configured runtime
+// capability descriptors (for example, configured GitHub fallback operations) so fresh
+// installations populate the Control Tower permission selector without writing to storage.
+func (s *Server) SetControlTowerCapabilities(fn func() []CapabilityPrivilege) {
+	s.personaMu.Lock()
+	s.controlTowerCapsFn = fn
+	s.personaMu.Unlock()
+}
 
 // SetPersonaStore binds the server's private base persona file path, its owning OwnerID,
 // and an optional live reload callback (used exclusively by the Lane 1 interactive model client).

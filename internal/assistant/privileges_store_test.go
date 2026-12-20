@@ -208,9 +208,14 @@ func TestPrivilegeStoreRollbackAndSchemaParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ddl := strings.NewReplacer("BIGINT", "INTEGER", "TIMESTAMPTZ", "TIMESTAMP").Replace(string(migration))
-	if !strings.Contains(strings.Join(strings.Fields(sqliteSchema), " "), strings.Join(strings.Fields(ddl), " ")) {
+	tablePart, _, _ := strings.Cut(string(migration), "ALTER TABLE tasks")
+	ddl := strings.NewReplacer("BIGINT", "INTEGER", "TIMESTAMPTZ", "TIMESTAMP").Replace(tablePart)
+	flatSQLite := strings.Join(strings.Fields(sqliteSchema), " ")
+	if !strings.Contains(flatSQLite, strings.Join(strings.Fields(ddl), " ")) {
 		t.Fatal("capability SQLite schema diverges from PostgreSQL")
+	}
+	if !strings.Contains(flatSQLite, "domain TEXT NOT NULL DEFAULT ''") {
+		t.Fatal("tasks.domain column missing from SQLite schema")
 	}
 	store := openPrivilegeSQLite(t)
 	ctx := t.Context()
