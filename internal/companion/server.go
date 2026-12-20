@@ -141,6 +141,8 @@ func NewServer(daemon *Daemon) http.Handler {
 		mux.HandleFunc(pattern, server.requireLocalGuard(server.proxyProactive))
 	}
 	mux.HandleFunc("GET /local/cockpit/overview", server.requireLocalGuard(server.getCockpitOverview))
+	mux.HandleFunc("GET /local/control-tower/overview", server.requireLocalGuard(server.getControlTowerOverview))
+	mux.HandleFunc("PUT /local/control-tower/privileges", server.requireLocalGuard(server.putControlTowerPrivilege))
 	mux.HandleFunc("GET /local/cockpit/logs", server.requireLocalGuard(server.getCockpitLogs))
 	mux.HandleFunc("GET /local/cockpit/logs/sources", server.requireLocalGuard(server.getCockpitLogSources))
 	mux.HandleFunc("GET /local/cockpit/logs/query", server.requireLocalGuard(server.queryCockpitLogs))
@@ -593,6 +595,19 @@ func (s *Server) syncInBackground() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	_, _ = s.d.SyncNow(ctx)
+}
+
+func (s *Server) getControlTowerOverview(w http.ResponseWriter, r *http.Request) {
+	s.snapshotProxy(w, r, "/v1/control-tower/overview", nil)
+}
+
+func (s *Server) putControlTowerPrivilege(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 10<<10))
+	if err != nil || !json.Valid(raw) {
+		write(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid privilege payload"})
+		return
+	}
+	s.snapshotProxy(w, r, "/v1/control-tower/privileges", json.RawMessage(raw))
 }
 
 func (s *Server) snapshotProxy(w http.ResponseWriter, r *http.Request, remotePath string, body any) {

@@ -361,7 +361,7 @@ func (w *WorkingMemory) save() error {
 // triageWithWorkingMemory is used by Lane 1 and the legacy single-lane engine.
 func triageWithWorkingMemory(ctx context.Context, model ModelClient, w *WorkingMemory, req TriageRequest) (TriageDecision, error) {
 	_, lane := effectiveSignalPriorityAndLane(req.Signal)
-	if w != nil && lane == contracts.LaneInteractive && WorkingMemoryScope(req.Signal) != "" {
+	if w != nil && DomainFromContext(ctx) != contracts.DomainOps && lane == contracts.LaneInteractive && WorkingMemoryScope(req.Signal) != "" {
 		req.workingMemoryEnabled = true
 		if note := w.notes(req.Signal); note != "" {
 			req.ContextNotes = append(slices.Clone(req.ContextNotes), note)

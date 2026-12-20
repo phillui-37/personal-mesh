@@ -1813,6 +1813,23 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 		toStatus := contracts.TaskActive
 		replyMsg := fmt.Sprintf("已批准任務 %s，轉交後台執行。", existing.ID)
 		var offload *contracts.Signal
+		binding := existing.ApprovalBinding
+		registry, _ := store.(PrivilegeStore)
+		var tracked bool
+		if binding != nil && binding.Account != "" {
+			if registry == nil {
+				return TriageOutcome{}, errors.New("privilege store unavailable")
+			}
+			p, err := registry.GetPrivilege(ctx, binding.Account, binding.Action)
+			if err != nil {
+				return TriageOutcome{}, err
+			}
+			tracked = p.PolicyRevision != "0"
+			if cmd.Kind == "approve" && !legacyGitHubPolicy(binding, p) &&
+				(binding.PolicyRevision != p.PolicyRevision || (p.Level != contracts.PrivilegeL2 && p.Level != contracts.PrivilegeL3)) {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "Approval is no longer valid under the current capability policy."}}, nil
+			}
+		}
 		if cmd.Kind == "reject" {
 			toStatus = contracts.TaskCancelled
 			cp.Revision = existing.Revision + 1
@@ -1903,13 +1920,18 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 			Reply:     &ReplyPayload{Text: replyMsg},
 			Offload:   offload,
 		}
-		if opts.ApprovalMarkupCleaner != nil {
+		if tracked || opts.ApprovalMarkupCleaner != nil {
 			cleaner := opts.ApprovalMarkupCleaner
 			tid := existing.ID
 			out.afterCommit = func() {
 				cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer ccancel()
-				cleaner(cctx, tid)
+				if tracked {
+					_ = registry.RecordApprovalDecision(cctx, binding.Account, binding.Action, cmd.Kind == "approve")
+				}
+				if cleaner != nil {
+					cleaner(cctx, tid)
+				}
 			}
 		}
 		return out, nil
@@ -2019,7 +2041,7 @@ func ValidateApprovalBindingAt(b *contracts.ApprovalBinding, currentRevision int
 	if strings.TrimSpace(b.PayloadSHA256) == "" {
 		return errors.New("approval_binding.payload_sha256 is required")
 	}
-	if b.ExpiresAt != nil && !b.ExpiresAt.IsZero() && now.UTC().After(b.ExpiresAt.UTC()) {
+	if b.ExpiresAt != nil && !now.Before(*b.ExpiresAt) {
 		return fmt.Errorf("%w at %s", ErrApprovalExpired, b.ExpiresAt.UTC().Format(time.RFC3339))
 	}
 	if b.TaskRevision > 0 && currentRevision > 0 && b.TaskRevision != currentRevision {
@@ -2056,6 +2078,9 @@ func VerifyApprovalBindingMatchAt(stored, provided *contracts.ApprovalBinding, c
 		stored.Account != provided.Account ||
 		stored.Target != provided.Target ||
 		stored.ResourceVersion != provided.ResourceVersion ||
+		stored.TaskRevision != provided.TaskRevision ||
+		(stored.ExpiresAt == nil) != (provided.ExpiresAt == nil) ||
+		(stored.ExpiresAt != nil && !stored.ExpiresAt.Equal(*provided.ExpiresAt)) ||
 		stored.PolicyRevision != provided.PolicyRevision {
 		return errors.New("approval_binding mismatch against stored task binding")
 	}

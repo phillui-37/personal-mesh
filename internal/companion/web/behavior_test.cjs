@@ -4,6 +4,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+assert.doesNotMatch(html, /\.innerHTML\b/, "Cockpit must use DOM APIs for all content");
 const script = process.argv.includes("--stdin")
   ? fs.readFileSync(0, "utf8")
   : html.match(/<script>([\s\S]+?)<\/script>/)[1];
@@ -41,11 +42,8 @@ class Element {
     return child;
   }
 
-  set innerHTML(value) {
-    assert.ok(this.id, "created nodes must use textContent");
-    assert.ok(!["handoffs", "handoff-detail", "routines", "a2a-rooms-list", "a2a-room-meta", "a2a-room-messages", "chat-feed", "chat-commands-list", "tasks-list", "persona-meta", "persona-templates-meta", "persona-templates-list", "self-evolve-meta", "self-evolve-state", "self-evolve-proposals", "self-evolve-versions", "self-evolve-diary-list", "affect-meta", "affect-state-view", "stickers-meta", "stickers-feedback", "stickers-list", "github-issue-templates-list", "github-issue-templates-status", "status-summary-text", "inbox-approvals-summary", "settings-meta", "settings-feedback", "settings-secrets-list", "settings-dags-picker", "settings-models-picker", "settings-models-count", "settings-cron-list", "settings-audit-list", "settings-server-only-list", "context-freeze-summary", "freeze-memory-badge", "freeze-persona-badge", "freeze-diary-badge", "cockpit-services", "cockpit-log-output", "cockpit-monitor-slot", "memories", "memories-tag-filters", "memory-tags-list", "memory-tags-meta", "task-trace-meta", "task-trace-events", "task-trace-outbox", "mesh-flow-canvas", "mesh-tooltip"].includes(this.id));
-    assert.ok(!value.includes(hostile), "hostile data was assigned to innerHTML");
-    this.textContent = "";
+  set innerHTML(_) {
+    assert.fail("Use DOM APIs for " + (this.id || "created nodes"));
   }
 
   replaceChildren(...children) {
@@ -1847,6 +1845,85 @@ const run = async () => {
   assert.equal(get("view-operate").hidden, false);
   assert.equal(get("panel-operate-inbox").hidden, false);
   assert.equal(get("panel-operate-desk").hidden, true);
+
+  // Control Tower reads are inert. Only an explicit owner save may change a tier.
+  const towerURL = "/local/control-tower/overview";
+  const tierURL = "/local/control-tower/privileges";
+  const calendar = {
+    account: "default", action: "calendar.read", domain: "personal", level: "L0",
+    policy_revision: "4", breaker_tripped: true, telemetry: { poll_count: 37, owner_actions: 2 }
+  };
+  const tower = {
+    ops: {
+      workers: { total: 5, online: 3 }, active_task_count: 4, pending_approval_count: 1,
+      pending_approvals: [{ id: "a", title: hostile, status: "pending" }],
+      recent_tasks: [{ id: "t", title: "Review changes", status: "active" }],
+      capabilities: [{ ...calendar, action: "tasks.read", domain: "ops", level: "L1", breaker_tripped: false }],
+      recommendations: []
+    },
+    personal: {
+      capabilities: [calendar],
+      recommendations: [
+        { account: "default", action: "calendar.read", reason: "high_failures" },
+        { account: "default", action: "calendar.read", reason: hostile }
+      ]
+    }
+  };
+  const beforeTower = calls.length;
+  enqueue("GET", towerURL, response(200, tower));
+  get("subtab-operate-tower").dispatch("click");
+  await new Promise(setImmediate);
+  assert.equal(get("panel-operate-tower").hidden, false);
+  const ops = get("tower-ops");
+  const personal = get("tower-personal");
+  for (const text of ["3 / 5", "Active tasks 4", "Pending approvals 1", hostile, "Review changes", "tasks.read", "L1", "Breaker normal"]) {
+    assert.ok(ops.textContent.includes(text), text);
+  }
+  assert.doesNotMatch(ops.textContent, /calendar\.read/);
+  for (const text of ["calendar.read", "L0", "Breaker tripped", "Polls 37", "Owner actions 2", "Recommendations (read-only)", "Review failed or unconfirmed actions.", hostile]) {
+    assert.ok(personal.textContent.includes(text), text);
+  }
+  assert.doesNotMatch(personal.textContent, /tasks\.read|Review changes/);
+  const tierTarget = get("tower-capability");
+  const tier = get("tower-level");
+  const saveTier = get("tower-save");
+  tierTarget.value = tierTarget.children.find((o) => o.textContent.includes("calendar.read")).value;
+  tierTarget.dispatch("change");
+  assert.equal(tier.value, "L0");
+  assert.equal(saveTier.disabled, true);
+  tier.value = "L2";
+  tier.dispatch("change");
+  assert.equal(saveTier.disabled, false);
+  language.value = "zh-TW";
+  language.dispatch("change");
+  assert.ok(personal.textContent.includes("請檢查失敗或結果未知的操作。"));
+  assert.equal(tier.value, "L2");
+  language.value = "en";
+  language.dispatch("change");
+  assert.deepEqual(calls.slice(beforeTower).map((c) => [c.method, c.url]), [["GET", towerURL]]);
+  const updated = { ...calendar, level: "L2", policy_revision: "5" };
+  enqueue("PUT", tierURL, response(200, updated));
+  enqueue("GET", towerURL, response(200, { ...tower, personal: { ...tower.personal, capabilities: [updated] } }));
+  await saveTier.dispatch("click");
+  assert.deepEqual(calls.slice(beforeTower + 1).map((c) => [c.method, c.url]), [["PUT", tierURL], ["GET", towerURL]]);
+  assert.deepEqual(JSON.parse(calls[beforeTower + 1].body), {
+    account: "default", action: "calendar.read", domain: "personal", level: "L2"
+  });
+  assert.ok(personal.textContent.includes("L2"));
+  assert.equal(tier.value, "L2");
+  assert.equal(saveTier.disabled, true);
+  tier.value = "L3";
+  tier.dispatch("change");
+  enqueue("PUT", tierURL, response(403, { error: "forbidden" }));
+  await saveTier.dispatch("click");
+  assert.equal(get("tower-status").textContent, "Could not save level");
+  assert.equal(tier.value, "L2");
+  assert.equal(saveTier.disabled, true);
+  enqueue("GET", towerURL, response(503, { error: "offline" }));
+  await get("tower-refresh").dispatch("click");
+  assert.ok(get("tower-status").textContent.includes("unavailable"));
+  assert.equal(tier.disabled, true);
+  assert.equal(saveTier.disabled, true);
 
   get("subtab-mesh-github").dispatch("click");
   assert.equal(get("view-infra").hidden, false);

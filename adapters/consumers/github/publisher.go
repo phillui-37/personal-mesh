@@ -344,7 +344,7 @@ func (p *Publisher) ExecuteApproved(ctx context.Context, req ApprovedActionReque
 		marker := fmt.Sprintf("<!-- ai-infra-approval:%s -->", actualHex[:16])
 		commentBody := strings.TrimSpace(in.Body) + "\n\n" + marker
 		if exists, err := p.commentMarkerExists(ctx, repo, in.IssueNumber, marker); err != nil {
-			return PublishResult{}, err
+			return PublishResult{}, &contracts.PreWriteError{Err: err}
 		} else if exists {
 			return PublishResult{Repo: repo, Action: action, HTTPStatus: http.StatusOK, Summary: fmt.Sprintf("Comment already posted on %s#%d (deduplicated)", repo, in.IssueNumber)}, nil
 		}
@@ -380,7 +380,7 @@ func (p *Publisher) ExecuteApproved(ctx context.Context, req ApprovedActionReque
 		marker := fmt.Sprintf("<!-- ai-infra-approval:%s -->", token)
 		existingNum, existingURL, found, err := p.findCreatedIssueByMarker(ctx, repo, token, marker)
 		if err != nil {
-			return PublishResult{}, err
+			return PublishResult{}, &contracts.PreWriteError{Err: err}
 		}
 		if found {
 			return PublishResult{

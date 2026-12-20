@@ -421,7 +421,8 @@ func runContext(ctx context.Context, args []string) error {
 				for _, actor := range cfg.TelegramPoller.AllowedUserIDs {
 					allowedActors = append(allowedActors, strconv.FormatInt(actor, 10))
 				}
-				if !assistant.CanReadOwnerMemory(sig, assistant.ReceptionistOptions{AuthorizedOwnerID: singleOwnerID(deviceTokens), AllowedTelegramActors: allowedActors}) {
+				if assistant.DomainFromContext(ctx) == contracts.DomainOps ||
+					!assistant.CanReadOwnerMemory(sig, assistant.ReceptionistOptions{AuthorizedOwnerID: singleOwnerID(deviceTokens), AllowedTelegramActors: allowedActors}) {
 					return nil, nil
 				}
 				if _, err := curated.SyncFromMarkdown(ctx); err != nil {
@@ -705,6 +706,12 @@ func runContext(ctx context.Context, args []string) error {
 		}
 		return githubCredentialIdentity(tok)
 	}
+	dispatcher.SetConsumerPolicy(dagu.ConsumerName, daguIssueDispatchConsumerPolicy(currentGitHubAccount))
+	apiServer.SetControlTowerCapabilities(configuredGitHubCapabilities(
+		currentGitHubAccount,
+		cfg.GitHubPublisher.Enabled || integration != nil,
+		strings.TrimSpace(cfg.Consumers.DaguBaseURL) != "" || strings.TrimSpace(cfg.DaguBaseURL) != "",
+	))
 	repoAllowedFn := func(repo string) bool {
 		if repoOverride != nil {
 			if handled, allow := repoOverride(repo); handled {
@@ -744,7 +751,7 @@ func runContext(ctx context.Context, args []string) error {
 		if err != nil {
 			return fmt.Errorf("init github publisher: %w", err)
 		}
-		dispatcher.Register(ghPublisher)
+		dispatcher.RegisterWithPolicy(ghPublisher, assistant.ConsumerPolicy{NonIdempotent: true, RequireApproval: true})
 	}
 	if cfg.GitHubWebhook.Enabled {
 		agg, aerr := assistant.NewMessageAggregator(store)
@@ -2775,6 +2782,7 @@ func handleLane2StickerGen(
 
 func handleLane2DraftGitHubIssue(
 	ctx context.Context,
+	store assistant.Store,
 	sig contracts.Signal,
 	parent *contracts.Task,
 	ownerID, rawText, repoHint, templateHint string,
@@ -2897,8 +2905,13 @@ func handleLane2DraftGitHubIssue(
 				replyText = draftOut.ReplyText
 				draftTemplateSlug = draftOut.TemplateSlug
 				draftExpiresAt := now.Add(time.Duration(effectiveApprovalTTLHours(opts)) * time.Hour).UTC()
+				account := effectiveGitHubAccount(opts)
+				revision, err := githubApprovalRevision(ctx, store, account, "create_issue")
+				if err != nil {
+					return assistant.BackendOutcome{}, err
+				}
 				binding = &contracts.ApprovalBinding{
-					Account:        effectiveGitHubAccount(opts),
+					Account:        account,
 					Repo:           draftOut.Repo,
 					Target:         draftOut.Repo,
 					Action:         "create_issue",
@@ -2906,7 +2919,7 @@ func handleLane2DraftGitHubIssue(
 					PayloadSHA256:  draftOut.PayloadSHA256,
 					TaskRevision:   nextRevision,
 					ExpiresAt:      &draftExpiresAt,
-					PolicyRevision: "v1",
+					PolicyRevision: revision,
 				}
 				if len(draftOuts) > 1 {
 					extraDrafts = draftOuts[1:]
@@ -3025,7 +3038,7 @@ func handleLane2DraftGitHubIssue(
 			childID, childRev := itemTaskMeta(idx + 1)
 			childExpiresAt := now.Add(time.Duration(effectiveApprovalTTLHours(opts)) * time.Hour).UTC()
 			childBinding := &contracts.ApprovalBinding{
-				Account:        effectiveGitHubAccount(opts),
+				Account:        binding.Account,
 				Repo:           extra.Repo,
 				Target:         extra.Repo,
 				Action:         "create_issue",
@@ -3033,7 +3046,7 @@ func handleLane2DraftGitHubIssue(
 				PayloadSHA256:  extra.PayloadSHA256,
 				TaskRevision:   childRev,
 				ExpiresAt:      &childExpiresAt,
-				PolicyRevision: "v1",
+				PolicyRevision: binding.PolicyRevision,
 			}
 			childTask := contracts.Task{
 				ID:              childID,
@@ -3104,6 +3117,9 @@ func buildBackendPoolHandlerWithOptions(
 ) assistant.PoolHandler {
 	return func(ctx context.Context, stored assistant.StoredSignal, cls assistant.ClassificationResult) (assistant.BackendOutcome, error) {
 		sig := stored.Signal
+		if sig.EventKind == contracts.EventWebhook || cls.Pool == contracts.PoolCodingStandard || cls.Pool == contracts.PoolDeepPlanner {
+			ctx = assistant.WithDomain(ctx, contracts.DomainOps)
+		}
 		now := time.Now().UTC()
 
 		// Nightly consolidation and persona evolution use the same scheduled signal.
@@ -3188,6 +3204,7 @@ func buildBackendPoolHandlerWithOptions(
 				Title:     "Personal info sources crawl",
 				Status:    contracts.TaskCompleted,
 				Pool:      cls.Pool,
+				Domain:    contracts.DomainPersonal,
 				Summary:   summary,
 				Revision:  1,
 				CreatedAt: now,
@@ -3248,7 +3265,7 @@ func buildBackendPoolHandlerWithOptions(
 					draftModel = dm
 				}
 			}
-			return handleLane2DraftGitHubIssue(ctx, sig, parent, owner, trustedPayload.Text, trustedPayload.Repo, trustedPayload.Template, publisher, draftModel, opts, now)
+			return handleLane2DraftGitHubIssue(ctx, store, sig, parent, owner, trustedPayload.Text, trustedPayload.Repo, trustedPayload.Template, publisher, draftModel, opts, now)
 		}
 
 		if model == nil {
@@ -3424,19 +3441,53 @@ func buildBackendPoolHandlerWithOptions(
 				if !allowed {
 					return assistant.BackendOutcome{}, fmt.Errorf("repository %q is not allowlisted for manual dispatch", repo)
 				}
+				account := effectiveGitHubAccount(opts)
+				isReconciler := strings.EqualFold(strings.TrimSpace(sig.Actor), "reconciler")
+				level, revision, explicitPolicy, perr := githubIssueDispatchPolicy(ctx, store, account)
+				if perr != nil {
+					return assistant.BackendOutcome{}, perr
+				}
+				if explicitPolicy {
+					if isReconciler && level != contracts.PrivilegeL3 {
+						return assistant.BackendOutcome{}, fmt.Errorf("current policy (%s) does not permit autonomous reconciler issue dispatch", level)
+					}
+					if !isReconciler && level != contracts.PrivilegeL2 && level != contracts.PrivilegeL3 {
+						return assistant.BackendOutcome{}, fmt.Errorf("current policy (%s) does not permit manual /dispatch", level)
+					}
+				}
 				daguInput, _ := json.Marshal(map[string]any{
 					"dag":    "github-issue-fix",
 					"params": fmt.Sprintf("REPO=%s ISSUE_NUMBER=%d", repo, disp.IssueNumber),
 				})
 				taskID := fmt.Sprintf("task-bg-%d", stored.Seq)
 				actionID := fmt.Sprintf("act-bg-%d-delegate", stored.Seq)
+				var manualBinding *contracts.ApprovalBinding
+				var deadlineAt *time.Time
+				if !isReconciler && account != "" {
+					sum := sha256.Sum256(daguInput)
+					exp := now.Add(time.Duration(effectiveApprovalTTLHours(opts)) * time.Hour).UTC()
+					deadlineAt = &exp
+					manualBinding = &contracts.ApprovalBinding{
+						Account:        account,
+						Repo:           repo,
+						Target:         fmt.Sprintf("%s#%d", repo, disp.IssueNumber),
+						Action:         "dispatch_github_issue",
+						PayloadBase64:  base64.StdEncoding.EncodeToString(daguInput),
+						PayloadSHA256:  hex.EncodeToString(sum[:]),
+						TaskRevision:   1,
+						ExpiresAt:      &exp,
+						PolicyRevision: revision,
+					}
+				}
 				rawIntent, _ := json.Marshal(contracts.WorkIntent{
-					SchemaVersion: "1",
-					ActionID:      actionID,
-					TaskID:        taskID,
-					Consumer:      dagu.ConsumerName,
-					Operation:     "enqueue_dag",
-					Input:         daguInput,
+					SchemaVersion:   "1",
+					ActionID:        actionID,
+					TaskID:          taskID,
+					Consumer:        dagu.ConsumerName,
+					Operation:       "enqueue_dag",
+					ApprovalBinding: manualBinding,
+					Constraints:     contracts.ConsumerConstraints{DeadlineAt: deadlineAt},
+					Input:           daguInput,
 				})
 				if publisher != nil {
 					syncGitHubIssueStatusBestEffort(ctx, publisher, repo, disp.IssueNumber, "In progress", logger)
@@ -3446,16 +3497,18 @@ func buildBackendPoolHandlerWithOptions(
 					shortRepo = repo[idx+1:]
 				}
 				task := &contracts.Task{
-					ID:             taskID,
-					Title:          fmt.Sprintf("Implement %s issue #%d", shortRepo, disp.IssueNumber),
-					Status:         contracts.TaskWaitingConsumer,
-					OriginChannel:  sig.ReplyTarget,
-					Summary:        fmt.Sprintf("Owner manually dispatched %s#%d via /dispatch", repo, disp.IssueNumber),
-					ConversationID: fmt.Sprintf("github:%s#%d", strings.ToLower(repo), disp.IssueNumber),
-					Pool:           contracts.PoolDeterministic,
-					Revision:       1,
-					CreatedAt:      now,
-					UpdatedAt:      now,
+					ID:              taskID,
+					Title:           fmt.Sprintf("Implement %s issue #%d", shortRepo, disp.IssueNumber),
+					Status:          contracts.TaskWaitingConsumer,
+					OriginChannel:   sig.ReplyTarget,
+					Summary:         fmt.Sprintf("Owner manually dispatched %s#%d via /dispatch", repo, disp.IssueNumber),
+					ConversationID:  fmt.Sprintf("github:%s#%d", strings.ToLower(repo), disp.IssueNumber),
+					Pool:            contracts.PoolDeterministic,
+					Domain:          contracts.DomainOps,
+					Revision:        1,
+					ApprovalBinding: manualBinding,
+					CreatedAt:       now,
+					UpdatedAt:       now,
 				}
 				return assistant.BackendOutcome{
 					Task:      task,
@@ -3673,6 +3726,7 @@ func buildBackendPoolHandlerWithOptions(
 		if err != nil {
 			return assistant.BackendOutcome{}, err
 		}
+		active = assistant.FilterTasksForDomain(ctx, store, active)
 		if parent == nil && strings.TrimSpace(sig.ConversationID) != "" {
 			for i := range active {
 				if active[i].ConversationID == sig.ConversationID {
@@ -3708,6 +3762,24 @@ func buildBackendPoolHandlerWithOptions(
 					ExistingTitles:  existingTitles,
 					HoldAllNonOwner: effectiveHoldAllNonOwner(opts),
 				}, effectiveIssueGuardModels(opts), opts.GuardReviewer, nil)
+				if screen.Decision == assistant.ScreenAllow {
+					level, _, explicitPolicy, perr := githubIssueDispatchPolicy(ctx, store, effectiveGitHubAccount(opts))
+					if perr != nil {
+						logger.Warn("blocking github issue workflow due to privilege check failure", "repo", ghMeta.Repo, "issue", ghMeta.Number, "error", perr.Error())
+						return assistant.BackendOutcome{}, nil
+					}
+					if explicitPolicy {
+						switch level {
+						case contracts.PrivilegeL0, contracts.PrivilegeL1:
+							logger.Info("blocking github issue workflow under explicit privilege policy", "repo", ghMeta.Repo, "issue", ghMeta.Number, "level", level)
+							return assistant.BackendOutcome{}, nil
+						case contracts.PrivilegeL2:
+							screen.Decision = assistant.ScreenReview
+							screen.Category = "policy_l2"
+							screen.Reason = "explicit L2 policy requires owner approval before dispatching GitHub issue workflows"
+						}
+					}
+				}
 				switch screen.Decision {
 				case assistant.ScreenReject:
 					logger.Info("rejected github issue during screening",
@@ -3717,6 +3789,11 @@ func buildBackendPoolHandlerWithOptions(
 					daguInput, ok := resolveDaguDelegateInput(sig, nil)
 					if !ok {
 						return assistant.BackendOutcome{}, nil
+					}
+					account := effectiveGitHubAccount(opts)
+					revision, err := githubApprovalRevision(ctx, store, account, "dispatch_github_issue")
+					if err != nil {
+						return assistant.BackendOutcome{}, err
 					}
 					// Bind the exact screened issue title+body snapshot into the approval payload digest.
 					contentDigest := ghMeta.ContentSHA256
@@ -3751,6 +3828,7 @@ func buildBackendPoolHandlerWithOptions(
 					buttons := assistant.ApprovalButtonsForTask(taskID, 0)
 					ttlHours := effectiveApprovalTTLHours(opts)
 					var notifyOutbox []contracts.OutboxAction
+					var afterCommit func()
 					if opts.ProactiveDeps != nil {
 						if strings.TrimSpace(opts.ProactiveDeps.ownerID) == "" {
 							// Fail closed: never revert to legacy notification fan-out (which can target groups)
@@ -3795,7 +3873,7 @@ func buildBackendPoolHandlerWithOptions(
 										CreatedAt: now,
 									})
 									if target.Channel != "web" && opts.ProactiveDeps.webReplyFeed != nil {
-										_ = opts.ProactiveDeps.webReplyFeed.Append(assistant.WebReply{
+										mirror := assistant.WebReply{
 											ActionID:    actionID + "-webmirror",
 											TaskID:      taskID,
 											OwnerID:     target.OwnerID,
@@ -3804,7 +3882,11 @@ func buildBackendPoolHandlerWithOptions(
 											Buttons:     buttons,
 											Urgency:     "urgent",
 											DeliveredAt: now.UTC(),
-										})
+										}
+										feed := opts.ProactiveDeps.webReplyFeed
+										afterCommit = func() {
+											_ = feed.Append(mirror)
+										}
 									}
 								}
 							}
@@ -3831,9 +3913,10 @@ func buildBackendPoolHandlerWithOptions(
 						Summary:        summary,
 						ConversationID: sig.ConversationID,
 						Pool:           cls.Pool,
+						Domain:         contracts.DomainOps,
 						Revision:       1,
 						ApprovalBinding: &contracts.ApprovalBinding{
-							Account:        effectiveGitHubAccount(opts),
+							Account:        account,
 							Repo:           ghMeta.Repo,
 							Target:         fmt.Sprintf("%s#%d", ghMeta.Repo, ghMeta.Number),
 							HeadSHA:        contentDigest,
@@ -3842,15 +3925,16 @@ func buildBackendPoolHandlerWithOptions(
 							PayloadSHA256:  hex.EncodeToString(sum[:]),
 							TaskRevision:   1,
 							ExpiresAt:      &expiresAt,
-							PolicyRevision: "v1",
+							PolicyRevision: revision,
 						},
 						CreatedAt: now,
 						UpdatedAt: now,
 					}
 					return assistant.BackendOutcome{
-						Task:      task,
-						IsNewTask: true,
-						Outbox:    notifyOutbox,
+						Task:        task,
+						IsNewTask:   true,
+						Outbox:      notifyOutbox,
+						AfterCommit: afterCommit,
 						Events: []contracts.TaskEvent{
 							{
 								ID:            fmt.Sprintf("ev-screen-%d-active", stored.Seq),
@@ -3992,6 +4076,15 @@ func buildBackendPoolHandlerWithOptions(
 			// Avoid re-enqueueing duplicate Dagu runs or bypassing an existing approval hold.
 			if canDelegate && parent != nil && (parent.Status == contracts.TaskWaitingConsumer || parent.Status == contracts.TaskWaitingApproval) {
 				canDelegate = false
+			}
+			// Enforce registered dispatch_github_issue policy on any unbound github-issue-fix delegation.
+			if canDelegate && decision.Delegate.Consumer == dagu.ConsumerName && extractDaguDAGName(delegateInput) == "github-issue-fix" {
+				level, _, explicitPolicy, perr := githubIssueDispatchPolicy(ctx, store, effectiveGitHubAccount(opts))
+				if perr != nil || (explicitPolicy && level != contracts.PrivilegeL3) {
+					logger.Info("skipping unbound github-issue-fix delegation under privilege policy",
+						"source", sig.Source, "event_id", sig.EventID, "task_id", taskID, "level", level)
+					canDelegate = false
+				}
 			}
 			if canDelegate {
 				constraints := decision.Delegate.Constraints
@@ -4579,12 +4672,17 @@ func handleDeterministicConsumerResult(
 		return assistant.BackendOutcome{}, fmt.Errorf("list task events for %s: %w", task.ID, err)
 	}
 	recordEventID := "ev-cr-res-" + actionID
+	deferredEventID := "ev-cr-def-" + actionID
 	if status == "deferred" {
-		recordEventID = "ev-cr-def-" + actionID
+		recordEventID = deferredEventID
 	}
+	hasDeferredEvent := false
 	for _, ev := range history {
 		if ev.ID == recordEventID {
 			return assistant.BackendOutcome{}, nil
+		}
+		if ev.ID == deferredEventID {
+			hasDeferredEvent = true
 		}
 	}
 
@@ -4784,6 +4882,47 @@ func handleDeterministicConsumerResult(
 		}
 	}
 
+	var afterCommit func()
+	if (status == "succeeded" || status == "failed") &&
+		(hasDeferredEvent || strings.EqualFold(strings.TrimSpace(sig.Actor), "dagu-reconciler")) {
+		if privStore, ok := store.(assistant.PrivilegeStore); ok {
+			var capAccount, capAction string
+			for _, a := range taskActions {
+				if a.ActionID != actionID {
+					continue
+				}
+				var wi contracts.WorkIntent
+				if json.Unmarshal(a.Payload, &wi) == nil {
+					if wi.Account != "" && wi.Operation != "" {
+						capAccount, capAction = wi.Account, wi.Operation
+					} else if wi.ApprovalBinding != nil && wi.ApprovalBinding.Account != "" && wi.ApprovalBinding.Action != "" {
+						capAccount, capAction = wi.ApprovalBinding.Account, wi.ApprovalBinding.Action
+					}
+				}
+				if capAccount == "" && a.Consumer == dagu.ConsumerName && extractDaguDAGName(a.Payload) == "github-issue-fix" {
+					capAccount = effectiveGitHubAccount(opts)
+					capAction = "dispatch_github_issue"
+				}
+				break
+			}
+			if capAccount != "" && capAction != "" {
+				outcomeCode := assistant.OutcomeSuccess
+				if status == "failed" {
+					outcomeCode = assistant.OutcomeFailure
+				}
+				afterCommit = func() {
+					p, perr := privStore.GetPrivilege(context.Background(), capAccount, capAction)
+					if perr != nil || p.PolicyRevision == "0" {
+						return
+					}
+					if rerr := privStore.RecordOutcome(context.Background(), capAccount, capAction, outcomeCode); rerr != nil && logger != nil {
+						logger.Warn("record reconciled capability outcome failed", "account", capAccount, "action", capAction, "outcome", outcomeCode, "error", rerr.Error())
+					}
+				}
+			}
+		}
+	}
+
 	logger.Info("deterministic consumer_result applied",
 		"task_id", cp.ID, "action_id", actionID, "status", cp.Status, "waiting", waiting, "worker", res.WorkerID, "has_error", strings.TrimSpace(res.Error) != "")
 	return assistant.BackendOutcome{
@@ -4792,6 +4931,7 @@ func handleDeterministicConsumerResult(
 		AdditionalTasks: additional,
 		Events:          events,
 		Outbox:          outbox,
+		AfterCommit:     afterCommit,
 	}, nil
 }
 

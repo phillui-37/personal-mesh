@@ -131,7 +131,7 @@ type postgresSchemaRequirement struct {
 }
 
 // requiredPostgresSchema enumerates every table and added column expected by
-// assistant-core across migrations/001..019. Kept in lockstep with migrations/*.sql
+// assistant-core. Kept in lockstep with migrations/*.sql
 // by TestPostgresSchemaRequirementsCoverAllMigrations so deploying a binary ahead
 // of a PostgreSQL migration fails closed at startup instead of failing live queries.
 var requiredPostgresSchema = []postgresSchemaRequirement{
@@ -254,6 +254,10 @@ var requiredPostgresSchema = []postgresSchemaRequirement{
 	// 023_component_logs.sql
 	{Table: "component_logs", Migration: "023_component_logs.sql"},
 	{Table: "component_log_sources", Migration: "023_component_logs.sql"},
+	// 024_control_tower_privileges.sql
+	{Table: "capability_privileges", Migration: "024_control_tower_privileges.sql"},
+	{Table: "capability_telemetry", Migration: "024_control_tower_privileges.sql"},
+	{Table: "tasks", Column: "domain", Migration: "024_control_tower_privileges.sql"},
 }
 
 func verifyPostgresSchema(ctx context.Context, db *sql.DB) error {

@@ -40,11 +40,11 @@ func (s *SQLLedger) ReadSnapshot(ctx context.Context, q contracts.SnapshotQuery)
 	}
 	snapshot, err = readSnapshotVersionDB(ctx, s.db, q.Identity.OwnerID, snapshot.LedgerEpoch, snapshot.SnapshotVersion)
 	if err != nil {
-		return snapshot, err
+		return contracts.UserSnapshot{}, err
 	}
 	out := make([]contracts.SnapshotSlot, 0, len(snapshot.Slots))
 	for _, slot := range snapshot.Slots {
-		if slot.State != contracts.StateActive || !isLiveAt(slot.ExpiresAt, time.Now().UTC()) ||
+		if slot.State != contracts.StateActive || !isLiveAt(slot.ExpiresAt, time.Now().UTC()) || !memoryScopeAllowed(ctx, slot.Scope) ||
 			(slot.Aspect != contracts.AspectCore && slot.Aspect != selected) {
 			continue
 		}
@@ -52,25 +52,29 @@ func (s *SQLLedger) ReadSnapshot(ctx context.Context, q contracts.SnapshotQuery)
 		permitted := true
 		for _, source := range slot.Sources {
 			var forgotten bool
-			var status, dataClass string
+			var status, dataClass, scope string
 			var purposes, routes []byte
 			err := s.db.QueryRowContext(ctx, `SELECT forgotten_at IS NOT NULL, claim_status, data_class,
-				allowed_purposes, permitted_routes FROM memory_claims
+				allowed_purposes, permitted_routes, scope FROM memory_claims
 				WHERE owner_id=$1 AND memory_id=$2`, q.Identity.OwnerID, source.MemoryID).Scan(
-				&forgotten, &status, &dataClass, &purposes, &routes,
+				&forgotten, &status, &dataClass, &purposes, &routes, &scope,
 			)
 			if errors.Is(err, sql.ErrNoRows) || forgotten || status == "forgotten" || status == "superseded" {
 				live = false
 				break
 			}
 			if err != nil {
-				return snapshot, err
+				return contracts.UserSnapshot{}, err
+			}
+			if !memoryScopeAllowed(ctx, scope) {
+				permitted = false
+				break
 			}
 			var exact bool
 			if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memory_revisions
 				WHERE owner_id=$1 AND memory_id=$2 AND server_revision=$3)`,
 				q.Identity.OwnerID, source.MemoryID, source.ServerRevision).Scan(&exact); err != nil {
-				return snapshot, err
+				return contracts.UserSnapshot{}, err
 			}
 			if !exact {
 				live = false
@@ -78,10 +82,10 @@ func (s *SQLLedger) ReadSnapshot(ctx context.Context, q contracts.SnapshotQuery)
 			}
 			var allowedPurposes, permittedRoutes []string
 			if err := json.Unmarshal(purposes, &allowedPurposes); err != nil {
-				return snapshot, err
+				return contracts.UserSnapshot{}, err
 			}
 			if err := json.Unmarshal(routes, &permittedRoutes); err != nil {
-				return snapshot, err
+				return contracts.UserSnapshot{}, err
 			}
 			if !contracts.PurposePermitted(q.Purpose, allowedPurposes) ||
 				!contracts.RoutePermitsClaim(q.ModelRoute, permittedRoutes, contracts.DataClass(dataClass)) {
@@ -93,7 +97,7 @@ func (s *SQLLedger) ReadSnapshot(ctx context.Context, q contracts.SnapshotQuery)
 				AND operation IN ('forget','correct','supersede','conflict_resolve'))`,
 				q.Identity.OwnerID, source.MemoryID, source.ServerRevision).Scan(&invalidated)
 			if err != nil {
-				return snapshot, err
+				return contracts.UserSnapshot{}, err
 			}
 			if invalidated {
 				live = false
@@ -924,14 +928,15 @@ func snapshotCommandReplay(ctx context.Context, tx *sql.Tx, owner, epoch, comman
 func redactSnapshotSources(ctx context.Context, q snapshotQueryer, snapshot contracts.UserSnapshot) contracts.UserSnapshot {
 	visible := snapshot.Slots[:0]
 	for _, slot := range snapshot.Slots {
-		valid := len(slot.Sources) > 0
+		valid := len(slot.Sources) > 0 && memoryScopeAllowed(ctx, slot.Scope)
 		for _, source := range slot.Sources {
 			var forgotten bool
-			var status string
+			var status, scope string
 			var revision int64
-			err := q.QueryRowContext(ctx, `SELECT forgotten_at IS NOT NULL, claim_status, current_revision
-				FROM memory_claims WHERE owner_id=$1 AND memory_id=$2`, snapshot.OwnerID, source.MemoryID).Scan(&forgotten, &status, &revision)
-			if err != nil || forgotten || status == "forgotten" || status == "superseded" || revision != source.ServerRevision {
+			err := q.QueryRowContext(ctx, `SELECT forgotten_at IS NOT NULL, claim_status, current_revision, scope
+				FROM memory_claims WHERE owner_id=$1 AND memory_id=$2`, snapshot.OwnerID, source.MemoryID).Scan(&forgotten, &status, &revision, &scope)
+			if err != nil || forgotten || status == "forgotten" || status == "superseded" ||
+				revision != source.ServerRevision || !memoryScopeAllowed(ctx, scope) {
 				valid = false
 				break
 			}

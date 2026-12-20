@@ -39,6 +39,28 @@
       "minLength": 1,
       "description": "Consumer-specific operation verb (for example: enqueue_dag, run_workflow, send_reply)."
     },
+    "domain": { "enum": ["ops", "personal"] },
+    "account": { "type": "string", "minLength": 1 },
+    "policy_revision": { "type": "string", "minLength": 1 },
+    "approval_binding": {
+      "type": "object",
+      "required": ["action", "payload_sha256"],
+      "properties": {
+        "repo": { "type": "string" },
+        "base_sha": { "type": "string" },
+        "head_sha": { "type": "string" },
+        "action": { "type": "string", "minLength": 1 },
+        "payload_sha256": { "type": "string", "minLength": 1 },
+        "payload_base64": { "type": "string" },
+        "task_revision": { "type": "integer" },
+        "account": { "type": "string" },
+        "target": { "type": "string" },
+        "resource_version": { "type": "string" },
+        "expires_at": { "type": "string", "format": "date-time" },
+        "policy_revision": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
     "constraints": {
       "$ref": "#/$defs/consumer_constraints"
     },

@@ -272,7 +272,7 @@ func (s *SQLStore) CommitDecision(ctx context.Context, commit DecisionCommit) (b
 	return true, nil
 }
 
-const taskSelectColumns = `id, title, status, origin_channel, summary, conversation_id, turn_id, revision, superseded_by, cancel_requested_at, pool, approval_binding, issue_draft, created_at, updated_at`
+const taskSelectColumns = `id, title, status, origin_channel, summary, conversation_id, turn_id, revision, superseded_by, cancel_requested_at, pool, domain, approval_binding, issue_draft, created_at, updated_at`
 
 func scanTaskRow(scan func(dest ...any) error) (contracts.Task, error) {
 	var (
@@ -285,12 +285,13 @@ func scanTaskRow(scan func(dest ...any) error) (contracts.Task, error) {
 		superseded sql.NullString
 		cancelAt   sql.NullTime
 		pool       sql.NullString
+		domain     sql.NullString
 		draftRaw   sql.NullString
 		bindingRaw sql.NullString
 	)
 	if err := scan(
 		&t.ID, &t.Title, &status, &originRaw, &t.Summary,
-		&convID, &turnID, &revision, &superseded, &cancelAt, &pool, &bindingRaw, &draftRaw,
+		&convID, &turnID, &revision, &superseded, &cancelAt, &pool, &domain, &bindingRaw, &draftRaw,
 		&t.CreatedAt, &t.UpdatedAt,
 	); err != nil {
 		return contracts.Task{}, err
@@ -318,6 +319,7 @@ func scanTaskRow(scan func(dest ...any) error) (contracts.Task, error) {
 		t.CancelRequestedAt = &ts
 	}
 	t.Pool = pool.String
+	t.Domain = contracts.Domain(strings.TrimSpace(domain.String))
 	if draftRaw.Valid {
 		if err := json.Unmarshal([]byte(draftRaw.String), &t.IssueDraft); err != nil {
 			return contracts.Task{}, fmt.Errorf("unmarshal issue draft: %w", err)
@@ -655,6 +657,115 @@ ON CONFLICT (source, event_id) DO NOTHING`
 			return false, fmt.Errorf("ingest consumer_result signal for %q: %w", actionID, err)
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *SQLStore) AckPersonalOutbox(ctx context.Context, actionID, taskID, resultStatus string, deliveredAt time.Time) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin personal outbox acknowledgement: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if deliveredAt.IsZero() {
+		deliveredAt = time.Now().UTC()
+	}
+	ts := deliveredAt.UTC()
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE outbox_actions SET status = 'delivered', attempts = attempts + CASE WHEN status = 'pending' THEN 1 ELSE 0 END, last_error = '', delivered_at = $1 WHERE action_id = $2 AND status IN ('pending','uncertain')`,
+		ts, actionID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("ack personal outbox %q: %w", actionID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("count acknowledged personal outbox rows: %w", err)
+	}
+	if n == 0 {
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM outbox_actions WHERE action_id = $1`, actionID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		if err != nil {
+			return false, fmt.Errorf("check personal outbox action %q: %w", actionID, err)
+		}
+		return false, nil
+	}
+
+	target, rationale := personalTerminalTaskStatus(resultStatus)
+	if target != "" && taskID != "" {
+		var pendingOther int
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT COUNT(*) FROM outbox_actions WHERE task_id = $1 AND action_id <> $2 AND consumer NOT LIKE 'reply.%' AND status IN ('pending','uncertain')`,
+			taskID, actionID,
+		).Scan(&pendingOther); err != nil {
+			return false, fmt.Errorf("check sibling personal outbox actions for %q: %w", taskID, err)
+		}
+		if pendingOther == 0 {
+			var statusStr string
+			var rev int
+			err := tx.QueryRowContext(ctx, `SELECT status, revision FROM tasks WHERE id = $1 FOR UPDATE`, taskID).Scan(&statusStr, &rev)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return false, fmt.Errorf("lock personal task %q: %w", taskID, err)
+			}
+			if err == nil {
+				cur := contracts.TaskStatus(statusStr)
+				if cur == contracts.TaskWaitingConsumer || cur == contracts.TaskActive || cur == contracts.TaskWaitingWorker {
+					var steps []contracts.TaskEvent
+					if target == contracts.TaskCompleted && cur != contracts.TaskActive && contracts.ValidTaskTransition(cur, contracts.TaskActive) {
+						steps = append(steps, contracts.TaskEvent{
+							ID:            "ev-personal-" + actionID + "-active",
+							TaskID:        taskID,
+							SignalSource:  "personal:dispatcher",
+							SignalEventID: actionID,
+							FromStatus:    cur,
+							ToStatus:      contracts.TaskActive,
+							Rationale:     rationale,
+							CreatedAt:     ts,
+						})
+						cur = contracts.TaskActive
+					}
+					if contracts.ValidTaskTransition(cur, target) {
+						steps = append(steps, contracts.TaskEvent{
+							ID:            "ev-personal-" + actionID + "-terminal",
+							TaskID:        taskID,
+							SignalSource:  "personal:dispatcher",
+							SignalEventID: actionID,
+							FromStatus:    cur,
+							ToStatus:      target,
+							Rationale:     rationale,
+							CreatedAt:     ts,
+						})
+						for _, ev := range steps {
+							if _, err := tx.ExecContext(
+								ctx,
+								`INSERT INTO task_events (id, task_id, signal_source, signal_event_id, from_status, to_status, rationale, created_at)
+								 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING`,
+								ev.ID, ev.TaskID, ev.SignalSource, ev.SignalEventID, string(ev.FromStatus), string(ev.ToStatus), ev.Rationale, ev.CreatedAt,
+							); err != nil {
+								return false, fmt.Errorf("insert personal task_event %q: %w", ev.ID, err)
+							}
+						}
+						if _, err := tx.ExecContext(
+							ctx,
+							`UPDATE tasks SET status = $2, domain = $3, revision = $4, updated_at = $5 WHERE id = $1`,
+							taskID, string(target), string(contracts.DomainPersonal), rev+1, ts,
+						); err != nil {
+							return false, fmt.Errorf("update personal task %q: %w", taskID, err)
+						}
+					}
+				}
+			}
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}

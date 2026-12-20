@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/phillui-37/personal-mesh/adapters/consumers/dagu"
+	ghpub "github.com/phillui-37/personal-mesh/adapters/consumers/github"
 	"github.com/phillui-37/personal-mesh/adapters/consumers/reply"
 	"github.com/phillui-37/personal-mesh/internal/assistant"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
@@ -122,17 +124,138 @@ type bindingRevalidatorPolicy struct {
 	currentAccount  func() string
 }
 
+// Keep the bootstrap revision only until this GitHub account/action has an
+// owner policy. A new preview must be bound to the same policy we execute under.
+func githubApprovalRevision(ctx context.Context, store assistant.Store, account, action string) (string, error) {
+	if account == "" {
+		return "v1", nil
+	}
+	registry, ok := store.(assistant.PrivilegeStore)
+	if !ok {
+		return "", errors.New("GitHub privilege store unavailable")
+	}
+	p, err := registry.GetPrivilege(ctx, account, action)
+	if err != nil {
+		return "", err
+	}
+	if p.PolicyRevision == "0" {
+		return "v1", nil
+	}
+	if p.Domain != contracts.DomainOps || (p.Level != contracts.PrivilegeL2 && p.Level != contracts.PrivilegeL3) {
+		return "", errors.New("current policy does not permit this GitHub write")
+	}
+	return p.PolicyRevision, nil
+}
+
+func githubIssueDispatchPolicy(ctx context.Context, store assistant.Store, account string) (contracts.PrivilegeLevel, string, bool, error) {
+	if account == "" {
+		return "", "v1", false, nil
+	}
+	registry, ok := store.(assistant.PrivilegeStore)
+	if !ok {
+		return "", "", false, errors.New("GitHub privilege store unavailable")
+	}
+	p, err := registry.GetPrivilege(ctx, account, "dispatch_github_issue")
+	if err != nil {
+		return "", "", false, err
+	}
+	if p.PolicyRevision == "0" {
+		return "", "v1", false, nil
+	}
+	if p.Domain != contracts.DomainOps {
+		return p.Level, p.PolicyRevision, true, errors.New("current policy does not permit this GitHub dispatch")
+	}
+	return p.Level, p.PolicyRevision, true, nil
+}
+
+func configuredGitHubCapabilities(currentAccount func() string, publisherEnabled, daguEnabled bool) func() []assistant.CapabilityPrivilege {
+	return func() []assistant.CapabilityPrivilege {
+		if currentAccount == nil {
+			return nil
+		}
+		account := strings.TrimSpace(currentAccount())
+		if account == "" {
+			return nil
+		}
+		var out []assistant.CapabilityPrivilege
+		if daguEnabled || publisherEnabled {
+			level := contracts.PrivilegeL2
+			if daguEnabled {
+				level = contracts.PrivilegeL3
+			}
+			out = append(out, assistant.CapabilityPrivilege{
+				Account:        account,
+				Action:         "dispatch_github_issue",
+				Domain:         contracts.DomainOps,
+				Level:          level,
+				PolicyRevision: "0",
+				UpdatedBy:      "system",
+			})
+		}
+		if publisherEnabled {
+			for _, action := range []string{"create_issue", "post_comment", "apply_label", "close_issue", "merge_pr", "update_issue_status"} {
+				out = append(out, assistant.CapabilityPrivilege{
+					Account:        account,
+					Action:         action,
+					Domain:         contracts.DomainOps,
+					Level:          contracts.PrivilegeL2,
+					PolicyRevision: "0",
+					UpdatedBy:      "system",
+				})
+			}
+		}
+		return out
+	}
+}
+
+func daguIssueDispatchConsumerPolicy(currentAccount func() string) assistant.ConsumerPolicy {
+	return assistant.ConsumerPolicy{
+		ResolvePolicy: func(ctx context.Context, action contracts.OutboxAction, intent contracts.WorkIntent) (string, string, bool, bool) {
+			isIssueWorkflow := extractDaguDAGName(action.Payload) == "github-issue-fix" ||
+				(intent.ApprovalBinding != nil && strings.EqualFold(strings.TrimSpace(intent.ApprovalBinding.Action), "dispatch_github_issue"))
+			if !isIssueWorkflow {
+				return "", "", false, false
+			}
+			acct := ""
+			if currentAccount != nil {
+				acct = strings.TrimSpace(currentAccount())
+			}
+			if acct == "" && intent.ApprovalBinding != nil {
+				acct = strings.TrimSpace(intent.ApprovalBinding.Account)
+			}
+			if acct == "" {
+				return "", "", false, false
+			}
+			return acct, "dispatch_github_issue", true, true
+		},
+	}
+}
+
 func buildProactiveBindingRevalidator(store assistant.Store, policy bindingRevalidatorPolicy) func(ctx context.Context, action contracts.OutboxAction, intent contracts.WorkIntent, now time.Time) error {
 	return func(ctx context.Context, action contracts.OutboxAction, intent contracts.WorkIntent, now time.Time) error {
 		if now.IsZero() {
 			now = time.Now().UTC()
 		}
-		if intent.ApprovalBinding == nil {
+		if intent.ApprovalBinding == nil || (action.Consumer != ghpub.ConsumerName && action.Consumer != dagu.ConsumerName) {
 			return nil
 		}
 		binding := intent.ApprovalBinding
 		if err := assistant.ValidateApprovalBindingAt(binding, binding.TaskRevision, now); err != nil {
 			return fmt.Errorf("approval binding invalid at dispatch: %w", err)
+		}
+		if action.Consumer == ghpub.ConsumerName {
+			// This consumer executes the nested input binding. Validate what
+			// will actually be sent, not just the outbox envelope.
+			var input contracts.ApprovalBinding
+			if json.Unmarshal(intent.Input, &input) != nil || input.Action != action.Operation ||
+				assistant.VerifyApprovalBindingMatchAt(binding, &input, binding.TaskRevision, now) != nil {
+				return errors.New("GitHub work input differs from approval")
+			}
+		}
+		if action.Consumer == dagu.ConsumerName {
+			if !assistant.ApprovedInputMatches(*binding, intent.Input) {
+				return errors.New("Dagu work input differs from approval")
+			}
 		}
 		if store != nil && strings.TrimSpace(action.TaskID) != "" {
 			task, err := store.GetTask(ctx, action.TaskID)
@@ -170,6 +293,13 @@ func buildProactiveBindingRevalidator(store assistant.Store, policy bindingReval
 			}
 			if !strings.EqualFold(wantAcct, activeAcct) {
 				return fmt.Errorf("approval_binding.account mismatch: approved %q, active %q", wantAcct, activeAcct)
+			}
+			revision, err := githubApprovalRevision(ctx, store, activeAcct, binding.Action)
+			if err != nil {
+				return err
+			}
+			if binding.PolicyRevision != revision {
+				return errors.New("approval_binding.policy_revision changed since approval")
 			}
 		}
 		return nil
