@@ -2356,6 +2356,8 @@
                       <select id="cockpit-log-service" name="service">
                         <option value="assistant-core">assistant-core</option>
                       </select>
+                      <label for="cockpit-log-filter">Filter lines</label>
+                      <input id="cockpit-log-filter" name="filter" type="search" placeholder="text or level">
                     </div>
                     <div class="toolbar" style="margin: 0;">
                       <button id="cockpit-log-wrap-btn" class="ghost" type="button">Wrap lines</button>
@@ -9240,7 +9242,9 @@
         try {
           const data = await request(`/local/cockpit/logs?service=${encodeURIComponent(svc)}&lines=80`);
           const lines = Array.isArray(data?.lines) ? data.lines : [];
-          out.textContent = lines.length ? lines.join("\n") : `(no log lines for ${svc})`;
+          const filter = String(document.getElementById("cockpit-log-filter")?.value || "").trim().toLowerCase();
+          const visible = filter ? lines.filter((line) => String(line).toLowerCase().includes(filter)) : lines;
+          out.textContent = visible.length ? visible.join("\n") : `(no matching log lines for ${svc})`;
         } catch (error) {
           out.textContent = "Log load failed: " + error.message;
         }
@@ -9248,6 +9252,9 @@
 
       document.getElementById("cockpit-refresh-btn").addEventListener("click", () => Promise.all([loadCockpitOverview(), refreshDevices()]));
       document.getElementById("cockpit-log-btn").addEventListener("click", () => loadCockpitLogs());
+      document.getElementById("cockpit-log-filter").addEventListener("keydown", (event) => {
+        if (event.key === "Enter") loadCockpitLogs();
+      });
       document.getElementById("cockpit-log-wrap-btn").addEventListener("click", () => {
         const out = document.getElementById("cockpit-log-output");
         const btn = document.getElementById("cockpit-log-wrap-btn");
