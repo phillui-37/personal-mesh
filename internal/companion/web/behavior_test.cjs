@@ -860,6 +860,10 @@ const run = async () => {
   }));
   await get("cockpit-log-btn").dispatch("click");
   assert.ok(get("cockpit-log-output").textContent.includes(hostile));
+  get("cockpit-log-filter").value = "boot";
+  enqueue("GET", "/local/cockpit/logs?service=assistant-core&lines=80", response(200, { service: "assistant-core", lines: ["boot ok", hostile] }));
+  await get("cockpit-log-btn").dispatch("click");
+  assert.equal(get("cockpit-log-output").textContent, "boot ok");
   assert.ok(get("chat-commands-list").textContent.includes("/status"));
   assert.ok(get("chat-commands-list").textContent.includes(hostile));
 
