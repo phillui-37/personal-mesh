@@ -117,20 +117,20 @@ func (s *Server) handleGetHandoff(w http.ResponseWriter,r *http.Request) {
 func (s *Server) handleDispatchHandoff(w http.ResponseWriter,r *http.Request) {
 	if !requireRole(w,r,"dispatcher","worker"){return};st,ok:=s.handoffStore(w);if !ok{return}
 	if s.reconciler==nil{writeAPIError(w,503,"dagu_unavailable",ErrDaguUnavailable.Error());return}
-	out,pending,err:=NewRoutineScheduler(st,s.reconciler,s.clock).DispatchHandoff(r.Context(),requestIdentity(r),r.PathValue("id"),s.clock())
+	out,pending,err:=s.handoffScheduler(st).DispatchHandoff(r.Context(),requestIdentity(r),r.PathValue("id"),s.clock())
 	if err!=nil{s.handoffError(w,err);return};status:=200;if pending{status=202};writeJSON(w,status,out)
 }
 func (s *Server) handleReconcileHandoff(w http.ResponseWriter,r *http.Request) {
 	if !requireRole(w,r,"dispatcher","worker","scheduler"){return};st,ok:=s.handoffStore(w);if !ok{return}
 	if s.reconciler==nil{writeAPIError(w,503,"dagu_unavailable",ErrDaguUnavailable.Error());return}
-	out,pending,err:=NewRoutineScheduler(st,s.reconciler,s.clock).ReconcileHandoff(r.Context(),requestIdentity(r),r.PathValue("id"),s.clock())
+	out,pending,err:=s.handoffScheduler(st).ReconcileHandoff(r.Context(),requestIdentity(r),r.PathValue("id"),s.clock())
 	if err!=nil{s.handoffError(w,err);return};status:=200;if pending{status=202};writeJSON(w,status,out)
 }
 func (s *Server) handleWorkerClaim(w http.ResponseWriter,r *http.Request) {
 	if !requireRole(w,r,"dispatcher","worker"){return};st,ok:=s.handoffStore(w);if !ok{return};if s.reconciler==nil{writeAPIError(w,503,"dagu_unavailable",ErrDaguUnavailable.Error());return}
 	var req contracts.WorkerClaim;if !decodeHandoffBody(w,r,&req){return};id:=requestIdentity(r)
 	h,err:=st.GetHandoff(r.Context(),id,r.PathValue("id"));if err!=nil{s.handoffError(w,err);return}
-	obs,err:=s.reconciler.Lookup(r.Context(),RunKey{DAG:h.DaguDAG,RunID:h.DaguRunID});if err!=nil{s.handoffError(w,err);return}
+	obs,err:=s.handoffScheduler(st).lookupHandoff(r.Context(),h);if err!=nil{s.handoffError(w,err);return}
 	out,err:=st.Claim(r.Context(),id,r.PathValue("id"),req,obs,s.clock());if err!=nil{s.handoffError(w,err);return};writeJSON(w,200,out)
 }
 func (s *Server) handleVerification(w http.ResponseWriter,r *http.Request) {
@@ -163,7 +163,7 @@ func (s *Server) handleGetRoutine(w http.ResponseWriter,r *http.Request) {
 func (s *Server) handleTickRoutine(w http.ResponseWriter,r *http.Request) {
 	if !requireRole(w,r,"scheduler","dispatcher"){return};st,ok:=s.handoffStore(w);if !ok{return}
 	if s.reconciler==nil{writeAPIError(w,503,"dagu_unavailable",ErrDaguUnavailable.Error());return}
-	out,err:=NewRoutineScheduler(st,s.reconciler,s.clock).TickRoutine(r.Context(),requestIdentity(r),r.PathValue("id"),s.clock())
+	out,err:=s.handoffScheduler(st).TickRoutine(r.Context(),requestIdentity(r),r.PathValue("id"),s.clock())
 	if err!=nil{s.handoffError(w,err);return};writeJSON(w,200,map[string]any{"occurrences":out})
 }
 

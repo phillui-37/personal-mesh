@@ -20,9 +20,19 @@
   "max_outbox_attempts": 5,
   "log_level": "info",
   "debug_log_bodies": false,
+  "calendar": {
+    "mode": "ics",
+    "url": "",
+    "token_env": ""
+  },
+  "proactive": {
+    "control_tower_digest_time": ""
+  },
   "consumers": {
     "dagu_base_url": "http://127.0.0.1:8080",
     "dagu_token_env": "DAGU_API_TOKEN",
+    "routine_dagu_token_env": "",
+    "routine_allowed_dags": [],
     "dagu_poll_seconds": 30,
     "comfyui_base_url": "http://127.0.0.1:8188",
     "comfyui_guard_url": "http://127.0.0.1:14200/guard/status",

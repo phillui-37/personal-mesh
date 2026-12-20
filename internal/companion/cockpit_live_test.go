@@ -93,6 +93,12 @@ func TestLocalControlTowerProxy(t *testing.T) {
 		status                           int
 	}{
 		{"GET", "overview", "", `{"ops":{},"personal":{}}`, http.StatusOK},
+		{"GET", "digest/preview", "", `{"personal":{},"ops":{}}`, http.StatusOK},
+		{"GET", "reminders", "", `{"reminders":[],"pending_proposals":[]}`, http.StatusOK},
+		{"POST", "reminders/propose", `{"title":"Walk"}`, `{"id":"remprop-1"}`, http.StatusOK},
+		{"POST", "reminders/proposals/remprop-1/approve", "", `{"receipt_id":"rcpt"}`, http.StatusOK},
+		{"POST", "reminders/proposals/remprop-2/reject", "{}", `{"status":"rejected"}`, http.StatusOK},
+		{"POST", "reminders/rem-1/complete", "{}", `{"status":"done"}`, http.StatusOK},
 		{"PUT", "privileges", payload, `{"error":"invalid level"}`, http.StatusBadRequest},
 	} {
 		t.Run(tc.endpoint, func(t *testing.T) {

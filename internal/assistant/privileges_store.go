@@ -164,6 +164,17 @@ func (s *SQLStore) changeCapability(ctx context.Context, account, action string,
 	}
 	defer tx.Rollback()
 
+	p, err := changeCapabilityTx(ctx, tx, account, action, change)
+	if err != nil {
+		return CapabilityPrivilege{}, err
+	}
+	if tx.Commit() != nil {
+		return CapabilityPrivilege{}, ErrPrivilegeStore
+	}
+	return p, nil
+}
+
+func changeCapabilityTx(ctx context.Context, tx *sql.Tx, account, action string, change capabilityMutation) (CapabilityPrivilege, error) {
 	// Serialize every writer on the same privilege row before reading counters.
 	// The initial INSERT also acquires SQLite's write lock for a new or existing key.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO capability_privileges (account, action, domain, updated_at)
@@ -177,7 +188,7 @@ func (s *SQLStore) changeCapability(ctx context.Context, account, action string,
 		return CapabilityPrivilege{}, ErrPrivilegeStore
 	}
 	var updatedAt sql.NullTime
-	err = tx.QueryRowContext(ctx, `SELECT poll_count, owner_actions, approvals, rejections, failures, unknown_outcomes, updated_at
+	err := tx.QueryRowContext(ctx, `SELECT poll_count, owner_actions, approvals, rejections, failures, unknown_outcomes, updated_at
 		FROM capability_telemetry WHERE account=$1 AND action=$2`, account, action).Scan(t.scanFields(&updatedAt)...)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return CapabilityPrivilege{}, ErrPrivilegeStore
@@ -207,9 +218,6 @@ func (s *SQLStore) changeCapability(ctx context.Context, account, action string,
 		if err != nil {
 			return CapabilityPrivilege{}, ErrPrivilegeStore
 		}
-	}
-	if tx.Commit() != nil {
-		return CapabilityPrivilege{}, ErrPrivilegeStore
 	}
 	return *p, nil
 }

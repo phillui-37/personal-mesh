@@ -1925,6 +1925,44 @@ const run = async () => {
   assert.equal(tier.disabled, true);
   assert.equal(saveTier.disabled, true);
 
+  const reminderCap = { account: "local", action: "reminder.create", domain: "personal", level: "L2",
+    policy_revision: "8", breaker_tripped: false, telemetry: { poll_count: 0, owner_actions: 0 } };
+  const digestTower = { ...tower, digest_time: "", timezone: "UTC",
+    personal: { ...tower.personal, capabilities: [calendar, reminderCap] } };
+  enqueue("GET", towerURL, response(200, digestTower));
+  enqueue("GET", "/local/control-tower/reminders", response(200, {
+    reminders: [{ id: "rem-1", title: "Buy tea", status: "open", due_at: null }],
+    pending_proposals: [{ id: "remprop-1", preview_text: "Create local reminder \"Call\"",
+      status: "pending", policy_revision: "8", expires_at: "2030-01-01T00:00:00Z" }]
+  }));
+  await get("tower-refresh").dispatch("click");
+  assert.ok(get("tower-reminders").textContent.includes("Buy tea"));
+  assert.ok(get("tower-proposals").textContent.includes("Create local reminder"));
+  assert.equal(get("tower-propose").disabled, false);
+  enqueue("GET", "/local/control-tower/digest/preview", response(200, {
+    generated_at: "2030-01-01T00:00:00Z",
+    personal: { severity: "info", deferred: false, calendar: { events: [] }, reminders: [] },
+    ops: { severity: "warn", deferred: true, workers: { online: 1, total: 2 },
+      pending_approval_count: 1, pending_approvals: [{ id: "x", title: "Review", status: "waiting_approval" }],
+      active_task_count: 1, active_tasks: [], failed_tasks: [] }
+  }));
+  await get("tower-preview").dispatch("click");
+  assert.equal(get("tower-digest").hidden, false);
+  assert.ok(get("digest-personal").textContent.includes("No events today"));
+  assert.ok(get("digest-ops").textContent.includes("Deferred during quiet hours"));
+  get("tower-reminder-title").value = "Water plants";
+  enqueue("POST", "/local/control-tower/reminders/propose", response(200, { id: "remprop-2" }));
+  enqueue("GET", "/local/control-tower/reminders", response(200, { reminders: [], pending_proposals: [{
+    id: "remprop-1", preview_text: "Create local reminder \"Call\"", status: "pending",
+    policy_revision: "8", expires_at: "2030-01-01T00:00:00Z"
+  }] }));
+  await get("tower-reminder-form").dispatch("submit");
+  assert.deepEqual(JSON.parse(calls.at(-2).body), { title: "Water plants", notes: "", due_at: null });
+  enqueue("POST", "/local/control-tower/reminders/proposals/remprop-1/approve", response(200, { receipt_id: "receipt-1" }));
+  enqueue("GET", "/local/control-tower/reminders", response(200, { reminders: [], pending_proposals: [] }));
+  await get("tower-proposals").children[0].children.at(-1).children[0].dispatch("click");
+  assert.ok(get("tower-reminder-status").textContent.includes("receipt-1"));
+
   get("subtab-mesh-github").dispatch("click");
   assert.equal(get("view-infra").hidden, false);
   assert.equal(get("panel-mesh-github").hidden, false);

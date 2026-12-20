@@ -651,6 +651,9 @@
         overflow-wrap: anywhere;
       }
 
+      #panel-operate-tower summary { cursor: pointer; margin-top: var(--space-4); }
+      #tower-proposals .preview-text { white-space: pre-wrap; }
+
       .columns {
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -2168,6 +2171,76 @@
                   <span id="tower-status" role="status"></span>
                   <button id="tower-refresh" type="button" class="secondary">Refresh</button>
                 </div>
+                <section>
+                  <div class="card-header">
+                    <h2>Daily Digest Preview</h2>
+                    <button id="tower-preview" type="button">Preview Digest</button>
+                  </div>
+                  <p id="tower-digest-status" role="status" class="muted"></p>
+                  <div id="tower-digest" class="two-col-grid" hidden>
+                    <div class="card"><h3>Personal</h3><div id="digest-personal"></div></div>
+                    <div class="card"><h3>Ops</h3><div id="digest-ops"></div></div>
+                  </div>
+                  <details>
+                    <summary>Calendar and daily delivery</summary>
+                    <div class="two-col-grid">
+                      <form id="tower-calendar-form">
+                        <p id="tower-calendar-state" class="card-meta"></p>
+                        <label for="tower-calendar-url">Calendar URL (write-only)</label>
+                         <input id="tower-calendar-url" type="password" autocomplete="off" required>
+                        <label for="tower-calendar-mode">Feed type</label>
+                        <select id="tower-calendar-mode">
+                          <option value="ics">iCalendar (.ics)</option>
+                          <option value="caldav">CalDAV (REPORT)</option>
+                        </select>
+                        <label for="tower-calendar-user">Basic username (optional)</label>
+                         <input id="tower-calendar-user" autocomplete="off">
+                        <label for="tower-calendar-token">Bearer token or app password (optional)</label>
+                         <input id="tower-calendar-token" type="password" autocomplete="new-password">
+                        <div class="toolbar">
+                          <button id="tower-calendar-save" type="submit">Replace feed</button>
+                          <button id="tower-calendar-clear" type="button" class="secondary">Clear override</button>
+                        </div>
+                      </form>
+                      <form id="tower-schedule-form">
+                        <label for="tower-digest-time">Daily delivery to Cockpit</label>
+                         <input id="tower-digest-time" type="time">
+                        <p class="muted">Leave blank to turn off daily delivery.</p>
+                        <p id="tower-timezone" class="card-meta"></p>
+                        <button id="tower-schedule-save" type="submit" class="secondary">Save</button>
+                      </form>
+                    </div>
+                    <p id="tower-settings-status" role="status"></p>
+                  </details>
+                </section>
+                <section>
+                  <h2>Local Reminders (L2)</h2>
+                  <p id="tower-reminder-guide" class="muted"></p>
+                  <form id="tower-reminder-form">
+                    <div class="form-grid">
+                      <div class="form-field">
+                        <label for="tower-reminder-title">Reminder title</label>
+                         <input id="tower-reminder-title" maxlength="256" required disabled="disabled">
+                      </div>
+                      <div class="form-field">
+                        <label for="tower-reminder-due">Due in local time (optional)</label>
+                         <input id="tower-reminder-due" type="datetime-local" disabled="disabled">
+                      </div>
+                      <div class="form-field full">
+                        <label for="tower-reminder-notes">Notes</label>
+                        <textarea id="tower-reminder-notes" rows="2" maxlength="4096" disabled="disabled"></textarea>
+                      </div>
+                    </div>
+                    <div class="toolbar">
+                      <button id="tower-propose" type="submit" disabled="disabled">Propose reminder</button>
+                      <span id="tower-reminder-status" role="status"></span>
+                    </div>
+                  </form>
+                  <div class="two-col-grid">
+                    <div><h3>Open reminders</h3><div id="tower-reminders"></div></div>
+                    <div><h3>Pending approvals</h3><div id="tower-proposals"></div></div>
+                  </div>
+                </section>
                 <div class="two-col-grid">
                   <section>
                     <h2>Ops</h2>
@@ -2180,7 +2253,7 @@
                 </div>
                 <section>
                   <h2>Owner permissions</h2>
-                  <p>Saving a level only updates the policy. No calendar service is connected.</p>
+                  <p>Calendar reads require L1. Each new reminder needs separate approval.</p>
                   <div class="form-grid">
                     <div class="form-field">
                       <label for="tower-capability">Capability</label>
@@ -3466,7 +3539,43 @@
         "Review failed or unconfirmed actions.": ["失敗した操作や結果が不明な操作を確認してください。", "请检查失败或结果未知的操作。", "請檢查失敗或結果未知的操作。"],
         "Review this capability after 30 days disabled.": ["無効になってから30日を過ぎた機能を確認してください。", "请检查这项已停用超过 30 天的能力。", "請檢查這項已停用超過 30 天的能力。"],
         "Owner permissions": ["所有者による権限設定", "所有者权限设置", "擁有者權限設定"],
-        "Saving a level only updates the policy. No calendar service is connected.": ["保存するとポリシーのみが更新されます。カレンダー機能は未接続です。", "保存等级只会更新策略。日历功能尚未连接任何服务。", "儲存等級只會更新政策。行事曆功能尚未連接任何服務。"],
+        "Calendar reads require L1. Each new reminder needs separate approval.": ["カレンダーの読み取りには L1、新規リマインダーには個別の承認が必要です。", "读取日历需要 L1。每条新提醒均须单独批准。", "讀取行事曆需要 L1。每則新提醒均須個別核准。"],
+        "Daily Digest Preview": ["デイリーダイジェストのプレビュー", "每日摘要预览", "每日摘要預覽"],
+        "Preview Digest": ["摘要をプレビュー", "预览摘要", "預覽摘要"],
+        "Calendar and daily delivery": ["カレンダーと毎日の配信", "日历和每日推送", "行事曆與每日推送"],
+        "Calendar URL (write-only)": ["カレンダー URL（書き込み専用）", "日历 URL（只写）", "行事曆 URL（唯寫）"],
+        "Feed type": ["フィード形式", "订阅类型", "訂閱類型"],
+        "Basic username (optional)": ["Basic 認証ユーザー名（任意）", "Basic 用户名（可选）", "Basic 使用者名稱（選填）"],
+        "Bearer token or app password (optional)": ["Bearer トークンまたはアプリパスワード（任意）", "Bearer 令牌或应用密码（可选）", "Bearer 權杖或應用程式密碼（選填）"],
+        "Replace feed": ["フィードを置換", "替换订阅", "更換訂閱"],
+        "Clear override": ["上書き設定を解除", "清除覆盖设置", "清除覆寫設定"],
+        "Daily delivery to Cockpit": ["管理画面への毎日の配信", "每日推送到控制台", "每日推送至控制台"],
+        "Leave blank to turn off daily delivery.": ["空欄にすると毎日の配信を停止します。", "留空即可关闭每日推送。", "留空即可關閉每日推送。"],
+        "Local Reminders (L2)": ["ローカルリマインダー (L2)", "本地提醒 (L2)", "本機提醒 (L2)"],
+        "Reminder title": ["リマインダー名", "提醒标题", "提醒標題"],
+        "Due in local time (optional)": ["期限（現地時刻、任意）", "到期时间（本地时间，可选）", "到期時間（本地時間，選填）"],
+        "Propose reminder": ["リマインダーを提案", "提议提醒", "提議提醒"],
+        "Open reminders": ["未完了のリマインダー", "未完成提醒", "未完成提醒"],
+        "Set local · reminder.create to L2 in Owner permissions.": ["所有者による権限設定で local · reminder.create を L2 にしてください。", "请在所有者权限设置中将 local · reminder.create 设为 L2。", "請在擁有者權限設定中將 local · reminder.create 設為 L2。"],
+        "Review the preview before approving.": ["承認前にプレビューを確認してください。", "批准前请核对预览。", "核准前請核對預覽。"],
+        "No open reminders": ["未完了のリマインダーはありません", "没有未完成提醒", "沒有未完成提醒"],
+        "No pending proposals": ["承認待ちの提案はありません", "没有待审批提议", "沒有待審核提議"],
+        "Complete": ["完了", "完成", "完成"],
+        "Receipt": ["受領証", "回执", "回執"],
+        "Expires": ["有効期限", "到期", "到期"],
+        "Reminder update failed": ["リマインダーの更新に失敗しました", "提醒更新失败", "提醒更新失敗"],
+        "Reminders unavailable": ["リマインダーを利用できません", "提醒不可用", "無法載入提醒"],
+        "Digest unavailable": ["ダイジェストを利用できません", "摘要不可用", "無法載入摘要"],
+        "Calendar configured": ["カレンダー設定済み", "日历已配置", "已設定行事曆"],
+        "Calendar not configured": ["カレンダー未設定", "日历未配置", "尚未設定行事曆"],
+        "Calendar unavailable": ["カレンダーを利用できません", "日历不可用", "無法載入行事曆"],
+        "No events today": ["今日の予定はありません", "今天没有日程", "今天沒有行程"],
+        "All day": ["終日", "全天", "全天"],
+        "Recent failures": ["最近の失敗", "最近失败", "近期失敗"],
+        "Deferred during quiet hours": ["通知停止時間のため延期", "静默时段内暂缓发送", "靜音時段內延後傳送"],
+        "Generated": ["生成日時", "生成时间", "產生時間"],
+        "Settings saved": ["設定を保存しました", "设置已保存", "已儲存設定"],
+        "Could not save settings": ["設定を保存できませんでした", "无法保存设置", "無法儲存設定"],
         "Capability": ["機能", "能力", "能力"],
         "Permission level": ["権限レベル", "权限等级", "權限等級"],
         "L0 · Disabled": ["L0 · 無効", "L0 · 禁用", "L0 · 停用"],
@@ -8155,7 +8264,8 @@
       const renderSettingsSecrets = (secretsMap) => {
         const host = document.getElementById("settings-secrets-list");
         if (!host) return;
-        const entries = Object.entries(secretsMap || {}).sort(([a], [b]) => a.localeCompare(b));
+        // The calendar URL and credentials are replaced together in Control Tower.
+        const entries = Object.entries(secretsMap || {}).filter(([name]) => name !== "calendar_feed").sort(([a], [b]) => a.localeCompare(b));
         if (!entries.length) {
           host.replaceChildren(element("p", "No secret slots available.", "muted"));
           return;
@@ -9328,6 +9438,167 @@
       const towerLevel = document.getElementById("tower-level");
       const towerSave = document.getElementById("tower-save");
       const towerCapabilities = new Map();
+      const towerNode = (name) => document.getElementById("tower-" + name);
+      const towerPath = "/local/control-tower/";
+      const reminderURL = towerPath + "reminders";
+      const reminderStatus = towerNode("reminder-status");
+      const reminderFields = ["reminder-title", "reminder-notes", "reminder-due", "propose"].map(towerNode);
+      const [reminderTitle, reminderNotes, reminderDue, proposeButton] = reminderFields;
+      const reminderCap = () => towerCapabilities.get("personal/local/reminder.create");
+      const canPropose = () => ["L2", "L3"].includes(reminderCap()?.level);
+      let remindersBusy = false;
+      const syncReminderForm = () => {
+        for (const field of reminderFields) field.disabled = remindersBusy || !canPropose();
+        setLocalizedText(towerNode("reminder-guide"), canPropose()
+          ? "Review the preview before approving." : "Set local · reminder.create to L2 in Owner permissions.");
+      };
+      const localDate = (value) => new Date(value).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" });
+      const reminderLabel = (item) => item.title + (item.due_at ? " · " + localDate(item.due_at) : "");
+      const reminderButton = (label, path, disabled = false) => {
+        const button = localizedElement("button", label, label === "Approve" ? "" : "secondary");
+        button.type = "button";
+        button.disabled = disabled;
+        button.addEventListener("click", () => changeReminder(path));
+        return button;
+      };
+      const loadReminders = async () => {
+        const open = towerNode("reminders");
+        const pending = towerNode("proposals");
+        open.replaceChildren();
+        pending.replaceChildren();
+        if (!reminderCap()) return;
+        try {
+          const list = await request(reminderURL);
+          for (const item of list.reminders.filter((r) => r.status === "open")) {
+            const row = element("div", "", "card card-header");
+            row.replaceChildren(element("span", reminderLabel(item)),
+              reminderButton("Complete", encodeURIComponent(item.id) + "/complete"));
+            open.appendChild(row);
+          }
+          for (const proposal of list.pending_proposals) {
+            const card = element("div", "", "card approval-card");
+            const actions = element("div", "", "toolbar");
+            const path = "proposals/" + encodeURIComponent(proposal.id) + "/";
+            const stale = !canPropose() || proposal.policy_revision !== reminderCap().policy_revision;
+            actions.replaceChildren(reminderButton("Approve", path + "approve", stale), reminderButton("Reject", path + "reject"));
+            card.replaceChildren(element("div", proposal.preview_text, "preview-text"),
+              localizedElement("span", "Expires", "card-meta", " " + localDate(proposal.expires_at)), actions);
+            pending.appendChild(card);
+          }
+          if (!open.children.length) open.appendChild(emptyBox("No open reminders"));
+          if (!pending.children.length) pending.appendChild(emptyBox("No pending proposals"));
+        } catch {
+          setLocalizedText(reminderStatus, "Reminders unavailable");
+        }
+      };
+      const changeReminder = async (path, body = {}) => {
+        if (remindersBusy || towerRefresh.disabled) return;
+        remindersBusy = towerRefresh.disabled = true;
+        syncReminderForm();
+        setLocalizedText(reminderStatus, "Loading…");
+        try {
+          const result = await request(reminderURL + "/" + path, { method: "POST", body: JSON.stringify(body) });
+          if (path === "propose") reminderTitle.value = reminderNotes.value = reminderDue.value = "";
+          setLocalizedText(reminderStatus, result.receipt_id ? "Receipt" : "", result.receipt_id ? " " + result.receipt_id : "");
+          clearDigest();
+        } catch {
+          setLocalizedText(reminderStatus, "Reminder update failed");
+        } finally {
+          await loadReminders();
+          remindersBusy = towerRefresh.disabled = false;
+          syncReminderForm();
+        }
+      };
+      towerNode("reminder-form").addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (proposeButton.disabled || !reminderTitle.value.trim()) return;
+        return changeReminder("propose", {
+          title: reminderTitle.value.trim(), notes: reminderNotes.value,
+          due_at: reminderDue.value ? new Date(reminderDue.value).toISOString() : null
+        });
+      });
+
+      const digestPersonal = document.getElementById("digest-personal");
+      const digestOps = document.getElementById("digest-ops");
+      const digestStatus = towerNode("digest-status");
+      let previewGeneration = 0;
+      const clearDigest = () => {
+        previewGeneration++;
+        towerNode("digest").hidden = true;
+        digestPersonal.replaceChildren();
+        digestOps.replaceChildren();
+        setLocalizedText(digestStatus, "");
+      };
+      towerNode("preview").addEventListener("click", async () => {
+        clearDigest();
+        const generation = previewGeneration;
+        towerNode("preview").disabled = true;
+        setLocalizedText(digestStatus, "Loading…");
+        try {
+          const { personal, ops, generated_at } = await request(towerPath + "digest/preview");
+          if (generation !== previewGeneration) return;
+          for (const [host, section] of [[digestPersonal, personal], [digestOps, ops]]) {
+            host.appendChild(element("span", section.severity, "badge " +
+              (section.severity === "critical" ? "badge-down" : section.severity === "warn" ? "badge-warn" : "badge-ok")));
+            if (section.deferred) host.appendChild(localizedElement("div", "Deferred during quiet hours", "muted"));
+          }
+          if (personal.calendar_unavailable) digestPersonal.appendChild(localizedElement("div", "Calendar unavailable"));
+          else if (!personal.calendar.events.length) digestPersonal.appendChild(localizedElement("div", "No events today"));
+          for (const event of personal.calendar.events) {
+            const row = element("div", "", "toolbar");
+            row.replaceChildren(event.all_day ? localizedElement("span", "All day", "badge") : element("span", localDate(event.start), "card-meta"),
+              element("span", [event.summary, event.location].filter(Boolean).join(" · ")));
+            digestPersonal.appendChild(row);
+          }
+          digestPersonal.appendChild(localizedElement("h3", "Open reminders", "", " " + personal.reminders.length));
+          for (const r of personal.reminders) digestPersonal.appendChild(element("div", reminderLabel(r)));
+          digestOps.appendChild(localizedElement("div", "Workers online", "", " " + ops.workers.online + " / " + ops.workers.total));
+          for (const [label, items, count] of [
+            ["Pending approvals", ops.pending_approvals, ops.pending_approval_count],
+            ["Active tasks", ops.active_tasks.filter((task) => !ops.pending_approvals.some((p) => p.id === task.id)), ops.active_task_count],
+            ["Recent failures", ops.failed_tasks, ops.failed_tasks.length]
+          ]) {
+            digestOps.appendChild(localizedElement("h3", label, "", " " + count));
+            for (const task of items) digestOps.appendChild(element("div", task.title || task.id));
+          }
+          towerNode("digest").hidden = false;
+          setLocalizedText(digestStatus, "Generated", " " + localDate(generated_at));
+        } catch {
+          if (generation === previewGeneration) setLocalizedText(digestStatus, "Digest unavailable");
+        } finally {
+          towerNode("preview").disabled = false;
+        }
+      });
+
+      const saveTowerSetting = async (suffix, value) => {
+        const status = towerNode("settings-status");
+        const buttons = ["schedule-save", "calendar-save", "calendar-clear"].map(towerNode);
+        for (const button of buttons) button.disabled = true;
+        setLocalizedText(status, "Loading…");
+        try {
+          await request("/local/settings" + suffix, value ? { method: "PUT", body: JSON.stringify(value) } : { method: "DELETE" });
+          setLocalizedText(status, "Settings saved");
+          await loadControlTower();
+        } catch {
+          setLocalizedText(status, "Could not save settings");
+        } finally {
+          for (const button of buttons) button.disabled = false;
+        }
+      };
+      towerNode("schedule-form").addEventListener("submit", (event) => {
+        event.preventDefault();
+        return saveTowerSetting("", { proactive: { control_tower_digest_time: towerNode("digest-time").value } });
+      });
+      towerNode("calendar-form").addEventListener("submit", (event) => {
+        event.preventDefault();
+        const url = towerNode("calendar-url");
+        const user = towerNode("calendar-user");
+        const token = towerNode("calendar-token");
+        const value = JSON.stringify({ url: url.value.trim(), mode: towerNode("calendar-mode").value, username: user.value.trim(), token: token.value });
+        url.value = user.value = token.value = "";
+        return saveTowerSetting("/secrets/calendar_feed", { value });
+      });
+      towerNode("calendar-clear").addEventListener("click", () => saveTowerSetting("/secrets/calendar_feed"));
       const towerRecommendations = new Map([
         ["polling_without_actions", "Review polling with no owner actions."],
         ["high_rejections", "Review frequent rejections."],
@@ -9402,7 +9673,12 @@
         setLocalizedText(towerStatus, "Loading…");
         const selected = towerTarget.value;
         try {
-          const { ops, personal } = await request("/local/control-tower/overview");
+          clearDigest();
+          setLocalizedText(reminderStatus, "");
+          const { ops, personal, digest_time, timezone, calendar_configured } = await request(towerPath + "overview");
+          towerNode("digest-time").value = digest_time || "";
+          setLocalizedText(towerNode("timezone"), "Timezone", " · " + (timezone || "UTC"));
+          setLocalizedText(towerNode("calendar-state"), calendar_configured ? "Calendar configured" : "Calendar not configured");
           renderTowerDomain(towerOps, ops);
           renderTowerDomain(towerPersonal, personal);
           towerCapabilities.clear();
@@ -9414,6 +9690,7 @@
             towerTarget.appendChild(option);
           }
           towerTarget.value = towerCapabilities.has(selected) ? selected : towerCapabilities.keys().next().value || "";
+          await loadReminders();
           setLocalizedText(towerStatus, "");
           return true;
         } catch {
@@ -9421,10 +9698,13 @@
           towerPersonal.replaceChildren();
           towerCapabilities.clear();
           towerTarget.replaceChildren();
+          towerNode("reminders").replaceChildren();
+          towerNode("proposals").replaceChildren();
           setLocalizedText(towerStatus, "Control Tower unavailable");
         } finally {
           towerRefresh.disabled = false;
           syncTowerLevel();
+          syncReminderForm();
         }
       };
       towerRefresh.addEventListener("click", loadControlTower);

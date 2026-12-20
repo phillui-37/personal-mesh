@@ -1536,6 +1536,9 @@ func runContext(ctx context.Context, args []string) error {
 		startupInfoSourcesEnabled: cfg.InfoSources.Enabled,
 	}
 	apiServer.SetRuntimeSettings(assistant.RuntimeSettingsOptions{
+		DigestSchedule: func() (string, reply.QuietHours) {
+			return proactiveDeps.getProactive().ControlTowerDigestTime, proactiveDeps.getQuietHours()
+		},
 		BaseConfig: baseCfg,
 		Store:      runtimeSettingsStore,
 		Secrets:    runtimeSecrets,
@@ -1547,6 +1550,7 @@ func runContext(ctx context.Context, args []string) error {
 		},
 		CronTrigger: cronEmitter.TriggerNow,
 	})
+	extraLoops = append(extraLoops, apiServer.RunDailyDigest)
 
 	var tgPoller *telegram.Poller
 	if cfg.TelegramPoller.Enabled {
@@ -1627,6 +1631,7 @@ func importHybridMemory(ctx context.Context, source *memory.HybridStore, ledger 
 type daguCredentials struct {
 	consumerToken   string
 	reconcilerToken string
+	routineToken    string
 }
 
 func selectDaguStatusEndpoint(cfg assistant.Config, creds daguCredentials) (string, string) {
@@ -1658,6 +1663,16 @@ func resolveDaguCredentials(cfg assistant.Config, secrets []string) (creds daguC
 		if creds.reconcilerToken != "" {
 			redactionSecrets = append(redactionSecrets, creds.reconcilerToken)
 		}
+	}
+	if env := cfg.Consumers.RoutineDaguTokenEnv; env != "" {
+		creds.routineToken, err = config.ResolveSecret(env, true)
+		if err != nil {
+			return daguCredentials{}, nil, err
+		}
+		if strings.TrimSpace(creds.routineToken) == "" {
+			return daguCredentials{}, nil, errors.New("configured routine Dagu token is blank")
+		}
+		redactionSecrets = append(redactionSecrets, creds.routineToken)
 	}
 	return creds, redactionSecrets, nil
 }
@@ -1691,17 +1706,23 @@ func wireDaguWithReplyConsumers(
 		stickersDir = filepath.Join(cfg.StateDir, "stickers")
 	}
 	replyConsumers := registerConfiguredConsumers(dispatcher, apiServer.SelectAttachedWorker, cfg.Consumers, cfg.Proactive.EffectiveTimezone(cfg.Consumers), creds.consumerToken, comfyToken, tgToken, replyWebhookToken, emailToken, mediaDir, stickersDir)
-	if cfg.DaguBaseURL == "" {
+	baseURL, viewer := selectDaguStatusEndpoint(cfg, creds)
+	if baseURL == "" || (cfg.DaguBaseURL == "" && cfg.Consumers.RoutineDaguTokenEnv == "" && cfg.Consumers.RoutineAllowedDAGs == nil) {
 		return nil, nil, replyConsumers
 	}
-	reconciler := dagu.NewHandoffReconciler(dagu.HandoffReconcilerConfig{
-		BaseURL: cfg.DaguBaseURL, Token: creds.reconcilerToken,
+	handoffConfig := dagu.HandoffReconcilerConfig{
+		BaseURL: baseURL, Token: viewer,
 		RouteDetached: apiServer.RouteDetached,
 		ProbeURLs:     cfg.RouteProbeURLs, ProbeTokens: probeTokens,
-	})
-	adapter := assistant.NewDaguReconcilerAdapter(reconciler)
+	}
+	adapter := assistant.NewDaguReconcilerAdapter(dagu.NewHandoffReconciler(handoffConfig))
 	apiServer.SetHandoffReconciler(adapter)
-	return assistant.NewRoutineScheduler(ledger, adapter, nil), adapter, replyConsumers
+	routine := adapter
+	if cfg.Consumers.RoutineDaguTokenEnv != "" {
+		handoffConfig.Token = creds.routineToken
+		routine = assistant.NewDaguReconcilerAdapter(dagu.NewHandoffReconciler(handoffConfig))
+	}
+	return apiServer.SetRoutineScheduler(ledger, routine, cfg.Consumers), adapter, replyConsumers
 }
 
 func routineOwners(deviceTokens map[string]assistant.DeviceIdentity) func() []assistant.DeviceIdentity {

@@ -91,6 +91,7 @@ type HandoffRoutineStore interface {
 	Materialize(context.Context, DeviceIdentity, string, time.Time) ([]contracts.Occurrence, error)
 	PrepareOccurrence(context.Context, DeviceIdentity, string, time.Time, bool, bool, time.Time) (contracts.Occurrence, error)
 	Sweep(context.Context, DeviceIdentity, time.Time) error
+	recordRoutineOutcome(context.Context, PrivilegeStore, contracts.Handoff, CapabilityOutcome) error
 }
 
 type DaguReconciler interface {

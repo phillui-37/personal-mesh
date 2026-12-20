@@ -31,6 +31,8 @@ type MemoryStore struct {
 	outboxOrder     []string
 	outboxByTask    map[string][]string
 	capabilities    map[capabilityKey]CapabilityStatus
+	reminders         map[string]Reminder
+	reminderProposals map[string]ReminderProposal
 }
 
 // NewMemoryStore creates an initialized empty MemoryStore.
@@ -42,6 +44,8 @@ func NewMemoryStore() *MemoryStore {
 		outbox:       make(map[string]*contracts.OutboxAction),
 		outboxByTask: make(map[string][]string),
 		capabilities: make(map[capabilityKey]CapabilityStatus),
+		reminders: make(map[string]Reminder),
+		reminderProposals: make(map[string]ReminderProposal),
 	}
 }
 

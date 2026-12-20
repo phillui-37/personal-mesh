@@ -22,6 +22,7 @@ const (
 	SecretXBearerToken           = "x_bearer_token"
 	SecretGitHubWebhookSecret    = "github_webhook_secret"
 	SecretComfyUIToken           = "comfyui_token"
+	SecretCalendarFeed           = "calendar_feed"
 )
 
 var allowedRuntimeSecretKeys = []string{
@@ -33,6 +34,14 @@ var allowedRuntimeSecretKeys = []string{
 	SecretXBearerToken,
 	SecretGitHubWebhookSecret,
 	SecretComfyUIToken,
+	SecretCalendarFeed,
+}
+
+func secretRestartRequired(name string) []string {
+	if name == SecretCalendarFeed {
+		return []string{} // Resolved at each read, together with its credentials.
+	}
+	return []string{"secret." + name}
 }
 
 // AllowedRuntimeSecretKeys returns the sorted list of write-only secret names managed by Cockpit.
@@ -157,6 +166,11 @@ func (s *RuntimeSecretStore) Set(key, value string) error {
 			return err
 		}
 	}
+	if key == SecretCalendarFeed {
+		if _, err := parseCalendarFeed(value); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := s.values[key]
@@ -277,6 +291,10 @@ func (s *RuntimeSecretStore) Status(envValues map[string]string) map[string]Runt
 	for _, key := range allowedRuntimeSecretKeys {
 		if s != nil {
 			if val := strings.TrimSpace(s.values[key]); val != "" {
+				if key == SecretCalendarFeed {
+					out[key] = RuntimeSecretStatus{Configured: true, Source: "cockpit"}
+					continue
+				}
 				out[key] = RuntimeSecretStatus{
 					Configured:   true,
 					Source:       "cockpit",

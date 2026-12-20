@@ -859,6 +859,12 @@ func fetchURL(ctx context.Context, client *http.Client, rawURL string, allowPriv
 	return body, resp.Header.Get("Content-Type"), finalURL, nil
 }
 
+// PublicHTTPClient resolves each destination once and only dials a validated IP.
+// Callers handling credentials must also restrict redirects to trusted origins.
+func PublicHTTPClient() *http.Client {
+	return safeCrawlerClient(nil, false)
+}
+
 func safeCrawlerClient(base *http.Client, allowPrivate bool) *http.Client {
 	cp := http.Client{Timeout: defaultFetchDelay}
 	if base != nil {
@@ -880,6 +886,9 @@ func safeCrawlerClient(base *http.Client, allowPrivate bool) *http.Client {
 				ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 				if err != nil {
 					return nil, err
+				}
+				if len(ips) == 0 {
+					return nil, errors.New("no addresses for destination")
 				}
 				for _, ip := range ips {
 					if isDisallowedIP(ip.IP) {
@@ -917,6 +926,12 @@ func validateHTTPURL(raw string) error {
 	return nil
 }
 
+// ValidatePublicURL rejects local host names and IP literals before DNS.
+// Use PublicHTTPClient to enforce the same IP policy at connection time.
+func ValidatePublicURL(raw string) error {
+	return validateTargetURL(raw, false)
+}
+
 func validateTargetURL(raw string, allowPrivate bool) error {
 	if err := validateHTTPURL(raw); err != nil {
 		return err
@@ -925,8 +940,8 @@ func validateTargetURL(raw string, allowPrivate bool) error {
 		return nil
 	}
 	u, _ := url.Parse(strings.TrimSpace(raw))
-	host := strings.ToLower(u.Hostname())
-	if host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" || strings.Contains(host, "%") || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 		return fmt.Errorf("blocked local host %q", host)
 	}
 	if ip := net.ParseIP(host); ip != nil && isDisallowedIP(ip) {
@@ -936,10 +951,11 @@ func validateTargetURL(raw string, allowPrivate bool) error {
 }
 
 func isDisallowedIP(ip net.IP) bool {
-	if ip == nil {
+	// RFC 6598 shared address space is used by private overlay networks.
+	if v4 := ip.To4(); v4 != nil && v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
 		return true
 	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	return !ip.IsGlobalUnicast() || ip.IsPrivate()
 }
 
 func looksLikeFeed(contentType string, raw []byte) bool {

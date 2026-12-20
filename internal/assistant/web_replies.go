@@ -35,11 +35,15 @@ type WebReplyFeed struct {
 	ackPath string
 	replies []WebReply
 	acked   map[string]bool
+	// Retain the latest scheduled delivery per domain even when chat volume
+	// evicts its message from the short interactive window.
+	lastDigest map[string]string
 }
 
 // NewWebReplyFeed initializes a WebReplyFeed, optionally backed by <stateDir>/web_replies.jsonl.
 func NewWebReplyFeed(stateDir string) *WebReplyFeed {
 	f := &WebReplyFeed{
+		lastDigest: make(map[string]string),
 		acked: make(map[string]bool),
 	}
 	if trimmed := strings.TrimSpace(stateDir); trimmed != "" {
@@ -76,12 +80,25 @@ func (f *WebReplyFeed) loadLocked() {
 	for scanner.Scan() {
 		var item WebReply
 		if err := json.Unmarshal(scanner.Bytes(), &item); err == nil && item.ActionID != "" {
+			f.noteDigest(item)
 			f.replies = append(f.replies, item)
 		}
 	}
 	if len(f.replies) > maxRetainedWebReplies {
 		f.replies = append([]WebReply(nil), f.replies[len(f.replies)-maxRetainedWebReplies:]...)
 	}
+}
+
+func (f *WebReplyFeed) noteDigest(item WebReply) {
+	if item.Kind == "daily_digest_personal" || item.Kind == "daily_digest_ops" {
+		f.lastDigest[item.Kind] = item.ActionID
+	}
+}
+
+func (f *WebReplyFeed) hasDigest(id string) bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.lastDigest["daily_digest_personal"] == id || f.lastDigest["daily_digest_ops"] == id
 }
 
 // Append durably records a web reply before outbox delivery is acknowledged.
@@ -126,6 +143,7 @@ func (f *WebReplyFeed) Append(item WebReply) error {
 			return cerr
 		}
 	}
+	f.noteDigest(item)
 	f.replies = append(f.replies, item)
 	if len(f.replies) > maxRetainedWebReplies {
 		f.replies = append([]WebReply(nil), f.replies[len(f.replies)-maxRetainedWebReplies:]...)
