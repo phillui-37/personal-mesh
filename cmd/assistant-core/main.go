@@ -3993,6 +3993,18 @@ func buildBackendPoolHandlerWithOptions(
 		if err != nil {
 			return assistant.BackendOutcome{}, err
 		}
+		// Re-read loosely matched parent after the model call so concurrent consumer/reconciler
+		// transitions (waiting_consumer -> waiting_worker -> completed) cannot be clobbered or
+		// trigger invalid state transition errors against an already-terminal task.
+		if parent != nil && !isTrustedInternal {
+			if fresh, gerr := store.GetTask(ctx, parent.ID); gerr == nil && fresh != nil {
+				if isTerminalTaskStatus(fresh.Status) {
+					parent = nil
+				} else {
+					parent = fresh
+				}
+			}
+		}
 		if parent == nil && strings.EqualFold(strings.TrimSpace(sig.Provider), "github") &&
 			(decision.Decision == assistant.DecisionIgnore || decision.Delegate == nil || strings.TrimSpace(decision.Delegate.Consumer) == "") {
 			if resolved, ok := resolveDaguDelegateInput(sig, nil); ok {
@@ -4095,7 +4107,7 @@ func buildBackendPoolHandlerWithOptions(
 				}
 			}
 			// Avoid re-enqueueing duplicate Dagu runs or bypassing an existing approval hold.
-			if canDelegate && parent != nil && (parent.Status == contracts.TaskWaitingConsumer || parent.Status == contracts.TaskWaitingApproval) {
+			if canDelegate && parent != nil && (parent.Status == contracts.TaskWaitingConsumer || parent.Status == contracts.TaskWaitingApproval || (!isTrustedInternal && parent.Status == contracts.TaskWaitingWorker)) {
 				canDelegate = false
 			}
 			// Enforce registered dispatch_github_issue policy on any unbound github-issue-fix delegation.
@@ -4168,12 +4180,20 @@ func buildBackendPoolHandlerWithOptions(
 		targetStatus := contracts.TaskCompleted
 		if delegated || (parent != nil && parent.Status == contracts.TaskWaitingConsumer) {
 			targetStatus = contracts.TaskWaitingConsumer
+		} else if parent != nil && parent.Status == contracts.TaskWaitingWorker && !isTrustedInternal {
+			// Never prematurely complete a task actively waiting on a Dagu worker run
+			// when an unrelated follow-up signal arrives on the same conversation.
+			targetStatus = contracts.TaskWaitingWorker
 		} else if parent != nil && parent.Status == contracts.TaskWaitingApproval {
 			// Never auto-complete a task held for explicit owner approval.
 			targetStatus = contracts.TaskWaitingApproval
 		}
 
 		if parent != nil {
+			if !isTrustedInternal && !delegated && len(outbox) == 0 &&
+				(parent.Status == contracts.TaskWaitingConsumer || parent.Status == contracts.TaskWaitingWorker || parent.Status == contracts.TaskWaitingApproval) {
+				return assistant.BackendOutcome{}, nil
+			}
 			cp := *parent
 			cp.UpdatedAt = now
 			cp.Revision = parent.Revision + 1
@@ -5175,12 +5195,33 @@ func reconcileWaitingWorkerDaguTasks(
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	tasks, err := store.ListTasks(ctx, assistant.TaskFilter{Status: contracts.TaskWaitingWorker, Limit: 50})
+	waitingWorker, err := store.ListTasks(ctx, assistant.TaskFilter{Status: contracts.TaskWaitingWorker, Limit: 50})
 	if err != nil {
 		if logger != nil {
 			logger.Warn("waiting_worker dagu reconciler list tasks failed", "error", err.Error())
 		}
 		return 0
+	}
+	// Also scan waiting_consumer tasks whose Dagu outbox was already delivered (e.g., if
+	// a :deferred signal was lost or a legacy stale update reverted status) so completed
+	// Dagu runs cannot remain stranded forever.
+	waitingConsumer, cerr := store.ListTasks(ctx, assistant.TaskFilter{Status: contracts.TaskWaitingConsumer, Limit: 50})
+	if cerr != nil && logger != nil {
+		logger.Warn("waiting_consumer dagu reconciler list tasks failed", "error", cerr.Error())
+	}
+	seenTasks := make(map[string]bool, len(waitingWorker)+len(waitingConsumer))
+	tasks := make([]contracts.Task, 0, len(waitingWorker)+len(waitingConsumer))
+	for _, t := range waitingWorker {
+		if !seenTasks[t.ID] {
+			seenTasks[t.ID] = true
+			tasks = append(tasks, t)
+		}
+	}
+	for _, t := range waitingConsumer {
+		if !seenTasks[t.ID] {
+			seenTasks[t.ID] = true
+			tasks = append(tasks, t)
+		}
 	}
 	reconciled := 0
 	for _, task := range tasks {

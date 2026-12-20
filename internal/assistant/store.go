@@ -226,6 +226,11 @@ func checkIssueReviewRevision(task *contracts.Task, currentStatus contracts.Task
 func validateTransitionChain(initial contracts.TaskStatus, isNew bool, events []contracts.TaskEvent, finalStatus contracts.TaskStatus) error {
 	if len(events) == 0 {
 		if !isNew && initial != "" && finalStatus != "" && initial != finalStatus {
+			// Prevent a stale no-op commit (empty events) from silently regressing a
+			// waiting_worker task back to waiting_consumer; legitimate transitions emit events.
+			if initial == contracts.TaskWaitingWorker && finalStatus == contracts.TaskWaitingConsumer {
+				return ErrInvalidTransition
+			}
 			if !contracts.ValidTaskTransition(initial, finalStatus) {
 				return ErrInvalidTransition
 			}
