@@ -208,17 +208,29 @@ type RuntimeHousekeepOverride struct {
 	TerminalTasksDays     *int  `json:"terminal_tasks_days,omitempty"`
 	RetrievalAuditDays    *int  `json:"retrieval_audit_days,omitempty"`
 	DeviceOutboxDays      *int  `json:"device_outbox_days,omitempty"`
+	ComponentLogsDays     *int  `json:"component_logs_days,omitempty"`
 	RunVacuum             *bool `json:"run_vacuum,omitempty"`
 }
 
-// RuntimeCockpitOverride holds Cockpit-editable probe, monitor, log filename allowlist, and Dagu DAG allowlist settings.
+// RuntimeLogIngestOverride holds Cockpit-editable opt-in central log ingestion & retention settings.
+type RuntimeLogIngestOverride struct {
+	Enabled              *bool   `json:"enabled,omitempty"`
+	MinLevel             *string `json:"min_level,omitempty"`
+	RetentionDays        *int    `json:"retention_days,omitempty"`
+	MaxEntriesPerSource  *int    `json:"max_entries_per_source,omitempty"`
+	MaxBatchEntries      *int    `json:"max_batch_entries,omitempty"`
+	MaxRequestsPerMinute *int    `json:"max_requests_per_minute,omitempty"`
+}
+
+// RuntimeCockpitOverride holds Cockpit-editable probe, monitor, log filename allowlist, log ingest, and Dagu DAG allowlist settings.
 // Server log_dir is strictly excluded.
 type RuntimeCockpitOverride struct {
-	AllowedDaguDAGs *[]string         `json:"allowed_dagu_dags,omitempty"`
-	ServiceProbes   map[string]string `json:"service_probes,omitempty"`
-	MonitorLabel    *string           `json:"monitor_label,omitempty"`
-	MonitorURL      *string           `json:"monitor_url,omitempty"`
-	LogFiles        map[string]string `json:"log_files,omitempty"`
+	AllowedDaguDAGs *[]string                 `json:"allowed_dagu_dags,omitempty"`
+	ServiceProbes   map[string]string         `json:"service_probes,omitempty"`
+	MonitorLabel    *string                   `json:"monitor_label,omitempty"`
+	MonitorURL      *string                   `json:"monitor_url,omitempty"`
+	LogFiles        map[string]string         `json:"log_files,omitempty"`
+	LogIngest       *RuntimeLogIngestOverride `json:"log_ingest,omitempty"`
 }
 
 // RuntimeMemoryRetrievalOverride holds Cockpit-editable decay weighting parameters.
@@ -392,6 +404,7 @@ type RuntimeSettingsEffective struct {
 		TerminalTasksDays     int  `json:"terminal_tasks_days"`
 		RetrievalAuditDays    int  `json:"retrieval_audit_days"`
 		DeviceOutboxDays      int  `json:"device_outbox_days"`
+		ComponentLogsDays     int  `json:"component_logs_days"`
 		RunVacuum             bool `json:"run_vacuum"`
 	} `json:"housekeep"`
 	Cockpit struct {
@@ -401,6 +414,7 @@ type RuntimeSettingsEffective struct {
 		MonitorLabel    string            `json:"monitor_label"`
 		MonitorURL      string            `json:"monitor_url"`
 		LogFiles        map[string]string `json:"log_files"`
+		LogIngest       LogIngestConfig   `json:"log_ingest"`
 	} `json:"cockpit"`
 	MemoryRetrieval struct {
 		DecayHalfLifeDays float64 `json:"decay_half_life_days"`
@@ -937,6 +951,10 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 			v := *patch.Housekeep.DeviceOutboxDays
 			out.Housekeep.DeviceOutboxDays = &v
 		}
+		if patch.Housekeep.ComponentLogsDays != nil {
+			v := *patch.Housekeep.ComponentLogsDays
+			out.Housekeep.ComponentLogsDays = &v
+		}
 		if patch.Housekeep.RunVacuum != nil {
 			v := *patch.Housekeep.RunVacuum
 			out.Housekeep.RunVacuum = &v
@@ -966,6 +984,38 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 		}
 		if patch.Cockpit.LogFiles != nil {
 			out.Cockpit.LogFiles = cloneStringMap(patch.Cockpit.LogFiles)
+		}
+		if patch.Cockpit.LogIngest != nil {
+			if out.Cockpit.LogIngest == nil {
+				out.Cockpit.LogIngest = &RuntimeLogIngestOverride{}
+			} else {
+				cp := *out.Cockpit.LogIngest
+				out.Cockpit.LogIngest = &cp
+			}
+			if patch.Cockpit.LogIngest.Enabled != nil {
+				v := *patch.Cockpit.LogIngest.Enabled
+				out.Cockpit.LogIngest.Enabled = &v
+			}
+			if patch.Cockpit.LogIngest.MinLevel != nil {
+				v := *patch.Cockpit.LogIngest.MinLevel
+				out.Cockpit.LogIngest.MinLevel = &v
+			}
+			if patch.Cockpit.LogIngest.RetentionDays != nil {
+				v := *patch.Cockpit.LogIngest.RetentionDays
+				out.Cockpit.LogIngest.RetentionDays = &v
+			}
+			if patch.Cockpit.LogIngest.MaxEntriesPerSource != nil {
+				v := *patch.Cockpit.LogIngest.MaxEntriesPerSource
+				out.Cockpit.LogIngest.MaxEntriesPerSource = &v
+			}
+			if patch.Cockpit.LogIngest.MaxBatchEntries != nil {
+				v := *patch.Cockpit.LogIngest.MaxBatchEntries
+				out.Cockpit.LogIngest.MaxBatchEntries = &v
+			}
+			if patch.Cockpit.LogIngest.MaxRequestsPerMinute != nil {
+				v := *patch.Cockpit.LogIngest.MaxRequestsPerMinute
+				out.Cockpit.LogIngest.MaxRequestsPerMinute = &v
+			}
 		}
 	}
 	if patch.MemoryRetrieval != nil {
@@ -1348,6 +1398,9 @@ func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
 		if ov.Housekeep.DeviceOutboxDays != nil {
 			cfg.Housekeep.DeviceOutboxDays = *ov.Housekeep.DeviceOutboxDays
 		}
+		if ov.Housekeep.ComponentLogsDays != nil {
+			cfg.Housekeep.ComponentLogsDays = *ov.Housekeep.ComponentLogsDays
+		}
 		if ov.Housekeep.RunVacuum != nil {
 			v := *ov.Housekeep.RunVacuum
 			cfg.Housekeep.RunVacuum = &v
@@ -1368,6 +1421,26 @@ func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
 		}
 		if ov.Cockpit.LogFiles != nil {
 			cfg.Cockpit.LogFiles = cloneStringMap(ov.Cockpit.LogFiles)
+		}
+		if ov.Cockpit.LogIngest != nil {
+			if ov.Cockpit.LogIngest.Enabled != nil {
+				cfg.Cockpit.LogIngest.Enabled = *ov.Cockpit.LogIngest.Enabled
+			}
+			if ov.Cockpit.LogIngest.MinLevel != nil {
+				cfg.Cockpit.LogIngest.MinLevel = strings.TrimSpace(*ov.Cockpit.LogIngest.MinLevel)
+			}
+			if ov.Cockpit.LogIngest.RetentionDays != nil {
+				cfg.Cockpit.LogIngest.RetentionDays = *ov.Cockpit.LogIngest.RetentionDays
+			}
+			if ov.Cockpit.LogIngest.MaxEntriesPerSource != nil {
+				cfg.Cockpit.LogIngest.MaxEntriesPerSource = *ov.Cockpit.LogIngest.MaxEntriesPerSource
+			}
+			if ov.Cockpit.LogIngest.MaxBatchEntries != nil {
+				cfg.Cockpit.LogIngest.MaxBatchEntries = *ov.Cockpit.LogIngest.MaxBatchEntries
+			}
+			if ov.Cockpit.LogIngest.MaxRequestsPerMinute != nil {
+				cfg.Cockpit.LogIngest.MaxRequestsPerMinute = *ov.Cockpit.LogIngest.MaxRequestsPerMinute
+			}
 		}
 	}
 	if ov.MemoryRetrieval != nil {
@@ -1612,6 +1685,7 @@ func ValidateRuntimeSettingsOverride(base Config, ov RuntimeSettingsOverride, ha
 		"housekeep.terminal_tasks_days":      eff.Housekeep.TerminalTasksDays,
 		"housekeep.retrieval_audit_days":     eff.Housekeep.RetrievalAuditDays,
 		"housekeep.device_outbox_days":       eff.Housekeep.DeviceOutboxDays,
+		"housekeep.component_logs_days":      eff.Housekeep.ComponentLogsDays,
 	} {
 		if days < 0 || days > 3650 {
 			return Config{}, fmt.Errorf("%w: %s must be between 0 and 3650", ErrRuntimeSettingsInvalid, label)
@@ -1910,6 +1984,7 @@ func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 	out.Housekeep.TerminalTasksDays = hk.TerminalTasksDays
 	out.Housekeep.RetrievalAuditDays = hk.RetrievalAuditDays
 	out.Housekeep.DeviceOutboxDays = hk.DeviceOutboxDays
+	out.Housekeep.ComponentLogsDays = hk.ComponentLogsDays
 	out.Housekeep.RunVacuum = hk.shouldVacuum()
 
 	out.Cockpit.Enabled = cfg.Cockpit.Enabled
@@ -1924,6 +1999,7 @@ func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 	if out.Cockpit.LogFiles == nil {
 		out.Cockpit.LogFiles = map[string]string{}
 	}
+	out.Cockpit.LogIngest = cfg.Cockpit.LogIngest.Normalized()
 	out.MemoryRetrieval.DecayHalfLifeDays = cfg.MemoryRetrieval.DecayHalfLifeDays
 	out.MemoryRetrieval.DecayFloor = cfg.MemoryRetrieval.DecayFloor
 	out.MemoryTags.AssistantAutoTag = cfg.MemoryTags.IsAssistantAutoTag()

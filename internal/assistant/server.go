@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,8 @@ type Server struct {
 	cockpitCfg           CockpitConfig
 	cockpitOwnerID       string
 	cockpitSecrets       []string
+	componentLogs        *ComponentLogStore
+	logLimiter           *logIngestLimiter
 	githubCredential     func() []string
 	profiles             *deviceProfiles
 	deviceTracker        *DeviceActivityTracker
@@ -101,6 +104,7 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 		mux:           http.NewServeMux(),
 		clock:         time.Now,
 		deviceTracker: NewDeviceActivityTracker(deviceTokens),
+		logLimiter:    newLogIngestLimiter(),
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("POST /v1/signals", s.requireAuth(s.handlePostSignal))
@@ -151,6 +155,9 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("GET /v1/control-tower/overview", s.requireAuth(s.requireUserRole(s.handleControlTower)))
 	s.mux.HandleFunc("PUT /v1/control-tower/privileges", s.requireAuth(s.requireUserRole(s.handleControlTower)))
 	s.mux.HandleFunc("GET /v1/cockpit/logs", s.requireAuth(s.requireUserRole(s.handleCockpitLogs)))
+	s.mux.HandleFunc("GET /v1/cockpit/logs/sources", s.requireAuth(s.requireUserRole(s.handleCockpitLogSources)))
+	s.mux.HandleFunc("GET /v1/cockpit/logs/query", s.requireAuth(s.requireUserRole(s.handleCockpitLogQuery)))
+	s.mux.HandleFunc("POST /v1/devices/{device_id}/logs/ingest", s.requireAuth(s.handleIngestComponentLogs))
 	s.mux.HandleFunc("GET /v1/settings", s.requireAuth(s.requireUserRole(s.handleGetRuntimeSettings)))
 	s.mux.HandleFunc("PUT /v1/settings", s.requireAuth(s.requireUserRole(s.handlePutRuntimeSettings)))
 	s.mux.HandleFunc("POST /v1/settings/reset", s.requireAuth(s.requireUserRole(s.handleResetRuntimeSettings)))
@@ -446,6 +453,13 @@ func (s *Server) SetCockpit(cfg CockpitConfig, ownerID string, redactionSecrets 
 	s.personaMu.Unlock()
 }
 
+// SetComponentLogStore attaches the opt-in centralized component log store.
+func (s *Server) SetComponentLogStore(store *ComponentLogStore) {
+	s.personaMu.Lock()
+	s.componentLogs = store
+	s.personaMu.Unlock()
+}
+
 // UpdateCockpitRuntime hot-reloads safe Cockpit fields while preserving the server-only log_dir.
 func (s *Server) UpdateCockpitRuntime(next CockpitConfig) {
 	s.personaMu.Lock()
@@ -539,6 +553,196 @@ func (s *Server) handleCockpitLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, tail)
+}
+
+func (s *Server) handleIngestComponentLogs(w http.ResponseWriter, r *http.Request) {
+	s.personaMu.Lock()
+	ownerID := s.cockpitOwnerID
+	logStore := s.componentLogs
+	s.personaMu.Unlock()
+
+	deviceID := strings.TrimSpace(r.PathValue("device_id"))
+	var ownerCheck *string
+	if ownerID != "" {
+		o := ownerID
+		ownerCheck = &o
+	}
+	if !enforceDeviceIdentity(w, r, ownerCheck, &deviceID) {
+		return
+	}
+	if deviceID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "device_id is required"})
+		return
+	}
+
+	cfg, secrets := s.CurrentCockpitConfigAndSecrets()
+	if !cfg.LogIngest.Enabled {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "log_ingest_disabled", "error": "central component log ingestion is disabled (opt-in)"})
+		return
+	}
+	if logStore == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "log_store_unavailable", "error": "component log store is not configured"})
+		return
+	}
+
+	normCfg := cfg.LogIngest.Normalized()
+	now := s.clock().UTC()
+	if !s.logLimiter.Allow(deviceID, normCfg.MaxRequestsPerMinute, now) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"code": "rate_limited", "error": "device log ingest rate limit exceeded"})
+		return
+	}
+
+	var req ComponentLogIngestRequest
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxComponentLogBodyBytes))
+	if err := decoder.Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "invalid log ingest JSON payload"})
+		return
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": "unexpected trailing content in log ingest payload"})
+		return
+	}
+
+	resp, err := logStore.IngestBatch(r.Context(), deviceID, req.Entries, normCfg, secrets, now)
+	if err != nil {
+		if errors.Is(err, ErrInvalidMutation) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": err.Error()})
+			return
+		}
+		s.logger.Error("ingest component logs failed", "device_id", deviceID, "error", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to store component logs"})
+		return
+	}
+	s.deviceTracker.RecordSeen(deviceID, now)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleCockpitLogSources(w http.ResponseWriter, r *http.Request) {
+	s.personaMu.Lock()
+	cfg := s.cockpitCfg
+	ownerID := s.cockpitOwnerID
+	logStore := s.componentLogs
+	s.personaMu.Unlock()
+	if !s.authorizePersonaOwner(w, r, ownerID) {
+		return
+	}
+	if !cfg.Enabled {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "cockpit_disabled", "error": "cockpit log viewer is not enabled"})
+		return
+	}
+	now := s.clock().UTC()
+	sources := []ComponentLogSource{}
+	if logStore != nil {
+		rawSources, err := logStore.ListSources(r.Context())
+		if err != nil {
+			s.logger.Error("list component log sources failed", "error", err.Error())
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to list component log sources"})
+			return
+		}
+		sources = EnrichComponentLogSources(rawSources, s.deviceTracker, now)
+	}
+	allowedFiles := effectiveCockpitLogFiles(cfg.LogFiles)
+	legacyServices := make([]string, 0, len(allowedFiles))
+	for k := range allowedFiles {
+		legacyServices = append(legacyServices, k)
+	}
+	sort.Strings(legacyServices)
+	normCfg := cfg.LogIngest.Normalized()
+	writeJSON(w, http.StatusOK, ComponentLogSourcesResponse{
+		IngestEnabled:       cfg.LogIngest.Enabled,
+		MinLevel:            normCfg.MinLevel,
+		RetentionDays:       normCfg.RetentionDays,
+		MaxEntriesPerSource: normCfg.MaxEntriesPerSource,
+		Sources:             sources,
+		LegacyServices:      legacyServices,
+		CheckedAt:           now,
+	})
+}
+
+func (s *Server) handleCockpitLogQuery(w http.ResponseWriter, r *http.Request) {
+	s.personaMu.Lock()
+	cfg := s.cockpitCfg
+	ownerID := s.cockpitOwnerID
+	logStore := s.componentLogs
+	s.personaMu.Unlock()
+	if !s.authorizePersonaOwner(w, r, ownerID) {
+		return
+	}
+	if !cfg.Enabled {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "cockpit_disabled", "error": "cockpit log viewer is not enabled"})
+		return
+	}
+	q := r.URL.Query()
+	now := s.clock().UTC()
+	since, err := ParseLogSinceParam(q.Get("since"), now)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": err.Error()})
+		return
+	}
+	until, err := ParseLogSinceParam(q.Get("until"), now)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "error": err.Error()})
+		return
+	}
+	levelRaw := strings.TrimSpace(q.Get("level"))
+	exactLevel := false
+	if strings.HasPrefix(levelRaw, "=") {
+		exactLevel = true
+		levelRaw = strings.TrimPrefix(levelRaw, "=")
+	}
+	filter := ComponentLogQueryFilter{
+		DeviceID:   strings.TrimSpace(q.Get("device_id")),
+		Component:  strings.TrimSpace(q.Get("component")),
+		Level:      levelRaw,
+		ExactLevel: exactLevel,
+		Query:      strings.TrimSpace(q.Get("q")),
+		Since:      since,
+		Until:      until,
+		BeforeID:   parseQueryInt64(q.Get("before_id"), 0),
+		Limit:      int(parseQueryInt64(q.Get("limit"), defaultComponentLogLimit)),
+	}
+	entries := []ComponentLogEntry{}
+	var nextBeforeID int64
+	hasMore := false
+	var devStatus string
+	var lastLogAt *time.Time
+	if logStore != nil {
+		entries, nextBeforeID, hasMore, err = logStore.Query(r.Context(), filter)
+		if err != nil {
+			s.logger.Error("query component logs failed", "error", err.Error())
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal_error", "error": "failed to query component logs"})
+			return
+		}
+		if filter.DeviceID != "" && !strings.EqualFold(filter.DeviceID, "all") {
+			if rawSources, serr := logStore.ListSources(r.Context()); serr == nil {
+				enriched := EnrichComponentLogSources(rawSources, s.deviceTracker, now)
+				for _, src := range enriched {
+					if src.DeviceID != filter.DeviceID {
+						continue
+					}
+					if filter.Component != "" && !strings.EqualFold(filter.Component, "all") && src.Component != strings.ToLower(filter.Component) {
+						continue
+					}
+					devStatus = src.DeviceStatus
+					if !src.LastLogAt.IsZero() && (lastLogAt == nil || src.LastLogAt.After(*lastLogAt)) {
+						t := src.LastLogAt
+						lastLogAt = &t
+					}
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, ComponentLogQueryResponse{
+		IngestEnabled: cfg.LogIngest.Enabled,
+		DeviceID:      filter.DeviceID,
+		Component:     filter.Component,
+		DeviceStatus:  devStatus,
+		LastLogAt:     lastLogAt,
+		Entries:       entries,
+		NextBeforeID:  nextBeforeID,
+		HasMore:       hasMore,
+	})
 }
 
 func (s *Server) handleListWebReplies(w http.ResponseWriter, r *http.Request) {

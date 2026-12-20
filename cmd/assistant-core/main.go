@@ -281,6 +281,8 @@ func runContext(ctx context.Context, args []string) error {
 	}
 	var sqlDB *sql.DB
 	var dbDialect assistant.DBDialect
+	var componentLogStore *assistant.ComponentLogStore
+	var separateLogDB bool
 	if dsn == "" && cfg.StateDir != "" {
 		dsn = filepath.Join(cfg.StateDir, "assistant.db")
 	}
@@ -292,6 +294,17 @@ func runContext(ctx context.Context, args []string) error {
 		defer db.Close()
 		sqlDB = db
 		dbDialect = dialect
+		if dialect == assistant.DialectSQLite && strings.TrimSpace(cfg.StateDir) != "" {
+			logDB, lerr := assistant.OpenSQLiteComponentLogDB(ctx, filepath.Join(cfg.StateDir, "logs.db"))
+			if lerr != nil {
+				return fmt.Errorf("open component logs database: %w", lerr)
+			}
+			defer logDB.Close()
+			componentLogStore = assistant.NewComponentLogStore(logDB, assistant.DialectSQLite)
+			separateLogDB = true
+		} else {
+			componentLogStore = assistant.NewComponentLogStore(db, dialect)
+		}
 		store, err = assistant.NewSQLStore(db)
 		if err != nil {
 			return err
@@ -535,6 +548,8 @@ func runContext(ctx context.Context, args []string) error {
 	}
 	var holdAllNonOwnerMu sync.RWMutex
 	holdAllNonOwnerIssues := cfg.GitHubWebhook.HoldAllNonOwnerIssues
+	var issueGuardMu sync.RWMutex
+	issueGuardModels := append([]string(nil), cfg.IssueGuardModels...)
 	telegramRefs := assistant.NewTelegramMessageRefStore(sqlDB)
 	proactiveStore := assistant.NewProactiveStore(sqlDB)
 	if rerr := proactiveStore.ReconcilePendingTurns(ctx); rerr != nil {
@@ -542,11 +557,35 @@ func runContext(ctx context.Context, args []string) error {
 	}
 	wireDispatcherReplyTracking(dispatcher, telegramRefs, proactiveStore, logger)
 	if sqlDB != nil {
-		apiServer.SetHousekeepRunner(func(hctx context.Context, dryRun bool) (assistant.HousekeepReport, error) {
+		runHousekeepAll := func(hctx context.Context, dryRun bool, now time.Time) (assistant.HousekeepReport, error) {
 			hkMu.RLock()
 			curHK := hkCfg
 			hkMu.RUnlock()
-			return assistant.RunDBHousekeep(hctx, sqlDB, dbDialect, curHK, dryRun, time.Now().UTC())
+			cockpitLive, _ := apiServer.CurrentCockpitConfigAndSecrets()
+			normIngest := cockpitLive.LogIngest.Normalized()
+			if curHK.ComponentLogsDays <= 0 {
+				curHK.ComponentLogsDays = normIngest.RetentionDays
+			}
+			rep, err := assistant.RunDBHousekeep(hctx, sqlDB, dbDialect, curHK, dryRun, now)
+			if err != nil {
+				return rep, err
+			}
+			if componentLogStore != nil && (separateLogDB || !dryRun) {
+				runVac := separateLogDB && (curHK.RunVacuum == nil || *curHK.RunVacuum)
+				pruneDays := curHK.ComponentLogsDays
+				if normIngest.RetentionDays > 0 && (pruneDays <= 0 || normIngest.RetentionDays < pruneDays) {
+					pruneDays = normIngest.RetentionDays
+				}
+				lrep, lerr := componentLogStore.Prune(hctx, pruneDays, normIngest.MaxEntriesPerSource, dryRun, runVac, now)
+				if lerr != nil {
+					return rep, lerr
+				}
+				rep.ComponentLogsPruned += lrep.ExpiredPruned + lrep.CappedPruned
+			}
+			return rep, nil
+		}
+		apiServer.SetHousekeepRunner(func(hctx context.Context, dryRun bool) (assistant.HousekeepReport, error) {
+			return runHousekeepAll(hctx, dryRun, time.Now().UTC())
 		})
 		if hkCfg.Enabled == nil || *hkCfg.Enabled {
 			intervalHours := hkCfg.IntervalHours
@@ -561,10 +600,7 @@ func runContext(ctx context.Context, args []string) error {
 					case <-ctx.Done():
 						return
 					case nowTick := <-ticker.C:
-						hkMu.RLock()
-						curHK := hkCfg
-						hkMu.RUnlock()
-						rep, herr := assistant.RunDBHousekeep(ctx, sqlDB, dbDialect, curHK, false, nowTick.UTC())
+						rep, herr := runHousekeepAll(ctx, false, nowTick.UTC())
 						if herr != nil {
 							logger.Warn("scheduled db housekeeping failed", "dialect", dbDialect, "error", herr.Error())
 							continue
@@ -575,12 +611,16 @@ func runContext(ctx context.Context, args []string) error {
 							"dlq_pruned", rep.DeadLetterSignalsPruned,
 							"outbox_pruned", rep.TerminalOutboxPruned,
 							"tasks_pruned", rep.TerminalTasksPruned,
+							"component_logs_pruned", rep.ComponentLogsPruned,
 							"vacuum_ran", rep.VacuumRan,
 							"duration_ms", rep.DurationMS)
 					}
 				}
 			}()
 		}
+	}
+	if componentLogStore != nil {
+		apiServer.SetComponentLogStore(componentLogStore)
 	}
 	webReplyFeed := assistant.NewWebReplyFeed(cfg.StateDir)
 	if err := apiServer.ConfigureDeviceProfiles(cfg.StateDir, singleOwnerID(deviceTokens), cfg.DeviceTokens, cfg.RouteProbeURLs); err != nil {
@@ -777,7 +817,7 @@ func runContext(ctx context.Context, args []string) error {
 			}
 		}
 		var guardReviewer assistant.IssueGuardReviewer
-		if len(cfg.IssueGuardModels) > 0 {
+		if strings.TrimSpace(cfg.ModelHubURL) != "" {
 			guardReviewer = assistant.NewOpenAIIssueGuardReviewer(cfg.ModelHubURL, hubToken)
 		}
 		fleetOwner := singleOwnerID(deviceTokens)
@@ -1038,6 +1078,11 @@ func runContext(ctx context.Context, args []string) error {
 			Breaker:              workerBreaker,
 			Affinity:             affinityStore,
 			IssueGuardModels:     cfg.IssueGuardModels,
+			IssueGuardModelsFn: func() []string {
+				issueGuardMu.RLock()
+				defer issueGuardMu.RUnlock()
+				return append([]string(nil), issueGuardModels...)
+			},
 			GuardReviewer:        guardReviewer,
 			AllowedRepos:         allowedRepos,
 			DispatchAllowed:      dispatchAllowed,
@@ -1474,6 +1519,8 @@ func runContext(ctx context.Context, args []string) error {
 		replyConsumers:        replyConsumers.all,
 		holdAllNonOwnerMu:     &holdAllNonOwnerMu,
 		holdAllNonOwnerIssues: &holdAllNonOwnerIssues,
+		issueGuardMu:          &issueGuardMu,
+		issueGuardModels:      &issueGuardModels,
 		contextFreezeMu:           &contextFreezeMu,
 		memoryDisabled:            &memoryDisabled,
 		personaDisabled:           &personaDisabled,
@@ -1935,8 +1982,9 @@ type backendPoolOptions struct {
 	Dream             assistant.DreamHandler
 	Breaker           *assistant.WorkerCircuitBreaker
 	Affinity          *assistant.WorkerAffinityStore
-	IssueGuardModels  []string
-	GuardReviewer     assistant.IssueGuardReviewer
+	IssueGuardModels   []string
+	IssueGuardModelsFn func() []string
+	GuardReviewer      assistant.IssueGuardReviewer
 	AllowedRepos      []string
 	DispatchAllowed   func(string) bool
 	ReleaseDAGs       map[string]assistant.GitHubReleaseDAGConfig
@@ -1987,6 +2035,13 @@ func effectiveNotifications(opts backendPoolOptions) assistant.NotificationsConf
 
 func effectiveHoldAllNonOwner(opts backendPoolOptions) bool {
 	return opts.HoldAllNonOwnerIssuesFn != nil && opts.HoldAllNonOwnerIssuesFn()
+}
+
+func effectiveIssueGuardModels(opts backendPoolOptions) []string {
+	if opts.IssueGuardModelsFn != nil {
+		return opts.IssueGuardModelsFn()
+	}
+	return opts.IssueGuardModels
 }
 
 func buildReconcilerHoldSignal(iss assistant.GitHubIssueSnapshot, now time.Time) (contracts.Signal, error) {
@@ -3662,7 +3717,7 @@ func buildBackendPoolHandlerWithOptions(
 					Body:            ghMeta.Body,
 					ExistingTitles:  existingTitles,
 					HoldAllNonOwner: effectiveHoldAllNonOwner(opts),
-				}, opts.IssueGuardModels, opts.GuardReviewer, nil)
+				}, effectiveIssueGuardModels(opts), opts.GuardReviewer, nil)
 				switch screen.Decision {
 				case assistant.ScreenReject:
 					logger.Info("rejected github issue during screening",

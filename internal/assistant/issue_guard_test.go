@@ -222,23 +222,91 @@ func TestRunMultiModelIssueGuard429Fallback(t *testing.T) {
 		t.Fatalf("expected fail-closed review/guard_error when all models 429, got %+v", resAll429)
 	}
 
-	// 5. Non-429 error (e.g. HTTP 503) must NOT fall back to another model; fail closed immediately.
-	var calls503Mu sync.Mutex
-	var calls503 []string
-	res503 := RunMultiModelIssueGuard(ctx, ownerIssue, pool, reviewerFunc(func(_ context.Context, model string, _ IssueScreeningInput) (IssueGuardVote, error) {
-		calls503Mu.Lock()
-		calls503 = append(calls503, model)
-		calls503Mu.Unlock()
-		if model == initialPair[0] {
-			return IssueGuardVote{Model: model}, errors.New("HTTP 503 from guard model " + model)
+	// 5. Unavailable HTTP statuses (404/502/503/504) also fall back to another distinct-family model.
+	for _, status := range []int{http.StatusNotFound, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+		var callsAvailMu sync.Mutex
+		var callsAvail []string
+		resAvail := RunMultiModelIssueGuard(ctx, ownerIssue, pool, reviewerFunc(func(_ context.Context, model string, _ IssueScreeningInput) (IssueGuardVote, error) {
+			callsAvailMu.Lock()
+			callsAvail = append(callsAvail, model)
+			callsAvailMu.Unlock()
+			if model == initialPair[0] {
+				return IssueGuardVote{Model: model}, &GuardModelHTTPError{StatusCode: status, Model: model}
+			}
+			return IssueGuardVote{Model: model, Decision: ScreenAllow, Category: "ok", Reason: "ok"}, nil
+		}), mrand.New(mrand.NewSource(seed)))
+		if resAvail.Decision != ScreenAllow {
+			t.Fatalf("expected ScreenAllow after HTTP %d fallback, got %+v (calls=%v)", status, resAvail, callsAvail)
 		}
-		return IssueGuardVote{Model: model, Decision: ScreenAllow, Category: "ok", Reason: "ok"}, nil
-	}), mrand.New(mrand.NewSource(seed)))
-	if res503.Decision != ScreenReview || res503.Category != "guard_error" {
-		t.Fatalf("expected fail-closed on non-429 503, got %+v", res503)
+		if len(callsAvail) < 3 {
+			t.Fatalf("expected fallback call on HTTP %d, got calls=%v", status, callsAvail)
+		}
 	}
-	if len(calls503) != 2 {
-		t.Fatalf("expected no fallback on 503 (only 2 calls), got %v", calls503)
+
+	// 6. Non-availability HTTP errors (e.g. HTTP 401/500) must NOT fall back to another model; fail closed immediately.
+	for _, status := range []int{http.StatusUnauthorized, http.StatusInternalServerError} {
+		var callsFatalMu sync.Mutex
+		var callsFatal []string
+		resFatal := RunMultiModelIssueGuard(ctx, ownerIssue, pool, reviewerFunc(func(_ context.Context, model string, _ IssueScreeningInput) (IssueGuardVote, error) {
+			callsFatalMu.Lock()
+			callsFatal = append(callsFatal, model)
+			callsFatalMu.Unlock()
+			if model == initialPair[0] {
+				return IssueGuardVote{Model: model}, &GuardModelHTTPError{StatusCode: status, Model: model}
+			}
+			return IssueGuardVote{Model: model, Decision: ScreenAllow, Category: "ok", Reason: "ok"}, nil
+		}), mrand.New(mrand.NewSource(seed)))
+		if resFatal.Decision != ScreenReview || resFatal.Category != "guard_error" {
+			t.Fatalf("expected fail-closed on HTTP %d, got %+v", status, resFatal)
+		}
+		if len(callsFatal) != 2 {
+			t.Fatalf("expected no fallback on HTTP %d (only 2 calls), got %v", status, callsFatal)
+		}
+	}
+}
+
+func TestOpenAIIssueGuardReviewerHTTP404Fallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Model == "opencode-go/claude-haiku-5-5" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"unknown model"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"decision\":\"allow\",\"category\":\"ok\",\"reason\":\"clear feature request\"}"}}]}`))
+	}))
+	defer srv.Close()
+
+	pool := []string{"opencode-go/claude-haiku-5-5", "zcode/GLM-5.3-Flash", "codex/gpt-6-luna"}
+	var seed int64
+	for s := int64(1); s < 1000; s++ {
+		pair := SelectRandomCrossFamilyPair(pool, mrand.New(mrand.NewSource(s)))
+		if pair[0] == "opencode-go/claude-haiku-5-5" || pair[1] == "opencode-go/claude-haiku-5-5" {
+			seed = s
+			break
+		}
+	}
+	if seed == 0 {
+		t.Fatal("failed to find seed picking opencode-go/claude-haiku-5-5")
+	}
+	rev := NewOpenAIIssueGuardReviewer(srv.URL, "tok")
+	res := RunMultiModelIssueGuard(context.Background(), IssueScreeningInput{
+		Repo:   "example/personal-mesh",
+		Number: 132,
+		Author: "example",
+		Sender: "example",
+		Title:  "feat(core): add log inspection",
+		Body:   "Expose bounded log inspection for allowlisted services.",
+	}, pool, rev, mrand.New(mrand.NewSource(seed)))
+	if res.Decision != ScreenAllow {
+		t.Fatalf("expected ScreenAllow after HTTP 404 fallback, got %+v", res)
+	}
+	if !strings.Contains(res.Reason, "zcode/GLM-5.3-Flash") || !strings.Contains(res.Reason, "codex/gpt-6-luna") {
+		t.Fatalf("expected both healthy cross-family models in summary, got %q", res.Reason)
 	}
 }
 

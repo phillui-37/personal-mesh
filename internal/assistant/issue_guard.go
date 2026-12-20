@@ -40,16 +40,29 @@ func (e *GuardModelHTTPError) Error() string {
 	return fmt.Sprintf("HTTP %d from guard model %s", e.StatusCode, e.Model)
 }
 
-func isGuardRateLimitError(err error) bool {
+func isGuardFallbackError(err error) bool {
 	if err == nil {
 		return false
 	}
 	var httpErr *GuardModelHTTPError
 	if errors.As(err, &httpErr) {
-		return httpErr.StatusCode == http.StatusTooManyRequests
+		switch httpErr.StatusCode {
+		case http.StatusNotFound,
+			http.StatusTooManyRequests,
+			http.StatusBadGateway,
+			http.StatusServiceUnavailable,
+			http.StatusGatewayTimeout:
+			return true
+		default:
+			return false
+		}
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "http 429") ||
+	return strings.Contains(msg, "http 404") ||
+		strings.Contains(msg, "http 429") ||
+		strings.Contains(msg, "http 502") ||
+		strings.Contains(msg, "http 503") ||
+		strings.Contains(msg, "http 504") ||
 		strings.Contains(msg, "too many requests") ||
 		(strings.Contains(msg, "429") && strings.Contains(msg, "rate"))
 }
@@ -228,16 +241,16 @@ func RunMultiModelIssueGuard(
 		go func(idx int, initialModel string) {
 			defer wg.Done()
 			mdl := initialModel
-			var rateLimited []string
+			var failedFallbacks []string
 			for {
 				rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 				v, err := reviewer.ReviewIssue(rctx, mdl, in)
 				cancel()
 				v.Model = mdl
 				if err != nil {
-					if isGuardRateLimitError(err) && ctx.Err() == nil {
+					if isGuardFallbackError(err) && ctx.Err() == nil {
 						if nextModel, ok := claimFallback(idx, mdl); ok {
-							rateLimited = append(rateLimited, mdl)
+							failedFallbacks = append(failedFallbacks, mdl)
 							mdl = nextModel
 							continue
 						}
@@ -245,8 +258,8 @@ func RunMultiModelIssueGuard(
 					v.Decision = ScreenReview
 					v.Category = "guard_error"
 					v.Err = err.Error()
-					if len(rateLimited) > 0 {
-						v.Reason = fmt.Sprintf("reviewer unavailable: %s (after 429 fallback from %s)", err.Error(), strings.Join(rateLimited, ", "))
+					if len(failedFallbacks) > 0 {
+						v.Reason = fmt.Sprintf("reviewer unavailable: %s (after fallback from %s)", err.Error(), strings.Join(failedFallbacks, ", "))
 					} else {
 						v.Reason = "reviewer unavailable: " + err.Error()
 					}

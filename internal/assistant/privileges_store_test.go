@@ -204,7 +204,7 @@ func TestPrivilegeStoreConcurrentUpdates(t *testing.T) {
 }
 
 func TestPrivilegeStoreRollbackAndSchemaParity(t *testing.T) {
-	migration, err := os.ReadFile("../../migrations/023_control_tower_privileges.sql")
+	migration, err := os.ReadFile("../../migrations/024_control_tower_privileges.sql")
 	if err != nil {
 		t.Fatal(err)
 	}

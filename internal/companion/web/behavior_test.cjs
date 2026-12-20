@@ -858,6 +858,63 @@ const run = async () => {
   }));
   await get("cockpit-log-btn").dispatch("click");
   assert.ok(get("cockpit-log-output").textContent.includes(hostile));
+  get("cockpit-log-filter").value = "boot";
+  enqueue("GET", "/local/cockpit/logs?service=assistant-core&lines=80", response(200, { service: "assistant-core", lines: ["boot ok", hostile] }));
+  await get("cockpit-log-btn").dispatch("click");
+  assert.equal(get("cockpit-log-output").textContent, "boot ok");
+
+  // Verify opt-in indexed multi-device log viewer (sources, offline status, server-side filters, pagination, XSS-safe rendering).
+  get("cockpit-log-mode").value = "indexed";
+  enqueue("GET", "/local/cockpit/logs/sources", response(200, {
+    ingest_enabled: true,
+    min_level: "info",
+    retention_days: 7,
+    max_entries_per_source: 10000,
+    sources: [
+      { device_id: "xps-9520", component: "model-edge", device_status: "online", last_log_at: "2026-12-20T06:30:00Z", last_level: "INFO", entry_count: 12 },
+      { device_id: "macbook", component: "companiond", device_status: "offline", last_log_at: "2026-12-19T22:00:00Z", last_level: "ERROR", entry_count: 4 }
+    ]
+  }));
+  await get("cockpit-log-mode").dispatch("change");
+  assert.ok(get("cockpit-log-meta").textContent.includes("Opt-in ingest ON"));
+  assert.ok(get("cockpit-log-device").children.some((o) => o.value === "macbook" && o.textContent.includes("offline")));
+
+  get("cockpit-log-device").value = "macbook";
+  await get("cockpit-log-device").dispatch("change");
+  get("cockpit-log-component").value = "companiond";
+  get("cockpit-log-level").value = "warn";
+  get("cockpit-log-since").value = "24h";
+  get("cockpit-log-filter").value = "crash";
+  enqueue("GET", "/local/cockpit/logs/query?limit=80&device_id=macbook&component=companiond&level=warn&since=24h&q=crash", response(200, {
+    ingest_enabled: true,
+    device_id: "macbook",
+    component: "companiond",
+    device_status: "offline",
+    last_log_at: "2026-12-19T22:00:00Z",
+    entries: [{ id: 42, device_id: "macbook", component: "companiond", ts: "2026-12-19T22:00:00Z", level: "ERROR", message: "crash " + hostile, attrs_json: "{}" }],
+    next_before_id: 42,
+    has_more: true
+  }));
+  await get("cockpit-log-btn").dispatch("click");
+  assert.ok(get("cockpit-log-output").textContent.includes("macbook/companiond: crash " + hostile));
+  assert.ok(get("cockpit-log-meta").textContent.includes("Device OFFLINE"));
+  assert.equal(get("cockpit-log-more-btn").hidden, false);
+
+  enqueue("GET", "/local/cockpit/logs/query?limit=80&device_id=macbook&component=companiond&level=warn&since=24h&q=crash&before_id=42", response(200, {
+    ingest_enabled: true,
+    device_id: "macbook",
+    component: "companiond",
+    device_status: "offline",
+    entries: [{ id: 41, device_id: "macbook", component: "companiond", ts: "2026-12-19T21:59:00Z", level: "WARN", message: "earlier crash warning", attrs_json: "{}" }],
+    next_before_id: 0,
+    has_more: false
+  }));
+  await get("cockpit-log-more-btn").dispatch("click");
+  assert.ok(get("cockpit-log-output").textContent.includes("earlier crash warning"));
+  assert.equal(get("cockpit-log-more-btn").hidden, true);
+  get("cockpit-log-mode").value = "tail";
+  await get("cockpit-log-mode").dispatch("change");
+
   assert.ok(get("chat-commands-list").textContent.includes("/status"));
   assert.ok(get("chat-commands-list").textContent.includes(hostile));
 
@@ -1399,6 +1456,10 @@ const run = async () => {
 
   get("cfg-log-level").value = "debug";
   get("cfg-cockpit-dags").value = "github-issue-fix, xps-release-app";
+  get("cfg-cockpit-log-ingest-enabled").checked = true;
+  get("cfg-cockpit-log-ingest-min-level").value = "warn";
+  get("cfg-cockpit-log-ingest-retention-days").value = "14";
+  get("cfg-cockpit-log-ingest-max-entries").value = "5000";
   get("cfg-ops-logs-enabled").checked = true;
   get("cfg-ops-logs-local-only").checked = true;
   enqueue("PUT", "/local/settings", response(200, settingsFixture(1, "debug", ["log_level", "cockpit", "ops_logs_enabled", "ops_logs_local_only"])));
@@ -1408,6 +1469,10 @@ const run = async () => {
   assert.equal(settingsBody.log_level, "debug");
   assert.equal(settingsBody.ops_logs_enabled, true);
   assert.equal(settingsBody.ops_logs_local_only, true);
+  assert.equal(settingsBody.cockpit.log_ingest.enabled, true);
+  assert.equal(settingsBody.cockpit.log_ingest.min_level, "warn");
+  assert.equal(settingsBody.cockpit.log_ingest.retention_days, 14);
+  assert.equal(settingsBody.cockpit.log_ingest.max_entries_per_source, 5000);
   assert.ok(get("settings-feedback").textContent.includes("Hot-reloaded immediately: log_level, cockpit, ops_logs_enabled, ops_logs_local_only"));
   assert.ok(get("settings-audit-list").textContent.includes(hostile));
 

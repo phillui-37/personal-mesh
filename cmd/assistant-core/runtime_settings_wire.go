@@ -142,6 +142,8 @@ type runtimeHotReloadRefs struct {
 	replyConsumers        []*reply.Consumer
 	holdAllNonOwnerMu     *sync.RWMutex
 	holdAllNonOwnerIssues *bool
+	issueGuardMu          *sync.RWMutex
+	issueGuardModels      *[]string
 	contextFreezeMu           *sync.RWMutex
 	memoryDisabled            *bool
 	personaDisabled           *bool
@@ -438,6 +440,14 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 			r.holdAllNonOwnerMu.Unlock()
 		}
 	}
+	if hasKey("issue_guard_models") {
+		if r.issueGuardMu != nil && r.issueGuardModels != nil {
+			r.issueGuardMu.Lock()
+			*r.issueGuardModels = append([]string(nil), eff.IssueGuardModels...)
+			r.issueGuardMu.Unlock()
+		}
+		hotReloaded = append(hotReloaded, "issue_guard_models")
+	}
 
 	if hasKey("image_gen") {
 		img := eff.ImageGen
@@ -471,7 +481,6 @@ func (r *runtimeHotReloadRefs) apply(ctx context.Context, eff assistant.Config, 
 		"dream_model",
 		"dream_min_interval_seconds",
 		"dream_min_signals",
-		"issue_guard_models",
 		"vision",
 		"web_search",
 		"telegram_poller",
