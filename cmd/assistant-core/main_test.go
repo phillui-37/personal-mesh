@@ -1992,6 +1992,197 @@ func TestReconcileWaitingWorkerDaguTasks(t *testing.T) {
 	}
 }
 
+type hookTriageModel struct {
+	fn func(ctx context.Context, req assistant.TriageRequest) (assistant.TriageDecision, error)
+}
+
+func (m hookTriageModel) Triage(ctx context.Context, req assistant.TriageRequest) (assistant.TriageDecision, error) {
+	return m.fn(ctx, req)
+}
+
+func TestWaitingWorkerParentRaceAndDeliveredWaitingConsumerReconcile(t *testing.T) {
+	ctx := context.Background()
+	store := assistant.NewMemoryStore()
+	now := time.Now().UTC()
+	logger := logging.NewJSONLogger(io.Discard, 0)
+
+	// 1. Storage invariant: an event-less commit must never silently regress waiting_worker -> waiting_consumer.
+	if _, err := store.IngestSignal(ctx, contracts.Signal{Source: "seed", EventID: "seed-inv", Kind: "test", EmittedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.CommitDecision(ctx, assistant.DecisionCommit{
+		SignalSource: "seed", SignalEventID: "seed-inv", IsNewTask: true, CommittedAt: now,
+		Task: &contracts.Task{ID: "task-inv", Title: "Running Dagu", Status: contracts.TaskWaitingWorker, Revision: 1, CreatedAt: now, UpdatedAt: now},
+	}); err != nil || !ok {
+		t.Fatalf("seed task-inv: ok=%v err=%v", ok, err)
+	}
+	if _, err := store.IngestSignal(ctx, contracts.Signal{Source: "seed", EventID: "seed-regress", Kind: "test", EmittedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{
+		SignalSource: "seed", SignalEventID: "seed-regress", IsNewTask: false, CommittedAt: now,
+		Task: &contracts.Task{ID: "task-inv", Title: "Running Dagu", Status: contracts.TaskWaitingConsumer, Revision: 2, CreatedAt: now, UpdatedAt: now},
+	}); !errors.Is(err, assistant.ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition on silent waiting_worker->waiting_consumer regression, got %v", err)
+	}
+
+	// 2. Concurrent webhook race A: parent transitions waiting_consumer -> waiting_worker mid-triage.
+	// Follow-up webhook must NOT regress status back to waiting_consumer or prematurely mark it completed.
+	convA := "github:example/personal-mesh#121"
+	if _, err := store.IngestSignal(ctx, contracts.Signal{Source: "seed", EventID: "seed-race-a", Kind: "github.webhook", EmittedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.CommitDecision(ctx, assistant.DecisionCommit{
+		SignalSource: "seed", SignalEventID: "seed-race-a", IsNewTask: true, CommittedAt: now,
+		Task: &contracts.Task{ID: "task-race-a", Title: "PR #121", Status: contracts.TaskWaitingConsumer, ConversationID: convA, Revision: 1, CreatedAt: now, UpdatedAt: now},
+	}); err != nil || !ok {
+		t.Fatalf("seed task-race-a: ok=%v err=%v", ok, err)
+	}
+	handlerA := buildBackendPoolHandlerWithOptions(store, hookTriageModel{
+		fn: func(ctx context.Context, _ assistant.TriageRequest) (assistant.TriageDecision, error) {
+			// Simulate concurrent Dagu :deferred transition to waiting_worker during model.Triage.
+			_, _ = store.IngestSignal(ctx, contracts.Signal{Source: dagu.ConsumerName, EventID: "race-a:deferred", Kind: "consumer_result", EmittedAt: now})
+			if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{
+				SignalSource: dagu.ConsumerName, SignalEventID: "race-a:deferred", IsNewTask: false, CommittedAt: now,
+				Task: &contracts.Task{ID: "task-race-a", Title: "PR #121", Status: contracts.TaskWaitingWorker, ConversationID: convA, Revision: 2, CreatedAt: now, UpdatedAt: now},
+				Events: []contracts.TaskEvent{{
+					ID: "ev-race-a-def", TaskID: "task-race-a", SignalSource: dagu.ConsumerName, SignalEventID: "race-a:deferred",
+					FromStatus: contracts.TaskWaitingConsumer, ToStatus: contracts.TaskWaitingWorker, Rationale: "deferred", CreatedAt: now,
+				}},
+			}); err != nil {
+				return assistant.TriageDecision{}, err
+			}
+			return assistant.TriageDecision{Decision: assistant.DecisionFastReply, TaskSummary: "Follow-up webhook"}, nil
+		},
+	}, nil, nil, logger, backendPoolOptions{})
+	outA, err := handlerA(ctx, assistant.StoredSignal{
+		Seq: 901,
+		Signal: contracts.Signal{
+			SchemaVersion: "1", Source: "github:example/personal-mesh", EventID: "gh-race-a",
+			Provider: "github", ConversationID: convA, Kind: "github.webhook", Lane: contracts.LaneBackend,
+			Payload: json.RawMessage(`{"metadata":{"github_event":"pull_request","action":"synchronize","repo":"example/personal-mesh","number":121}}`),
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+	if err != nil {
+		t.Fatalf("race A handler failed: %v", err)
+	}
+	if outA.Task != nil || len(outA.Outbox) != 0 {
+		t.Fatalf("expected no-op outcome for follow-up webhook on waiting_worker task, got %+v", outA)
+	}
+	gotA, _ := store.GetTask(ctx, "task-race-a")
+	if gotA.Status != contracts.TaskWaitingWorker {
+		t.Fatalf("task-race-a status = %s, want waiting_worker", gotA.Status)
+	}
+
+	// 3. Concurrent webhook race B: parent completes mid-triage (e.g., Dagu reconciler finishes while LLM runs).
+	// Handler must detach from the completed parent instead of failing with ErrInvalidTransition.
+	convB := "github:example/personal-mesh#130"
+	if _, err := store.IngestSignal(ctx, contracts.Signal{Source: "seed", EventID: "seed-race-b", Kind: "github.webhook", EmittedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.CommitDecision(ctx, assistant.DecisionCommit{
+		SignalSource: "seed", SignalEventID: "seed-race-b", IsNewTask: true, CommittedAt: now,
+		Task: &contracts.Task{ID: "task-race-b", Title: "PR #130", Status: contracts.TaskWaitingWorker, ConversationID: convB, Revision: 1, CreatedAt: now, UpdatedAt: now},
+	}); err != nil || !ok {
+		t.Fatalf("seed task-race-b: ok=%v err=%v", ok, err)
+	}
+	handlerB := buildBackendPoolHandlerWithOptions(store, hookTriageModel{
+		fn: func(ctx context.Context, _ assistant.TriageRequest) (assistant.TriageDecision, error) {
+			_, _ = store.IngestSignal(ctx, contracts.Signal{Source: dagu.ConsumerName, EventID: "race-b:succeeded", Kind: "consumer_result", EmittedAt: now})
+			if _, err := store.CommitDecision(ctx, assistant.DecisionCommit{
+				SignalSource: dagu.ConsumerName, SignalEventID: "race-b:succeeded", IsNewTask: false, CommittedAt: now,
+				Task: &contracts.Task{ID: "task-race-b", Title: "PR #130", Status: contracts.TaskCompleted, ConversationID: convB, Revision: 2, CreatedAt: now, UpdatedAt: now},
+				Events: []contracts.TaskEvent{
+					{ID: "ev-race-b-act", TaskID: "task-race-b", SignalSource: dagu.ConsumerName, SignalEventID: "race-b:succeeded", FromStatus: contracts.TaskWaitingWorker, ToStatus: contracts.TaskActive, Rationale: "done", CreatedAt: now},
+					{ID: "ev-race-b-done", TaskID: "task-race-b", SignalSource: dagu.ConsumerName, SignalEventID: "race-b:succeeded", FromStatus: contracts.TaskActive, ToStatus: contracts.TaskCompleted, Rationale: "done", CreatedAt: now},
+				},
+			}); err != nil {
+				return assistant.TriageDecision{}, err
+			}
+			return assistant.TriageDecision{Decision: assistant.DecisionIgnore}, nil
+		},
+	}, nil, nil, logger, backendPoolOptions{})
+	outB, err := handlerB(ctx, assistant.StoredSignal{
+		Seq: 902,
+		Signal: contracts.Signal{
+			SchemaVersion: "1", Source: "github:example/personal-mesh", EventID: "gh-race-b",
+			Provider: "github", ConversationID: convB, Kind: "github.webhook", Lane: contracts.LaneBackend,
+			Payload: json.RawMessage(`{"metadata":{"github_event":"pull_request","action":"closed","repo":"example/personal-mesh","number":130}}`),
+		},
+	}, assistant.ClassificationResult{Pool: contracts.PoolCodingStandard})
+	if err != nil {
+		t.Fatalf("race B handler failed: %v", err)
+	}
+	if outB.Task != nil {
+		t.Fatalf("expected detached ignore outcome when parent completed mid-triage, got %+v", outB.Task)
+	}
+
+	// 4. Reconciler scans stranded waiting_consumer tasks whose Dagu outbox is already delivered
+	// (while ignoring waiting_consumer tasks whose outbox is still pending).
+	daguSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/dag-runs/github-pr-review/act-stranded-delivered":
+			_, _ = w.Write([]byte(`{"dagRunDetails":{"name":"github-pr-review","dagRunId":"act-stranded-delivered","statusLabel":"succeeded","workerId":"xps-9520"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer daguSrv.Close()
+
+	seedWC := func(taskID, actionID string, outboxStatus contracts.OutboxStatus) {
+		rawIntent, _ := json.Marshal(contracts.WorkIntent{
+			SchemaVersion: "1", ActionID: actionID, TaskID: taskID, Consumer: dagu.ConsumerName, Operation: "enqueue_dag",
+			Input: json.RawMessage(`{"dag":"github-pr-review","params":"REPO=example/personal-mesh PR_NUMBER=121"}`),
+		})
+		_, _ = store.IngestSignal(ctx, contracts.Signal{Source: "seed", EventID: "seed-" + taskID, Kind: "test", EmittedAt: now})
+		if ok, err := store.CommitDecision(ctx, assistant.DecisionCommit{
+			SignalSource: "seed", SignalEventID: "seed-" + taskID, IsNewTask: true, CommittedAt: now,
+			Task: &contracts.Task{ID: taskID, Title: "Stranded " + taskID, Status: contracts.TaskWaitingConsumer, Revision: 1, CreatedAt: now, UpdatedAt: now},
+			OutboxActions: []contracts.OutboxAction{{
+				ActionID: actionID, TaskID: taskID, Consumer: dagu.ConsumerName, Operation: "enqueue_dag",
+				Payload: rawIntent, Status: outboxStatus, CreatedAt: now,
+			}},
+		}); err != nil || !ok {
+			t.Fatalf("seed %s: ok=%v err=%v", taskID, ok, err)
+		}
+	}
+	seedWC("task-stranded-delivered", "act-stranded-delivered", contracts.OutboxDelivered)
+	seedWC("task-pending-outbox", "act-pending-outbox", contracts.OutboxPending)
+
+	lookup := dagu.NewHandoffReconciler(dagu.HandoffReconcilerConfig{BaseURL: daguSrv.URL, Token: "dagu-tok"})
+	if n := reconcileWaitingWorkerDaguTasks(ctx, store, lookup, now.Add(time.Minute), logger); n != 1 {
+		t.Fatalf("reconciled = %d, want 1 (only delivered waiting_consumer)", n)
+	}
+	detHandler := buildBackendPoolHandlerWithOptions(store, nil, nil, nil, logger, backendPoolOptions{})
+	orch, err := assistant.NewTwoLaneOrchestrator(
+		store, assistant.TwoLaneConfig{},
+		func(context.Context, assistant.StoredSignal) (assistant.TriageOutcome, error) { return assistant.TriageOutcome{}, nil },
+		assistant.RuleFirstClassifier{},
+		map[string]assistant.PoolHandler{contracts.PoolDeterministic: detHandler},
+		logger,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		claimed, err := orch.StepLane(ctx, contracts.LaneBackend, "b1")
+		if err != nil {
+			t.Fatalf("StepLane[%d]: %v", i, err)
+		}
+		if !claimed {
+			break
+		}
+	}
+	gotStranded, _ := store.GetTask(ctx, "task-stranded-delivered")
+	if gotStranded.Status != contracts.TaskCompleted {
+		t.Fatalf("stranded waiting_consumer status = %s, want completed", gotStranded.Status)
+	}
+	gotPending, _ := store.GetTask(ctx, "task-pending-outbox")
+	if gotPending.Status != contracts.TaskWaitingConsumer {
+		t.Fatalf("pending waiting_consumer status = %s, want waiting_consumer", gotPending.Status)
+	}
+}
+
 func TestRepoMatchesAllowlistOwnerWildcard(t *testing.T) {
 	allow := []string{"example/*", "other/exact-repo"}
 	if !repoMatchesAllowlist(allow, "example/personal-mesh") {
