@@ -142,6 +142,8 @@ func NewServer(daemon *Daemon) http.Handler {
 	}
 	mux.HandleFunc("GET /local/cockpit/overview", server.requireLocalGuard(server.getCockpitOverview))
 	mux.HandleFunc("GET /local/cockpit/logs", server.requireLocalGuard(server.getCockpitLogs))
+	mux.HandleFunc("GET /local/cockpit/logs/sources", server.requireLocalGuard(server.getCockpitLogSources))
+	mux.HandleFunc("GET /local/cockpit/logs/query", server.requireLocalGuard(server.queryCockpitLogs))
 	mux.HandleFunc("GET /local/memories", server.memories)
 	mux.HandleFunc("POST /local/memories", server.addMemory)
 	mux.HandleFunc("POST /local/memories/{id}/forget", server.forgetMemory)
@@ -1286,6 +1288,28 @@ func (s *Server) getCockpitLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	write(w, http.StatusOK, tail)
+}
+
+func (s *Server) getCockpitLogSources(w http.ResponseWriter, r *http.Request) {
+	raw, err := s.d.GetLocalCockpitLogSources(r.Context())
+	if err != nil {
+		writeUpstreamErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) queryCockpitLogs(w http.ResponseWriter, r *http.Request) {
+	raw, err := s.d.QueryLocalCockpitLogs(r.Context(), r.URL.RawQuery)
+	if err != nil {
+		writeUpstreamErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
 }
 
 func (s *Server) getInfoSources(w http.ResponseWriter, r *http.Request) {

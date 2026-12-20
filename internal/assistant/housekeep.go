@@ -19,6 +19,7 @@ type HousekeepConfig struct {
 	TerminalTasksDays     int   `json:"terminal_tasks_days,omitempty"`
 	RetrievalAuditDays    int   `json:"retrieval_audit_days,omitempty"`
 	DeviceOutboxDays      int   `json:"device_outbox_days,omitempty"`
+	ComponentLogsDays     int   `json:"component_logs_days,omitempty"`
 	RunVacuum             *bool `json:"run_vacuum,omitempty"`
 }
 
@@ -59,6 +60,9 @@ func (c HousekeepConfig) normalized() HousekeepConfig {
 	if out.DeviceOutboxDays <= 0 {
 		out.DeviceOutboxDays = 30
 	}
+	if out.ComponentLogsDays <= 0 {
+		out.ComponentLogsDays = 7
+	}
 	return out
 }
 
@@ -76,6 +80,7 @@ type HousekeepReport struct {
 	DeviceOutboxEventsPruned int64     `json:"device_outbox_events_pruned"`
 	TelegramRefsPruned       int64     `json:"telegram_refs_pruned"`
 	ProactiveTurnsPruned     int64     `json:"proactive_turns_pruned"`
+	ComponentLogsPruned      int64     `json:"component_logs_pruned"`
 	VacuumRan                bool      `json:"vacuum_ran"`
 	VacuumStatements         []string  `json:"vacuum_statements,omitempty"`
 }
@@ -113,6 +118,7 @@ func RunDBHousekeep(
 	cutTasks := now.AddDate(0, 0, -cfg.TerminalTasksDays)
 	cutAudit := now.AddDate(0, 0, -cfg.RetrievalAuditDays)
 	cutDevOutbox := now.AddDate(0, 0, -cfg.DeviceOutboxDays)
+	cutComponentLogs := now.AddDate(0, 0, -cfg.ComponentLogsDays)
 
 	type pruneRule struct {
 		name      string
@@ -178,6 +184,13 @@ func RunDBHousekeep(
 			cutoff:    cutSignals,
 			dest:      &rep.ProactiveTurnsPruned,
 		},
+		{
+			name:      "component_logs",
+			countSQL:  `SELECT COUNT(*) FROM component_logs WHERE ts < $1`,
+			deleteSQL: `DELETE FROM component_logs WHERE ts < $1`,
+			cutoff:    cutComponentLogs,
+			dest:      &rep.ComponentLogsPruned,
+		},
 	}
 
 	if dryRun {
@@ -229,6 +242,7 @@ func RunDBHousekeep(
 				`VACUUM (ANALYZE) task_events`,
 				`VACUUM (ANALYZE) memory_retrieval_audit`,
 				`VACUUM (ANALYZE) device_outbox_events`,
+				`VACUUM (ANALYZE) component_logs`,
 			}
 		case DialectSQLite:
 			stmts = []string{

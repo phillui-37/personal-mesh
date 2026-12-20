@@ -77,6 +77,19 @@ go run ./cmd/pm-mcp --role worker
 
 ---
 
+## Opt-In Per-Device Log Inspection & Retention
+
+Cockpit supports **opt-in centralized log inspection** across dynamic and intermittently offline devices without requiring shared filesystems:
+
+- **Per-device log worker (`internal/logagent`)**: each host manages its own local allowlisted component log files, checkpoints (rotation/truncation-safe), on-device secret redaction, and bounded offline spool (`log_agent_spool.jsonl`). Run embedded inside `companiond` via `log_agent` in `companion.json`, or standalone on headless nodes via:
+  ```bash
+  go run ./cmd/assistantctl log-worker --config deploy/config/log-worker.example.json
+  ```
+- **Bounded central storage & retention**: `assistant-core` keeps ingestion disabled by default (`cockpit.log_ingest.enabled=false`) and hot-reloads opt-in settings (`min_level`, `retention_days`, `max_entries_per_source`) from Cockpit **Settings → Cockpit**. SQLite deployments isolate logs in a dedicated `<state_dir>/logs.db` WAL database (PostgreSQL uses `migrations/023_component_logs.sql`), double-redact on ingest, bind `device_id` to the authenticated device token, and prune expired/capped entries via `RunDBHousekeep`.
+- **Cockpit query & offline post-mortem**: `GET /v1/cockpit/logs/sources` and `GET /v1/cockpit/logs/query` provide indexed server-side filtering by device, component, level, time window, keyword, and cursor pagination—retaining historical logs even when a device or component is currently down, while preserving legacy local `cockpit.log_dir` file tailing as a fallback.
+
+---
+
 ## Dreaming v2: Raw Ground-Truth Verification & Dual-Track Memory Search
 
 Offline consolidation (`internal/dreaming`) and Lane 1 memory queries (`MemoryQuerySkill` / `/memory`) combine compiled semantic memory with secret-scrubbed Layer 1 raw history (`StoreGroundTruthSource`):

@@ -79,6 +79,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = runInspection(args, stdout, stderr)
 	case "epoch":
 		err = runEpochGovernance(args, stdout, stderr)
+	case "log-worker":
+		err = runLogWorker(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return 0
@@ -108,7 +110,7 @@ Commands:
   memory materialize [--max-index-lines 200]
   dream run          [--force] [--signals-file PATH] [--hub-url URL] [--model pool/local-strong] [--min-interval 24h] [--min-signals 5] [--max-index-lines 200] [--run-id ID] [--json]
   dream rollback     --run-id ID [--max-index-lines 200]
-  config validate    --file PATH [--kind assistant|hub|edge|companion]
+  config validate    --file PATH [--kind assistant|hub|edge|companion|log-worker]
   handoff submit     [--companion-url URL] --file PATH
   handoff list       [--companion-url URL]
   handoff get        [--companion-url URL] ID
@@ -123,7 +125,8 @@ Commands:
   epoch reissue      [--companion-url URL] [--base-revision N] MUTATION-ID
   trace get          [--companion-url URL] TURN-ID
   hub status         [--hub-url URL] [--token-env ENV]
-  guard status       [--edge-url URL] [--token-env ENV]`)
+  guard status       [--edge-url URL] [--token-env ENV]
+  log-worker         --config PATH [--once]`)
 }
 
 func runMemory(args []string, defaultDir string, stdout, stderr io.Writer) error {

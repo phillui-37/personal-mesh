@@ -132,6 +132,16 @@ func (d *Daemon) GetLocalCockpitLogs(ctx context.Context, service string, lines 
 	return d.client.GetCockpitLogs(ctx, service, lines)
 }
 
+// GetLocalCockpitLogSources proxies GET /v1/cockpit/logs/sources for multi-device log inspection.
+func (d *Daemon) GetLocalCockpitLogSources(ctx context.Context) (json.RawMessage, error) {
+	return d.client.GetCockpitLogSources(ctx)
+}
+
+// QueryLocalCockpitLogs proxies GET /v1/cockpit/logs/query with server-side filters.
+func (d *Daemon) QueryLocalCockpitLogs(ctx context.Context, rawQuery string) (json.RawMessage, error) {
+	return d.client.QueryCockpitLogs(ctx, rawQuery)
+}
+
 // GetLocalTaskDetail proxies GET /v1/tasks/{id} for the click-to-audit trace viewer.
 func (d *Daemon) GetLocalTaskDetail(ctx context.Context, taskID string) (TaskDetailDoc, error) {
 	return d.client.GetTaskDetail(ctx, taskID)

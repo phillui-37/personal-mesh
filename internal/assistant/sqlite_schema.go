@@ -14,6 +14,9 @@ func EnsureSQLiteSchema(ctx context.Context, db *sql.DB) error {
 	if _, err = tx.ExecContext(ctx, sqliteSchema); err != nil {
 		return err
 	}
+	if _, err = tx.ExecContext(ctx, sqliteComponentLogsSchema); err != nil {
+		return err
+	}
 	// Older databases retain their original CHECK constraint after CREATE IF NOT EXISTS.
 	var legacy bool
 	if err := tx.QueryRowContext(ctx, `SELECT instr(sql, '''uncertain''') = 0 OR instr(sql, '''dropped''') = 0 FROM sqlite_schema WHERE type='table' AND name='outbox_actions'`).Scan(&legacy); err != nil {
@@ -1200,4 +1203,47 @@ CREATE TABLE IF NOT EXISTS memory_claim_tags (
 
 CREATE INDEX IF NOT EXISTS idx_memory_claim_tags_tag
     ON memory_claim_tags (tag_id, memory_id);
+`
+
+// EnsureSQLiteComponentLogSchema initializes the opt-in component log tables and indexes
+// on a dedicated SQLite database (e.g. logs.db) or a shared SQLite database.
+func EnsureSQLiteComponentLogSchema(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, sqliteComponentLogsSchema)
+	return err
+}
+
+const sqliteComponentLogsSchema = `
+CREATE TABLE IF NOT EXISTS component_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id   TEXT NOT NULL,
+    component   TEXT NOT NULL,
+    ts          TEXT NOT NULL,
+    ingested_at TEXT NOT NULL,
+    level       TEXT NOT NULL,
+    message     TEXT NOT NULL,
+    attrs_json  TEXT NOT NULL DEFAULT '{}',
+    source_file TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_component_logs_ts
+    ON component_logs (ts DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_component_logs_dev_comp_ts
+    ON component_logs (device_id, component, ts DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_component_logs_level_ts
+    ON component_logs (level, ts DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS component_log_sources (
+    device_id        TEXT NOT NULL,
+    component        TEXT NOT NULL,
+    last_log_at      TEXT NOT NULL,
+    last_ingested_at TEXT NOT NULL,
+    last_level       TEXT NOT NULL DEFAULT 'INFO',
+    entry_count      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (device_id, component)
+);
+
+CREATE INDEX IF NOT EXISTS idx_component_log_sources_last
+    ON component_log_sources (last_log_at DESC);
 `

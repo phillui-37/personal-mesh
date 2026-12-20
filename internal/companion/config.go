@@ -8,21 +8,23 @@ import (
 	"time"
 
 	"github.com/phillui-37/personal-mesh/internal/assistant"
+	"github.com/phillui-37/personal-mesh/internal/logagent"
 	"github.com/phillui-37/personal-mesh/pkg/config"
 )
 
 type Config struct {
-	ListenAddr       string `json:"listen_addr"`
-	AllowNonLoopback bool   `json:"allow_non_loopback,omitempty"`
-	ServerURL        string `json:"server_url"`
-	AuthTokenEnv     string `json:"auth_token_env,omitempty"`
-	OwnerID          string `json:"owner_id"`
-	DeviceID         string `json:"device_id"`
-	Actor            string `json:"actor,omitempty"`
-	StateDir         string `json:"state_dir"`
-	SyncIntervalMS   int    `json:"sync_interval_ms,omitempty"`
-	HTTPTimeoutMS    int    `json:"http_timeout_ms,omitempty"`
-	LogLevel         string `json:"log_level,omitempty"`
+	ListenAddr       string           `json:"listen_addr"`
+	AllowNonLoopback bool             `json:"allow_non_loopback,omitempty"`
+	ServerURL        string           `json:"server_url"`
+	AuthTokenEnv     string           `json:"auth_token_env,omitempty"`
+	OwnerID          string           `json:"owner_id"`
+	DeviceID         string           `json:"device_id"`
+	Actor            string           `json:"actor,omitempty"`
+	StateDir         string           `json:"state_dir"`
+	SyncIntervalMS   int              `json:"sync_interval_ms,omitempty"`
+	HTTPTimeoutMS    int              `json:"http_timeout_ms,omitempty"`
+	LogLevel         string           `json:"log_level,omitempty"`
+	LogAgent         *logagent.Config `json:"log_agent,omitempty"`
 }
 
 // LoadConfig applies defaults and validates strict JSON without resolving secrets.
@@ -57,6 +59,18 @@ func (c *Config) ApplyDefaults() {
 	if strings.TrimSpace(c.LogLevel) == "" {
 		c.LogLevel = "info"
 	}
+	if c.LogAgent != nil {
+		if strings.TrimSpace(c.LogAgent.ServerURL) == "" {
+			c.LogAgent.ServerURL = c.ServerURL
+		}
+		if strings.TrimSpace(c.LogAgent.DeviceID) == "" {
+			c.LogAgent.DeviceID = c.DeviceID
+		}
+		if strings.TrimSpace(c.LogAgent.StateDir) == "" {
+			c.LogAgent.StateDir = c.StateDir
+		}
+		c.LogAgent.ApplyDefaults()
+	}
 }
 
 func (c Config) Validate() error {
@@ -89,6 +103,11 @@ func (c Config) Validate() error {
 	}
 	if _, err := assistant.ParseLogLevel(c.LogLevel); err != nil {
 		return err
+	}
+	if c.LogAgent != nil {
+		if err := c.LogAgent.Validate(false); err != nil {
+			return err
+		}
 	}
 	return nil
 }
