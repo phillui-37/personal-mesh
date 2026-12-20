@@ -58,6 +58,7 @@ required_configs=(
   companion.example.json
   edge.example.json
   hub.example.json
+  log-worker.example.json
 )
 
 # Fast single-process path when python3 is available (avoids ~1,400 forks per run).

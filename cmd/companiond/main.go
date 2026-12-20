@@ -16,6 +16,7 @@ import (
 
 	"github.com/phillui-37/personal-mesh/internal/assistant"
 	"github.com/phillui-37/personal-mesh/internal/companion"
+	"github.com/phillui-37/personal-mesh/internal/logagent"
 	"github.com/phillui-37/personal-mesh/pkg/config"
 	"github.com/phillui-37/personal-mesh/pkg/logging"
 )
@@ -97,6 +98,13 @@ func run(args []string) error {
 	defer stop()
 
 	go daemon.Run(ctx)
+	if cfg.LogAgent != nil && cfg.LogAgent.Enabled {
+		logWorker, werr := logagent.NewWorker(*cfg.LogAgent, token, []string{token}, logger)
+		if werr != nil {
+			return werr
+		}
+		go logWorker.Run(ctx)
+	}
 	go func() {
 		if err := server.Serve(listener); err != nil &&
 			!errors.Is(err, http.ErrServerClosed) {

@@ -17,6 +17,7 @@ import (
 	"github.com/phillui-37/personal-mesh/internal/companion"
 	"github.com/phillui-37/personal-mesh/internal/edge"
 	"github.com/phillui-37/personal-mesh/internal/hub"
+	"github.com/phillui-37/personal-mesh/internal/logagent"
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
 
@@ -145,8 +146,9 @@ func TestPublishGateRejectsMissingBundleFiles(t *testing.T) {
 						}
 					})
 					out, err := runGate()
+					normalizedOut := regexp.MustCompile(`\r?\n\s*\|\s*`).ReplaceAllString(string(out), " ")
 					var exitErr *exec.ExitError
-					if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || !strings.Contains(string(out), ": "+path) {
+					if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || !strings.Contains(normalizedOut, ": "+path) {
 						t.Fatalf("gate should reject missing %s: %v\n%s", path, err, out)
 					}
 				})
@@ -164,6 +166,7 @@ func TestDeployExampleConfigsMatchCanonicalStrictSchemas(t *testing.T) {
 		{"hub", validateWith(hub.LoadConfig)},
 		{"edge", validateWith(edge.LoadConfig)},
 		{"companion", validateWith(companion.LoadConfig)},
+		{"log-worker", validateWith(logagent.LoadConfig)},
 	} {
 		t.Run(example.kind, func(t *testing.T) {
 			path := filepath.Join("..", "deploy", "config", example.kind+".example.json")

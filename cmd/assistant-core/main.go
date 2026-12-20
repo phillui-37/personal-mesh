@@ -281,6 +281,8 @@ func runContext(ctx context.Context, args []string) error {
 	}
 	var sqlDB *sql.DB
 	var dbDialect assistant.DBDialect
+	var componentLogStore *assistant.ComponentLogStore
+	var separateLogDB bool
 	if dsn == "" && cfg.StateDir != "" {
 		dsn = filepath.Join(cfg.StateDir, "assistant.db")
 	}
@@ -292,6 +294,17 @@ func runContext(ctx context.Context, args []string) error {
 		defer db.Close()
 		sqlDB = db
 		dbDialect = dialect
+		if dialect == assistant.DialectSQLite && strings.TrimSpace(cfg.StateDir) != "" {
+			logDB, lerr := assistant.OpenSQLiteComponentLogDB(ctx, filepath.Join(cfg.StateDir, "logs.db"))
+			if lerr != nil {
+				return fmt.Errorf("open component logs database: %w", lerr)
+			}
+			defer logDB.Close()
+			componentLogStore = assistant.NewComponentLogStore(logDB, assistant.DialectSQLite)
+			separateLogDB = true
+		} else {
+			componentLogStore = assistant.NewComponentLogStore(db, dialect)
+		}
 		store, err = assistant.NewSQLStore(db)
 		if err != nil {
 			return err
@@ -543,11 +556,35 @@ func runContext(ctx context.Context, args []string) error {
 	}
 	wireDispatcherReplyTracking(dispatcher, telegramRefs, proactiveStore, logger)
 	if sqlDB != nil {
-		apiServer.SetHousekeepRunner(func(hctx context.Context, dryRun bool) (assistant.HousekeepReport, error) {
+		runHousekeepAll := func(hctx context.Context, dryRun bool, now time.Time) (assistant.HousekeepReport, error) {
 			hkMu.RLock()
 			curHK := hkCfg
 			hkMu.RUnlock()
-			return assistant.RunDBHousekeep(hctx, sqlDB, dbDialect, curHK, dryRun, time.Now().UTC())
+			cockpitLive, _ := apiServer.CurrentCockpitConfigAndSecrets()
+			normIngest := cockpitLive.LogIngest.Normalized()
+			if curHK.ComponentLogsDays <= 0 {
+				curHK.ComponentLogsDays = normIngest.RetentionDays
+			}
+			rep, err := assistant.RunDBHousekeep(hctx, sqlDB, dbDialect, curHK, dryRun, now)
+			if err != nil {
+				return rep, err
+			}
+			if componentLogStore != nil && (separateLogDB || !dryRun) {
+				runVac := separateLogDB && (curHK.RunVacuum == nil || *curHK.RunVacuum)
+				pruneDays := curHK.ComponentLogsDays
+				if normIngest.RetentionDays > 0 && (pruneDays <= 0 || normIngest.RetentionDays < pruneDays) {
+					pruneDays = normIngest.RetentionDays
+				}
+				lrep, lerr := componentLogStore.Prune(hctx, pruneDays, normIngest.MaxEntriesPerSource, dryRun, runVac, now)
+				if lerr != nil {
+					return rep, lerr
+				}
+				rep.ComponentLogsPruned += lrep.ExpiredPruned + lrep.CappedPruned
+			}
+			return rep, nil
+		}
+		apiServer.SetHousekeepRunner(func(hctx context.Context, dryRun bool) (assistant.HousekeepReport, error) {
+			return runHousekeepAll(hctx, dryRun, time.Now().UTC())
 		})
 		if hkCfg.Enabled == nil || *hkCfg.Enabled {
 			intervalHours := hkCfg.IntervalHours
@@ -562,10 +599,7 @@ func runContext(ctx context.Context, args []string) error {
 					case <-ctx.Done():
 						return
 					case nowTick := <-ticker.C:
-						hkMu.RLock()
-						curHK := hkCfg
-						hkMu.RUnlock()
-						rep, herr := assistant.RunDBHousekeep(ctx, sqlDB, dbDialect, curHK, false, nowTick.UTC())
+						rep, herr := runHousekeepAll(ctx, false, nowTick.UTC())
 						if herr != nil {
 							logger.Warn("scheduled db housekeeping failed", "dialect", dbDialect, "error", herr.Error())
 							continue
@@ -576,12 +610,16 @@ func runContext(ctx context.Context, args []string) error {
 							"dlq_pruned", rep.DeadLetterSignalsPruned,
 							"outbox_pruned", rep.TerminalOutboxPruned,
 							"tasks_pruned", rep.TerminalTasksPruned,
+							"component_logs_pruned", rep.ComponentLogsPruned,
 							"vacuum_ran", rep.VacuumRan,
 							"duration_ms", rep.DurationMS)
 					}
 				}
 			}()
 		}
+	}
+	if componentLogStore != nil {
+		apiServer.SetComponentLogStore(componentLogStore)
 	}
 	webReplyFeed := assistant.NewWebReplyFeed(cfg.StateDir)
 	if err := apiServer.ConfigureDeviceProfiles(cfg.StateDir, singleOwnerID(deviceTokens), cfg.DeviceTokens, cfg.RouteProbeURLs); err != nil {
