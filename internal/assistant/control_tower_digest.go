@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -270,6 +271,19 @@ type digestRun struct {
 	opsSent, personalSent bool
 }
 
+func parseDigestHHMM(raw string) (int, int, bool) {
+	parts := strings.Split(strings.TrimSpace(raw), ":")
+	if len(parts) != 2 || len(parts[0]) != 2 || len(parts[1]) != 2 {
+		return 0, 0, false
+	}
+	h, err1 := strconv.Atoi(parts[0])
+	m, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+		return 0, 0, false
+	}
+	return h, m, true
+}
+
 func (run *digestRun) tick(ctx context.Context, s *Server, now time.Time) error {
 	at, hours := s.digestSchedule()
 	at = strings.TrimSpace(at)
@@ -277,18 +291,28 @@ func (run *digestRun) tick(ctx context.Context, s *Server, now time.Time) error 
 	if at == "" || owner == "" {
 		return nil
 	}
+	atHour, atMin, ok := parseDigestHHMM(at)
+	if !ok {
+		return nil
+	}
 	loc, err := time.LoadLocation(hours.Timezone)
 	if err != nil {
 		return err
 	}
 	local := now.In(loc)
-	// Keep a late-evening slot alive past midnight until quiet hours end.
-	slot := local
-	if local.Format("15:04") < at {
-		if !(hours.Start > hours.End && at >= hours.Start) {
+	// Derive the logical slot from the scheduled occurrence rather than the current calendar date,
+	// keeping a quiet-hours-deferred occurrence alive past midnight until both sections deliver.
+	todayAt := time.Date(local.Year(), local.Month(), local.Day(), atHour, atMin, 0, 0, loc)
+	slot := todayAt
+	if local.Before(todayAt) {
+		yesterdayAt := todayAt.AddDate(0, 0, -1)
+		yesterdayKey := yesterdayAt.Format(time.DateOnly)
+		inFlight := run.slot == yesterdayKey && (!run.opsSent || !run.personalSent)
+		quietAtScheduled, qerr := hours.ActiveAt(yesterdayAt)
+		if !inFlight && (qerr != nil || !quietAtScheduled) {
 			return nil
 		}
-		slot = local.AddDate(0, 0, -1)
+		slot = yesterdayAt
 	}
 	key := slot.Format(time.DateOnly)
 	if run.slot != key {
