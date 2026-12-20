@@ -534,6 +534,8 @@ func runContext(ctx context.Context, args []string) error {
 	}
 	var holdAllNonOwnerMu sync.RWMutex
 	holdAllNonOwnerIssues := cfg.GitHubWebhook.HoldAllNonOwnerIssues
+	var issueGuardMu sync.RWMutex
+	issueGuardModels := append([]string(nil), cfg.IssueGuardModels...)
 	telegramRefs := assistant.NewTelegramMessageRefStore(sqlDB)
 	proactiveStore := assistant.NewProactiveStore(sqlDB)
 	if rerr := proactiveStore.ReconcilePendingTurns(ctx); rerr != nil {
@@ -776,7 +778,7 @@ func runContext(ctx context.Context, args []string) error {
 			}
 		}
 		var guardReviewer assistant.IssueGuardReviewer
-		if len(cfg.IssueGuardModels) > 0 {
+		if strings.TrimSpace(cfg.ModelHubURL) != "" {
 			guardReviewer = assistant.NewOpenAIIssueGuardReviewer(cfg.ModelHubURL, hubToken)
 		}
 		fleetOwner := singleOwnerID(deviceTokens)
@@ -1037,6 +1039,11 @@ func runContext(ctx context.Context, args []string) error {
 			Breaker:              workerBreaker,
 			Affinity:             affinityStore,
 			IssueGuardModels:     cfg.IssueGuardModels,
+			IssueGuardModelsFn: func() []string {
+				issueGuardMu.RLock()
+				defer issueGuardMu.RUnlock()
+				return append([]string(nil), issueGuardModels...)
+			},
 			GuardReviewer:        guardReviewer,
 			AllowedRepos:         allowedRepos,
 			DispatchAllowed:      dispatchAllowed,
@@ -1473,6 +1480,8 @@ func runContext(ctx context.Context, args []string) error {
 		replyConsumers:        replyConsumers.all,
 		holdAllNonOwnerMu:     &holdAllNonOwnerMu,
 		holdAllNonOwnerIssues: &holdAllNonOwnerIssues,
+		issueGuardMu:          &issueGuardMu,
+		issueGuardModels:      &issueGuardModels,
 		contextFreezeMu:           &contextFreezeMu,
 		memoryDisabled:            &memoryDisabled,
 		personaDisabled:           &personaDisabled,
@@ -1934,8 +1943,9 @@ type backendPoolOptions struct {
 	Dream             assistant.DreamHandler
 	Breaker           *assistant.WorkerCircuitBreaker
 	Affinity          *assistant.WorkerAffinityStore
-	IssueGuardModels  []string
-	GuardReviewer     assistant.IssueGuardReviewer
+	IssueGuardModels   []string
+	IssueGuardModelsFn func() []string
+	GuardReviewer      assistant.IssueGuardReviewer
 	AllowedRepos      []string
 	DispatchAllowed   func(string) bool
 	ReleaseDAGs       map[string]assistant.GitHubReleaseDAGConfig
@@ -1986,6 +1996,13 @@ func effectiveNotifications(opts backendPoolOptions) assistant.NotificationsConf
 
 func effectiveHoldAllNonOwner(opts backendPoolOptions) bool {
 	return opts.HoldAllNonOwnerIssuesFn != nil && opts.HoldAllNonOwnerIssuesFn()
+}
+
+func effectiveIssueGuardModels(opts backendPoolOptions) []string {
+	if opts.IssueGuardModelsFn != nil {
+		return opts.IssueGuardModelsFn()
+	}
+	return opts.IssueGuardModels
 }
 
 func buildReconcilerHoldSignal(iss assistant.GitHubIssueSnapshot, now time.Time) (contracts.Signal, error) {
@@ -3652,7 +3669,7 @@ func buildBackendPoolHandlerWithOptions(
 					Body:            ghMeta.Body,
 					ExistingTitles:  existingTitles,
 					HoldAllNonOwner: effectiveHoldAllNonOwner(opts),
-				}, opts.IssueGuardModels, opts.GuardReviewer, nil)
+				}, effectiveIssueGuardModels(opts), opts.GuardReviewer, nil)
 				switch screen.Decision {
 				case assistant.ScreenReject:
 					logger.Info("rejected github issue during screening",

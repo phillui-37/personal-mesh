@@ -2691,6 +2691,56 @@ func TestRuntimeHotReloadRefs_NotificationsAndHoldAllNonOwner(t *testing.T) {
 	}
 }
 
+func TestRuntimeHotReloadRefs_IssueGuardModels(t *testing.T) {
+	ctx := context.Background()
+	var guardMu sync.RWMutex
+	guardModels := []string{"opencode-go/claude-haiku-5-5", "kimi-code/k3.1-pro"}
+
+	refs := &runtimeHotReloadRefs{
+		issueGuardMu:     &guardMu,
+		issueGuardModels: &guardModels,
+	}
+	poolOpts := backendPoolOptions{
+		IssueGuardModels: guardModels,
+		IssueGuardModelsFn: func() []string {
+			guardMu.RLock()
+			defer guardMu.RUnlock()
+			return append([]string(nil), guardModels...)
+		},
+	}
+
+	eff := assistant.Config{
+		IssueGuardModels: []string{"zcode/GLM-5.3-Flash", "codex/gpt-6-luna", "deepseek/deepseek-flash"},
+	}
+	hot, restart := refs.apply(ctx, eff, []string{"issue_guard_models"})
+	if len(hot) != 1 || hot[0] != "issue_guard_models" {
+		t.Fatalf("expected issue_guard_models in hotReloaded, got %+v", hot)
+	}
+	if len(restart) != 0 {
+		t.Fatalf("expected issue_guard_models NOT to require restart, got %+v", restart)
+	}
+	got := effectiveIssueGuardModels(poolOpts)
+	if len(got) != 3 || got[0] != "zcode/GLM-5.3-Flash" || got[1] != "codex/gpt-6-luna" || got[2] != "deepseek/deepseek-flash" {
+		t.Fatalf("expected hot-reloaded issue_guard_models, got %+v", got)
+	}
+	// Mutating the returned slice must not affect internal state.
+	got[0] = "mutated/model"
+	got2 := effectiveIssueGuardModels(poolOpts)
+	if got2[0] != "zcode/GLM-5.3-Flash" {
+		t.Fatalf("expected cloned slice from effectiveIssueGuardModels, got %+v", got2)
+	}
+
+	// Clearing issue_guard_models hot-reloads to empty.
+	eff.IssueGuardModels = nil
+	hotEmpty, restartEmpty := refs.apply(ctx, eff, []string{"issue_guard_models"})
+	if len(hotEmpty) != 1 || hotEmpty[0] != "issue_guard_models" || len(restartEmpty) != 0 {
+		t.Fatalf("expected empty issue_guard_models to hot-reload cleanly, got hot=%+v restart=%+v", hotEmpty, restartEmpty)
+	}
+	if gotEmpty := effectiveIssueGuardModels(poolOpts); len(gotEmpty) != 0 {
+		t.Fatalf("expected empty effectiveIssueGuardModels, got %+v", gotEmpty)
+	}
+}
+
 func TestRuntimeHotReloadRefs_FallbackModelAndContextFreeze(t *testing.T) {
 	ctx := context.Background()
 	modelClient := assistant.NewOpenAIModelClient("http://127.0.0.1:14000", "", "pool/local-fast")
