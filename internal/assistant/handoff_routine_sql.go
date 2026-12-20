@@ -380,7 +380,8 @@ func (s *SQLLedger) GetRoutineVersion(ctx context.Context, identity DeviceIdenti
 
 func (s *SQLLedger) ListPendingOccurrences(ctx context.Context, identity DeviceIdentity, routineID string) ([]contracts.Occurrence, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT owner_id,routine_id,version,scheduled_for,deadline,state,reason,handoff_id
-		FROM routine_occurrences WHERE owner_id=$1 AND routine_id=$2 AND state IN ('scheduled','deferred','uncertain') ORDER BY scheduled_for ASC`, identity.OwnerID, routineID)
+		FROM routine_occurrences WHERE owner_id=$1 AND routine_id=$2
+		AND (state IN ('scheduled','deferred','uncertain') OR (state='dispatched' AND reason='')) ORDER BY scheduled_for ASC`, identity.OwnerID, routineID)
 	if err != nil { return nil, err }
 	defer rows.Close()
 	out := []contracts.Occurrence{}
@@ -390,6 +391,21 @@ func (s *SQLLedger) ListPendingOccurrences(ctx context.Context, identity DeviceI
 		out = append(out, occurrence)
 	}
 	return out, rows.Err()
+}
+
+func (s *SQLLedger) recordRoutineOutcome(ctx context.Context, _ PrivilegeStore, h contracts.Handoff, outcome CapabilityOutcome) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil { return ErrPrivilegeStore }
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE routine_occurrences SET reason=$3 WHERE owner_id=$1 AND handoff_id=$2
+		AND state IN ('uncertain','dispatched') AND reason=''`, h.OwnerID, h.HandoffID, "dagu_"+string(outcome))
+	if err != nil { return ErrPrivilegeStore }
+	changed, err := result.RowsAffected()
+	if err != nil { return ErrPrivilegeStore }
+	if changed == 0 { return nil }
+	if _, err := changeCapabilityTx(ctx, tx, "dagu", "routine:"+h.DaguDAG, recordOutcome(outcome)); err != nil { return err }
+	if tx.Commit() != nil { return ErrPrivilegeStore }
+	return nil
 }
 
 func (s *SQLLedger) ListRoutines(ctx context.Context, identity DeviceIdentity) ([]contracts.Routine, error) {

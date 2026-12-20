@@ -87,7 +87,7 @@ func OwnerCommandCatalog() []OwnerCommandSpec {
 		{
 			Command:     "approve",
 			Usage:       "/approve <task_id> [note]",
-			Description: "Approve a task waiting for confirmation",
+			Description: "Approve a waiting task or one local reminder proposal",
 		},
 		{
 			Command:     "edit",
@@ -97,7 +97,7 @@ func OwnerCommandCatalog() []OwnerCommandSpec {
 		{
 			Command:     "reject",
 			Usage:       "/reject <task_id> [note]",
-			Description: "Reject and cancel a waiting task",
+			Description: "Reject a waiting task or one local reminder proposal",
 		},
 		{
 			Command:     "cancel",
@@ -206,6 +206,7 @@ func ParseOwnerCommand(text string) (OwnerCommand, bool) {
 
 // ReceptionistOptions configures optional deterministic providers for Lane 1 commands.
 type ReceptionistOptions struct {
+	reminderClock         func() time.Time
 	WorkingMemory         *WorkingMemory
 	DeviceStatus          DeviceStatusProvider
 	AuthorizedOwnerID     string
@@ -274,6 +275,7 @@ func DefaultReceptionistWithOptions(
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	opts.reminderClock = nowFn
 	return func(ctx context.Context, stored StoredSignal) (outcome TriageOutcome, outcomeErr error) {
 		sig := stored.Signal
 		now := nowFn()
@@ -1680,6 +1682,44 @@ func handleOwnerCommand(ctx context.Context, store PriorityQueueStore, sig contr
 			return TriageOutcome{
 				Reply: &ReplyPayload{Text: fmt.Sprintf("請指定 task ID：/%s <task_id>", cmd.Kind)},
 			}, nil
+		}
+		if (cmd.Kind == "approve" || cmd.Kind == "reject") && strings.HasPrefix(cmd.TaskID, reminderProposalPrefix) {
+			owner := strings.TrimSpace(opts.AuthorizedOwnerID)
+			if owner == "" || !canReadOwnerMemory(sig, opts) {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "Unauthorized: a private owner conversation is required."}}, nil
+			}
+			if cmd.Note != "" {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "請逐個審批提醒，每次只提供一個提案 ID。"}}, nil
+			}
+			reminders, ok := store.(ReminderStore)
+			if !ok {
+				return TriageOutcome{Reply: &ReplyPayload{Text: "本機提醒未啟用。"}}, nil
+			}
+			clock := opts.reminderClock
+			if clock == nil {
+				clock = func() time.Time { return now }
+			}
+			var err error
+			var reply string
+			if cmd.Kind == "approve" {
+				var reminder Reminder
+				reminder, err = reminders.ApproveReminderProposal(ctx, owner, cmd.TaskID, clock)
+				reply = fmt.Sprintf("已批准提醒提案 %s。收據 %s。", reminder.ApprovalID, reminder.ReceiptID)
+			} else {
+				_, err = reminders.RejectReminderProposal(ctx, owner, cmd.TaskID, clock)
+				reply = fmt.Sprintf("已拒絕提醒提案 %s。", cmd.TaskID)
+			}
+			switch {
+			case errors.Is(err, ErrReminderDisabled):
+				reply = "建立本機提醒需要 L2 或更高權限。"
+			case errors.Is(err, ErrApprovalExpired), errors.Is(err, ErrReminderStale):
+				reply = "提醒提案已過期或已失效，請重新提交。"
+			case errors.Is(err, ErrReminderNotFound), errors.Is(err, ErrReminderDecided):
+				reply = "提醒提案已處理或搵唔到。"
+			case err != nil:
+				reply = "暫時無法處理提醒提案，請重試。"
+			}
+			return TriageOutcome{Reply: &ReplyPayload{Text: reply}}, nil
 		}
 		if (cmd.Kind == "approve" || cmd.Kind == "reject") && strings.HasPrefix(cmd.TaskID, "seprop-") {
 			if !canReadOwnerMemory(sig, opts) {

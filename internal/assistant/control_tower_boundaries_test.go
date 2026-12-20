@@ -515,7 +515,9 @@ func TestControlTowerOwnerAPI(t *testing.T) {
 		if err := json.Unmarshal([]byte(call("owner-device", "", 200)), &overview); err != nil {
 			t.Fatal(err)
 		}
-		if len(overview.Personal.Capabilities) != 1 || overview.Personal.Capabilities[0].Level != contracts.PrivilegeL0 {
+		if len(overview.Personal.Capabilities) != 2 || overview.Personal.Capabilities[0].Level != contracts.PrivilegeL0 ||
+			overview.Personal.Capabilities[1].Action != "reminder.create" || overview.Personal.Capabilities[1].Level != contracts.PrivilegeL0 ||
+			overview.Personal.Capabilities[1].Domain != contracts.DomainPersonal {
 			t.Fatalf("placeholder %+v", overview)
 		}
 		if rows, err := store.ListCapabilities(ctx); err != nil || len(rows) != 0 {
@@ -560,7 +562,7 @@ func TestControlTowerOwnerAPI(t *testing.T) {
 		if o.Workers.Total != 2 || o.Workers.Online != 1 || o.ActiveTaskCount != 1 || o.PendingApprovalCount != 1 || len(o.PendingApprovals) != 1 || o.PendingApprovals[0].ID != "build" || len(o.RecentTasks) != 1 || len(o.Capabilities) != 1 || len(o.Recommendations) != 0 {
 			t.Fatalf("Ops %+v", o)
 		}
-		if len(p.Capabilities) != 1 || p.Capabilities[0].Level != contracts.PrivilegeL1 || p.Capabilities[0].Telemetry.PollCount != 7 || p.Capabilities[0].Telemetry.OwnerActions != 0 || len(p.Recommendations) != 1 || p.Recommendations[0].Reason != "polling_without_actions" {
+		if len(p.Capabilities) != 2 || p.Capabilities[0].Level != contracts.PrivilegeL1 || p.Capabilities[0].Telemetry.PollCount != 7 || p.Capabilities[0].Telemetry.OwnerActions != 0 || len(p.Recommendations) != 1 || p.Recommendations[0].Reason != "polling_without_actions" {
 			t.Fatalf("Personal %+v", p)
 		}
 		if after, err := store.ListCapabilities(ctx); err != nil || !reflect.DeepEqual(before, after) {

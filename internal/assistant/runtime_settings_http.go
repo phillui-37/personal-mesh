@@ -11,12 +11,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/phillui-37/personal-mesh/adapters/consumers/reply"
 )
 
 const maxRuntimeSettingsBodyBytes = 256 << 10
 
 // RuntimeSettingsOptions configures the Server's Cockpit Settings control plane.
 type RuntimeSettingsOptions struct {
+	DigestSchedule func() (string, reply.QuietHours)
 	BaseConfig    Config
 	Store         *RuntimeSettingsStore
 	Secrets       *RuntimeSecretStore
@@ -30,6 +33,7 @@ type RuntimeSettingsOptions struct {
 // RuntimeSettingsController coordinates versioned runtime settings persistence,
 // write-only secrets, discovery, and live hot-reload hooks.
 type RuntimeSettingsController struct {
+	digestSchedule func() (string, reply.QuietHours)
 	mu            sync.RWMutex
 	base          Config
 	store         *RuntimeSettingsStore
@@ -63,6 +67,7 @@ func (s *Server) SetRuntimeSettings(opts RuntimeSettingsOptions) {
 		envCopy[k] = v
 	}
 	ctrl := &RuntimeSettingsController{
+		digestSchedule: opts.DigestSchedule,
 		base:        opts.BaseConfig,
 		store:       opts.Store,
 		secrets:     opts.Secrets,
@@ -316,7 +321,7 @@ func (s *Server) handlePutRuntimeSecret(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":             name,
 		"status":           ctrl.secrets.Status(ctrl.envSecrets)[name],
-		"restart_required": []string{"secret." + name},
+		"restart_required": secretRestartRequired(name),
 	})
 }
 
@@ -342,7 +347,7 @@ func (s *Server) handleDeleteRuntimeSecret(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":             name,
 		"status":           ctrl.secrets.Status(ctrl.envSecrets)[name],
-		"restart_required": []string{"secret." + name},
+		"restart_required": secretRestartRequired(name),
 	})
 }
 

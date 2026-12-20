@@ -33,24 +33,39 @@ func (j CronJobConfig) IsEnabled() bool {
 	return j.Enabled == nil || *j.Enabled
 }
 
+// RoutineDAGAllowlist distinguishes an omitted legacy policy from an explicit
+// empty list (deny all). Never silently interpret JSON null as a legacy policy.
+type RoutineDAGAllowlist []string
+
+func (a *RoutineDAGAllowlist) UnmarshalJSON(data []byte) error {
+	var dags []string
+	if err := json.Unmarshal(data, &dags); err != nil || dags == nil {
+		return errors.New("consumers.routine_allowed_dags must be an array of DAG names")
+	}
+	*a = dags
+	return nil
+}
+
 // ConsumerEndpoints configures optional downstream consumer adapters wired into assistant-core.
 type ConsumerEndpoints struct {
-	DaguBaseURL          string `json:"dagu_base_url,omitempty"`
-	DaguTokenEnv         string `json:"dagu_token_env,omitempty"`
-	DaguPollSeconds      int    `json:"dagu_poll_seconds,omitempty"`
-	ComfyUIBaseURL       string `json:"comfyui_base_url,omitempty"`
-	ComfyUIGuardURL      string `json:"comfyui_guard_url,omitempty"`
-	ComfyUIWorkerID      string `json:"comfyui_worker_id,omitempty"`
-	ComfyUITokenEnv      string `json:"comfyui_token_env,omitempty"`
-	TelegramAPIBase      string `json:"telegram_api_base,omitempty"`
-	TelegramTokenEnv     string `json:"telegram_token_env,omitempty"`
-	ReplyEmailWebhookURL string `json:"reply_email_webhook_url,omitempty"`
-	ReplyEmailWebhookEnv string `json:"reply_email_webhook_token_env,omitempty"`
-	ReplyWebhookURL      string `json:"reply_webhook_url,omitempty"`
-	ReplyWebhookEnv      string `json:"reply_webhook_token_env,omitempty"`
-	QuietHoursStart      string `json:"quiet_hours_start,omitempty"`
-	QuietHoursEnd        string `json:"quiet_hours_end,omitempty"`
-	QuietHoursTimezone   string `json:"quiet_hours_timezone,omitempty"`
+	DaguBaseURL          string              `json:"dagu_base_url,omitempty"`
+	DaguTokenEnv         string              `json:"dagu_token_env,omitempty"`
+	DaguPollSeconds      int                 `json:"dagu_poll_seconds,omitempty"`
+	RoutineDaguTokenEnv  string              `json:"routine_dagu_token_env,omitempty"`
+	RoutineAllowedDAGs   RoutineDAGAllowlist `json:"routine_allowed_dags,omitzero"`
+	ComfyUIBaseURL       string              `json:"comfyui_base_url,omitempty"`
+	ComfyUIGuardURL      string              `json:"comfyui_guard_url,omitempty"`
+	ComfyUIWorkerID      string              `json:"comfyui_worker_id,omitempty"`
+	ComfyUITokenEnv      string              `json:"comfyui_token_env,omitempty"`
+	TelegramAPIBase      string              `json:"telegram_api_base,omitempty"`
+	TelegramTokenEnv     string              `json:"telegram_token_env,omitempty"`
+	ReplyEmailWebhookURL string              `json:"reply_email_webhook_url,omitempty"`
+	ReplyEmailWebhookEnv string              `json:"reply_email_webhook_token_env,omitempty"`
+	ReplyWebhookURL      string              `json:"reply_webhook_url,omitempty"`
+	ReplyWebhookEnv      string              `json:"reply_webhook_token_env,omitempty"`
+	QuietHoursStart      string              `json:"quiet_hours_start,omitempty"`
+	QuietHoursEnd        string              `json:"quiet_hours_end,omitempty"`
+	QuietHoursTimezone   string              `json:"quiet_hours_timezone,omitempty"`
 }
 
 // ProactiveApprovalsConfig controls proactive approval outreach (scoped to self-evolve proposals and GitHub approvals).
@@ -157,12 +172,13 @@ func (c TelegramReactionsConfig) IsOutboundEnabled() bool {
 
 // ProactiveConfig configures channel delivery priority, proactive approvals, proactive chat, and Telegram reactions.
 type ProactiveConfig struct {
-	ChannelOrder      []string                 `json:"channel_order,omitempty"` // default ["telegram", "web"]; "web" locked last
-	Timezone          string                   `json:"timezone,omitempty"`      // IANA timezone; falls back to consumers.quiet_hours_timezone then UTC
-	TelegramChatID    string                   `json:"telegram_chat_id,omitempty"`
-	Approvals         ProactiveApprovalsConfig `json:"approvals,omitempty"`
-	Chat              ProactiveChatConfig      `json:"chat,omitempty"`
-	TelegramReactions TelegramReactionsConfig  `json:"telegram_reactions,omitempty"`
+	ControlTowerDigestTime string                   `json:"control_tower_digest_time,omitempty"` // HH:MM local time, disabled when omitted
+	ChannelOrder           []string                 `json:"channel_order,omitempty"`             // default ["telegram", "web"]; "web" locked last
+	Timezone               string                   `json:"timezone,omitempty"`                  // IANA timezone; falls back to consumers.quiet_hours_timezone then UTC
+	TelegramChatID         string                   `json:"telegram_chat_id,omitempty"`
+	Approvals              ProactiveApprovalsConfig `json:"approvals,omitempty"`
+	Chat                   ProactiveChatConfig      `json:"chat,omitempty"`
+	TelegramReactions      TelegramReactionsConfig  `json:"telegram_reactions,omitempty"`
 }
 
 // EffectiveTimezone returns the effective IANA timezone name for proactive scheduling and quiet hours.
@@ -356,6 +372,7 @@ type Config struct {
 	LogLevel                string                   `json:"log_level,omitempty"`
 	DebugLogBodies          bool                     `json:"debug_log_bodies,omitempty"`
 	Consumers               ConsumerEndpoints        `json:"consumers,omitempty"`
+	Calendar                CalendarConfig           `json:"calendar,omitempty"`
 	CronJobs                []CronJobConfig          `json:"cron_jobs,omitempty"`
 	DeviceTokens            []DeviceTokenConfig      `json:"device_tokens,omitempty"`
 	StateDir                string                   `json:"state_dir,omitempty"`
@@ -613,6 +630,14 @@ func (c Config) Validate() error {
 	if err := c.Notifications.Validate(); err != nil {
 		return err
 	}
+	if err := c.Calendar.Validate(); err != nil {
+		return err
+	}
+	for i, dag := range c.Consumers.RoutineAllowedDAGs {
+		if !capabilityID.MatchString(dag) || !validCapabilityKey("dagu", "routine:"+dag) {
+			return fmt.Errorf("consumers.routine_allowed_dags[%d] must be an exact DAG name", i)
+		}
+	}
 	if tz := strings.TrimSpace(c.Consumers.QuietHoursTimezone); tz != "" {
 		if _, err := time.LoadLocation(tz); err != nil {
 			return fmt.Errorf("consumers.quiet_hours_timezone %q is invalid: %w", tz, err)
@@ -630,6 +655,9 @@ func (c Config) Validate() error {
 	}
 	if dt := strings.TrimSpace(c.Proactive.Approvals.SelfEvolveDigestTime); dt != "" && !hhmmRe.MatchString(dt) {
 		return errors.New("proactive.approvals.self_evolve_digest_time must be HH:MM (24-hour)")
+	}
+	if dt := strings.TrimSpace(c.Proactive.ControlTowerDigestTime); dt != "" && !hhmmRe.MatchString(dt) {
+		return errors.New("proactive.control_tower_digest_time must be HH:MM (24-hour)")
 	}
 	if c.Proactive.Approvals.ApprovalTTLHours < 0 || c.Proactive.Approvals.ApprovalTTLHours > 168 {
 		return errors.New("proactive.approvals.approval_ttl_hours must be between 1 and 168")

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
@@ -86,9 +87,14 @@ func validCapabilityKey(account, action string) bool {
 	return capabilityID.MatchString(account) && capabilityID.MatchString(action)
 }
 
+func personalCapability(account, action string) bool {
+	return account == defaultCalendarAccount && action == defaultCalendarAction ||
+		account == reminderAccount && action == reminderAction
+}
+
 func disabledPrivilege(account, action string) CapabilityPrivilege {
 	domain := contracts.DomainOps
-	if account == defaultCalendarAccount && action == defaultCalendarAction {
+	if personalCapability(account, action) {
 		domain = contracts.DomainPersonal
 	}
 	return CapabilityPrivilege{
@@ -117,7 +123,8 @@ func setPrivilege(domain contracts.Domain, level contracts.PrivilegeLevel, actor
 		p := &status.CapabilityPrivilege
 		// Telemetry can exist before the first owner grant. Once bound, the
 		// domain must never change under an existing account/action key.
-		bound := p.PolicyRevision != "0" || (p.Account == defaultCalendarAccount && p.Action == defaultCalendarAction)
+		bound := p.PolicyRevision != "0" || personalCapability(p.Account, p.Action) ||
+			p.Account == "dagu" && strings.HasPrefix(p.Action, "routine:")
 		if domain != contracts.DomainOps && domain != contracts.DomainPersonal || bound && p.Domain != domain {
 			return ErrInvalidPrivilege
 		}

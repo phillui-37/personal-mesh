@@ -36,6 +36,7 @@ type Server struct {
 	logger               *slog.Logger
 	mux                  *http.ServeMux
 	reconciler           DaguReconciler
+	routineScheduler     *RoutineScheduler
 	clock                func() time.Time
 	personaMu            sync.Mutex
 	personaPath          string
@@ -155,6 +156,16 @@ func NewServerWithOptions(store Store, ledger SharedMemoryStore, authToken strin
 	s.mux.HandleFunc("GET /v1/cockpit/overview", s.requireAuth(s.requireUserRole(s.handleCockpitOverview)))
 	s.mux.HandleFunc("GET /v1/control-tower/overview", s.requireAuth(s.requireUserRole(s.handleControlTower)))
 	s.mux.HandleFunc("PUT /v1/control-tower/privileges", s.requireAuth(s.requireUserRole(s.handleControlTower)))
+	s.mux.HandleFunc("GET /v1/control-tower/digest/preview", s.requireAuth(s.requireUserRole(s.handleDigestPreview)))
+	for _, route := range []string{
+		"GET /v1/control-tower/reminders",
+		"POST /v1/control-tower/reminders/propose",
+		"POST /v1/control-tower/reminders/proposals/{id}/approve",
+		"POST /v1/control-tower/reminders/proposals/{id}/reject",
+		"POST /v1/control-tower/reminders/{id}/complete",
+	} {
+		s.mux.HandleFunc(route, s.requireAuth(s.requireUserRole(s.handleReminders)))
+	}
 	s.mux.HandleFunc("GET /v1/cockpit/logs", s.requireAuth(s.requireUserRole(s.handleCockpitLogs)))
 	s.mux.HandleFunc("GET /v1/cockpit/logs/sources", s.requireAuth(s.requireUserRole(s.handleCockpitLogSources)))
 	s.mux.HandleFunc("GET /v1/cockpit/logs/query", s.requireAuth(s.requireUserRole(s.handleCockpitLogQuery)))

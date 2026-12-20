@@ -174,6 +174,7 @@ type RuntimeTelegramReactionsOverride struct {
 
 // RuntimeProactiveOverride holds Cockpit-editable proactive outreach and Telegram reaction settings.
 type RuntimeProactiveOverride struct {
+	ControlTowerDigestTime *string `json:"control_tower_digest_time,omitempty"`
 	ChannelOrder      *[]string                         `json:"channel_order,omitempty"`
 	Timezone          *string                           `json:"timezone,omitempty"`
 	TelegramChatID    *string                           `json:"telegram_chat_id,omitempty"`
@@ -348,6 +349,7 @@ type RuntimeSettingsEffective struct {
 		ReplyEmailWebhookConfigured bool   `json:"reply_email_webhook_configured"`
 	} `json:"consumers"`
 	Proactive struct {
+		ControlTowerDigestTime string `json:"control_tower_digest_time"`
 		ChannelOrder   []string `json:"channel_order"`
 		Timezone       string   `json:"timezone"`
 		TelegramChatID string   `json:"telegram_chat_id"`
@@ -734,6 +736,10 @@ func MergeRuntimeSettingsOverride(dst, patch RuntimeSettingsOverride) RuntimeSet
 		if patch.Proactive.Timezone != nil {
 			v := *patch.Proactive.Timezone
 			out.Proactive.Timezone = &v
+		}
+		if patch.Proactive.ControlTowerDigestTime != nil {
+			v := *patch.Proactive.ControlTowerDigestTime
+			out.Proactive.ControlTowerDigestTime = &v
 		}
 		if patch.Proactive.TelegramChatID != nil {
 			v := *patch.Proactive.TelegramChatID
@@ -1239,6 +1245,9 @@ func ApplyRuntimeOverrides(base Config, ov RuntimeSettingsOverride) Config {
 		if ov.Proactive.Timezone != nil {
 			cfg.Proactive.Timezone = strings.TrimSpace(*ov.Proactive.Timezone)
 		}
+		if ov.Proactive.ControlTowerDigestTime != nil {
+			cfg.Proactive.ControlTowerDigestTime = strings.TrimSpace(*ov.Proactive.ControlTowerDigestTime)
+		}
 		if ov.Proactive.TelegramChatID != nil {
 			cfg.Proactive.TelegramChatID = strings.TrimSpace(*ov.Proactive.TelegramChatID)
 		}
@@ -1596,6 +1605,9 @@ func ValidateRuntimeSettingsOverride(base Config, ov RuntimeSettingsOverride, ha
 		}
 	}
 	if ov.Proactive != nil {
+		if dt := eff.Proactive.ControlTowerDigestTime; dt != "" && !hhmmRe.MatchString(dt) {
+			return Config{}, fmt.Errorf("%w: proactive.control_tower_digest_time must be HH:MM (24-hour)", ErrRuntimeSettingsInvalid)
+		}
 		if ov.Proactive.ChannelOrder != nil {
 			normalizedOrder, err := ValidateProactiveChannelOrder(*ov.Proactive.ChannelOrder)
 			if err != nil {
@@ -1933,6 +1945,7 @@ func SanitizeEffectiveConfig(cfg Config) RuntimeSettingsEffective {
 
 	out.Proactive.ChannelOrder = nonNilStrings(cfg.Proactive.ChannelOrder)
 	out.Proactive.Timezone = cfg.Proactive.EffectiveTimezone(cfg.Consumers)
+	out.Proactive.ControlTowerDigestTime = cfg.Proactive.ControlTowerDigestTime
 	out.Proactive.TelegramChatID = cfg.Proactive.TelegramChatID
 	out.Proactive.Approvals.GitHubEnabled = cfg.Proactive.Approvals.IsGitHubEnabled()
 	out.Proactive.Approvals.SelfEvolveEnabled = cfg.Proactive.Approvals.IsSelfEvolveEnabled()

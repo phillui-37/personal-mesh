@@ -53,6 +53,7 @@ type RoutineScheduler struct {
 	store HandoffRoutineStore
 	reconciler DaguReconciler
 	clock func() time.Time
+	policy *routinePolicy
 }
 
 func NewRoutineScheduler(store HandoffRoutineStore, reconciler DaguReconciler, clock func() time.Time) *RoutineScheduler {
@@ -72,15 +73,32 @@ func (a daguReconcilerAdapter) RouteDetached(route string) bool {
 func (s *RoutineScheduler) DispatchHandoff(ctx context.Context, identity DeviceIdentity, handoffID string, now time.Time) (contracts.Handoff, bool, error) {
 	if s.store == nil { return contracts.Handoff{}, false, ErrStoreUnavailable }
 	if s.reconciler == nil { return contracts.Handoff{}, false, ErrDaguUnavailable }
+	operator := s.reconciler
+	if s.policy != nil {
+		h, err := s.store.GetHandoff(ctx, identity, handoffID)
+		if err != nil { return h, false, err }
+		if h.DeviceID == "@routine" {
+			s.policy.dispatchMu.Lock()
+			defer s.policy.dispatchMu.Unlock()
+			if err := s.policy.check(ctx, h.DaguDAG, h.State == "accepted"); err != nil {
+				return h, false, err
+			}
+			operator = s.policy.operator
+		}
+	}
 	ticket, err := s.store.BeginDispatch(ctx, identity, handoffID, now, s.routeDetached)
 	if err != nil { return ticket.Handoff, false, err }
 	key := RunKey{DAG: ticket.Handoff.DaguDAG, RunID: ticket.Handoff.DaguRunID}
 	var obs RunObservation
 	if ticket.MayPost {
-		obs, err = s.reconciler.Enqueue(ctx, key, ticket.Route, ticket.Handoff.HandoffOffer)
+		obs, err = operator.Enqueue(ctx, key, ticket.Route, ticket.Handoff.HandoffOffer)
+		if saveErr := s.recordRoutineOutcome(ctx, ticket.Handoff, obs, err); saveErr != nil {
+			return ticket.Handoff, true, saveErr
+		}
 		if err != nil || !obs.Found { return ticket.Handoff, true, nil }
 	} else {
-		obs, err = s.reconciler.Lookup(ctx, key)
+		obs, err = s.lookupHandoff(ctx, ticket.Handoff)
+		if errors.Is(err, ErrPrivilegeStore) || errors.Is(err, ErrForbidden) { return ticket.Handoff, false, err }
 		if err != nil || !obs.Found { return ticket.Handoff, ticket.Handoff.State == "uncertain", nil }
 	}
 	handoff, err := s.store.Observe(ctx, identity, ticket, obs, now)
@@ -94,9 +112,15 @@ func (s *RoutineScheduler) ReconcileHandoff(ctx context.Context, identity Device
 	if err != nil { return handoff, false, err }
 	if handoff.State == "accepted" { return handoff, false, ErrInvalidTransition }
 	if handoff.State != "uncertain" && handoff.State != "dispatched" { return handoff, false, nil }
+	if s.policy != nil && handoff.DeviceID == "@routine" {
+		if err := s.policy.check(ctx, handoff.DaguDAG, false); err != nil {
+			return handoff, false, err
+		}
+	}
 	ticket, err := s.store.BeginDispatch(ctx, identity, handoffID, now, s.routeDetached)
 	if err != nil { return handoff, false, err }
-	obs, err := s.reconciler.Lookup(ctx, RunKey{DAG: handoff.DaguDAG, RunID: handoff.DaguRunID})
+	obs, err := s.lookupHandoff(ctx, handoff)
+	if errors.Is(err, ErrPrivilegeStore) || errors.Is(err, ErrForbidden) { return ticket.Handoff, false, err }
 	if err != nil || !obs.Found { return ticket.Handoff, handoff.State == "uncertain", nil }
 	result, err := s.store.Observe(ctx, identity, ticket, obs, now)
 	return result, false, err
@@ -120,6 +144,9 @@ func (s *RoutineScheduler) TickRoutine(ctx context.Context, identity DeviceIdent
 		pending, err := lister.ListPendingOccurrences(ctx, identity, routineID)
 		if err != nil { return nil, err }
 		for _, occurrence := range pending {
+			if occurrence.State == "dispatched" && s.policy == nil {
+				continue
+			}
 			slot := occurrence.ScheduledFor.UTC().Unix()
 			if _, exists := touchedBySlot[slot]; !exists {
 				touchedBySlot[slot] = occurrence
@@ -146,7 +173,7 @@ func (s *RoutineScheduler) TickRoutine(ctx context.Context, identity DeviceIdent
 	if routine.PermittedFallback != nil && fallbackRoute == "" { fallbackRoute = *routine.PermittedFallback }
 	for _, slot := range slots {
 		occurrence := touchedBySlot[slot]
-		if occurrence.State == "uncertain" && occurrence.HandoffID != nil {
+		if (occurrence.State == "uncertain" || (s.policy != nil && occurrence.State == "dispatched")) && occurrence.HandoffID != nil {
 			child, pending, err := s.ReconcileHandoff(ctx, identity, *occurrence.HandoffID, tickNow)
 			if errors.Is(err, ErrDeadlineExpired) {
 				occurrence.State, occurrence.Reason = "expired", "deadline"
@@ -163,6 +190,9 @@ func (s *RoutineScheduler) TickRoutine(ctx context.Context, identity DeviceIdent
 		if getter, ok := s.store.(routineVersionGetter); ok {
 			routineForOccurrence, err = getter.GetRoutineVersion(ctx, identity, routineID, occurrence.Version)
 			if err != nil { return nil, err }
+		}
+		if err := s.policy.check(ctx, routineForOccurrence.HandoffTemplate.DaguDAG, true); err != nil {
+			return nil, err
 		}
 		primaryRoute, fallbackRoute = routineForOccurrence.HandoffTemplate.DaguDAG, ""
 		if resolver, ok := s.store.(routineRouteResolver); ok {

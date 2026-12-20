@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/phillui-37/personal-mesh/pkg/contracts"
 )
@@ -22,31 +23,46 @@ type towerTask struct {
 	Status contracts.TaskStatus `json:"status"`
 }
 
+type towerWorkers struct {
+	Total int `json:"total"`
+	Online int `json:"online"`
+}
+
 type towerOverview struct {
+	CalendarConfigured bool `json:"calendar_configured"`
+	DigestTime string `json:"digest_time"`
+	Timezone string `json:"timezone"`
 	Ops struct {
 		towerDomain
-		Workers struct {
-			Total  int `json:"total"`
-			Online int `json:"online"`
-		} `json:"workers"`
+		Workers towerWorkers `json:"workers"`
 		PendingApprovalCount int         `json:"pending_approval_count"`
 		PendingApprovals     []towerTask `json:"pending_approvals"`
 		ActiveTaskCount      int         `json:"active_task_count"`
+		ActiveTasks          []towerTask `json:"-"`
+		FailedTasks          []towerTask `json:"-"`
 		RecentTasks          []towerTask `json:"recent_tasks"`
 	} `json:"ops"`
 	Personal towerDomain `json:"personal"`
 }
 
-func (s *Server) handleControlTower(w http.ResponseWriter, r *http.Request) {
+func (s *Server) controlTowerOwner() string {
 	s.personaMu.Lock()
-	owner, provider, extraCapsFn := s.cockpitOwnerID, s.deviceStatusProvider, s.controlTowerCapsFn
+	defer s.personaMu.Unlock()
+	owner := s.cockpitOwnerID
 	if owner == "" {
 		owner = s.deviceStatusOwnerID
 	}
 	if owner == "" && s.profiles != nil {
 		owner = s.profiles.owner
 	}
-	s.personaMu.Unlock()
+	if owner == "" && s.runtimeSettings != nil {
+		owner = s.runtimeSettings.ownerID
+	}
+	return owner
+}
+
+func (s *Server) handleControlTower(w http.ResponseWriter, r *http.Request) {
+	owner := s.controlTowerOwner()
 	if !s.authorizePersonaOwner(w, r, owner) {
 		return
 	}
@@ -81,7 +97,7 @@ func (s *Server) handleControlTower(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, p)
 		return
 	}
-	overview, err := s.controlTowerOverview(r.Context(), store, provider, owner, extraCapsFn)
+	overview, err := s.controlTowerOverview(r.Context(), store, owner)
 	if err != nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "overview_unavailable", "could not load control tower overview")
 		return
@@ -89,7 +105,10 @@ func (s *Server) handleControlTower(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, overview)
 }
 
-func (s *Server) controlTowerOverview(ctx context.Context, store PrivilegeStore, provider DeviceStatusProvider, owner string, extraCapsFn func() []CapabilityPrivilege) (*towerOverview, error) {
+func (s *Server) controlTowerOverview(ctx context.Context, store PrivilegeStore, owner string) (*towerOverview, error) {
+	s.personaMu.Lock()
+	provider, extraCapsFn := s.deviceStatusProvider, s.controlTowerCapsFn
+	s.personaMu.Unlock()
 	capabilities, err := store.ListCapabilities(ctx)
 	if err != nil {
 		return nil, err
@@ -140,15 +159,28 @@ func (s *Server) controlTowerOverview(ctx context.Context, store PrivilegeStore,
 			}
 		}
 	}
-	// A compiled-in, offline descriptor. Reading the dashboard must never enroll
-	// an account, poll a provider, or count as an owner using the adapter.
-	calendar := capabilityKey{defaultCalendarAccount, defaultCalendarAction}
-	if sections[calendar] == nil {
-		sections[calendar] = &view.Personal
-		view.Personal.Capabilities = append(view.Personal.Capabilities, CapabilityStatus{
-			CapabilityPrivilege: disabledPrivilege(calendar.account, calendar.action),
+	// An overview is inert. No enrollment, provider reads or telemetry here.
+	describe := func(section *towerDomain, account, action string) {
+		key := capabilityKey{account, action}
+		if sections[key] != nil {
+			return
+		}
+		sections[key] = section
+		capIndex[key] = len(section.Capabilities)
+		section.Capabilities = append(section.Capabilities, CapabilityStatus{
+			CapabilityPrivilege: disabledPrivilege(account, action),
 		})
 	}
+	describe(&view.Personal, defaultCalendarAccount, defaultCalendarAction)
+	describe(&view.Personal, reminderAccount, reminderAction)
+	if ctrl := s.runtimeSettingsCtrl(); ctrl != nil {
+		for _, dag := range ctrl.base.Consumers.RoutineAllowedDAGs {
+			describe(&ops.towerDomain, "dagu", "routine:"+dag)
+		}
+		view.CalendarConfigured = ctrl.base.Calendar.URL != "" || ctrl.secrets.Get(SecretCalendarFeed) != ""
+	}
+	at, quiet := s.digestSchedule()
+	view.DigestTime, view.Timezone = at, quiet.Timezone
 	for _, rec := range recs {
 		if section := sections[capabilityKey{rec.Account, rec.Action}]; section != nil {
 			section.Recommendations = append(section.Recommendations, rec)
@@ -179,18 +211,33 @@ func (s *Server) controlTowerOverview(ctx context.Context, store PrivilegeStore,
 		if t.Domain == contracts.DomainPersonal {
 			return false
 		}
-		if b := t.ApprovalBinding; b != nil && sections[capabilityKey{b.Account, b.Action}] == &view.Personal {
+		b := t.ApprovalBinding
+		// Unbound conversation titles can be the owner's private input.
+		if b == nil && t.Domain != contracts.DomainOps && (t.ConversationID != "" || t.OriginChannel != nil) {
 			return false
 		}
-		return true
+		return b == nil || (!personalCapability(b.Account, b.Action) && sections[capabilityKey{b.Account, b.Action}] != &view.Personal)
+	}
+	failed, err := s.store.ListTasks(ctx, TaskFilter{Status: contracts.TaskFailed, Limit: 10})
+	if err != nil {
+		return nil, err
+	}
+	ops.FailedTasks = []towerTask{}
+	since := s.clock().Add(-24 * time.Hour)
+	for _, task := range failed {
+		if !task.UpdatedAt.Before(since) && isOps(task) {
+			ops.FailedTasks = append(ops.FailedTasks, towerTask{task.ID, task.Title, task.Status})
+		}
 	}
 	ops.PendingApprovals = []towerTask{}
+	ops.ActiveTasks = []towerTask{}
 	ops.RecentTasks = []towerTask{}
 	for _, task := range active {
 		if !isOps(task) {
 			continue
 		}
 		ops.ActiveTaskCount++
+		ops.ActiveTasks = append(ops.ActiveTasks, towerTask{task.ID, task.Title, task.Status})
 		if task.Status == contracts.TaskWaitingApproval {
 			ops.PendingApprovals = append(ops.PendingApprovals, towerTask{task.ID, task.Title, task.Status})
 		}

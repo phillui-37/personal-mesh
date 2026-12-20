@@ -610,11 +610,42 @@ func (m *MemoryLedger) updateLinkedOccurrenceLocked(entry storedHandoff, state, 
 	for _, head := range m.handoffsLocked().Routines {
 		for slotKey, occurrence := range head.Occurrences {
 			if occurrence.HandoffID != nil && *occurrence.HandoffID == entry.Resource.HandoffID {
+				if state == "dispatched" && occurrence.State == "uncertain" {
+					reason = occurrence.Reason
+				}
 				occurrence.State, occurrence.Reason = state, reason
 				head.Occurrences[slotKey] = occurrence
 			}
 		}
 	}
+}
+
+func (m *MemoryLedger) recordRoutineOutcome(ctx context.Context, privileges PrivilegeStore, h contracts.Handoff, outcome CapabilityOutcome) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, head := range m.handoffsLocked().Routines {
+		if head.Owner != h.OwnerID {
+			continue
+		}
+		for key, occ := range head.Occurrences {
+			if occ.HandoffID == nil || *occ.HandoffID != h.HandoffID {
+				continue
+			}
+			if occ.Reason != "" || (occ.State != "uncertain" && occ.State != "dispatched") {
+				return nil
+			}
+			if err := privileges.RecordOutcome(ctx, "dagu", "routine:"+h.DaguDAG, outcome); err != nil {
+				return ErrPrivilegeStore
+			}
+			occ.Reason = "dagu_" + string(outcome)
+			head.Occurrences[key] = occ
+			if err := m.persistLocked(); err != nil {
+				return ErrPrivilegeStore
+			}
+			return nil
+		}
+	}
+	return ErrPrivilegeStore
 }
 
 func (m *MemoryLedger) emitLinkedRoutineResultLocked(entry storedHandoff, now time.Time) error {
@@ -753,7 +784,7 @@ func (m *MemoryLedger) ListPendingOccurrences(ctx context.Context, identity Devi
 	if !ok || head.Owner != identity.OwnerID { return nil, ErrNotFound }
 	out := make([]contracts.Occurrence, 0)
 	for _, occurrence := range head.Occurrences {
-		if occurrence.State == "scheduled" || occurrence.State == "deferred" || occurrence.State == "uncertain" {
+		if occurrence.State == "scheduled" || occurrence.State == "deferred" || occurrence.State == "uncertain" || (occurrence.State == "dispatched" && occurrence.Reason == "") {
 			out = append(out, occurrence)
 		}
 	}

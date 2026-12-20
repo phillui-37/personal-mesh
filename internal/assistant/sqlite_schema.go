@@ -1235,6 +1235,45 @@ CREATE TABLE IF NOT EXISTS capability_telemetry (
     PRIMARY KEY (account, action),
     FOREIGN KEY (account, action) REFERENCES capability_privileges (account, action) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS reminder_proposals (
+    id                    TEXT PRIMARY KEY NOT NULL,
+    owner_id              TEXT NOT NULL,
+    account               TEXT NOT NULL,
+    action                TEXT NOT NULL,
+    title                 TEXT NOT NULL,
+    notes                 TEXT NOT NULL DEFAULT '',
+    due_at                TEXT,
+    preview_text          TEXT NOT NULL,
+    canonical_args_sha256 TEXT NOT NULL,
+    policy_revision       TEXT NOT NULL,
+    expires_at            TIMESTAMP NOT NULL,
+    status                TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),
+    receipt_id            TEXT UNIQUE,
+    decided_at            TIMESTAMP,
+    created_at            TIMESTAMP NOT NULL,
+    CHECK ((status = 'approved') = (receipt_id IS NOT NULL)),
+    CHECK ((status = 'pending') = (decided_at IS NULL))
+);
+
+CREATE INDEX IF NOT EXISTS idx_reminder_proposals_owner_status
+    ON reminder_proposals (owner_id, status, created_at DESC, id);
+
+CREATE TABLE IF NOT EXISTS reminders (
+    id          TEXT PRIMARY KEY NOT NULL,
+    owner_id    TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    notes       TEXT NOT NULL DEFAULT '',
+    due_at      TEXT,
+    status      TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done', 'cancelled')),
+    approval_id TEXT NOT NULL UNIQUE REFERENCES reminder_proposals (id),
+    receipt_id  TEXT NOT NULL UNIQUE REFERENCES reminder_proposals (receipt_id),
+    created_at  TIMESTAMP NOT NULL,
+    updated_at  TIMESTAMP NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reminders_owner_status
+    ON reminders (owner_id, status, updated_at DESC, id);
 `
 
 // EnsureSQLiteComponentLogSchema initializes the opt-in component log tables and indexes

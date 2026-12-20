@@ -258,6 +258,9 @@ var requiredPostgresSchema = []postgresSchemaRequirement{
 	{Table: "capability_privileges", Migration: "024_control_tower_privileges.sql"},
 	{Table: "capability_telemetry", Migration: "024_control_tower_privileges.sql"},
 	{Table: "tasks", Column: "domain", Migration: "024_control_tower_privileges.sql"},
+	// 025_control_tower_reminders.sql
+	{Table: "reminder_proposals", Migration: "025_control_tower_reminders.sql"},
+	{Table: "reminders", Migration: "025_control_tower_reminders.sql"},
 }
 
 func verifyPostgresSchema(ctx context.Context, db *sql.DB) error {
