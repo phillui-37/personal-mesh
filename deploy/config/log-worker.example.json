@@ -1,0 +1,16 @@
+{
+  "enabled": false,
+  "server_url": "http://127.0.0.1:14300",
+  "auth_token_env": "DEVICE_LOG_WORKER_TOKEN",
+  "device_id": "example-node-1",
+  "state_dir": "./data/log-worker",
+  "min_level": "info",
+  "poll_interval_ms": 5000,
+  "batch_size": 100,
+  "http_timeout_ms": 10000,
+  "max_spool_bytes": 8388608,
+  "sources": {
+    "model-edge": "/var/log/personal-mesh/model-edge.log",
+    "x-bridge": "/var/log/personal-mesh/x-bridge.log"
+  }
+}

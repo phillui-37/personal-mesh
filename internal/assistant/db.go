@@ -91,6 +91,39 @@ func OpenDatabase(ctx context.Context, dsn string) (*sql.DB, DBDialect, error) {
 	return db, dialect, nil
 }
 
+// OpenSQLiteComponentLogDB opens a dedicated SQLite WAL database for opt-in component logs
+// (e.g. <state_dir>/logs.db) so heavy log ingestion or retention vacuum never contends with
+// primary assistant.db transactions.
+func OpenSQLiteComponentLogDB(ctx context.Context, path string) (*sql.DB, error) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return nil, errors.New("empty SQLite component log database path")
+	}
+	if p != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			return nil, err
+		}
+	}
+	params := url.Values{}
+	for _, pragma := range []string{"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(NORMAL)"} {
+		params.Add("_pragma", pragma)
+	}
+	dsn := "file:" + (&url.URL{Path: filepath.ToSlash(p)}).EscapedPath() + "?" + params.Encode()
+	db, err := sql.Open("assistant_sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if err = db.PingContext(ctx); err == nil {
+		err = EnsureSQLiteComponentLogSchema(ctx, db)
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
 type postgresSchemaRequirement struct {
 	Table     string
 	Column    string // empty means the table itself must exist
@@ -218,6 +251,9 @@ var requiredPostgresSchema = []postgresSchemaRequirement{
 	{Table: "memory_candidates", Column: "tags", Migration: "022_memory_tag_registry.sql"},
 	{Table: "memory_candidates", Column: "claim_instance_id", Migration: "022_memory_tag_registry.sql"},
 	{Table: "self_evolve_proposals", Column: "world_tags", Migration: "022_memory_tag_registry.sql"},
+	// 023_component_logs.sql
+	{Table: "component_logs", Migration: "023_component_logs.sql"},
+	{Table: "component_log_sources", Migration: "023_component_logs.sql"},
 }
 
 func verifyPostgresSchema(ctx context.Context, db *sql.DB) error {

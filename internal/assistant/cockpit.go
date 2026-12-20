@@ -24,12 +24,70 @@ const (
 	maxCockpitLogLines           = 200
 )
 
+// LogIngestConfig configures opt-in centralized log ingestion from per-device log workers.
+// Disabled by default so dynamic/ephemeral components opt in explicitly.
+type LogIngestConfig struct {
+	Enabled              bool   `json:"enabled,omitempty"`
+	MinLevel             string `json:"min_level,omitempty"`
+	RetentionDays        int    `json:"retention_days,omitempty"`
+	MaxEntriesPerSource  int    `json:"max_entries_per_source,omitempty"`
+	MaxBatchEntries      int    `json:"max_batch_entries,omitempty"`
+	MaxRequestsPerMinute int    `json:"max_requests_per_minute,omitempty"`
+}
+
+// Normalized returns a copy with safe positive defaults applied.
+func (c LogIngestConfig) Normalized() LogIngestConfig {
+	out := c
+	out.MinLevel = strings.ToLower(strings.TrimSpace(out.MinLevel))
+	if out.MinLevel == "" {
+		out.MinLevel = "info"
+	}
+	if out.RetentionDays <= 0 {
+		out.RetentionDays = 7
+	}
+	if out.MaxEntriesPerSource <= 0 {
+		out.MaxEntriesPerSource = 10000
+	}
+	if out.MaxBatchEntries <= 0 {
+		out.MaxBatchEntries = 200
+	}
+	if out.MaxRequestsPerMinute <= 0 {
+		out.MaxRequestsPerMinute = 120
+	}
+	return out
+}
+
+// Validate checks bounds for LogIngestConfig whenever enabled or explicitly tuned.
+func (c LogIngestConfig) Validate() error {
+	if lvl := strings.ToLower(strings.TrimSpace(c.MinLevel)); lvl != "" {
+		switch lvl {
+		case "debug", "info", "warn", "error":
+		default:
+			return fmt.Errorf("cockpit.log_ingest.min_level must be debug, info, warn, or error (got %q)", c.MinLevel)
+		}
+	}
+	if c.RetentionDays < 0 || c.RetentionDays > 90 {
+		return errors.New("cockpit.log_ingest.retention_days must be between 1 and 90")
+	}
+	if c.MaxEntriesPerSource < 0 || (c.MaxEntriesPerSource > 0 && (c.MaxEntriesPerSource < 100 || c.MaxEntriesPerSource > 200000)) {
+		return errors.New("cockpit.log_ingest.max_entries_per_source must be between 100 and 200000")
+	}
+	if c.MaxBatchEntries < 0 || c.MaxBatchEntries > 500 {
+		return errors.New("cockpit.log_ingest.max_batch_entries must be between 1 and 500")
+	}
+	if c.MaxRequestsPerMinute < 0 || c.MaxRequestsPerMinute > 6000 {
+		return errors.New("cockpit.log_ingest.max_requests_per_minute must be between 1 and 6000")
+	}
+	return nil
+}
+
 // CockpitConfig configures the owner-only Infra Cockpit service probes, optional external
-// telemetry monitor link, and config-driven allowlisted log files (zero vendor hardcoding).
+// telemetry monitor link, config-driven allowlisted log files, and opt-in centralized log ingest.
 type CockpitConfig struct {
 	Enabled         bool              `json:"enabled,omitempty"`
 	LogDir          string            `json:"log_dir,omitempty"`
 	LogFiles        map[string]string `json:"log_files,omitempty"`
+	LogIngest       LogIngestConfig   `json:"log_ingest,omitempty"`
 	MonitorLabel    string            `json:"monitor_label,omitempty"`
 	MonitorURL      string            `json:"monitor_url,omitempty"`
 	ServiceProbes   map[string]string `json:"service_probes,omitempty"`
@@ -47,14 +105,15 @@ type CockpitServiceStatus struct {
 
 // CockpitOverview is returned by GET /v1/cockpit/overview.
 type CockpitOverview struct {
-	Enabled      bool                   `json:"enabled"`
-	MonitorLabel string                 `json:"monitor_label,omitempty"`
-	MonitorURL   string                 `json:"monitor_url,omitempty"`
-	Services     []CockpitServiceStatus `json:"services"`
-	AllowedLogs  []string               `json:"allowed_logs"`
-	AllowedDAGs  []string               `json:"allowed_dags"`
-	Commands     []OwnerCommandSpec     `json:"commands"`
-	CheckedAt    time.Time              `json:"checked_at"`
+	Enabled          bool                   `json:"enabled"`
+	LogIngestEnabled bool                   `json:"log_ingest_enabled"`
+	MonitorLabel     string                 `json:"monitor_label,omitempty"`
+	MonitorURL       string                 `json:"monitor_url,omitempty"`
+	Services         []CockpitServiceStatus `json:"services"`
+	AllowedLogs      []string               `json:"allowed_logs"`
+	AllowedDAGs      []string               `json:"allowed_dags"`
+	Commands         []OwnerCommandSpec     `json:"commands"`
+	CheckedAt        time.Time              `json:"checked_at"`
 }
 
 // CockpitLogTail is returned by GET /v1/cockpit/logs.
@@ -84,6 +143,9 @@ func effectiveCockpitLogFiles(configured map[string]string) map[string]string {
 // (preventing SSRF), log_files entries are single-segment safe basenames, and monitor_url
 // uses http:// or https:// only.
 func ValidateCockpitConfig(cfg CockpitConfig) error {
+	if err := cfg.LogIngest.Validate(); err != nil {
+		return err
+	}
 	if !cfg.Enabled {
 		return nil
 	}
@@ -185,14 +247,15 @@ func ProbeCockpitOverview(ctx context.Context, cfg CockpitConfig, client *http.C
 	sort.Strings(dags)
 
 	return CockpitOverview{
-		Enabled:      cfg.Enabled,
-		MonitorLabel: strings.TrimSpace(cfg.MonitorLabel),
-		MonitorURL:   strings.TrimSpace(cfg.MonitorURL),
-		Services:     statuses,
-		AllowedLogs:  logNames,
-		AllowedDAGs:  dags,
-		Commands:     OwnerCommandCatalog(),
-		CheckedAt:    time.Now().UTC(),
+		Enabled:          cfg.Enabled,
+		LogIngestEnabled: cfg.LogIngest.Enabled,
+		MonitorLabel:     strings.TrimSpace(cfg.MonitorLabel),
+		MonitorURL:       strings.TrimSpace(cfg.MonitorURL),
+		Services:         statuses,
+		AllowedLogs:      logNames,
+		AllowedDAGs:      dags,
+		Commands:         OwnerCommandCatalog(),
+		CheckedAt:        time.Now().UTC(),
 	}
 }
 

@@ -640,8 +640,9 @@ func (c *Client) CrawlInfoSources(ctx context.Context) (json.RawMessage, error) 
 
 // CockpitOverview mirrors assistant-core GET /v1/cockpit/overview.
 type CockpitOverview struct {
-	Enabled      bool   `json:"enabled"`
-	MonitorLabel string `json:"monitor_label,omitempty"`
+	Enabled          bool   `json:"enabled"`
+	LogIngestEnabled bool   `json:"log_ingest_enabled,omitempty"`
+	MonitorLabel     string `json:"monitor_label,omitempty"`
 	MonitorURL   string `json:"monitor_url,omitempty"`
 	Services     []struct {
 		Name       string `json:"name"`
@@ -703,6 +704,34 @@ func (c *Client) GetCockpitLogs(ctx context.Context, service string, lines int) 
 		return tail, err
 	}
 	return tail, nil
+}
+
+// GetCockpitLogSources fetches ingested device/component log sources and live presence from assistant-core.
+func (c *Client) GetCockpitLogSources(ctx context.Context) (json.RawMessage, error) {
+	code, rawBody, err := c.call(ctx, http.MethodGet, "/v1/cockpit/logs/sources", nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireSuccess(rawBody, code, "get cockpit log sources"); err != nil {
+		return nil, err
+	}
+	return json.RawMessage(rawBody), nil
+}
+
+// QueryCockpitLogs executes a server-side indexed component log query against assistant-core.
+func (c *Client) QueryCockpitLogs(ctx context.Context, rawQuery string) (json.RawMessage, error) {
+	endpoint := "/v1/cockpit/logs/query"
+	if strings.TrimSpace(rawQuery) != "" {
+		endpoint += "?" + rawQuery
+	}
+	code, rawBody, err := c.call(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireSuccess(rawBody, code, "query cockpit logs"); err != nil {
+		return nil, err
+	}
+	return json.RawMessage(rawBody), nil
 }
 
 // TaskDetailDoc mirrors assistant-core GET /v1/tasks/{id}.

@@ -280,7 +280,8 @@ $requiredConfigs = @(
     'assistant.example.json',
     'companion.example.json',
     'edge.example.json',
-    'hub.example.json'
+    'hub.example.json',
+    'log-worker.example.json'
 )
 
 $configDir = Join-Path $FrameworkDir 'deploy/config'

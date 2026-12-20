@@ -2351,20 +2351,57 @@
 
                 <div class="terminal-box">
                   <div class="terminal-bar">
-                    <div class="toolbar" style="margin: 0;">
-                      <label for="cockpit-log-service">Service Log Tail</label>
-                      <select id="cockpit-log-service" name="service">
-                        <option value="assistant-core">assistant-core</option>
+                    <div class="toolbar" style="margin: 0; flex-wrap: wrap;">
+                      <label for="cockpit-log-mode">Log Source</label>
+                      <select id="cockpit-log-mode" name="mode">
+                        <option value="tail">Local Server File Tail</option>
+                        <option value="indexed">Indexed Device Logs (Opt-in)</option>
                       </select>
+                      <span id="cockpit-log-tail-controls" class="toolbar" style="margin: 0;">
+                        <label for="cockpit-log-service">Service Log Tail</label>
+                        <select id="cockpit-log-service" name="service">
+                          <option value="assistant-core">assistant-core</option>
+                        </select>
+                      </span>
+                      <span id="cockpit-log-indexed-controls" class="toolbar" style="margin: 0;" hidden>
+                        <label for="cockpit-log-device">Device</label>
+                        <select id="cockpit-log-device" name="device_id">
+                          <option value="all">All devices</option>
+                        </select>
+                        <label for="cockpit-log-component">Component</label>
+                        <select id="cockpit-log-component" name="component">
+                          <option value="all">All components</option>
+                        </select>
+                        <label for="cockpit-log-level">Min Level</label>
+                        <select id="cockpit-log-level" name="level">
+                          <option value="all">All</option>
+                          <option value="debug">DEBUG+</option>
+                          <option value="info">INFO+</option>
+                          <option value="warn">WARN+</option>
+                          <option value="error">ERROR</option>
+                        </select>
+                        <label for="cockpit-log-since">Window</label>
+                        <select id="cockpit-log-since" name="since">
+                          <option value="15m">15m</option>
+                          <option value="1h" selected="selected">1h</option>
+                          <option value="6h">6h</option>
+                          <option value="24h">24h</option>
+                          <option value="7d">7d</option>
+                          <option value="all">All retained</option>
+                        </select>
+                      </span>
                       <label for="cockpit-log-filter">Filter lines</label>
                       <input id="cockpit-log-filter" name="filter" type="search" placeholder="text or level">
                     </div>
                     <div class="toolbar" style="margin: 0;">
+                      <button id="cockpit-log-sources-btn" class="ghost" type="button" hidden>Refresh Sources</button>
+                      <button id="cockpit-log-more-btn" class="ghost" type="button" hidden>Load older</button>
                       <button id="cockpit-log-wrap-btn" class="ghost" type="button">Wrap lines</button>
                       <button id="cockpit-log-copy-btn" class="ghost" type="button">Copy logs</button>
                       <button id="cockpit-log-btn" type="button" style="margin: 0;">Load Logs</button>
                     </div>
                   </div>
+                  <div id="cockpit-log-meta" class="muted" style="font-size: 0.78rem; padding: 4px 10px;"></div>
                   <pre id="cockpit-log-output">Select a service and click Load Logs.</pre>
                 </div>
               </section>
@@ -3183,6 +3220,20 @@
                       </summary>
                       <textarea id="cfg-cockpit-log-files" name="log_files" rows="2"></textarea>
                     </details>
+                    <h4>Opt-in Device Log Ingestion &amp; Retention</h4>
+                    <label><input id="cfg-cockpit-log-ingest-enabled" name="log_ingest_enabled" type="checkbox"> Enable opt-in centralized device log ingestion (per-device workers push redacted logs, hot-reload)</label>
+                    <div class="toolbar" style="gap: 10px; flex-wrap: wrap;">
+                      <label style="flex: 1 1 120px;">Ingest Min Level
+                        <select id="cfg-cockpit-log-ingest-min-level" name="log_ingest_min_level">
+                          <option value="debug">debug</option>
+                          <option value="info">info</option>
+                          <option value="warn">warn</option>
+                          <option value="error">error</option>
+                        </select>
+                      </label>
+                      <label style="flex: 1 1 140px;">Retention (days, 1–90)<input id="cfg-cockpit-log-ingest-retention-days" name="log_ingest_retention_days" type="number" min="1" max="90" value="7"></label>
+                      <label style="flex: 1 1 160px;">Max Entries / Source (100–200000)<input id="cfg-cockpit-log-ingest-max-entries" name="log_ingest_max_entries" type="number" min="100" max="200000" step="100" value="10000"></label>
+                    </div>
                     <details class="wabi-json-disclosure">
                       <summary>
                         <span>Handoff Routes (JSON array)</span>
@@ -8371,6 +8422,10 @@
         settingsSetVal("cfg-cockpit-mon-url", eff.cockpit?.monitor_url || "");
         settingsSetVal("cfg-cockpit-probes", JSON.stringify(eff.cockpit?.service_probes || {}, null, 2));
         settingsSetVal("cfg-cockpit-log-files", JSON.stringify(eff.cockpit?.log_files || {}, null, 2));
+        settingsSetCheck("cfg-cockpit-log-ingest-enabled", Boolean(eff.cockpit?.log_ingest?.enabled));
+        settingsSetVal("cfg-cockpit-log-ingest-min-level", eff.cockpit?.log_ingest?.min_level || "info");
+        settingsSetVal("cfg-cockpit-log-ingest-retention-days", eff.cockpit?.log_ingest?.retention_days || 7);
+        settingsSetVal("cfg-cockpit-log-ingest-max-entries", eff.cockpit?.log_ingest?.max_entries_per_source || 10000);
         settingsSetVal("cfg-handoff-routes", JSON.stringify(eff.handoff_routes || [], null, 2));
         settingsSetVal("cfg-route-probes", JSON.stringify(eff.route_probe_urls || {}, null, 2));
         renderContextFreezeState(eff);
@@ -8725,7 +8780,13 @@
               monitor_label: String(document.getElementById("cfg-cockpit-mon-label")?.value || "").trim(),
               monitor_url: String(document.getElementById("cfg-cockpit-mon-url")?.value || "").trim(),
               service_probes: settingsParseJSON("cfg-cockpit-probes", {}),
-              log_files: settingsParseJSON("cfg-cockpit-log-files", {})
+              log_files: settingsParseJSON("cfg-cockpit-log-files", {}),
+              log_ingest: {
+                enabled: Boolean(document.getElementById("cfg-cockpit-log-ingest-enabled")?.checked),
+                min_level: String(document.getElementById("cfg-cockpit-log-ingest-min-level")?.value || "info"),
+                retention_days: settingsNum("cfg-cockpit-log-ingest-retention-days", 7),
+                max_entries_per_source: settingsNum("cfg-cockpit-log-ingest-max-entries", 10000)
+              }
             },
             handoff_routes: settingsParseJSON("cfg-handoff-routes", []),
             route_probe_urls: settingsParseJSON("cfg-route-probes", {}),
@@ -9210,6 +9271,15 @@
             logSelect.value = allowedLogs.includes(prev) ? prev : String(allowedLogs[0]);
           }
 
+          if (ov?.log_ingest_enabled) {
+            const modeSel = document.getElementById("cockpit-log-mode");
+            if (modeSel && modeSel.dataset.userPicked !== "true") {
+              modeSel.value = "indexed";
+              syncCockpitLogModeUI();
+            }
+            await loadCockpitLogSources();
+          }
+
           const svcs = Array.isArray(ov?.services) ? ov.services : [];
           if (!svcs.length) {
             container.replaceChildren(emptyBox(ov?.enabled ? "No probed services configured." : "Cockpit probes disabled on server."));
@@ -9235,25 +9305,182 @@
         }
       };
 
-      const loadCockpitLogs = async () => {
-        const out = document.getElementById("cockpit-log-output");
-        const svc = String(document.getElementById("cockpit-log-service").value || "assistant-core");
-        out.textContent = `Loading logs for ${svc}…`;
+      let cachedCockpitLogSources = [];
+      let cachedCockpitLogNextBeforeID = 0;
+      let cachedCockpitLogEntries = [];
+
+      const syncCockpitLogModeUI = () => {
+        const mode = String(document.getElementById("cockpit-log-mode")?.value || "tail");
+        const indexed = mode === "indexed";
+        const tailBox = document.getElementById("cockpit-log-tail-controls");
+        const idxBox = document.getElementById("cockpit-log-indexed-controls");
+        const srcBtn = document.getElementById("cockpit-log-sources-btn");
+        const moreBtn = document.getElementById("cockpit-log-more-btn");
+        if (tailBox) tailBox.hidden = indexed;
+        if (idxBox) idxBox.hidden = !indexed;
+        if (srcBtn) srcBtn.hidden = !indexed;
+        if (moreBtn && !indexed) moreBtn.hidden = true;
+      };
+
+      const renderCockpitLogSelectors = (sources) => {
+        const devSelect = document.getElementById("cockpit-log-device");
+        const compSelect = document.getElementById("cockpit-log-component");
+        if (!devSelect || !compSelect) return;
+
+        const prevDev = String(devSelect.value || "all");
+        const prevComp = String(compSelect.value || "all");
+        const devices = new Map();
+        const comps = new Set();
+        for (const src of sources) {
+          const d = String(src?.device_id || "").trim();
+          const c = String(src?.component || "").trim();
+          const st = String(src?.device_status || "offline");
+          if (d) {
+            if (!devices.has(d) || st === "online") devices.set(d, st);
+          }
+          if (c && (prevDev === "all" || d === prevDev)) {
+            comps.add(c);
+          }
+        }
+        const devOpts = [(() => { const o = document.createElement("option"); o.value = "all"; o.textContent = "All devices"; return o; })()];
+        for (const [d, st] of [...devices.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+          const o = document.createElement("option");
+          o.value = d;
+          o.textContent = `${d} (${st})`;
+          devOpts.push(o);
+        }
+        devSelect.replaceChildren(...devOpts);
+        devSelect.value = devices.has(prevDev) ? prevDev : "all";
+
+        const activeDev = String(devSelect.value || "all");
+        const filteredComps = new Set();
+        for (const src of sources) {
+          const d = String(src?.device_id || "").trim();
+          const c = String(src?.component || "").trim();
+          if (c && (activeDev === "all" || d === activeDev)) filteredComps.add(c);
+        }
+        const compOpts = [(() => { const o = document.createElement("option"); o.value = "all"; o.textContent = "All components"; return o; })()];
+        for (const c of [...filteredComps].sort()) {
+          const o = document.createElement("option");
+          o.value = c;
+          o.textContent = c;
+          compOpts.push(o);
+        }
+        compSelect.replaceChildren(...compOpts);
+        compSelect.value = filteredComps.has(prevComp) ? prevComp : "all";
+      };
+
+      const loadCockpitLogSources = async () => {
+        const meta = document.getElementById("cockpit-log-meta");
         try {
-          const data = await request(`/local/cockpit/logs?service=${encodeURIComponent(svc)}&lines=80`);
-          const lines = Array.isArray(data?.lines) ? data.lines : [];
-          const filter = String(document.getElementById("cockpit-log-filter")?.value || "").trim().toLowerCase();
-          const visible = filter ? lines.filter((line) => String(line).toLowerCase().includes(filter)) : lines;
-          out.textContent = visible.length ? visible.join("\n") : `(no matching log lines for ${svc})`;
+          const data = await request("/local/cockpit/logs/sources");
+          cachedCockpitLogSources = Array.isArray(data?.sources) ? data.sources : [];
+          renderCockpitLogSelectors(cachedCockpitLogSources);
+          if (meta) {
+            const ingestLabel = data?.ingest_enabled
+              ? `Opt-in ingest ON · min ${String(data?.min_level || "info").toUpperCase()} · retention ${Number(data?.retention_days || 7)}d · cap ${Number(data?.max_entries_per_source || 10000)}/source`
+              : "Opt-in central log ingest is OFF (enable in Settings → Cockpit, or inspect Local Server File Tail)";
+            meta.textContent = `${ingestLabel} · ${cachedCockpitLogSources.length} source(s)`;
+          }
         } catch (error) {
-          out.textContent = "Log load failed: " + error.message;
+          if (meta) meta.textContent = "Failed to load log sources: " + error.message;
         }
       };
 
+      const formatIndexedLogEntry = (entry) => {
+        const ts = String(entry?.ts || "").replace("T", " ").replace("Z", "Z");
+        const lvl = String(entry?.level || "INFO").toUpperCase();
+        const dev = String(entry?.device_id || "?");
+        const comp = String(entry?.component || "?");
+        const msg = String(entry?.message || "");
+        const attrs = String(entry?.attrs_json || "").trim();
+        return attrs && attrs !== "{}"
+          ? `${ts} [${lvl}] ${dev}/${comp}: ${msg} ${attrs}`
+          : `${ts} [${lvl}] ${dev}/${comp}: ${msg}`;
+      };
+
+      const loadCockpitLogs = async (appendOlder = false) => {
+        const out = document.getElementById("cockpit-log-output");
+        const meta = document.getElementById("cockpit-log-meta");
+        const moreBtn = document.getElementById("cockpit-log-more-btn");
+        const mode = String(document.getElementById("cockpit-log-mode")?.value || "tail");
+
+        if (mode !== "indexed") {
+          const svc = String(document.getElementById("cockpit-log-service").value || "assistant-core");
+          out.textContent = `Loading logs for ${svc}…`;
+          if (moreBtn) moreBtn.hidden = true;
+          try {
+            const data = await request(`/local/cockpit/logs?service=${encodeURIComponent(svc)}&lines=80`);
+            const lines = Array.isArray(data?.lines) ? data.lines : [];
+            const filter = String(document.getElementById("cockpit-log-filter")?.value || "").trim().toLowerCase();
+            const visible = filter ? lines.filter((line) => String(line).toLowerCase().includes(filter)) : lines;
+            out.textContent = visible.length ? visible.join("\n") : `(no matching log lines for ${svc})`;
+          } catch (error) {
+            out.textContent = "Log load failed: " + error.message;
+          }
+          return;
+        }
+
+        const dev = String(document.getElementById("cockpit-log-device")?.value || "all");
+        const comp = String(document.getElementById("cockpit-log-component")?.value || "all");
+        const lvl = String(document.getElementById("cockpit-log-level")?.value || "all");
+        const since = String(document.getElementById("cockpit-log-since")?.value || "1h");
+        const q = String(document.getElementById("cockpit-log-filter")?.value || "").trim();
+        const pairs = [["limit", "80"]];
+        if (dev && dev !== "all") pairs.push(["device_id", dev]);
+        if (comp && comp !== "all") pairs.push(["component", comp]);
+        if (lvl && lvl !== "all") pairs.push(["level", lvl]);
+        if (since && since !== "all") pairs.push(["since", since]);
+        if (q) pairs.push(["q", q]);
+        if (appendOlder && cachedCockpitLogNextBeforeID > 0) {
+          pairs.push(["before_id", String(cachedCockpitLogNextBeforeID)]);
+        } else {
+          cachedCockpitLogEntries = [];
+          cachedCockpitLogNextBeforeID = 0;
+          out.textContent = "Querying indexed component logs…";
+        }
+        const qs = pairs.map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+        try {
+          const data = await request(`/local/cockpit/logs/query?${qs}`);
+          const rows = Array.isArray(data?.entries) ? data.entries : [];
+          cachedCockpitLogEntries = appendOlder ? cachedCockpitLogEntries.concat(rows) : rows;
+          cachedCockpitLogNextBeforeID = Number(data?.next_before_id || 0);
+          if (moreBtn) moreBtn.hidden = !Boolean(data?.has_more && cachedCockpitLogNextBeforeID > 0);
+
+          if (meta) {
+            const parts = [];
+            parts.push(data?.ingest_enabled ? "Ingest ON" : "Ingest OFF (historical only)");
+            if (data?.device_status) {
+              const st = String(data.device_status).toUpperCase();
+              const lastNote = data?.last_log_at ? ` · last log ${String(data.last_log_at)}` : "";
+              parts.push(`Device ${st}${lastNote}`);
+            }
+            parts.push(`${cachedCockpitLogEntries.length} entry(ies)`);
+            meta.textContent = parts.join(" · ");
+          }
+          out.textContent = cachedCockpitLogEntries.length
+            ? cachedCockpitLogEntries.map(formatIndexedLogEntry).join("\n")
+            : "(no matching indexed log entries)";
+        } catch (error) {
+          out.textContent = "Indexed log query failed: " + error.message;
+        }
+      };
+
+      document.getElementById("cockpit-log-mode")?.addEventListener("change", () => {
+        const modeSel = document.getElementById("cockpit-log-mode");
+        if (modeSel) modeSel.dataset.userPicked = "true";
+        syncCockpitLogModeUI();
+        if (modeSel?.value === "indexed") return loadCockpitLogSources();
+      });
+      document.getElementById("cockpit-log-device")?.addEventListener("change", () => {
+        renderCockpitLogSelectors(cachedCockpitLogSources);
+      });
+      document.getElementById("cockpit-log-sources-btn")?.addEventListener("click", () => loadCockpitLogSources());
+      document.getElementById("cockpit-log-more-btn")?.addEventListener("click", () => loadCockpitLogs(true));
       document.getElementById("cockpit-refresh-btn").addEventListener("click", () => Promise.all([loadCockpitOverview(), refreshDevices()]));
-      document.getElementById("cockpit-log-btn").addEventListener("click", () => loadCockpitLogs());
+      document.getElementById("cockpit-log-btn").addEventListener("click", () => loadCockpitLogs(false));
       document.getElementById("cockpit-log-filter").addEventListener("keydown", (event) => {
-        if (event.key === "Enter") loadCockpitLogs();
+        if (event.key === "Enter") loadCockpitLogs(false);
       });
       document.getElementById("cockpit-log-wrap-btn").addEventListener("click", () => {
         const out = document.getElementById("cockpit-log-output");
